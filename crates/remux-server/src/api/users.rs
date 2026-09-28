@@ -1327,6 +1327,11 @@ pub async fn update_user(
                 })
                 .unwrap_or_default();
         }
+        config.keep_remux_extension_from(
+            user.configuration
+                .as_ref()
+                .map(|c| &c.0),
+        );
         user.configuration = Some(sqlx::types::Json(config));
     }
     user.save(
