@@ -44,6 +44,45 @@ pub struct UserFilter {
 }
 
 impl User {
+    /// This user's metadata language when it differs from the server
+    /// default.
+    pub async fn metadata_language(
+        &self,
+        db: &SqlitePool,
+    ) -> Option<remux_sdks::remux::MetadataLanguage> {
+        let config = &self
+            .configuration
+            .as_ref()?
+            .0;
+        config
+            .remux
+            .as_ref()?
+            .metadata_language
+            .as_ref()?;
+        let server = crate::db::Settings::get_config_or_default(db).await;
+        config.metadata_language_override(
+            server
+                .preferred_metadata_language
+                .as_deref(),
+        )
+    }
+
+    /// Titles and overviews of `media` in this user's metadata language.
+    pub async fn translations<'a>(
+        &self,
+        db: &SqlitePool,
+        media: impl IntoIterator<Item = &'a crate::db::Media>,
+    ) -> crate::db::Translations {
+        crate::db::Translations::load(
+            db,
+            self.metadata_language(db)
+                .await
+                .as_ref(),
+            media,
+        )
+        .await
+    }
+
     /// The admin turned this account off (`Policy.IsDisabled`): it can't sign
     /// in, and the tokens it already has stop working.
     pub fn is_disabled(&self) -> bool {
