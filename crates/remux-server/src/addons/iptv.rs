@@ -160,6 +160,17 @@ impl AddonPreset for IptvXstreamPreset {
                     kind: AddonOptionType::Password,
                 },
                 AddonOption {
+                    id: "epg_url".to_string(),
+                    name: "EPG URL".to_string(),
+                    description: Some(
+                        "Optional XMLTV EPG URL. Leave empty to use the provider's own guide (xmltv.php)."
+                            .to_string(),
+                    ),
+                    required: false,
+                    default: None,
+                    kind: AddonOptionType::Url,
+                },
+                AddonOption {
                     id: "sync_vod".to_string(),
                     name: "Import VOD movies".to_string(),
                     description: Some("Fetch and import VOD movies from this provider.".to_string()),
@@ -202,6 +213,10 @@ impl AddonPreset for IptvXstreamPreset {
             .ok_or_else(|| anyhow::anyhow!("iptv-xtream: password is required"))?
             .to_string();
 
+        let epg_url = cfg["epg_url"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let sync_vod = cfg["sync_vod"]
             .as_bool()
             .unwrap_or(false);
@@ -215,7 +230,7 @@ impl AddonPreset for IptvXstreamPreset {
         let addon = Arc::new(IptvAddon {
             addon_id,
             m3u_url: server_url,
-            epg_url: None,
+            epg_url,
             xtream_username: Some(username),
             xtream_password: Some(password),
             is_xtream: true,
