@@ -77,6 +77,45 @@ pub fn default_append_to_response() -> Vec<String> {
     ]
 }
 
+/// `append_to_response=translations`: the overview in each language TMDB has
+/// one for.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct Translations {
+    #[serde(default)]
+    pub translations: Vec<Translation>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct Translation {
+    #[serde(default)]
+    pub iso_639_1: String,
+    #[serde(default)]
+    pub data: TranslationData,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct TranslationData {
+    pub overview: Option<String>,
+}
+
+impl Translations {
+    /// The first non-empty overview in `language` (ISO 639-1).
+    pub fn overview(&self, language: &str) -> Option<&str> {
+        self.translations
+            .iter()
+            .filter(|t| t.iso_639_1 == language)
+            .filter_map(|t| {
+                t.data
+                    .overview
+                    .as_deref()
+            })
+            .find(|o| {
+                !o.trim()
+                    .is_empty()
+            })
+    }
+}
+
 /// `append_to_response=videos`: trailers, teasers, clips and the like.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct Videos {
