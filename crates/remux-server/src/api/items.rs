@@ -156,16 +156,29 @@ impl ItemsQueryResultBuilder {
         self
     }
 
-    pub fn build(self) -> ItemsQueryResult {
+    /// Raw items come out in the session user's metadata language.
+    pub async fn build(self, db: &sqlx::SqlitePool) -> ItemsQueryResult {
         let fields = self
             .fields
             .as_deref();
+        let translations = match &self.items {
+            ItemsSource::Raw(media) => {
+                self.session
+                    .translations(db, media)
+                    .await
+            }
+            ItemsSource::Dtos(_) => db::Translations::none(),
+        };
         let mut items: Vec<api::BaseItemDto> = match self.items {
             ItemsSource::Raw(media) => media
                 .into_iter()
                 .map(|m| {
-                    let mut dto =
-                        api::db_media_to_item_for_list(m, self.hide_sources, fields);
+                    let mut dto = api::db_media_to_item_for_list(
+                        m,
+                        self.hide_sources,
+                        fields,
+                        &translations,
+                    );
                     if self.apply_permissions {
                         apply_permissions(
                             &mut dto,
@@ -282,9 +295,15 @@ fn is_remote_enabled(cfg: &api::ServerConfiguration, kind: &db::MediaKind) -> bo
 
 /// How well an item's title matches the search query, best first.
 ///
-/// 0 = the title (or original title) equals the query, 1 = it starts with the
-/// query, 2 = anything else. Comparison is case-insensitive on trimmed text.
-fn search_title_match_tier(query: &str, item: &api::BaseItemDto) -> u8 {
+/// 0 = the title (or original title, or `server_title`, its title in the
+/// server language when the reader's differs) equals the query, 1 = it starts
+/// with the query, 2 = anything else. Comparison is case-insensitive on
+/// trimmed text.
+fn search_title_match_tier(
+    query: &str,
+    item: &api::BaseItemDto,
+    server_title: Option<&str>,
+) -> u8 {
     let q = query
         .trim()
         .to_lowercase();
@@ -296,6 +315,7 @@ fn search_title_match_tier(query: &str, item: &api::BaseItemDto) -> u8 {
             .as_deref(),
         item.original_title
             .as_deref(),
+        server_title,
     ];
     let mut tier = 2;
     for title in titles
@@ -323,18 +343,20 @@ fn search_title_match_tier(query: &str, item: &api::BaseItemDto) -> u8 {
 /// within a tier the kinds are interleaved round-robin. Appending the lists
 /// one kind after another put every movie before the first series, which hid
 /// an exact series match (e.g. "Columbo") behind a page of loosely matching
-/// movies.
+/// movies. Each item comes with its server-language title, which also counts
+/// for its tier.
 fn rank_remote_search_results(
     query: &str,
-    per_kind: Vec<Vec<api::BaseItemDto>>,
+    per_kind: Vec<Vec<(api::BaseItemDto, String)>>,
 ) -> Vec<api::BaseItemDto> {
     let mut tiers: [Vec<std::collections::VecDeque<api::BaseItemDto>>; 3] =
         [vec![], vec![], vec![]];
     for list in per_kind {
         let mut buckets: [std::collections::VecDeque<api::BaseItemDto>; 3] =
             [Default::default(), Default::default(), Default::default()];
-        for item in list {
-            let tier = search_title_match_tier(query, &item) as usize;
+        for (item, server_title) in list {
+            let tier =
+                search_title_match_tier(query, &item, Some(&server_title)) as usize;
             buckets[tier].push_back(item);
         }
         for (tier, bucket) in buckets
@@ -402,6 +424,13 @@ pub async fn get_items(
         .device
         .jellyfin_client();
     let hide_sources = client.hide_sources();
+    let metadata_language = session
+        .metadata_language(
+            &state
+                .ctx
+                .db,
+        )
+        .await;
 
     let parent = if let Some(parent_id) = q
         .parent_id
@@ -527,13 +556,14 @@ pub async fn get_items(
                                     .user
                                     .id,
                             ),
+                            metadata_language.as_ref(),
                         )
                 })
                 .collect();
             let remote_results = futures::future::join_all(remote_futs).await;
 
             // One list per remote kind, each in the addon's own relevance order.
-            let mut remote_lists: Vec<Vec<api::BaseItemDto>> = vec![];
+            let mut remote_lists: Vec<Vec<(api::BaseItemDto, String)>> = vec![];
             let mut debug_counts: Vec<(String, usize)> = vec![];
 
             for (kind, result) in remote_kinds
@@ -541,11 +571,32 @@ pub async fn get_items(
                 .zip(remote_results)
             {
                 match result {
-                    Ok(results) => {
+                    Ok((results, titles)) => {
+                        let translations = db::Translations::load(
+                            &state
+                                .ctx
+                                .db,
+                            metadata_language.as_ref(),
+                            &results,
+                        )
+                        .await
+                        .with_titles(titles);
                         let items: Vec<_> = results
                             .into_iter()
-                            .map(|m| api::db_media_to_item(m, hide_sources))
-                            .filter(|item| {
+                            .map(|m| {
+                                let server_title = m
+                                    .title
+                                    .clone();
+                                (
+                                    api::db_media_to_item(
+                                        m,
+                                        hide_sources,
+                                        &translations,
+                                    ),
+                                    server_title,
+                                )
+                            })
+                            .filter(|(item, _)| {
                                 q.media_types
                                     .as_ref()
                                     .map_or(true, |mt| mt.contains(&item.media_type))
@@ -600,10 +651,24 @@ pub async fn get_items(
                             r.records
                                 .len(),
                         ));
+                        let translations = session
+                            .translations(
+                                &state
+                                    .ctx
+                                    .db,
+                                &r.records,
+                            )
+                            .await;
                         all_items.extend(
                             r.records
                                 .into_iter()
-                                .map(|m| api::db_media_to_item(m, hide_sources)),
+                                .map(|m| {
+                                    api::db_media_to_item(
+                                        m,
+                                        hide_sources,
+                                        &translations,
+                                    )
+                                }),
                         );
                     }
                     Err(e) => warn!(error = %e, "get_items: local search failed"),
@@ -679,20 +744,29 @@ pub async fn get_items(
                 .collect();
             let mut items = Vec::with_capacity(slice.len());
             if !item_ids.is_empty() {
-                let mut by_id: std::collections::HashMap<Uuid, db::Media> =
-                    db::Media::get_by_ids(
+                let rows = db::Media::get_by_ids(
+                    &state
+                        .ctx
+                        .db,
+                    &item_ids,
+                )
+                .await?;
+                let translations = session
+                    .translations(
                         &state
                             .ctx
                             .db,
-                        &item_ids,
+                        &rows,
                     )
-                    .await?
+                    .await;
+                let mut by_id: std::collections::HashMap<Uuid, db::Media> = rows
                     .into_iter()
                     .map(|m| (m.id, m))
                     .collect();
                 for rel in slice {
                     if let Some(media) = by_id.remove(&rel.right_media_id) {
-                        let mut dto = api::db_media_to_item(media, hide_sources);
+                        let mut dto =
+                            api::db_media_to_item(media, hide_sources, &translations);
                         dto.playlist_item_id = Some(
                             rel.relation_id
                                 .to_string(),
@@ -1140,7 +1214,12 @@ pub async fn items_flat(
         .await?
         .with_permissions()
         .with_client_patches()
-        .build();
+        .build(
+            &state
+                .ctx
+                .db,
+        )
+        .await;
     Ok(Json(items.serialized_items()))
 }
 
@@ -1186,7 +1265,12 @@ pub async fn items(
         .await
         .with_permissions()
         .with_client_patches()
-        .build();
+        .build(
+            &state
+                .ctx
+                .db,
+        )
+        .await;
 
     Ok(Json(serde_json::json!({
         "Items": items.serialized_items(),
@@ -1215,7 +1299,7 @@ pub async fn items_root(
 #[get("/items/{id}/ancestors")]
 pub async fn items_ancestors(
     State(state): State<AppState>,
-    _session: auth::AuthSession,
+    session: auth::AuthSession,
     PlayableItemId { id, .. }: PlayableItemId,
 ) -> Result<impl IntoResponse> {
     let ancestors = db::Media::get_ancestors(
@@ -1225,10 +1309,18 @@ pub async fn items_ancestors(
         &id,
     )
     .await?;
+    let translations = session
+        .translations(
+            &state
+                .ctx
+                .db,
+            &ancestors,
+        )
+        .await;
     Ok(Json(
         ancestors
             .into_iter()
-            .map(|m| api::db_media_to_item(m, false))
+            .map(|m| api::db_media_to_item(m, false, &translations))
             .collect::<Vec<_>>(),
     ))
 }
@@ -1602,7 +1694,9 @@ pub(crate) async fn local_trailers_inner(
     Ok(Json(
         trailers
             .into_iter()
-            .map(|trailer| api::db_media_to_item(trailer, false))
+            .map(|trailer| {
+                api::db_media_to_item(trailer, false, &db::Translations::none())
+            })
             .collect::<Vec<_>>(),
     ))
 }
@@ -2468,7 +2562,15 @@ async fn item_for_user(
                 .db,
         )
         .await?;
-    let mut base_item = api::db_media_to_item(media.clone(), false);
+    let translations = session
+        .translations(
+            &state
+                .ctx
+                .db,
+            [&media],
+        )
+        .await;
+    let mut base_item = api::db_media_to_item(media.clone(), false, &translations);
 
     if needs_streams {
         crate::conversions::apply_filename_probe_fallback(
@@ -2961,7 +3063,12 @@ pub async fn persons(
         .await?
         .with_permissions()
         .with_client_patches()
-        .build();
+        .build(
+            &state
+                .ctx
+                .db,
+        )
+        .await;
     Ok(Json(serde_json::json!({
         "Items": items.serialized_items(),
         "TotalRecordCount": items.total_count,
@@ -3027,7 +3134,7 @@ pub async fn library_mediafolders(
     .await?
     .records
     .into_iter()
-    .map(|x| api::db_media_to_item(x, false))
+    .map(|x| api::db_media_to_item(x, false, &db::Translations::none()))
     .collect::<Vec<_>>();
 
     let total = items.len() as i64;
@@ -3404,11 +3511,26 @@ pub async fn genres(
                 .unwrap_or_default(),
             user_state: favorite,
             title_contains: q.search_term,
+            metadata_language: session
+                .metadata_language(
+                    &state
+                        .ctx
+                        .db,
+                )
+                .await,
             ..Default::default()
         },
     )
     .await?;
 
+    let translations = session
+        .translations(
+            &state
+                .ctx
+                .db,
+            &result.records,
+        )
+        .await;
     let items = result
         .records
         .into_iter()
@@ -3418,6 +3540,7 @@ pub async fn genres(
                 false,
                 q.fields
                     .as_deref(),
+                &translations,
             )
         })
         .collect::<Vec<_>>();
@@ -3518,6 +3641,14 @@ pub async fn music_genres(
     )
     .await?;
 
+    let translations = session
+        .translations(
+            &state
+                .ctx
+                .db,
+            &result.records,
+        )
+        .await;
     let items = result
         .records
         .into_iter()
@@ -3527,6 +3658,7 @@ pub async fn music_genres(
                 false,
                 q.fields
                     .as_deref(),
+                &translations,
             )
         })
         .collect::<Vec<_>>();
@@ -3564,7 +3696,11 @@ pub async fn get_music_genre_by_name(
     )
     .await?
     .context_not_found("Genre not found")?;
-    Ok(Json(api::db_media_to_item(genre, false)))
+    Ok(Json(api::db_media_to_item(
+        genre,
+        false,
+        &db::Translations::none(),
+    )))
 }
 
 // Tailored per item kind, mirroring how real Jellyfin's built-in providers
@@ -3790,6 +3926,14 @@ pub async fn items_similar(
         &filter,
     )
     .await?;
+    let translations = session
+        .translations(
+            &state
+                .ctx
+                .db,
+            &result.records,
+        )
+        .await;
     // Reorder results to match score order.
     let score_map: std::collections::HashMap<Uuid, i64> = scored_ids
         .into_iter()
@@ -3803,6 +3947,7 @@ pub async fn items_similar(
                 false,
                 q.fields
                     .as_deref(),
+                &translations,
             )
         })
         .collect();
@@ -3896,7 +4041,7 @@ pub struct UpdateItemRequest {
 #[post("/items/{id}")]
 pub async fn update_item(
     State(state): State<AppState>,
-    _session: auth::AdminSession,
+    session: auth::AdminSession,
     PlayableItemId { id, .. }: PlayableItemId,
     Json(payload): Json<UpdateItemRequest>,
 ) -> Result<StatusCode> {
@@ -3908,18 +4053,45 @@ pub async fn update_item(
     )
     .await?
     .context_not_found("Item not found")?;
+    // Name and Overview are edited in the admin's own metadata language.
+    let editor_language = session
+        .metadata_language(
+            &state
+                .ctx
+                .db,
+        )
+        .await;
 
-    if let Some(name) = payload.name {
-        media.title = name;
+    if let Some(language) = &editor_language {
+        db::MediaTranslation::save_edit(
+            &state
+                .ctx
+                .db,
+            &media,
+            language,
+            payload
+                .name
+                .as_deref(),
+            payload
+                .overview
+                .as_deref(),
+        )
+        .await
+        .context_bad_request("Failed to save translation")?;
+    } else {
+        if let Some(name) = payload.name {
+            media.title = name;
+        }
+        if let Some(overview) = &payload.overview {
+            media.description = db::NonEmptyString::try_new(overview.clone()).ok();
+        }
     }
     // An empty overview is the editor clearing it.
-    let clear_description = payload
-        .overview
-        .as_deref()
-        .is_some_and(str::is_empty);
-    if let Some(overview) = payload.overview {
-        media.description = db::NonEmptyString::try_new(overview).ok();
-    }
+    let clear_description = editor_language.is_none()
+        && payload
+            .overview
+            .as_deref()
+            .is_some_and(str::is_empty);
     if let Some(premiere_date) = payload.premiere_date {
         media.released_at = Some(premiere_date.naive_utc());
     } else if let Some(year) = payload.production_year {
@@ -3969,6 +4141,22 @@ pub async fn update_item(
     }
 
     if let Some(genres) = &payload.genres {
+        // The form posts back the genre names it showed, which for a
+        // translated admin are translations of existing genres.
+        let genres = match &editor_language {
+            Some(language) => db::MediaTranslation::server_genre_names(
+                &state
+                    .ctx
+                    .db,
+                id,
+                genres,
+                language,
+            )
+            .await
+            .context_bad_request("Failed to resolve genres")?,
+            None => genres.clone(),
+        };
+        let genres = &genres;
         db::MediaRelation::delete_by_right_kinds(
             &state
                 .ctx
@@ -4512,7 +4700,23 @@ mod tests {
             item("Mrs. Columbo", api::MediaType::Series),
         ];
 
-        let ranked = rank_remote_search_results("columbo", vec![movies, series]);
+        let with_server_titles =
+            |items: Vec<api::BaseItemDto>| -> Vec<(api::BaseItemDto, String)> {
+                items
+                    .into_iter()
+                    .map(|i| {
+                        let title = i
+                            .name
+                            .clone()
+                            .unwrap_or_default();
+                        (i, title)
+                    })
+                    .collect()
+            };
+        let ranked = rank_remote_search_results(
+            "columbo",
+            vec![with_server_titles(movies), with_server_titles(series)],
+        );
         let names: Vec<_> = ranked
             .iter()
             .map(|i| {
@@ -4538,6 +4742,50 @@ mod tests {
     }
 
     #[test]
+    fn search_ranking_matches_the_title_in_either_language() {
+        use super::rank_remote_search_results;
+        use crate::api;
+        fn item(name: &str, server_title: &str) -> (api::BaseItemDto, String) {
+            (
+                api::BaseItemDto {
+                    name: Some(name.to_string()),
+                    type_: api::MediaType::Movie,
+                    ..Default::default()
+                },
+                server_title.to_string(),
+            )
+        }
+        // A Spanish reader on an English server.
+        let movies = vec![
+            item("Lejos de casa", "Away from Home"),
+            item("El viaje de Chihiro", "Spirited Away"),
+            item("Viaje al centro de la Tierra", "Journey to the Center"),
+        ];
+        let names = |ranked: Vec<api::BaseItemDto>| -> Vec<String> {
+            ranked
+                .into_iter()
+                .filter_map(|i| i.name)
+                .collect()
+        };
+        assert_eq!(
+            names(rank_remote_search_results(
+                "spirited away",
+                vec![movies.clone()]
+            ))[0],
+            "El viaje de Chihiro",
+            "the server-language title still counts"
+        );
+        assert_eq!(
+            names(rank_remote_search_results(
+                "el viaje de chihiro",
+                vec![movies]
+            ))[0],
+            "El viaje de Chihiro",
+            "and so does the reader's"
+        );
+    }
+
+    #[test]
     fn search_ranking_keeps_each_kinds_order_and_handles_empty_lists() {
         use super::rank_remote_search_results;
         use crate::api;
@@ -4552,6 +4800,16 @@ mod tests {
             item("Alpha Primer", api::MediaType::Movie),
             item("Beta Primer", api::MediaType::Movie),
         ];
+        let movies = movies
+            .into_iter()
+            .map(|i| {
+                let title = i
+                    .name
+                    .clone()
+                    .unwrap_or_default();
+                (i, title)
+            })
+            .collect();
         let ranked = rank_remote_search_results("primer", vec![movies, vec![]]);
         let names: Vec<_> = ranked
             .iter()
@@ -4817,6 +5075,21 @@ mod tests {
         m
     }
 
+    /// Another user reading `language`, so a test user choosing it doesn't
+    /// make it newly active and start a full metadata refresh.
+    async fn add_reader(db: &sqlx::SqlitePool, language: &str) {
+        sqlx::query(
+            "INSERT INTO users (id, username, password_hash, configuration) \
+             VALUES (?, ?, '', json_object('remux', json_object('metadata_language', ?)))",
+        )
+        .bind(Uuid::new_v4().to_string())
+        .bind(format!("reader-{language}"))
+        .bind(language)
+        .execute(db)
+        .await
+        .unwrap();
+    }
+
     async fn add_genre(db: &sqlx::SqlitePool, media_id: Uuid, genre: &str) {
         let pairs = db::build_genre_relations_from_names(
             media_id,
@@ -4837,6 +5110,380 @@ mod tests {
         db::MediaRelation::upsert(db, &relations)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn user_metadata_language_translates_search_and_detail() {
+        let (server, guard, token) = authenticated_server().await;
+        let auth = auth_header_with_token(&token);
+        let auth = HeaderValue::from_str(&auth).unwrap();
+        let db = &guard
+            .0
+            .db;
+        let user_id = get_user_id(
+            &server,
+            auth.to_str()
+                .unwrap(),
+        )
+        .await;
+        add_reader(db, "es").await;
+
+        let movie =
+            insert_media(db, "Spirited Away", db::MediaKind::Movie, "tt0245429").await;
+        sqlx::query("UPDATE media SET digital_released_at = released_at WHERE id = ?")
+            .bind(movie.id)
+            .execute(db)
+            .await
+            .unwrap();
+        add_genre(db, movie.id, "Animation").await;
+        let es: remux_sdks::remux::MetadataLanguage = "es"
+            .parse()
+            .unwrap();
+        let genre_id =
+            crate::common::stable_media_uuid(&db::MediaKind::Genre, "animation");
+        db::MediaTranslation::upsert_provider(
+            db,
+            &[
+                (
+                    movie.id,
+                    db::TranslatedText {
+                        language: es.clone(),
+                        title: Some("El viaje de Chihiro".into()),
+                        description: Some("Chihiro se muda…".into()),
+                        primary_image: None,
+                    },
+                ),
+                (
+                    genre_id,
+                    db::TranslatedText {
+                        language: es.clone(),
+                        title: Some("Animación".into()),
+                        description: None,
+                        primary_image: None,
+                    },
+                ),
+            ],
+        )
+        .await
+        .unwrap();
+
+        server
+            .post(&format!("/users/{user_id}/configuration"))
+            .add_header(http::header::AUTHORIZATION, auth.clone())
+            .json(&serde_json::json!({ "remux": { "metadata_language": "es" } }))
+            .await;
+        // A Jellyfin client saving its own settings omits the remux extension.
+        server
+            .post("/users/configuration")
+            .add_header(http::header::AUTHORIZATION, auth.clone())
+            .json(&serde_json::json!({ "SubtitleMode": "Always" }))
+            .await;
+        let me: serde_json::Value = server
+            .get("/users/me")
+            .add_header(http::header::AUTHORIZATION, auth.clone())
+            .await
+            .json();
+        assert_eq!(me["Configuration"]["remux"]["metadata_language"], "es");
+
+        // An invalid language is refused, not saved as one that does nothing.
+        server
+            .post(&format!("/users/{user_id}/configuration"))
+            .add_header(http::header::AUTHORIZATION, auth.clone())
+            .json(&serde_json::json!({ "remux": { "metadata_language": "english" } }))
+            .expect_failure()
+            .await
+            .assert_status(http::StatusCode::BAD_REQUEST);
+        let me: serde_json::Value = server
+            .get("/users/me")
+            .add_header(http::header::AUTHORIZATION, auth.clone())
+            .await
+            .json();
+        assert_eq!(me["Configuration"]["remux"]["metadata_language"], "es");
+
+        for term in ["local:chihiro", "local:spirited"] {
+            let search: serde_json::Value = server
+                .get("/items")
+                .add_header(http::header::AUTHORIZATION, auth.clone())
+                .add_query_param("searchTerm", term)
+                .add_query_param("IncludeItemTypes", "Movie")
+                .add_query_param("Recursive", "true")
+                .await
+                .json();
+            let names: Vec<&str> = search["Items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|i| i["Name"].as_str())
+                .collect();
+            assert_eq!(names, vec!["El viaje de Chihiro"], "{term}");
+        }
+
+        let detail: serde_json::Value = server
+            .get(&format!("/items/{}", movie.id))
+            .add_header(http::header::AUTHORIZATION, auth.clone())
+            .await
+            .json();
+        assert_eq!(detail["Name"], "El viaje de Chihiro");
+        assert_eq!(detail["Overview"], "Chihiro se muda…");
+        assert_eq!(detail["Genres"], serde_json::json!(["Animación"]));
+
+        // Clearing the preference returns the server-language text.
+        server
+            .post(&format!("/users/{user_id}/configuration"))
+            .add_header(http::header::AUTHORIZATION, auth.clone())
+            .json(&serde_json::json!({ "remux": { "metadata_language": "" } }))
+            .await;
+        let detail: serde_json::Value = server
+            .get(&format!("/items/{}", movie.id))
+            .add_header(http::header::AUTHORIZATION, auth)
+            .await
+            .json();
+        assert_eq!(detail["Name"], "Spirited Away");
+    }
+
+    #[tokio::test]
+    async fn translated_reader_gets_their_language_poster() {
+        let images = httpmock::MockServer::start();
+        images.mock(|when, then| {
+            when.path("/server.jpg");
+            then.status(200)
+                .header("content-type", "image/jpeg")
+                .body("server poster");
+        });
+        images.mock(|when, then| {
+            when.path("/es.jpg");
+            then.status(200)
+                .header("content-type", "image/jpeg")
+                .body("es poster");
+        });
+        let (server, guard, token) = authenticated_server().await;
+        let auth = HeaderValue::from_str(&auth_header_with_token(&token)).unwrap();
+        let db = &guard
+            .0
+            .db;
+        let user_id = get_user_id(
+            &server,
+            auth.to_str()
+                .unwrap(),
+        )
+        .await;
+        add_reader(db, "es").await;
+        let movie =
+            insert_media(db, "Spirited Away", db::MediaKind::Movie, "tt0245429").await;
+        let server_image_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO media_images (id, media_id, image_type, image_index, path) \
+             VALUES (?, ?, 'primary', 0, ?)",
+        )
+        .bind(server_image_id)
+        .bind(movie.id)
+        .bind(images.url("/server.jpg"))
+        .execute(db)
+        .await
+        .unwrap();
+        let es_url = images.url("/es.jpg");
+        db::MediaTranslation::upsert_provider(
+            db,
+            &[(
+                movie.id,
+                db::TranslatedText {
+                    language: "es"
+                        .parse()
+                        .unwrap(),
+                    title: None,
+                    description: None,
+                    primary_image: Some(es_url.clone()),
+                },
+            )],
+        )
+        .await
+        .unwrap();
+        async fn primary_tag(
+            server: &axum_test::TestServer,
+            auth: &HeaderValue,
+            user_id: &str,
+            item: Uuid,
+            language: &str,
+        ) -> String {
+            server
+                .post(&format!("/users/{user_id}/configuration"))
+                .add_header(http::header::AUTHORIZATION, auth.clone())
+                .json(
+                    &serde_json::json!({ "remux": { "metadata_language": language } }),
+                )
+                .await;
+            let detail: serde_json::Value = server
+                .get(&format!("/items/{item}"))
+                .add_header(http::header::AUTHORIZATION, auth.clone())
+                .await
+                .json();
+            detail["ImageTags"]["Primary"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        }
+        async fn image(
+            server: &axum_test::TestServer,
+            item: Uuid,
+            tag: &str,
+        ) -> String {
+            server
+                .get(&format!("/items/{item}/images/primary"))
+                .add_query_param("tag", tag)
+                .await
+                .text()
+        }
+
+        let es_row: Uuid = sqlx::query_scalar(
+            "SELECT id FROM media_images WHERE media_id = ? AND language = 'es'",
+        )
+        .bind(movie.id)
+        .fetch_one(db)
+        .await
+        .unwrap();
+        let es_tag = primary_tag(&server, &auth, &user_id, movie.id, "es").await;
+        assert_eq!(es_tag, es_row.to_string());
+        assert_eq!(image(&server, movie.id, &es_tag).await, "es poster");
+
+        let server_tag = primary_tag(&server, &auth, &user_id, movie.id, "").await;
+        assert_eq!(server_tag, server_image_id.to_string());
+        assert_eq!(image(&server, movie.id, &server_tag).await, "server poster");
+
+        // A translated poster that fails to load falls back to the stored one.
+        sqlx::query("UPDATE media_images SET path = ? WHERE id = ?")
+            .bind(images.url("/gone.jpg"))
+            .bind(es_row)
+            .execute(db)
+            .await
+            .unwrap();
+        assert_eq!(image(&server, movie.id, &es_tag).await, "server poster");
+    }
+
+    #[tokio::test]
+    async fn translated_admin_edits_text_in_their_language() {
+        let (server, guard, token) = authenticated_server().await;
+        let auth = auth_header_with_token(&token);
+        let auth = HeaderValue::from_str(&auth).unwrap();
+        let db = &guard
+            .0
+            .db;
+        let user_id = get_user_id(
+            &server,
+            auth.to_str()
+                .unwrap(),
+        )
+        .await;
+        add_reader(db, "es").await;
+
+        let movie =
+            insert_media(db, "Spirited Away", db::MediaKind::Movie, "tt0245429").await;
+        sqlx::query("UPDATE media SET locked_fields = '[\"Name\"]' WHERE id = ?")
+            .bind(movie.id)
+            .execute(db)
+            .await
+            .unwrap();
+        add_genre(db, movie.id, "Animation").await;
+        let es: remux_sdks::remux::MetadataLanguage = "es"
+            .parse()
+            .unwrap();
+        let genre_id =
+            crate::common::stable_media_uuid(&db::MediaKind::Genre, "animation");
+        db::MediaTranslation::upsert_provider(
+            db,
+            &[(
+                genre_id,
+                db::TranslatedText {
+                    language: es.clone(),
+                    title: Some("Animación".into()),
+                    description: None,
+                    primary_image: None,
+                },
+            )],
+        )
+        .await
+        .unwrap();
+        server
+            .post(&format!("/users/{user_id}/configuration"))
+            .add_header(http::header::AUTHORIZATION, auth.clone())
+            .json(&serde_json::json!({ "remux": { "metadata_language": "es" } }))
+            .await;
+
+        let detail: serde_json::Value = server
+            .get(&format!("/items/{}", movie.id))
+            .add_header(http::header::AUTHORIZATION, auth.clone())
+            .await
+            .json();
+        assert_eq!(
+            detail["LockedFields"],
+            serde_json::json!(["Name"]),
+            "locks are the item's, the same in every language"
+        );
+
+        server
+            .post(&format!("/items/{}", movie.id))
+            .add_header(http::header::AUTHORIZATION, auth.clone())
+            .json(&serde_json::json!({
+                "Name": "El viaje de Chihiro",
+                "Overview": detail["Overview"],
+                "Genres": ["Animación"],
+                "LockedFields": ["Name", "Genres"],
+            }))
+            .await
+            .assert_status(http::StatusCode::NO_CONTENT);
+
+        let stored = db::Media::get_by_id(db, &movie.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.title, "Spirited Away");
+        assert_eq!(
+            stored.locked_fields,
+            vec![db::MetadataField::Name, db::MetadataField::Genres]
+        );
+        let genre_rels: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT r.right_media_id FROM media_relations r \
+             JOIN media g ON g.id = r.right_media_id \
+             WHERE r.left_media_id = ? AND g.kind = 'genre'",
+        )
+        .bind(movie.id)
+        .fetch_all(db)
+        .await
+        .unwrap();
+        assert_eq!(genre_rels, vec![genre_id], "no genre named Animación");
+
+        let detail: serde_json::Value = server
+            .get(&format!("/items/{}", movie.id))
+            .add_header(http::header::AUTHORIZATION, auth.clone())
+            .await
+            .json();
+        assert_eq!(detail["Name"], "El viaje de Chihiro");
+        assert_eq!(detail["Genres"], serde_json::json!(["Animación"]));
+        assert_eq!(
+            detail["LockedFields"],
+            serde_json::json!(["Name", "Genres"])
+        );
+        let es_row = &db::MediaTranslation::get_for_media_ids(db, &[movie.id], &es)
+            .await
+            .unwrap()[&movie.id];
+        assert_eq!(es_row.source, db::TranslationSource::Manual);
+
+        // A server-language admin still edits the flat columns.
+        server
+            .post(&format!("/users/{user_id}/configuration"))
+            .add_header(http::header::AUTHORIZATION, auth.clone())
+            .json(&serde_json::json!({ "remux": { "metadata_language": "" } }))
+            .await;
+        server
+            .post(&format!("/items/{}", movie.id))
+            .add_header(http::header::AUTHORIZATION, auth)
+            .json(&serde_json::json!({ "Name": "Spirited Away (2001)" }))
+            .await
+            .assert_status(http::StatusCode::NO_CONTENT);
+        let stored = db::Media::get_by_id(db, &movie.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.title, "Spirited Away (2001)");
     }
 
     #[tokio::test]

@@ -221,46 +221,104 @@ async fn items_images_inner(
                         image_type,
                         api::ImageType::Primary | api::ImageType::Thumb
                     );
-                let served_from_row = match img_row {
+                // A tag can name another of the item's images of this type,
+                // such as a poster in the reader's language. When that one
+                // can't be loaded, the stored image is served instead.
+                let tagged_row = match q
+                    .tag
+                    .as_deref()
+                    .and_then(|t| Uuid::parse_str(t).ok())
+                {
+                    Some(tag) if img_row.is_none_or(|img| img.id != tag) => {
+                        db::MediaImage::get_by_id(
+                            &state
+                                .ctx
+                                .db,
+                            &tag,
+                        )
+                        .await?
+                        .filter(|img| {
+                            img.media_id == media.id
+                                && img.image_type == kind.to_string()
+                        })
+                    }
+                    _ => None,
+                };
+                let from_tagged_row = match &tagged_row {
                     Some(img) => {
-                        let source_key = img
-                            .id
-                            .to_string();
-                        if img
+                        let loaded = if img
                             .path
                             .starts_with('/')
                         {
-                            let path = std::path::PathBuf::from(&img.path);
-                            match ImageService::serve_local(&path).await {
-                                Ok((b, ct)) => {
-                                    Some((b, ct.to_string(), source_key, false))
-                                }
-                                Err(e) if can_regenerate => {
-                                    warn!(id = %id, error = %e, "stored collection image file missing, regenerating");
-                                    None
-                                }
-                                Err(e) => {
-                                    return Err(e)
-                                        .context_not_found("image file not found");
-                                }
-                            }
+                            ImageService::serve_local(&std::path::PathBuf::from(
+                                &img.path,
+                            ))
+                            .await
+                            .map(|(b, ct)| (b, ct.to_string(), false))
                         } else {
-                            // Always proxy external URLs rather than redirecting — some clients
-                            // (e.g. Infuse) do not follow redirects for image requests.
-                            match fetch_upstream(&img.path).await {
-                                Ok((b, ct)) => Some((b, ct, source_key, true)),
-                                Err(e) if can_regenerate => {
-                                    warn!(id = %id, error = %e, "stored collection image fetch failed, regenerating");
-                                    None
-                                }
-                                Err(e) => {
-                                    return Err(e)
-                                        .context_not_found("image fetch failed");
-                                }
+                            fetch_upstream(&img.path)
+                                .await
+                                .map(|(b, ct)| (b, ct, true))
+                        };
+                        match loaded {
+                            Ok((b, ct, upstream)) => Some((
+                                b,
+                                ct,
+                                img.id
+                                    .to_string(),
+                                upstream,
+                            )),
+                            Err(e) => {
+                                warn!(id = %id, error = %e, "tagged image unavailable, serving the stored one");
+                                None
                             }
                         }
                     }
                     None => None,
+                };
+                let served_from_row = match from_tagged_row {
+                    Some(t) => Some(t),
+                    None => match img_row {
+                        Some(img) => {
+                            let source_key = img
+                                .id
+                                .to_string();
+                            if img
+                                .path
+                                .starts_with('/')
+                            {
+                                let path = std::path::PathBuf::from(&img.path);
+                                match ImageService::serve_local(&path).await {
+                                    Ok((b, ct)) => {
+                                        Some((b, ct.to_string(), source_key, false))
+                                    }
+                                    Err(e) if can_regenerate => {
+                                        warn!(id = %id, error = %e, "stored collection image file missing, regenerating");
+                                        None
+                                    }
+                                    Err(e) => {
+                                        return Err(e)
+                                            .context_not_found("image file not found");
+                                    }
+                                }
+                            } else {
+                                // Always proxy external URLs rather than redirecting — some clients
+                                // (e.g. Infuse) do not follow redirects for image requests.
+                                match fetch_upstream(&img.path).await {
+                                    Ok((b, ct)) => Some((b, ct, source_key, true)),
+                                    Err(e) if can_regenerate => {
+                                        warn!(id = %id, error = %e, "stored collection image fetch failed, regenerating");
+                                        None
+                                    }
+                                    Err(e) => {
+                                        return Err(e)
+                                            .context_not_found("image fetch failed");
+                                    }
+                                }
+                            }
+                        }
+                        None => None,
+                    },
                 };
 
                 if let Some(t) = served_from_row {

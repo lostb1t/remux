@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use anyhow::Context;
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Path, State, rejection::JsonRejection},
     http::header,
     response::IntoResponse,
 };
@@ -35,13 +35,59 @@ use super::{
     shows::{livetv_view_item, next_up_candidates},
 };
 
+async fn active_metadata_languages(
+    state: &AppState,
+) -> std::collections::BTreeSet<remux_sdks::remux::MetadataLanguage> {
+    let server = db::Settings::get_config_or_default(
+        &state
+            .ctx
+            .db,
+    )
+    .await;
+    db::active_metadata_languages(
+        &state
+            .ctx
+            .db,
+        server
+            .preferred_metadata_language
+            .as_deref(),
+    )
+    .await
+    .unwrap_or_default()
+}
+
+/// After a configuration save: when it makes a metadata language active,
+/// run a full metadata refresh to fetch it.
+async fn after_metadata_language_change(
+    state: &AppState,
+    before: &std::collections::BTreeSet<remux_sdks::remux::MetadataLanguage>,
+) {
+    state
+        .ctx
+        .store
+        .delete(crate::addons::tmdb::TRANSLATION_LANGUAGES_CACHE_KEY);
+    let after = active_metadata_languages(state).await;
+    let added: Vec<_> = after
+        .difference(before)
+        .collect();
+    if !added.is_empty() {
+        tracing::info!(languages = ?added, "new metadata language selected, refreshing metadata");
+        let _ = state
+            .tasks
+            .run_task("RefreshAllMeta")
+            .await;
+    }
+}
+
 #[post("/users/{user_id}/configuration")]
 pub async fn user_configuration_update(
     State(state): State<AppState>,
     session: auth::AuthSession,
     Path(user_id): Path<Uuid>,
-    Json(mut payload): Json<api::UserConfiguration>,
+    payload: std::result::Result<Json<api::UserConfiguration>, JsonRejection>,
 ) -> Result<impl IntoResponse> {
+    let Json(mut payload) =
+        payload.context_bad_request("Invalid user configuration")?;
     require_self_or_admin(user_id, &session)?;
     let target_id = user_id;
     normalize_ordered_views(
@@ -52,6 +98,7 @@ pub async fn user_configuration_update(
         &mut payload,
     )
     .await?;
+    let languages_before = active_metadata_languages(&state).await;
     db::User::save_configuration(
         &state
             .ctx
@@ -60,6 +107,7 @@ pub async fn user_configuration_update(
         &payload,
     )
     .await?;
+    after_metadata_language_change(&state, &languages_before).await;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -73,8 +121,10 @@ pub async fn user_configuration_update(
 pub async fn user_configuration_legacy(
     State(state): State<AppState>,
     session: auth::AuthSession,
-    Json(mut payload): Json<api::UserConfiguration>,
+    payload: std::result::Result<Json<api::UserConfiguration>, JsonRejection>,
 ) -> Result<impl IntoResponse> {
+    let Json(mut payload) =
+        payload.context_bad_request("Invalid user configuration")?;
     let target_id = session
         .user
         .id;
@@ -86,6 +136,7 @@ pub async fn user_configuration_legacy(
         &mut payload,
     )
     .await?;
+    let languages_before = active_metadata_languages(&state).await;
     db::User::save_configuration(
         &state
             .ctx
@@ -94,6 +145,7 @@ pub async fn user_configuration_legacy(
         &payload,
     )
     .await?;
+    after_metadata_language_change(&state, &languages_before).await;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -1295,8 +1347,9 @@ pub async fn update_user(
     State(state): State<AppState>,
     session: auth::AuthSession,
     Path(user_id): Path<Uuid>,
-    Json(payload): Json<api::UserDto>,
+    payload: std::result::Result<Json<api::UserDto>, JsonRejection>,
 ) -> Result<impl IntoResponse> {
+    let Json(payload) = payload.context_bad_request("Invalid user")?;
     require_self_or_admin(user_id, &session)?;
     let mut user = db::User::get_by_id(
         &state
@@ -1327,14 +1380,21 @@ pub async fn update_user(
                 })
                 .unwrap_or_default();
         }
+        config.keep_remux_extension_from(
+            user.configuration
+                .as_ref()
+                .map(|c| &c.0),
+        );
         user.configuration = Some(sqlx::types::Json(config));
     }
+    let languages_before = active_metadata_languages(&state).await;
     user.save(
         &state
             .ctx
             .db,
     )
     .await?;
+    after_metadata_language_change(&state, &languages_before).await;
     state
         .ctx
         .signals
@@ -1768,7 +1828,7 @@ pub async fn userviews(
 
     let mut items = libraries
         .into_iter()
-        .map(|m| api::db_media_to_item(m, false))
+        .map(|m| api::db_media_to_item(m, false, &db::Translations::none()))
         .collect::<Vec<api::BaseItemDto>>();
 
     // Inject a synthetic Live TV view if any enabled channels exist
@@ -1779,7 +1839,12 @@ pub async fn userviews(
     let count = items.len() as i64;
     let result = ItemsQueryResultBuilder::with_dtos(session, items, count)
         .with_client_patches()
-        .build();
+        .build(
+            &state
+                .ctx
+                .db,
+        )
+        .await;
     Ok(Json(api::BaseItemDtoQueryResult {
         items: result.items,
         total_record_count: result.total_count,
@@ -1871,7 +1936,12 @@ async fn resume_items(
         .await?
         .with_permissions()
         .with_client_patches()
-        .build();
+        .build(
+            &state
+                .ctx
+                .db,
+        )
+        .await;
     let mut total = result.total_count;
     let mut items = result.items;
     if unified {
@@ -1928,11 +1998,16 @@ async fn resume_items(
                     *term = format!("local:{term}");
                 }
             }
-            let next_up = get_items(state, session, query, false)
+            let next_up = get_items(state.clone(), session, query, false)
                 .await?
                 .with_permissions()
                 .with_client_patches()
-                .build()
+                .build(
+                    &state
+                        .ctx
+                        .db,
+                )
+                .await
                 .items;
             if q.enable_total_record_count
                 .unwrap_or(true)

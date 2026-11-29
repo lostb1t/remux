@@ -869,7 +869,9 @@ pub(crate) async fn build_session_list(
         let now_playing = if let Some(ps) = ps {
             let mut item = media
                 .as_ref()
-                .map(|m| api::db_media_to_item(m.clone(), false))
+                .map(|m| {
+                    api::db_media_to_item(m.clone(), false, &db::Translations::none())
+                })
                 .unwrap_or_else(|| api::BaseItemDto {
                     id: ps.item_id,
                     ..Default::default()
@@ -1114,7 +1116,11 @@ pub(crate) async fn build_session_list(
             )
             .await
             {
-                now_playing_queue_full_items.push(api::db_media_to_item(m, false));
+                now_playing_queue_full_items.push(api::db_media_to_item(
+                    m,
+                    false,
+                    &db::Translations::none(),
+                ));
             }
         }
 

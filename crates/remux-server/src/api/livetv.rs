@@ -143,7 +143,7 @@ pub async fn livetv_channels(
     let dtos: Vec<_> = result
         .records
         .into_iter()
-        .map(|m| api::db_media_to_item(m, false))
+        .map(|m| api::db_media_to_item(m, false, &db::Translations::none()))
         .collect();
     Ok(Json(api::QueryResult {
         total_record_count: result.total_count as i64,
@@ -180,7 +180,11 @@ pub async fn livetv_channel(
             &user,
         )
         .await?;
-    Ok(Json(api::db_media_to_item(media, false)))
+    Ok(Json(api::db_media_to_item(
+        media,
+        false,
+        &db::Translations::none(),
+    )))
 }
 
 // --------------------------------------------------------------------------
@@ -252,7 +256,7 @@ pub async fn livetv_programs_recommended(
     let dtos: Vec<_> = result
         .records
         .into_iter()
-        .map(|m| api::db_media_to_item(m, false))
+        .map(|m| api::db_media_to_item(m, false, &db::Translations::none()))
         .collect();
     Ok(Json(api::QueryResult {
         total_record_count: dtos.len() as i64,
@@ -416,7 +420,7 @@ pub async fn livetv_programs(
     let dtos: Vec<_> = result
         .records
         .into_iter()
-        .map(|m| api::db_media_to_item(m, false))
+        .map(|m| api::db_media_to_item(m, false, &db::Translations::none()))
         .collect();
     Ok(Json(api::QueryResult {
         total_record_count: result.total_count as i64,
@@ -532,7 +536,7 @@ pub async fn livetv_programs_post(
     let dtos: Vec<_> = result
         .records
         .into_iter()
-        .map(|m| api::db_media_to_item(m, false))
+        .map(|m| api::db_media_to_item(m, false, &db::Translations::none()))
         .collect();
     Ok(Json(api::QueryResult {
         total_record_count: result.total_count as i64,
@@ -737,7 +741,11 @@ pub async fn livetv_program(
         &mut records,
     )
     .await;
-    Ok(Json(api::db_media_to_item(records.remove(0), false)))
+    Ok(Json(api::db_media_to_item(
+        records.remove(0),
+        false,
+        &db::Translations::none(),
+    )))
 }
 
 // --------------------------------------------------------------------------

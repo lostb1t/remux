@@ -19,7 +19,7 @@ pub mod ytdlp;
 use anyhow::{Result, anyhow};
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
-use futures::Stream;
+use futures::{FutureExt, Stream};
 use sqlx::SqlitePool;
 use std::{
     collections::HashMap,
@@ -443,6 +443,23 @@ pub(crate) async fn save_pending_tags(ctx: &AppContext, items: &[db::Media]) {
 
 pub(crate) fn merge_media(target: &mut db::Media, source: &db::Media, replace: bool) {
     use remux_utils::merge_option;
+
+    for src in &source.translations {
+        match target
+            .translations
+            .iter_mut()
+            .find(|t| t.language == src.language)
+        {
+            Some(dst) => {
+                merge_option(&mut dst.title, &src.title, replace);
+                merge_option(&mut dst.description, &src.description, replace);
+                merge_option(&mut dst.primary_image, &src.primary_image, replace);
+            }
+            None => target
+                .translations
+                .push(src.clone()),
+        }
+    }
 
     if !target.is_field_locked(&db::MetadataField::Name)
         && (replace
@@ -1045,6 +1062,19 @@ pub trait SearchAddon: Send + Sync {
         limit: usize,
         ctx: &AppContext,
     ) -> Result<Option<Vec<db::Media>>>;
+
+    /// Titles of this query's results in `language`, keyed by the id
+    /// `search` gives each result. For readers whose metadata language isn't
+    /// the server default; results missing from the map keep their title.
+    async fn search_titles_in(
+        &self,
+        _kind: &db::MediaKind,
+        _query: &str,
+        _ctx: &AppContext,
+        _language: &remux_sdks::remux::MetadataLanguage,
+    ) -> std::collections::HashMap<Uuid, String> {
+        std::collections::HashMap::new()
+    }
 }
 
 #[derive(Clone)]
@@ -1501,6 +1531,35 @@ fn apply_manifest_info(
 // ---------------------------------------------------------------------------
 // AddonService
 // ---------------------------------------------------------------------------
+
+/// How long a search waits for a reader's translated titles after its
+/// server-language results arrive.
+const TRANSLATED_SEARCH_GRACE: Duration = Duration::from_secs(1);
+
+/// `main`'s output, and `extra`'s if it is done by then or within
+/// [`TRANSLATED_SEARCH_GRACE`] after.
+async fn with_grace<A, B: Default>(
+    main: impl std::future::Future<Output = A>,
+    extra: impl std::future::Future<Output = B>,
+) -> (A, B) {
+    let main = main.fuse();
+    let extra = extra.fuse();
+    futures::pin_mut!(main, extra);
+    let mut early = None;
+    let a = loop {
+        futures::select! {
+            a = main => break a,
+            b = extra => early = Some(b),
+        }
+    };
+    let b = match early {
+        Some(b) => b,
+        None => tokio::time::timeout(TRANSLATED_SEARCH_GRACE, extra)
+            .await
+            .unwrap_or_default(),
+    };
+    (a, b)
+}
 
 #[derive(Clone)]
 pub struct AddonService {
@@ -3171,6 +3230,8 @@ impl AddonService {
         }
     }
 
+    /// Search results in the server language, with their titles in
+    /// `language` when the addons have them, by result id.
     pub async fn search(
         &self,
         kind: &db::MediaKind,
@@ -3178,7 +3239,8 @@ impl AddonService {
         limit: usize,
         ctx: &AppContext,
         user_id: Option<Uuid>,
-    ) -> Result<Vec<db::Media>> {
+        language: Option<&remux_sdks::remux::MetadataLanguage>,
+    ) -> Result<(Vec<db::Media>, HashMap<Uuid, String>)> {
         let override_ids = match user_id {
             Some(uid) => addon::user_addon_override(&ctx.db, uid)
                 .await
@@ -3219,22 +3281,52 @@ impl AddonService {
         }
         // `join_all` keeps priority order; on a duplicate the higher-priority
         // copy's data wins below.
-        let per_addon: Vec<Vec<db::Media>> = futures::future::join_all(
+        let per_addon: Vec<(Vec<db::Media>, HashMap<Uuid, String>)> = futures::future::join_all(
             searches
                 .iter()
                 .map(|(r, search)| async move {
-                    let answer = search.search(kind, query, limit, ctx);
-                    match tokio::time::timeout(addon_fetch_timeout, answer).await {
-                        Ok(Ok(results)) => return results.unwrap_or_default(),
-                        Ok(Err(e)) => {
-                            warn!(addon = %r.row.name, error = %e, "search addon error")
+                    let answer = tokio::time::timeout(
+                        addon_fetch_timeout,
+                        search.search(kind, query, limit, ctx),
+                    );
+                    let titles = async {
+                        match language {
+                            Some(language) => {
+                                search
+                                    .search_titles_in(kind, query, ctx, language)
+                                    .await
+                            }
+                            None => HashMap::new(),
                         }
-                        Err(_) => warn!(addon = %r.row.name, "search addon timed out"),
-                    }
-                    vec![]
+                    };
+                    let (answer, titles) = with_grace(answer, titles).await;
+                    let results = match answer {
+                        Ok(Ok(results)) => results.unwrap_or_default(),
+                        Ok(Err(e)) => {
+                            warn!(addon = %r.row.name, error = %e, "search addon error");
+                            vec![]
+                        }
+                        Err(_) => {
+                            warn!(addon = %r.row.name, "search addon timed out");
+                            vec![]
+                        }
+                    };
+                    (results, titles)
                 }),
         )
         .await;
+        let mut translated: HashMap<Uuid, String> = HashMap::new();
+        let per_addon: Vec<Vec<db::Media>> = per_addon
+            .into_iter()
+            .map(|(results, titles)| {
+                for (id, title) in titles {
+                    translated
+                        .entry(id)
+                        .or_insert(title);
+                }
+                results
+            })
+            .collect();
         let (mut results, ranks) = interleaved_ranks(per_addon);
         // Adopt before deduping: two addons' copies of a stored item end up
         // with the same id even when they carry different external ids.
@@ -3263,7 +3355,12 @@ impl AddonService {
             ctx.store
                 .save(m.id.to_string(), m.clone(), Duration::from_secs(3600));
         }
-        Ok(merged)
+        translated.retain(|id, _| {
+            merged
+                .iter()
+                .any(|m| m.id == *id)
+        });
+        Ok((merged, translated))
     }
 
     #[tracing::instrument(skip_all, fields(title = %media.title, kind = %media.kind))]
@@ -4879,6 +4976,49 @@ mod tests {
     }
 
     #[test]
+    fn merge_media_merges_translations_by_language_and_field() {
+        let text = |language: &str, title: Option<&str>, description: Option<&str>| {
+            db::TranslatedText {
+                language: language
+                    .parse()
+                    .unwrap(),
+                title: title.map(str::to_string),
+                description: description.map(str::to_string),
+                primary_image: None,
+            }
+        };
+        let mut target = db::Media {
+            translations: vec![
+                text("es", Some("A es"), None),
+                text("fr", Some("A fr"), Some("A fr overview")),
+            ],
+            ..Default::default()
+        };
+        let source = db::Media {
+            translations: vec![
+                text("es", Some("B es"), Some("B es overview")),
+                text("de", Some("B de"), None),
+            ],
+            ..Default::default()
+        };
+        merge_media(&mut target, &source, false);
+        assert_eq!(
+            target.translations,
+            vec![
+                text("es", Some("A es"), Some("B es overview")),
+                text("fr", Some("A fr"), Some("A fr overview")),
+                text("de", Some("B de"), None),
+            ]
+        );
+
+        merge_media(&mut target, &source, true);
+        assert_eq!(
+            target.translations[0],
+            text("es", Some("B es"), Some("B es overview"))
+        );
+    }
+
+    #[test]
     fn merge_media_respects_locked_name() {
         let mut target = db::Media {
             title: "User Title".to_string(),
@@ -6399,9 +6539,10 @@ mod tests {
         limit: usize,
     ) -> Vec<String> {
         service
-            .search(&db::MediaKind::Movie, query, limit, ctx, None)
+            .search(&db::MediaKind::Movie, query, limit, ctx, None, None)
             .await
             .unwrap()
+            .0
             .into_iter()
             .map(|m| m.title)
             .collect()
