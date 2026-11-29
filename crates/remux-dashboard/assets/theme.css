@@ -788,6 +788,18 @@ html, body {
   background: transparent;
 }
 
+.task-badge-neutral {
+  color: var(--text-muted);
+  border-color: var(--text-dim);
+  background: transparent;
+}
+
+.task-badge-warning {
+  color: var(--warning);
+  border-color: var(--warning);
+  background: transparent;
+}
+
 /* ── Task controls ───────────────────────────────────────────────── */
 .task-right {
   display: flex;

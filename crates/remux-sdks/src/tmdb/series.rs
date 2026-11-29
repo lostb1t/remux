@@ -65,6 +65,7 @@ pub struct Series {
     pub images: Option<super::Images>,
     pub content_ratings: Option<SeriesContentRatings>,
     pub videos: Option<super::Videos>,
+    pub translations: Option<super::Translations>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -115,6 +116,14 @@ impl SeriesEndpoint {
         self.append_to_response
             .push("videos".to_string());
         self.include_video_language = Some(languages.into());
+        self
+    }
+
+    /// Also fetches the overview in every language, for when the request's
+    /// `language` has none.
+    pub fn with_translations(mut self) -> Self {
+        self.append_to_response
+            .push("translations".to_string());
         self
     }
 }
