@@ -1290,15 +1290,14 @@ pub async fn refresh_item(
         // Invalidate the stream cache. The next request that hits this item
         // will re-fetch streams with the requesting user's addon scope.
         // Do NOT call refresh_streams here — this is an admin endpoint with no user context.
-        sqlx::query("UPDATE media SET streams_refreshed_at = NULL WHERE id = ?")
-            .bind(media.id)
-            .execute(
-                &state
-                    .ctx
-                    .db,
-            )
-            .await
-            .ok();
+        db::Media::invalidate_streams(
+            &state
+                .ctx
+                .db,
+            media.id,
+        )
+        .await
+        .ok();
 
         if matches!(media.kind, db::MediaKind::Movie | db::MediaKind::Episode) {
             warm_providers_cache(&state.ctx, &media);
@@ -2200,6 +2199,27 @@ async fn item_for_user(
     } else if want_streams
         && matches!(media.kind, db::MediaKind::Movie | db::MediaKind::Episode)
     {
+        if media
+            .stream_scope
+            .is_none()
+        {
+            media.stream_scope = Some(
+                state
+                    .ctx
+                    .addons
+                    .stream_scope(
+                        &state
+                            .ctx
+                            .db,
+                        Some(
+                            session
+                                .user
+                                .id,
+                        ),
+                    )
+                    .await,
+            );
+        }
         let raw = media
             .streams(
                 &state
@@ -2327,6 +2347,27 @@ async fn item_for_user(
             )
             .await?;
     } else if want_streams && media.kind == db::MediaKind::Track {
+        if media
+            .stream_scope
+            .is_none()
+        {
+            media.stream_scope = Some(
+                state
+                    .ctx
+                    .addons
+                    .stream_scope(
+                        &state
+                            .ctx
+                            .db,
+                        Some(
+                            session
+                                .user
+                                .id,
+                        ),
+                    )
+                    .await,
+            );
+        }
         let raw = media
             .streams(
                 &state
