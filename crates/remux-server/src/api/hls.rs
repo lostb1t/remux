@@ -249,12 +249,26 @@ async fn create_hls_session(
         let mut resolved_media = media.clone();
         if resolved_media.kind == db::MediaKind::StreamGroup {
             let gid = resolved_media.id;
+            let scope = state
+                .ctx
+                .addons
+                .stream_scope(
+                    &state
+                        .ctx
+                        .db,
+                    Some(
+                        auth.user
+                            .id,
+                    ),
+                )
+                .await;
             let candidates = db::StreamGroup::streams_for(
                 &state
                     .ctx
                     .db,
                 &gid,
                 &id,
+                Some(scope),
             )
             .await?;
             resolved_media = candidates
@@ -274,6 +288,21 @@ async fn create_hls_session(
         {
             return Err(anyhow::anyhow!("not found").context_not_found("not found"));
         }
+        resolved_media.stream_scope = Some(
+            state
+                .ctx
+                .addons
+                .stream_scope(
+                    &state
+                        .ctx
+                        .db,
+                    Some(
+                        auth.user
+                            .id,
+                    ),
+                )
+                .await,
+        );
         if matches!(
             resolved_media.kind,
             db::MediaKind::Movie | db::MediaKind::Episode
@@ -676,6 +705,7 @@ async fn create_hls_session(
             session.audio_channels = audio_channels;
             session.source_audio_index = source_audio.map(|s| s.index as i32);
             session.hevc_in_ts = hevc_in_ts;
+            session.input_is_hls = resolved_media.probes_as_hls();
         }
         if !state
             .ctx
@@ -698,6 +728,7 @@ async fn create_hls_session(
         let encoding_opts = encoding_opts_hls.clone();
         let params = crate::playback::engine::TranscodeParams {
             input_url,
+            input_is_hls: resolved_media.probes_as_hls(),
             output_dir: session
                 .read()
                 .await
@@ -1778,6 +1809,7 @@ async fn hls_segment_inner(
                     let input_url = s
                         .input_url
                         .clone();
+                    let input_is_hls = s.input_is_hls;
                     let video_codec = s
                         .video_codec
                         .clone();
@@ -1833,6 +1865,7 @@ async fn hls_segment_inner(
                     .unwrap_or_default();
                     let params = crate::playback::engine::TranscodeParams {
                         input_url,
+                        input_is_hls,
                         output_dir: output_dir.clone(),
                         video_codec,
                         audio_codec,
