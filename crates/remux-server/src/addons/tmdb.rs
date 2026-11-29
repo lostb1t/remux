@@ -864,26 +864,29 @@ async fn localized_season(
 
 /// A movie or series overview in the metadata language. When nobody
 /// translated it, TMDB answers with an empty overview, so it falls back to the
-/// overview in the original language, then in English, like an episode falls
-/// back to TMDB's default language (see `localized_season`).
+/// same language written for another country (`pt-PT` for `pt-BR`), then to
+/// English, as an episode does (see `localized_season`), then to the original
+/// language.
 fn overview_or_fallback(
     overview: Option<String>,
+    metadata_language: Option<&str>,
     original_language: &str,
     translations: Option<&sdks::tmdb::Translations>,
 ) -> Option<db::NonEmptyString> {
-    let overview = overview.filter(|o| {
-        !o.trim()
-            .is_empty()
-    });
+    let language = metadata_language
+        .and_then(|l| {
+            l.split(['-', '_'])
+                .next()
+        })
+        .unwrap_or("en");
     overview
+        .and_then(|o| db::NonEmptyString::try_new(o).ok())
         .or_else(|| {
             let translations = translations?;
-            translations
-                .overview(original_language)
-                .or_else(|| translations.overview("en"))
-                .map(str::to_string)
+            [language, "en", original_language]
+                .into_iter()
+                .find_map(|l| translations.overview(l))
         })
-        .and_then(|o| db::NonEmptyString::try_new(o).ok())
 }
 
 /// Gives each episode of a season its own TVDB and IMDb id. TMDB's season
@@ -1576,6 +1579,9 @@ async fn fetch_tmdb_meta(
                     title: movie_details.title,
                     description: overview_or_fallback(
                         movie_details.overview,
+                        config
+                            .preferred_metadata_language
+                            .as_deref(),
                         &movie_details.original_language,
                         movie_details
                             .translations
@@ -1785,6 +1791,9 @@ async fn fetch_tmdb_meta(
                     title: tv_details.name,
                     description: overview_or_fallback(
                         tv_details.overview,
+                        config
+                            .preferred_metadata_language
+                            .as_deref(),
                         &tv_details.original_language,
                         tv_details
                             .translations
@@ -3053,9 +3062,10 @@ mod tests {
     }
 
     /// A movie or series without an overview in the metadata language takes
-    /// the one in its original language, else the English one.
+    /// the same language from another country, else English, before the
+    /// original language.
     #[tokio::test]
-    async fn untranslated_overview_falls_back_to_the_original_language() {
+    async fn untranslated_overview_falls_back_to_the_language_then_english() {
         let tmdb = httpmock::MockServer::start();
         let translations = |entries: &[(&str, &str)]| {
             serde_json::json!({
@@ -3102,7 +3112,11 @@ mod tests {
                     "name": "Serie",
                     "original_language": "ko",
                     "overview": "",
-                    "translations": translations(&[("ko", " "), ("en", "In English.")])
+                    "translations": translations(&[
+                        ("ko", "한국어로."),
+                        ("en", "In English."),
+                        ("es", "En español de México."),
+                    ])
                 }));
         });
         let guard = ctx_with_tmdb(&tmdb).await;
@@ -3135,13 +3149,13 @@ mod tests {
             overview(db::MediaKind::Movie, 900401)
                 .await
                 .as_deref(),
-            Some("日本語で。")
+            Some("In English.")
         );
         assert_eq!(
             overview(db::MediaKind::Series, 900402)
                 .await
                 .as_deref(),
-            Some("In English.")
+            Some("En español de México.")
         );
     }
 

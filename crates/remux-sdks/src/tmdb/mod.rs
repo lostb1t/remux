@@ -99,19 +99,17 @@ pub struct TranslationData {
 }
 
 impl Translations {
-    /// The first non-empty overview in `language` (ISO 639-1).
-    pub fn overview(&self, language: &str) -> Option<&str> {
+    /// The first non-empty overview in `language` (ISO 639-1), from any
+    /// country's translation.
+    pub fn overview(&self, language: &str) -> Option<remux_utils::NonEmptyString> {
         self.translations
             .iter()
             .filter(|t| t.iso_639_1 == language)
-            .filter_map(|t| {
+            .find_map(|t| {
                 t.data
                     .overview
-                    .as_deref()
-            })
-            .find(|o| {
-                !o.trim()
-                    .is_empty()
+                    .clone()
+                    .and_then(|o| remux_utils::NonEmptyString::try_new(o).ok())
             })
     }
 }

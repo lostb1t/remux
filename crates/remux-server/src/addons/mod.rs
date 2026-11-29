@@ -6706,7 +6706,25 @@ mod tests {
             .collect();
         ctx.addons
             .replace_runtimes_for_test(runtimes);
-        let movie = crate::integration_test::seed_movie(ctx).await;
+        // Its own id, not `seed_movie`'s fixed one: the fetch times are kept
+        // per process, and tests running at the same time must not share them.
+        let mut movie = db::Media {
+            title: "Coco".into(),
+            kind: db::MediaKind::Movie,
+            external_ids: db::ExternalIds {
+                imdb: db::NonEmptyString::try_new(format!(
+                    "tt-coco-{}",
+                    Uuid::new_v4()
+                ))
+                .ok(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        movie
+            .save(&ctx.db)
+            .await
+            .unwrap();
         (ids, stubs, movie.id)
     }
 
