@@ -555,6 +555,12 @@ pub enum ReleaseInfo {
     Ongoing { start: i32 },
     /// Series has ended (e.g. `"2016-2025"`).
     Ended { start: i32, end: i32 },
+    /// A live TV listing that is on air now (`"LIVE"`), sent by addons that
+    /// give no `released` time.
+    Live,
+    /// A listing's start time, sent by addons that give no `released` time
+    /// (e.g. `"29 Nov 2026 · 10:30 UTC"` or an RFC 3339 timestamp).
+    StartsAt(DateTime<Utc>),
 }
 
 impl ReleaseInfo {
@@ -564,6 +570,32 @@ impl ReleaseInfo {
             _ => None,
         }
     }
+}
+
+/// A start time written as text: RFC 3339, or a day, month name, year and
+/// UTC time with any separator between date and time
+/// (`"29 Nov 2026 · 10:30 UTC"`).
+fn parse_release_datetime(s: &str) -> Option<DateTime<Utc>> {
+    let s = s.trim();
+    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
+        return Some(dt.with_timezone(&Utc));
+    }
+    let words: Vec<&str> = s
+        .split(|c: char| c.is_whitespace() || c == '·' || c == ',' || c == '|')
+        .filter(|w| !w.is_empty())
+        .collect();
+    let [day, month, year, time, rest @ ..] = words.as_slice() else {
+        return None;
+    };
+    if !matches!(rest, [] | ["UTC"] | ["GMT"] | ["Z"]) {
+        return None;
+    }
+    chrono::NaiveDateTime::parse_from_str(
+        &format!("{day} {month} {year} {time}"),
+        "%d %b %Y %H:%M",
+    )
+    .ok()
+    .map(|dt| dt.and_utc())
 }
 
 impl<'de> serde::Deserialize<'de> for ReleaseInfo {
@@ -580,6 +612,15 @@ impl<'de> serde::Deserialize<'de> for ReleaseInfo {
             Raw::Int(n) => return Ok(ReleaseInfo::Year(n)),
             Raw::Str(s) => s,
         };
+
+        if s.trim()
+            .eq_ignore_ascii_case("live")
+        {
+            return Ok(ReleaseInfo::Live);
+        }
+        if let Some(start) = parse_release_datetime(&s) {
+            return Ok(ReleaseInfo::StartsAt(start));
+        }
 
         // Normalize en dash (U+2013) and em dash (U+2014) to ASCII hyphen.
         let s = s
@@ -1568,6 +1609,34 @@ mod tests {
         let ri: ReleaseInfo = serde_json::from_str(r#""2016""#).unwrap();
         assert_eq!(ri, ReleaseInfo::Year(2016));
         assert_eq!(ri.end_year(), None);
+    }
+
+    #[test]
+    fn release_info_live() {
+        let ri: ReleaseInfo = serde_json::from_str(r#""LIVE""#).unwrap();
+        assert_eq!(ri, ReleaseInfo::Live);
+        let ri: ReleaseInfo = serde_json::from_str(r#"" live ""#).unwrap();
+        assert_eq!(ri, ReleaseInfo::Live);
+    }
+
+    #[test]
+    fn release_info_start_time() {
+        let at = |s: &str| {
+            serde_json::from_value::<ReleaseInfo>(serde_json::Value::String(s.into()))
+                .unwrap()
+        };
+        let expected = ReleaseInfo::StartsAt(
+            "2026-11-29T10:30:00Z"
+                .parse()
+                .unwrap(),
+        );
+        assert_eq!(at("29 Nov 2026 · 10:30 UTC"), expected);
+        assert_eq!(at("29 Nov 2026 10:30"), expected);
+        assert_eq!(at("2026-11-29T10:30:00Z"), expected);
+        assert_eq!(at("2026-11-29T11:30:00+01:00"), expected);
+        // Years and ranges stay what they were.
+        assert_eq!(at("2016"), ReleaseInfo::Year(2016));
+        assert_eq!(at("2016-"), ReleaseInfo::Ongoing { start: 2016 });
     }
 
     #[test]
