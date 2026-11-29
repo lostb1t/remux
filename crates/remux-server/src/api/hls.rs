@@ -249,12 +249,26 @@ async fn create_hls_session(
         let mut resolved_media = media.clone();
         if resolved_media.kind == db::MediaKind::StreamGroup {
             let gid = resolved_media.id;
+            let scope = state
+                .ctx
+                .addons
+                .stream_scope(
+                    &state
+                        .ctx
+                        .db,
+                    Some(
+                        auth.user
+                            .id,
+                    ),
+                )
+                .await;
             let candidates = db::StreamGroup::streams_for(
                 &state
                     .ctx
                     .db,
                 &gid,
                 &id,
+                Some(scope),
             )
             .await?;
             resolved_media = candidates
@@ -274,6 +288,21 @@ async fn create_hls_session(
         {
             return Err(anyhow::anyhow!("not found").context_not_found("not found"));
         }
+        resolved_media.stream_scope = Some(
+            state
+                .ctx
+                .addons
+                .stream_scope(
+                    &state
+                        .ctx
+                        .db,
+                    Some(
+                        auth.user
+                            .id,
+                    ),
+                )
+                .await,
+        );
         if matches!(
             resolved_media.kind,
             db::MediaKind::Movie | db::MediaKind::Episode

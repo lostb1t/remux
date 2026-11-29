@@ -514,18 +514,29 @@ impl StreamService {
         match media.kind {
             db::MediaKind::StreamGroup => {
                 let gid = media.id;
-                let mut candidates =
-                    db::StreamGroup::streams_for(&ctx.db, &gid, &item_id).await?;
+                let scope = Some(
+                    ctx.addons
+                        .stream_scope(&ctx.db, user_id)
+                        .await,
+                );
+                let mut candidates = db::StreamGroup::streams_for(
+                    &ctx.db,
+                    &gid,
+                    &item_id,
+                    scope.clone(),
+                )
+                .await?;
                 if candidates.is_empty() {
                     return Err(anyhow::anyhow!(
                         "no streams available for group {}",
                         gid
                     ));
                 }
-                let cascade =
-                    db::StreamGroup::streams_for_groups_after(&ctx.db, &gid, &item_id)
-                        .await
-                        .unwrap_or_default();
+                let cascade = db::StreamGroup::streams_for_groups_after(
+                    &ctx.db, &gid, &item_id, scope,
+                )
+                .await
+                .unwrap_or_default();
                 candidates.extend(cascade);
                 Ok(candidates.remove(0))
             }
@@ -670,12 +681,24 @@ impl StreamService {
         let gtitle = media
             .title
             .clone();
+        let scope = Some(
+            self.ctx
+                .addons
+                .stream_scope(
+                    &self
+                        .ctx
+                        .db,
+                    self.user_id,
+                )
+                .await,
+        );
         let candidates = db::StreamGroup::streams_for(
             &self
                 .ctx
                 .db,
             &gid,
             &self.item_id,
+            scope.clone(),
         )
         .await?;
         if candidates.is_empty() {
@@ -687,6 +710,7 @@ impl StreamService {
                 .db,
             &gid,
             &self.item_id,
+            scope,
         )
         .await
         .unwrap_or_default();
