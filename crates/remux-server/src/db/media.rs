@@ -7584,7 +7584,7 @@ impl Media {
         recursive: bool,
         release_threshold: Option<chrono::NaiveDateTime>,
     ) -> Result<super::UserMediaState> {
-        let now = Local::now().naive_local();
+        let now = Utc::now().naive_utc();
         let state = self
             .apply_played(db, user, now)
             .await?;
