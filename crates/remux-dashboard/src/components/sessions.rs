@@ -11,6 +11,7 @@ use uuid::Uuid;
 
 const PAGE_SIZE: i64 = 25;
 const TICKS_PER_SECOND: i64 = 10_000_000;
+const SESSIONS_REFRESH: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// How a session's media reaches the client, in the four categories of the
 /// Jellyfin dashboard.
@@ -264,23 +265,28 @@ pub fn SessionsCard(app_state: AppState) -> Element {
     let mut loading = use_signal(|| true);
     let mut error = use_signal(|| Option::<String>::None);
 
+    // Refreshed every few seconds so position, progress and pause state
+    // follow playback.
     use_effect(move || {
         loading.set(true);
         let client = app_state.clone();
         spawn(async move {
-            match client
-                .execute(GetSessions {
-                    active_within_seconds: Some(960),
-                })
-                .await
-            {
-                Ok(s) => {
-                    sessions.set(s);
-                    error.set(None);
+            loop {
+                match client
+                    .execute(GetSessions {
+                        active_within_seconds: Some(960),
+                    })
+                    .await
+                {
+                    Ok(s) => {
+                        sessions.set(s);
+                        error.set(None);
+                    }
+                    Err(e) => error.set(Some(format!("Failed to load sessions: {e}"))),
                 }
-                Err(e) => error.set(Some(format!("Failed to load sessions: {e}"))),
+                loading.set(false);
+                gloo_timers::future::sleep(SESSIONS_REFRESH).await;
             }
-            loading.set(false);
         });
     });
 
@@ -345,7 +351,6 @@ pub fn SessionsCard(app_state: AppState) -> Element {
                                                         if let Some(runtime) = runtime {
                                                             " · {fmt_ticks(position)} / {fmt_ticks(runtime)}"
                                                         }
-                                                        if paused { " · Paused" }
                                                     }
                                                     if let Some(runtime) = runtime {
                                                         div { class: "task-progress-bar",
