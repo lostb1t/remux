@@ -4,37 +4,42 @@ use crate::{
 };
 use dioxus::prelude::*;
 use remux_sdks::remux::{
-    ActivityLogEntry, GetActivityLog, GetSessions, SessionInfoDto, TranscodeReason,
-    TranscodingInfo,
+    ActivityLogEntry, BaseItemDto, GetActivityLog, GetSessions, MediaStream,
+    MediaStreamType, SessionInfoDto, TranscodeReason, TranscodingInfo,
 };
+use uuid::Uuid;
 
 const PAGE_SIZE: i64 = 25;
 const TICKS_PER_SECOND: i64 = 10_000_000;
 
-/// How a session's media reaches the client, in the server's own playback
-/// labels (Direct Play / Direct Stream / Transcode).
+/// How a session's media reaches the client, in the four categories of the
+/// Jellyfin dashboard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PlaybackMethod {
     DirectPlay,
+    /// Video and audio copied into a new container.
+    Remux,
+    /// Video copied, audio converted.
     DirectStream,
     Transcode,
 }
 
 impl PlaybackMethod {
     /// Same decision as jellyfin-web's `getDisplayPlayMethod`: FFmpeg output
-    /// whose video is copied (Jellyfin's "Remux" and "Direct Stream") is
-    /// Direct Stream, otherwise the reported `PlayMethod` decides.
+    /// whose video is copied is Remux or Direct Stream, otherwise the
+    /// reported `PlayMethod` decides.
     fn of(session: &SessionInfoDto) -> Option<Self> {
         session
             .now_playing_item
             .as_ref()?;
         if let Some(t) = &session.transcoding_info {
-            if t.is_video_direct
-                || (t
-                    .video_codec
-                    .is_none()
-                    && t.is_audio_direct)
-            {
+            let video_copied = t.is_video_direct
+                || t.video_codec
+                    .is_none();
+            if video_copied && t.is_audio_direct {
+                return Some(Self::Remux);
+            }
+            if t.is_video_direct {
                 return Some(Self::DirectStream);
             }
         }
@@ -53,6 +58,7 @@ impl PlaybackMethod {
     fn label(self) -> &'static str {
         match self {
             Self::DirectPlay => "Direct Play",
+            Self::Remux => "Remux",
             Self::DirectStream => "Direct Stream",
             Self::Transcode => "Transcode",
         }
@@ -61,27 +67,51 @@ impl PlaybackMethod {
     fn badge_class(self) -> &'static str {
         match self {
             Self::DirectPlay => "task-badge-completed",
-            Self::DirectStream => "task-badge-idle",
+            Self::Remux | Self::DirectStream => "task-badge-neutral",
             Self::Transcode => "task-badge-warning",
         }
     }
 }
 
-/// What FFmpeg changes for the client, e.g. "Audio → AAC · TS".
-fn conversion_summary(t: &TranscodingInfo) -> String {
+/// What FFmpeg changes for the client, source → target where the source
+/// track is known, e.g. "HEVC → H264 (QSV) · AC3 5.1 → AAC · 3.3 Mbps".
+/// Empty for a remux: nothing is converted.
+fn conversion_summary(
+    t: &TranscodingInfo,
+    source_video: Option<&MediaStream>,
+    source_audio: Option<&MediaStream>,
+) -> String {
     let mut parts = Vec::new();
     if !t.is_video_direct {
         if let Some(codec) = &t.video_codec {
-            parts.push(format!("Video → {}", codec.to_uppercase()));
+            let mut part = format!(
+                "{} → {}",
+                track_label(source_video, "Video"),
+                codec.to_uppercase()
+            );
+            // Only set when a hardware encoder does the work; an unset value
+            // does not prove a software encode, so it's not shown as one.
+            if let Some(hw) = t
+                .hardware_acceleration_type
+                .as_deref()
+                .filter(|hw| !hw.is_empty())
+            {
+                part.push_str(&format!(" ({hw})"));
+            }
+            parts.push(part);
         }
     }
     if !t.is_audio_direct {
         if let Some(codec) = &t.audio_codec {
-            parts.push(format!("Audio → {}", codec.to_uppercase()));
+            parts.push(format!(
+                "{} → {}",
+                track_label(source_audio, "Audio"),
+                codec.to_uppercase()
+            ));
         }
     }
-    if let Some(container) = &t.container {
-        parts.push(container.to_uppercase());
+    if parts.is_empty() {
+        return String::new();
     }
     // A copied video's bitrate is the source's, not something the server chose.
     if let Some(bitrate) = t
@@ -91,6 +121,104 @@ fn conversion_summary(t: &TranscodingInfo) -> String {
         parts.push(fmt_bitrate(bitrate));
     }
     parts.join(" · ")
+}
+
+/// "HEVC", "AC3 5.1"; `fallback` when the source track is unknown.
+fn track_label(stream: Option<&MediaStream>, fallback: &str) -> String {
+    let Some(codec) = stream.and_then(|s| {
+        s.codec
+            .as_deref()
+    }) else {
+        return fallback.to_string();
+    };
+    let codec = codec.to_uppercase();
+    match stream.and_then(|s| s.channels) {
+        Some(1) => format!("{codec} mono"),
+        Some(2) => format!("{codec} stereo"),
+        Some(n) if n > 2 => format!("{codec} {}.1", n - 1),
+        _ => codec,
+    }
+}
+
+/// The source's video track and the audio track being played: the reported
+/// audio index, else the default audio track, else the first one.
+fn source_tracks(
+    session: &SessionInfoDto,
+) -> (Option<&MediaStream>, Option<&MediaStream>) {
+    let Some(item) = &session.now_playing_item else {
+        return (None, None);
+    };
+    let play_state = session
+        .play_state
+        .as_ref();
+    let source_id = play_state
+        .and_then(|p| {
+            p.media_source_id
+                .as_deref()
+        })
+        .and_then(|id| Uuid::parse_str(id).ok());
+    let streams: &[MediaStream] = item
+        .media_sources
+        .as_deref()
+        .and_then(|sources| {
+            sources
+                .iter()
+                .find(|s| Some(s.id) == source_id)
+                .or(sources.first())
+        })
+        .map(|s| {
+            s.media_streams
+                .as_slice()
+        })
+        .or(item
+            .media_streams
+            .as_deref())
+        .unwrap_or_default();
+    let video = streams
+        .iter()
+        .find(|s| s.type_ == MediaStreamType::Video);
+    let audio_tracks = || {
+        streams
+            .iter()
+            .filter(|s| s.type_ == MediaStreamType::Audio)
+    };
+    let audio_index = play_state.and_then(|p| p.audio_stream_index);
+    let audio = audio_tracks()
+        .find(|s| Some(s.index) == audio_index.map(i64::from))
+        .or_else(|| audio_tracks().find(|s| s.is_default))
+        .or_else(|| audio_tracks().next());
+    (video, audio)
+}
+
+/// Like jellyfin-web's `getNowPlayingName`: "Series · S1:E2 · Episode",
+/// "Artist · Track", "Movie · 2024".
+fn now_playing_title(item: &BaseItemDto) -> String {
+    let name = item
+        .name
+        .as_deref()
+        .unwrap_or("");
+    if let Some(artist) = item
+        .artists
+        .first()
+    {
+        return format!("{artist} · {name}");
+    }
+    if let Some(series) = &item.series_name {
+        return match (item.parent_index_number, item.index_number) {
+            (Some(season), Some(episode)) => {
+                format!("{series} · S{season}:E{episode} · {name}")
+            }
+            (None, Some(episode)) => format!("{series} · E{episode} · {name}"),
+            _ => format!("{series} · {name}"),
+        };
+    }
+    if let Some(album) = &item.album {
+        return format!("{album} · {name}");
+    }
+    match item.production_year {
+        Some(year) => format!("{name} · {year}"),
+        None => name.to_string(),
+    }
 }
 
 fn fmt_bitrate(bps: i64) -> String {
@@ -193,7 +321,10 @@ pub fn SessionsCard(app_state: AppState) -> Element {
                                                     .transcoding_info
                                                     .as_ref()
                                                     .filter(|_| method != Some(PlaybackMethod::DirectPlay))
-                                                    .map(conversion_summary)
+                                                    .map(|t| {
+                                                        let (video, audio) = source_tracks(session);
+                                                        conversion_summary(t, video, audio)
+                                                    })
                                                     .unwrap_or_default();
                                                 let reasons = session
                                                     .transcoding_info
@@ -210,7 +341,7 @@ pub fn SessionsCard(app_state: AppState) -> Element {
                                                 rsx! {
                                                     div { class: "session-playing text-xs text-[var(--text-dim)] mt-0.5",
                                                         if paused { "⏸ " } else { "▶ " }
-                                                        "{item.name.as_deref().unwrap_or(\"\")}"
+                                                        "{now_playing_title(item)}"
                                                         if let Some(runtime) = runtime {
                                                             " · {fmt_ticks(position)} / {fmt_ticks(runtime)}"
                                                         }
@@ -446,11 +577,10 @@ mod tests {
             PlaybackMethod::of(&session("DirectStream", None)),
             Some(DirectPlay)
         );
-        // Remuxed, or only the audio converted: the video is copied.
         let remux = ffmpeg(Some("hevc"), true, true);
         assert_eq!(
             PlaybackMethod::of(&session("Transcode", Some(remux))),
-            Some(DirectStream)
+            Some(Remux)
         );
         let audio_only = ffmpeg(Some("hevc"), true, false);
         assert_eq!(
@@ -461,7 +591,7 @@ mod tests {
         let music = ffmpeg(None, true, true);
         assert_eq!(
             PlaybackMethod::of(&session("Transcode", Some(music))),
-            Some(DirectStream)
+            Some(Remux)
         );
         let video = ffmpeg(Some("h264"), false, true);
         assert_eq!(
@@ -476,17 +606,93 @@ mod tests {
         assert_eq!(PlaybackMethod::of(&idle), None);
     }
 
+    fn track(
+        type_: MediaStreamType,
+        index: i64,
+        codec: &str,
+        channels: Option<i64>,
+    ) -> MediaStream {
+        MediaStream {
+            type_,
+            index,
+            codec: Some(codec.to_string()),
+            channels,
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn conversion_summary_names_only_what_changes() {
-        assert_eq!(conversion_summary(&ffmpeg(Some("hevc"), true, true)), "TS");
+        let hevc = track(MediaStreamType::Video, 0, "hevc", None);
+        let ac3 = track(MediaStreamType::Audio, 1, "ac3", Some(6));
+        let (v, a) = (Some(&hevc), Some(&ac3));
         assert_eq!(
-            conversion_summary(&ffmpeg(Some("hevc"), true, false)),
-            "Audio → AAC · TS"
+            conversion_summary(&ffmpeg(Some("hevc"), true, true), v, a),
+            ""
         );
         assert_eq!(
-            conversion_summary(&ffmpeg(Some("h264"), false, false)),
-            "Video → H264 · Audio → AAC · TS · 8.0 Mbps"
+            conversion_summary(&ffmpeg(Some("hevc"), true, false), v, a),
+            "AC3 5.1 → AAC"
         );
+        let qsv = TranscodingInfo {
+            hardware_acceleration_type: Some("QSV".to_string()),
+            ..ffmpeg(Some("h264"), false, false)
+        };
+        assert_eq!(
+            conversion_summary(&qsv, v, a),
+            "HEVC → H264 (QSV) · AC3 5.1 → AAC · 8.0 Mbps"
+        );
+        // Source tracks unknown: name only the target.
+        assert_eq!(
+            conversion_summary(&ffmpeg(Some("h264"), false, false), None, None),
+            "Video → H264 · Audio → AAC · 8.0 Mbps"
+        );
+    }
+
+    #[test]
+    fn source_audio_is_the_track_being_played() {
+        let mut s = session("Transcode", None);
+        let mut item = BaseItemDto::default();
+        let mut default_track = track(MediaStreamType::Audio, 2, "eac3", Some(6));
+        default_track.is_default = true;
+        item.media_streams = Some(vec![
+            track(MediaStreamType::Video, 0, "hevc", None),
+            track(MediaStreamType::Audio, 1, "aac", Some(2)),
+            default_track,
+        ]);
+        s.now_playing_item = Some(item);
+        let codec = |s: &SessionInfoDto| {
+            source_tracks(s)
+                .1
+                .and_then(|t| {
+                    t.codec
+                        .clone()
+                })
+        };
+        assert_eq!(codec(&s).as_deref(), Some("eac3"));
+        s.play_state
+            .as_mut()
+            .unwrap()
+            .audio_stream_index = Some(1);
+        assert_eq!(codec(&s).as_deref(), Some("aac"));
+    }
+
+    #[test]
+    fn title_names_series_episode_or_year() {
+        let episode = BaseItemDto {
+            name: Some("Pilot".to_string()),
+            series_name: Some("Breaking Bad".to_string()),
+            parent_index_number: Some(1),
+            index_number: Some(1),
+            ..Default::default()
+        };
+        assert_eq!(now_playing_title(&episode), "Breaking Bad · S1:E1 · Pilot");
+        let movie = BaseItemDto {
+            name: Some("Dune: Part Two".to_string()),
+            production_year: Some(2024),
+            ..Default::default()
+        };
+        assert_eq!(now_playing_title(&movie), "Dune: Part Two · 2024");
     }
 
     #[test]
