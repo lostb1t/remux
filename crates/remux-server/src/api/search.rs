@@ -34,10 +34,15 @@ pub async fn search_hints(
         ..Default::default()
     };
 
-    let result = super::items::get_items(state, session, items_query, true)
+    let result = super::items::get_items(state.clone(), session, items_query, true)
         .await?
         .with_client_patches()
-        .build();
+        .build(
+            &state
+                .ctx
+                .db,
+        )
+        .await;
 
     let total = result.total_count;
     let hints: Vec<api::SearchHint> = result

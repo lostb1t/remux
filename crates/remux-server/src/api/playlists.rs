@@ -372,10 +372,20 @@ pub async fn get_playlist_items(
         None => &ordered[start..],
     };
 
+    let translations = session
+        .translations(
+            &state
+                .ctx
+                .db,
+            slice
+                .iter()
+                .map(|(_, media)| media),
+        )
+        .await;
     let items: Vec<api::BaseItemDto> = slice
         .iter()
         .map(|(relation_id, media)| {
-            let mut dto = api::db_media_to_item(media.clone(), false);
+            let mut dto = api::db_media_to_item(media.clone(), false, &translations);
             dto.playlist_item_id = Some(relation_id.to_string());
             dto
         })

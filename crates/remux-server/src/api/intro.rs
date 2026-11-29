@@ -98,6 +98,6 @@ pub async fn get_intros_inner(
 
     info!(intro_id = %chosen.id, item_id = %id, kind = ?media.kind, "intro selected");
 
-    let dto = db_media_to_item(chosen, false);
+    let dto = db_media_to_item(chosen, false, &db::Translations::none());
     Ok(Json(api::BaseItemDtoQueryResult::single(dto)))
 }

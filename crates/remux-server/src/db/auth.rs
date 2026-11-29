@@ -454,6 +454,48 @@ pub struct AuthSession {
     pub user: db::User,
 }
 
+impl AuthSession {
+    /// This user's metadata language when it differs from the server
+    /// default.
+    pub async fn metadata_language(
+        &self,
+        db: &SqlitePool,
+    ) -> Option<remux_sdks::remux::MetadataLanguage> {
+        let config = &self
+            .user
+            .configuration
+            .as_ref()?
+            .0;
+        config
+            .remux
+            .as_ref()?
+            .metadata_language
+            .as_ref()?;
+        let server = db::Settings::get_config_or_default(db).await;
+        config.metadata_language_override(
+            server
+                .preferred_metadata_language
+                .as_deref(),
+        )
+    }
+    /// What this user sees instead of the server-language text and Primary
+    /// image of `media`, for turning it into a response.
+    pub async fn translations<'a>(
+        &self,
+        db: &SqlitePool,
+        media: impl IntoIterator<Item = &'a db::Media>,
+    ) -> db::Translations {
+        db::Translations::load(
+            db,
+            self.metadata_language(db)
+                .await
+                .as_ref(),
+            media,
+        )
+        .await
+    }
+}
+
 //#[async_trait]
 impl FromRequestParts<AppState> for AuthSession {
     type Rejection = ApiError;

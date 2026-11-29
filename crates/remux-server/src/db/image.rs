@@ -45,7 +45,8 @@ impl MediaImage {
     ) -> Result<MediaImages, sqlx::Error> {
         let rows = sqlx::query_as::<_, Self>(
             "SELECT id, media_id, image_type, image_index, path, width, height \
-             FROM media_images WHERE media_id = ? ORDER BY image_type, image_index",
+             FROM media_images WHERE media_id = ? AND language IS NULL \
+             ORDER BY image_type, image_index",
         )
         .bind(media_id)
         .fetch_all(db)
@@ -53,7 +54,8 @@ impl MediaImage {
         Ok(MediaImages::from(rows))
     }
 
-    /// The image with this id, which is also its tag in item responses.
+    /// The image with this id, which is also its tag in item responses, in
+    /// whichever language it is for.
     pub async fn get_by_id(
         db: &SqlitePool,
         id: &Uuid,
@@ -79,7 +81,7 @@ impl MediaImage {
         for chunk in ids.chunks(super::media::SQLITE_VAR_LIMIT) {
             let mut qb = sqlx::QueryBuilder::new(
                 "SELECT id, media_id, image_type, image_index, path, width, height \
-                 FROM media_images WHERE media_id IN (",
+                 FROM media_images WHERE language IS NULL AND media_id IN (",
             );
             let mut sep = qb.separated(", ");
             for id in chunk {
@@ -120,7 +122,8 @@ impl MediaImage {
                 "INSERT INTO media_images \
                  (id, media_id, image_type, image_index, path, width, height) \
                  VALUES (?, ?, ?, ?, ?, ?, ?) \
-                 ON CONFLICT (media_id, image_type, image_index) DO UPDATE SET \
+                 ON CONFLICT (media_id, image_type, image_index) WHERE language IS NULL \
+                 DO UPDATE SET \
                    id = excluded.id, \
                    path = excluded.path, \
                    width = excluded.width, \
@@ -150,6 +153,7 @@ impl MediaImage {
         width: Option<i64>,
         height: Option<i64>,
     ) -> Result<(), sqlx::Error> {
+        Self::delete_translated(db, media_id, kind).await?;
         sqlx::query(
             "INSERT OR REPLACE INTO media_images \
              (id, media_id, image_type, image_index, path, width, height) \
@@ -172,6 +176,7 @@ impl MediaImage {
         media_id: Uuid,
         kind: ImageKind,
     ) -> Result<(), sqlx::Error> {
+        Self::delete_translated(db, media_id, kind).await?;
         sqlx::query(
             "DELETE FROM media_images \
              WHERE media_id = ? AND image_type = ? AND image_index = 0",
@@ -181,6 +186,126 @@ impl MediaImage {
         .execute(db)
         .await?;
         Ok(())
+    }
+
+    /// Delete `kind`'s images in every non-default language, so an admin's
+    /// upload or removal applies to every reader.
+    async fn delete_translated(
+        db: &SqlitePool,
+        media_id: Uuid,
+        kind: ImageKind,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "DELETE FROM media_images \
+             WHERE media_id = ? AND image_type = ? AND language IS NOT NULL",
+        )
+        .bind(media_id)
+        .bind(kind.to_string())
+        .execute(db)
+        .await?;
+        Ok(())
+    }
+
+    /// Store provider images in non-default languages, as `(media id,
+    /// language, kind, url)`. One for a kind whose default image is a local
+    /// file (an upload) is skipped, so the upload shows in every language.
+    /// As in [`Self::sync_from_media`], a changed URL gets a new id.
+    pub async fn upsert_translated(
+        db: &SqlitePool,
+        rows: &[(Uuid, &str, ImageKind, &str)],
+    ) -> Result<(), sqlx::Error> {
+        for (media_id, language, kind, url) in rows {
+            sqlx::query(
+                "INSERT INTO media_images \
+                 (id, media_id, image_type, image_index, path, language) \
+                 SELECT ?1, ?2, ?3, 0, ?4, ?5 \
+                 WHERE NOT EXISTS (SELECT 1 FROM media_images \
+                   WHERE media_id = ?2 AND image_type = ?3 AND image_index = 0 \
+                     AND language IS NULL AND path NOT LIKE 'http%') \
+                 ON CONFLICT (media_id, image_type, image_index, language) \
+                   WHERE language IS NOT NULL \
+                 DO UPDATE SET id = excluded.id, path = excluded.path \
+                 WHERE media_images.path <> excluded.path",
+            )
+            .bind(Uuid::new_v4())
+            .bind(media_id)
+            .bind(kind.to_string())
+            .bind(url)
+            .bind(language)
+            .execute(db)
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// `kind` images in `language`'s fallback tags (`pt-br`, then `pt`) for
+    /// each of `ids`, most specific first.
+    pub async fn get_translated(
+        db: &SqlitePool,
+        ids: &[Uuid],
+        language: &remux_sdks::remux::MetadataLanguage,
+        kind: ImageKind,
+    ) -> Result<HashMap<Uuid, Self>, sqlx::Error> {
+        let mut out: HashMap<Uuid, (usize, Self)> = HashMap::new();
+        let fallbacks = language.fallbacks();
+        for chunk in ids.chunks(super::media::SQLITE_VAR_LIMIT - fallbacks.len() - 1) {
+            let mut qb = sqlx::QueryBuilder::new(
+                "SELECT id, media_id, image_type, image_index, path, width, height, language \
+                 FROM media_images WHERE image_index = 0 AND image_type = ",
+            );
+            qb.push_bind(kind.to_string());
+            qb.push(" AND language IN (");
+            let mut sep = qb.separated(", ");
+            for tag in &fallbacks {
+                sep.push_bind(*tag);
+            }
+            qb.push(") AND media_id IN (");
+            let mut sep = qb.separated(", ");
+            for id in chunk {
+                sep.push_bind(id);
+            }
+            qb.push(")");
+            let rows: Vec<(
+                Uuid,
+                Uuid,
+                String,
+                i64,
+                String,
+                Option<i64>,
+                Option<i64>,
+                String,
+            )> = qb
+                .build_query_as()
+                .fetch_all(db)
+                .await?;
+            for (id, media_id, image_type, image_index, path, width, height, tag) in
+                rows
+            {
+                let rank = fallbacks
+                    .iter()
+                    .position(|f| *f == tag)
+                    .unwrap_or(usize::MAX);
+                let image = Self {
+                    id,
+                    media_id,
+                    image_type,
+                    image_index,
+                    path,
+                    width,
+                    height,
+                };
+                match out.get(&media_id) {
+                    Some((best, _)) if *best <= rank => {}
+                    _ => {
+                        out.insert(media_id, (rank, image));
+                    }
+                }
+            }
+        }
+        Ok(out
+            .into_iter()
+            .map(|(id, (_, image))| (id, image))
+            .collect())
     }
 }
 

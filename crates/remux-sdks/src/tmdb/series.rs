@@ -273,6 +273,9 @@ impl Endpoint for EpisodeEndpoint {
 pub struct SeriesSearchResult {
     pub id: i64,
     pub name: String,
+    pub original_name: Option<String>,
+    #[serde(default)]
+    pub original_language: Option<String>,
     #[serde(default, deserialize_with = "crate::deserialize_option_naive_date")]
     pub first_air_date: Option<NaiveDate>,
     pub poster_path: Option<String>,
