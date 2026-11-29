@@ -332,31 +332,16 @@ pub async fn get_playlist_items(
     let mut by_id: std::collections::HashMap<Uuid, db::Media> = if item_ids.is_empty() {
         std::collections::HashMap::new()
     } else {
-        let mut rows = db::Media::get_by_ids(
+        db::Media::get_by_ids(
             &state
                 .ctx
                 .db,
             &item_ids,
         )
-        .await?;
-        db::Media::resolve_translations(
-            &state
-                .ctx
-                .db,
-            &mut rows,
-            session
-                .metadata_language(
-                    &state
-                        .ctx
-                        .db,
-                )
-                .await
-                .as_ref(),
-        )
-        .await;
-        rows.into_iter()
-            .map(|m| (m.id, m))
-            .collect()
+        .await?
+        .into_iter()
+        .map(|m| (m.id, m))
+        .collect()
     };
 
     let mut ordered: Vec<(Uuid, db::Media)> = relations
@@ -387,10 +372,20 @@ pub async fn get_playlist_items(
         None => &ordered[start..],
     };
 
+    let translations = session
+        .translations(
+            &state
+                .ctx
+                .db,
+            slice
+                .iter()
+                .map(|(_, media)| media),
+        )
+        .await;
     let items: Vec<api::BaseItemDto> = slice
         .iter()
         .map(|(relation_id, media)| {
-            let mut dto = api::db_media_to_item(media.clone(), false);
+            let mut dto = api::db_media_to_item(media.clone(), false, &translations);
             dto.playlist_item_id = Some(relation_id.to_string());
             dto
         })

@@ -221,39 +221,64 @@ async fn items_images_inner(
                         image_type,
                         api::ImageType::Primary | api::ImageType::Thumb
                     );
-                // A translated reader's Primary tag names their language's poster.
-                let translated = match q
+                // A tag can name another of the item's images of this type,
+                // such as a poster in the reader's language. When that one
+                // can't be loaded, the stored image is served instead.
+                let tagged_row = match q
                     .tag
                     .as_deref()
-                    .and_then(|t| {
-                        t.parse::<Uuid>()
-                            .ok()
-                    }) {
-                    Some(tag)
-                        if kind == ImageKind::Primary
-                            && img_row.is_none_or(|i| i.id != tag) =>
-                    {
-                        db::MediaTranslation::primary_image_for_tag(
+                    .and_then(|t| Uuid::parse_str(t).ok())
+                {
+                    Some(tag) if img_row.is_none_or(|img| img.id != tag) => {
+                        db::MediaImage::get_by_id(
                             &state
                                 .ctx
                                 .db,
-                            id,
-                            tag,
+                            &tag,
                         )
-                        .await
-                        .ok()
-                        .flatten()
-                        .map(|url| (url, tag))
+                        .await?
+                        .filter(|img| {
+                            img.media_id == media.id
+                                && img.image_type == kind.to_string()
+                        })
                     }
                     _ => None,
                 };
-                let served_from_row = if let Some((url, tag)) = translated {
-                    let (b, ct) = fetch_upstream(&url)
-                        .await
-                        .context_not_found("image fetch failed")?;
-                    Some((b, ct, tag.to_string(), true))
-                } else {
-                    match img_row {
+                let from_tagged_row = match &tagged_row {
+                    Some(img) => {
+                        let loaded = if img
+                            .path
+                            .starts_with('/')
+                        {
+                            ImageService::serve_local(&std::path::PathBuf::from(
+                                &img.path,
+                            ))
+                            .await
+                            .map(|(b, ct)| (b, ct.to_string(), false))
+                        } else {
+                            fetch_upstream(&img.path)
+                                .await
+                                .map(|(b, ct)| (b, ct, true))
+                        };
+                        match loaded {
+                            Ok((b, ct, upstream)) => Some((
+                                b,
+                                ct,
+                                img.id
+                                    .to_string(),
+                                upstream,
+                            )),
+                            Err(e) => {
+                                warn!(id = %id, error = %e, "tagged image unavailable, serving the stored one");
+                                None
+                            }
+                        }
+                    }
+                    None => None,
+                };
+                let served_from_row = match from_tagged_row {
+                    Some(t) => Some(t),
+                    None => match img_row {
                         Some(img) => {
                             let source_key = img
                                 .id
@@ -293,7 +318,7 @@ async fn items_images_inner(
                             }
                         }
                         None => None,
-                    }
+                    },
                 };
 
                 if let Some(t) = served_from_row {

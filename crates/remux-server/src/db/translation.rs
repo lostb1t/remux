@@ -7,7 +7,7 @@ use remux_sdks::remux::MetadataLanguage;
 use sqlx::SqlitePool;
 use uuid::Uuid;
 
-use super::{ImageKind, Media, MediaImage, MetadataField};
+use super::{ImageKind, Media, MediaImage, NonEmptyString};
 
 /// Where a `media_translations` row came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
@@ -17,22 +17,18 @@ pub enum TranslationSource {
     Manual,
 }
 
-/// Title/description and Primary image URL for one media item in one
-/// non-default language.
+/// Title and description for one media item in one non-default language.
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct MediaTranslation {
     pub media_id: Uuid,
     pub language: String,
     pub title: Option<String>,
     pub description: Option<String>,
-    pub primary_image: Option<String>,
     pub source: TranslationSource,
-    #[sqlx(json(nullable))]
-    pub locked_fields: Option<Vec<MetadataField>>,
 }
 
-/// Provider text in one non-default language, carried on a fetched
-/// `Media` until `Media::upsert` writes it for that row.
+/// Provider text and Primary image in one non-default language, carried on
+/// a fetched `Media` until `Media::upsert` writes it for that row.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TranslatedText {
     pub language: MetadataLanguage,
@@ -53,21 +49,23 @@ pub async fn active_metadata_languages(
     )
     .fetch_all(db)
     .await?;
-    let server_default = MetadataLanguage::parse_pref(server_default);
+    let server_default: Option<MetadataLanguage> = server_default.and_then(|s| {
+        s.parse()
+            .ok()
+    });
     Ok(rows
         .into_iter()
-        .filter_map(|l| MetadataLanguage::parse_pref(l.as_deref()))
+        .flatten()
+        .filter_map(|l| {
+            l.parse::<MetadataLanguage>()
+                .ok()
+        })
         .filter(|l| {
             !server_default
                 .as_ref()
                 .is_some_and(|s| l.is_covered_by(s))
         })
         .collect())
-}
-
-/// Fields stored per language. Every other `MetadataField` is global.
-pub fn is_translated_field(field: &MetadataField) -> bool {
-    matches!(field, MetadataField::Name | MetadataField::Overview)
 }
 
 fn non_empty(s: Option<&str>) -> Option<&str> {
@@ -78,7 +76,7 @@ fn non_empty(s: Option<&str>) -> Option<&str> {
 impl MediaTranslation {
     /// Translation per media id for `language`, taking each field from the
     /// full tag's row before its primary subtag's (`pt-br`, then `pt`). The
-    /// result carries the most specific row's language and locks.
+    /// result carries the most specific row's language and source.
     pub async fn get_for_media_ids(
         db: &SqlitePool,
         media_ids: &[Uuid],
@@ -103,11 +101,11 @@ impl MediaTranslation {
             return Ok(out);
         }
         let fallbacks = language.fallbacks();
-        // SQLite's default bound-parameter limit is 32766; stay far below it.
-        for chunk in media_ids.chunks(900) {
+        for chunk in media_ids.chunks(super::media::SQLITE_VAR_LIMIT - fallbacks.len())
+        {
             let mut qb = sqlx::QueryBuilder::new(
-                "SELECT media_id, language, title, description, primary_image, source, \
-                 locked_fields FROM media_translations WHERE language IN (",
+                "SELECT media_id, language, title, description, source \
+                 FROM media_translations WHERE language IN (",
             );
             let mut sep = qb.separated(", ");
             for tag in &fallbacks {
@@ -151,7 +149,6 @@ impl MediaTranslation {
             for (field, fallback) in [
                 (&mut merged.title, row.title),
                 (&mut merged.description, row.description),
-                (&mut merged.primary_image, row.primary_image),
             ] {
                 if non_empty(field.as_deref()).is_none() {
                     *field = fallback;
@@ -161,9 +158,10 @@ impl MediaTranslation {
         merged
     }
 
-    /// Upsert provider text. Fields listed in an existing row's
-    /// `locked_fields` keep their stored value, rows for item-locked or
-    /// missing media are skipped, and a manual row stays marked manual.
+    /// Upsert provider text, and Primary images through
+    /// [`MediaImage::upsert_translated`]. Name and Overview locked on the
+    /// media row lock them in every language, an admin's text in a manual
+    /// row is kept, and item-locked or missing media are skipped.
     pub async fn upsert_provider(
         db: &SqlitePool,
         rows: &[(Uuid, TranslatedText)],
@@ -183,26 +181,26 @@ impl MediaTranslation {
                 row.description
                     .as_deref(),
             );
-            let primary_image = non_empty(
-                row.primary_image
-                    .as_deref(),
-            );
-            if title.is_none() && description.is_none() && primary_image.is_none() {
+            if title.is_none() && description.is_none() {
                 continue;
             }
             sqlx::query(
                 "INSERT INTO media_translations \
-                   (media_id, language, kind, title, description, primary_image, source, updated_at) \
-                 SELECT id, ?2, kind, ?3, ?4, ?5, 'provider', CURRENT_TIMESTAMP \
+                   (media_id, language, kind, title, description, source, updated_at) \
+                 SELECT id, ?2, kind, \
+                   CASE WHEN EXISTS (SELECT 1 FROM json_each(COALESCE(locked_fields, '[]')) WHERE value = 'Name') \
+                        THEN NULL ELSE ?3 END, \
+                   CASE WHEN EXISTS (SELECT 1 FROM json_each(COALESCE(locked_fields, '[]')) WHERE value = 'Overview') \
+                        THEN NULL ELSE ?4 END, \
+                   'provider', CURRENT_TIMESTAMP \
                  FROM media WHERE id = ?1 AND NOT is_locked \
                  ON CONFLICT (media_id, language) DO UPDATE SET \
-                   title = CASE WHEN EXISTS (SELECT 1 FROM json_each(COALESCE(media_translations.locked_fields, '[]')) WHERE value = 'Name') \
-                                OR excluded.title IS NULL \
+                   title = CASE WHEN excluded.title IS NULL \
+                                OR (media_translations.source = 'manual' AND media_translations.title IS NOT NULL) \
                            THEN media_translations.title ELSE excluded.title END, \
-                   description = CASE WHEN EXISTS (SELECT 1 FROM json_each(COALESCE(media_translations.locked_fields, '[]')) WHERE value = 'Overview') \
-                                      OR excluded.description IS NULL \
+                   description = CASE WHEN excluded.description IS NULL \
+                                      OR (media_translations.source = 'manual' AND media_translations.description IS NOT NULL) \
                                  THEN media_translations.description ELSE excluded.description END, \
-                   primary_image = COALESCE(excluded.primary_image, media_translations.primary_image), \
                    updated_at = excluded.updated_at",
             )
             .bind(media_id)
@@ -212,58 +210,67 @@ impl MediaTranslation {
             )
             .bind(title)
             .bind(description)
-            .bind(primary_image)
             .execute(&mut *tx)
             .await?;
         }
         tx.commit()
-            .await
+            .await?;
+        let images: Vec<(Uuid, &str, ImageKind, &str)> = rows
+            .iter()
+            .filter_map(|(media_id, row)| {
+                let url = non_empty(
+                    row.primary_image
+                        .as_deref(),
+                )?;
+                Some((
+                    *media_id,
+                    row.language
+                        .as_str(),
+                    ImageKind::Primary,
+                    url,
+                ))
+            })
+            .collect();
+        MediaImage::upsert_translated(db, &images).await
     }
 
-    /// Write an admin's text for one language. `locked_fields` are the
-    /// fields provider refreshes must leave alone in this language.
+    /// Write an admin's text for one language. Provider refreshes keep it.
     pub async fn set_manual(
         db: &SqlitePool,
         media_id: Uuid,
         language: &MetadataLanguage,
         title: Option<&str>,
         description: Option<&str>,
-        locked_fields: &[MetadataField],
     ) -> Result<(), sqlx::Error> {
         sqlx::query(
             "INSERT INTO media_translations \
-               (media_id, language, kind, title, description, source, locked_fields, updated_at) \
-             SELECT id, ?2, kind, ?3, ?4, 'manual', ?5, CURRENT_TIMESTAMP \
+               (media_id, language, kind, title, description, source, updated_at) \
+             SELECT id, ?2, kind, ?3, ?4, 'manual', CURRENT_TIMESTAMP \
              FROM media WHERE id = ?1 \
              ON CONFLICT (media_id, language) DO UPDATE SET \
                title = excluded.title, \
                description = excluded.description, \
                source = 'manual', \
-               locked_fields = excluded.locked_fields, \
                updated_at = excluded.updated_at",
         )
         .bind(media_id)
         .bind(language.as_str())
         .bind(non_empty(title))
         .bind(non_empty(description))
-        .bind(sqlx::types::Json(locked_fields))
         .execute(db)
         .await?;
         Ok(())
     }
 
     /// Apply an item edit by an admin who reads `language`. A posted value
-    /// equal to what the admin was shown is not an edit. Only the
-    /// Name/Overview entries of `locked_fields` apply. A row left with no
-    /// text and no locks is deleted, so provider text returns on the next
-    /// refresh.
+    /// equal to what the admin was shown is not an edit. A row left with no
+    /// text is deleted, so provider text returns on the next refresh.
     pub async fn save_edit(
         db: &SqlitePool,
         media: &Media,
         language: &MetadataLanguage,
         name: Option<&str>,
         overview: Option<&str>,
-        locked_fields: Option<&[MetadataField]>,
     ) -> Result<(), sqlx::Error> {
         let rows = Self::rows_for_media_ids(db, &[media.id], language)
             .await?
@@ -299,7 +306,8 @@ impl MediaTranslation {
             .or(non_empty(
                 media
                     .description
-                    .as_deref(),
+                    .as_deref()
+                    .map(String::as_str),
             ));
         let stored_title = exact.and_then(|t| {
             non_empty(
@@ -313,12 +321,6 @@ impl MediaTranslation {
                     .as_deref(),
             )
         });
-        let stored_locks: Vec<MetadataField> = exact
-            .and_then(|t| {
-                t.locked_fields
-                    .clone()
-            })
-            .unwrap_or_default();
 
         let edited =
             |posted: Option<&str>, shown: Option<&str>, stored: Option<&str>| {
@@ -330,22 +332,13 @@ impl MediaTranslation {
             };
         let title = edited(name, shown_title, stored_title);
         let description = edited(overview, shown_description, stored_description);
-        let locks: Vec<MetadataField> = match locked_fields {
-            Some(fields) => fields
-                .iter()
-                .filter(|f| is_translated_field(f))
-                .cloned()
-                .collect(),
-            None => stored_locks.clone(),
-        };
 
         if title.as_deref() == stored_title
             && description.as_deref() == stored_description
-            && locks == stored_locks
         {
             return Ok(());
         }
-        if title.is_none() && description.is_none() && locks.is_empty() {
+        if title.is_none() && description.is_none() {
             sqlx::query(
                 "DELETE FROM media_translations WHERE media_id = ? AND language = ?",
             )
@@ -361,7 +354,6 @@ impl MediaTranslation {
             language,
             title.as_deref(),
             description.as_deref(),
-            &locks,
         )
         .await
     }
@@ -417,8 +409,9 @@ impl MediaTranslation {
             .collect())
     }
 
-    /// Delete provider rows for languages no user reads any more, keeping
-    /// each kept language's fallback tags. Manual rows are kept.
+    /// Delete provider text and images for languages no user reads any
+    /// more, keeping each kept language's fallback tags. Manual rows are
+    /// kept.
     pub async fn prune_provider_rows(
         db: &SqlitePool,
         keep: &BTreeSet<MetadataLanguage>,
@@ -427,22 +420,27 @@ impl MediaTranslation {
             .iter()
             .flat_map(MetadataLanguage::fallbacks)
             .collect();
-        let mut qb = sqlx::QueryBuilder::new(
+        let mut deleted = 0;
+        for delete in [
             "DELETE FROM media_translations WHERE source = 'provider'",
-        );
-        if !tags.is_empty() {
-            qb.push(" AND language NOT IN (");
-            let mut sep = qb.separated(", ");
-            for tag in tags {
-                sep.push_bind(tag);
+            "DELETE FROM media_images WHERE language IS NOT NULL",
+        ] {
+            let mut qb = sqlx::QueryBuilder::new(delete);
+            if !tags.is_empty() {
+                qb.push(" AND language NOT IN (");
+                let mut sep = qb.separated(", ");
+                for tag in &tags {
+                    sep.push_bind(*tag);
+                }
+                qb.push(")");
             }
-            qb.push(")");
+            deleted += qb
+                .build()
+                .execute(db)
+                .await?
+                .rows_affected();
         }
-        Ok(qb
-            .build()
-            .execute(db)
-            .await?
-            .rows_affected())
+        Ok(deleted)
     }
 }
 
@@ -470,126 +468,139 @@ pub fn language_list_sql(language: &MetadataLanguage) -> String {
         .join(", ")
 }
 
-/// Image id, and so the `ImageTags` value, of a translated Primary image.
-/// The image endpoint maps it back through [`MediaTranslation::primary_image_for_tag`].
-pub fn translated_image_id(media_id: Uuid, url: &str) -> Uuid {
-    crate::common::get_stable_uuid(format!("translated-image:{media_id}:{url}"))
+/// What one reader sees instead of the server-language title, description
+/// and Primary image of the items in a response. Applied only as each item
+/// becomes a `BaseItemDto` (see `api::db_media_to_item`), so stored rows
+/// always hold the server language.
+#[derive(Debug, Default)]
+pub struct Translations {
+    text: HashMap<Uuid, MediaTranslation>,
+    primary: HashMap<Uuid, MediaImage>,
+    titles: HashMap<Uuid, String>,
 }
 
-impl MediaTranslation {
-    /// URL of the translated Primary image of `media_id` whose tag is `tag`.
-    pub async fn primary_image_for_tag(
-        db: &SqlitePool,
-        media_id: Uuid,
-        tag: Uuid,
-    ) -> Result<Option<String>, sqlx::Error> {
-        let urls: Vec<String> = sqlx::query_scalar(
-            "SELECT primary_image FROM media_translations \
-             WHERE media_id = ? AND primary_image IS NOT NULL",
-        )
-        .bind(media_id)
-        .fetch_all(db)
-        .await?;
-        Ok(urls
-            .into_iter()
-            .find(|url| translated_image_id(media_id, url) == tag))
-    }
-}
-
-impl Media {
-    /// Overlay translated text and Primary image. Empty translated fields
-    /// leave the server-language values in place.
-    pub fn apply_translation(&mut self, translation: &MediaTranslation) {
-        if let Some(title) = non_empty(
-            translation
-                .title
-                .as_deref(),
-        ) {
-            self.title = title.to_string();
-        }
-        if let Some(description) = non_empty(
-            translation
-                .description
-                .as_deref(),
-        ) {
-            self.description = Some(description.to_string());
-        }
-        if let Some(url) = non_empty(
-            translation
-                .primary_image
-                .as_deref(),
-        ) {
-            let primary = &mut self
-                .images
-                .primary;
-            primary.retain(|i| i.image_index != 0);
-            primary.push(MediaImage {
-                id: translated_image_id(self.id, url),
-                media_id: self.id,
-                image_type: ImageKind::Primary.to_string(),
-                image_index: 0,
-                path: url.to_string(),
-                width: None,
-                height: None,
-            });
-        }
+impl Translations {
+    /// Server-language text for everyone.
+    pub fn none() -> Self {
+        Self::default()
     }
 
-    /// Overlay `language` onto each row plus its loaded parent, grandparent
-    /// and relation rows (genres, studios, …), with one query per call. Each
-    /// row's Name/Overview locks become its locks in `language`, which an
-    /// edit form posts back. Lookup failures leave the rows unchanged; they
-    /// never fail the request.
-    pub async fn resolve_translations(
+    /// `language`'s text and Primary image for `media` and their loaded
+    /// parent, grandparent and relation rows (genres, studios, …). Lookup
+    /// failures leave the server language; they never fail the request.
+    pub async fn load<'a>(
         db: &SqlitePool,
-        media: &mut [Media],
         language: Option<&MetadataLanguage>,
-    ) {
+        media: impl IntoIterator<Item = &'a Media>,
+    ) -> Self {
         let Some(language) = language else {
-            return;
+            return Self::none();
         };
         let mut ids: Vec<Uuid> = Vec::new();
-        for m in media.iter() {
+        for m in media {
             collect_translatable_ids(m, &mut ids);
         }
         ids.sort_unstable();
         ids.dedup();
-        let by_id = match MediaTranslation::get_for_media_ids(db, &ids, language).await
-        {
-            Ok(by_id) => by_id,
-            Err(e) => {
-                tracing::warn!(error = %e, "loading media translations failed");
-                return;
+        let (text, primary) = futures::join!(
+            MediaTranslation::get_for_media_ids(db, &ids, language),
+            MediaImage::get_translated(db, &ids, language, ImageKind::Primary),
+        );
+        let text = text.unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "loading media translations failed");
+            HashMap::new()
+        });
+        let primary = primary.unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "loading translated images failed");
+            HashMap::new()
+        });
+        Self {
+            text,
+            primary,
+            titles: HashMap::new(),
+        }
+    }
+
+    /// Also show `titles`, e.g. remote search results' titles in the
+    /// reader's language, where no stored translation has one.
+    pub fn with_titles(mut self, titles: HashMap<Uuid, String>) -> Self {
+        self.titles = titles;
+        self
+    }
+
+    /// The title a reader of these translations sees for `id`, if it isn't
+    /// the server-language one.
+    pub fn title(&self, id: &Uuid) -> Option<&str> {
+        self.text
+            .get(id)
+            .and_then(|t| {
+                non_empty(
+                    t.title
+                        .as_deref(),
+                )
+            })
+            .or_else(|| {
+                self.titles
+                    .get(id)
+                    .map(String::as_str)
+            })
+    }
+
+    /// Overlay the reader's text and Primary image on `media`, its parent,
+    /// grandparent and relation rows. Only for a copy that is about to
+    /// become a response.
+    pub(crate) fn localize(&self, media: &mut Media) {
+        self.localize_row(media);
+        for slot in [&mut media.parent, &mut media.grandparent] {
+            if let Some(arc) = slot
+                && self.covers(&arc.id)
+            {
+                self.localize_row(Arc::make_mut(arc));
             }
-        };
-        for m in media.iter_mut() {
-            apply_translations_deep(m, &by_id);
-            let own = by_id
-                .get(&m.id)
-                .filter(|t| t.language == language.as_str());
-            m.locked_fields
-                .retain(|f| !is_translated_field(f));
-            if let Some(locks) = own.and_then(|t| {
-                t.locked_fields
-                    .as_ref()
-            }) {
-                m.locked_fields
-                    .extend(
-                        locks
-                            .iter()
-                            .cloned(),
-                    );
+        }
+        if let Some(rels) = &mut media.relations {
+            for (_, r) in rels.iter_mut() {
+                self.localize_row(r);
             }
         }
     }
 
-    /// Single-item form of [`Self::resolve_translations`].
-    pub async fn resolve_translation(
-        &mut self,
-        db: &SqlitePool,
-        language: Option<&MetadataLanguage>,
-    ) {
-        Self::resolve_translations(db, std::slice::from_mut(self), language).await;
+    fn covers(&self, id: &Uuid) -> bool {
+        self.text
+            .contains_key(id)
+            || self
+                .primary
+                .contains_key(id)
+            || self
+                .titles
+                .contains_key(id)
+    }
+
+    fn localize_row(&self, m: &mut Media) {
+        if let Some(title) = self.title(&m.id) {
+            m.title = title.to_string();
+        }
+        if let Some(description) = self
+            .text
+            .get(&m.id)
+            .and_then(|t| {
+                t.description
+                    .clone()
+            })
+            .and_then(|d| NonEmptyString::try_new(d).ok())
+        {
+            m.description = Some(description);
+        }
+        if let Some(image) = self
+            .primary
+            .get(&m.id)
+        {
+            let primary = &mut m
+                .images
+                .primary;
+            primary.retain(|i| i.image_index != 0);
+            primary.insert(0, image.clone());
+        }
     }
 }
 
@@ -606,26 +617,6 @@ fn collect_translatable_ids(m: &Media, ids: &mut Vec<Uuid>) {
             rels.iter()
                 .map(|(_, r)| r.id),
         );
-    }
-}
-
-fn apply_translations_deep(m: &mut Media, by_id: &HashMap<Uuid, MediaTranslation>) {
-    if let Some(t) = by_id.get(&m.id) {
-        m.apply_translation(t);
-    }
-    for slot in [&mut m.parent, &mut m.grandparent] {
-        if let Some(arc) = slot {
-            if let Some(t) = by_id.get(&arc.id) {
-                Arc::make_mut(arc).apply_translation(t);
-            }
-        }
-    }
-    if let Some(rels) = &mut m.relations {
-        for (_, r) in rels.iter_mut() {
-            if let Some(t) = by_id.get(&r.id) {
-                r.apply_translation(t);
-            }
-        }
     }
 }
 
@@ -649,9 +640,7 @@ mod tests {
             language: "es".to_string(),
             title: title.map(str::to_string),
             description: description.map(str::to_string),
-            primary_image: None,
             source: TranslationSource::Provider,
-            locked_fields: None,
         }
     }
 
@@ -659,65 +648,69 @@ mod tests {
         Media {
             id: Uuid::new_v4(),
             title: title.to_string(),
-            description: Some(format!("{title} description")),
+            description: NonEmptyString::try_new(format!("{title} description")).ok(),
             kind: MediaKind::Movie,
             ..Default::default()
         }
     }
 
+    fn texts(rows: impl IntoIterator<Item = MediaTranslation>) -> Translations {
+        Translations {
+            text: rows
+                .into_iter()
+                .map(|t| (t.media_id, t))
+                .collect(),
+            ..Translations::default()
+        }
+    }
+
+    fn description(m: &Media) -> Option<&str> {
+        m.description
+            .as_deref()
+            .map(String::as_str)
+    }
+
     #[test]
-    fn apply_translation_overlays_title_and_description() {
+    fn localize_overlays_title_and_description() {
         let mut m = movie("The Matrix");
-        m.apply_translation(&translation(m.id, Some("Matrix"), Some("Descripción")));
+        texts([translation(m.id, Some("Matrix"), Some("Descripción"))])
+            .localize(&mut m);
         assert_eq!(m.title, "Matrix");
-        assert_eq!(
-            m.description
-                .as_deref(),
-            Some("Descripción")
-        );
+        assert_eq!(description(&m), Some("Descripción"));
     }
 
     #[test]
-    fn apply_translation_keeps_fallback_for_empty_fields() {
+    fn localize_keeps_the_server_language_for_empty_fields() {
         let mut m = movie("The Matrix");
-        m.apply_translation(&translation(m.id, Some("  "), None));
+        texts([translation(m.id, Some("  "), None)]).localize(&mut m);
         assert_eq!(m.title, "The Matrix");
-        assert_eq!(
-            m.description
-                .as_deref(),
-            Some("The Matrix description")
-        );
+        assert_eq!(description(&m), Some("The Matrix description"));
     }
 
     #[test]
-    fn apply_translation_shows_locked_translations() {
-        let mut m = movie("The Matrix");
-        m.is_locked = true;
-        let mut t = translation(m.id, Some("Matrix"), None);
-        t.locked_fields = Some(vec![MetadataField::Name]);
-        m.apply_translation(&t);
-        assert_eq!(m.title, "Matrix", "locks gate provider writes, not display");
-    }
-
-    #[test]
-    fn apply_translation_replaces_primary_image_with_a_tagged_one() {
+    fn localize_swaps_in_the_translated_primary_image_row() {
         let mut m = movie("The Matrix");
         m.set_image(ImageKind::Primary, "https://img/server.jpg".into());
-        let server_id = m
-            .images
-            .get(ImageKind::Primary)
-            .unwrap()
-            .id;
-        let mut t = translation(m.id, None, None);
-        t.primary_image = Some("https://img/es.jpg".into());
-        m.apply_translation(&t);
+        let translated = MediaImage {
+            id: Uuid::new_v4(),
+            media_id: m.id,
+            image_type: ImageKind::Primary.to_string(),
+            image_index: 0,
+            path: "https://img/es.jpg".into(),
+            width: None,
+            height: None,
+        };
+        Translations {
+            primary: [(m.id, translated.clone())].into(),
+            ..Translations::default()
+        }
+        .localize(&mut m);
         let primary = m
             .images
             .get(ImageKind::Primary)
             .unwrap();
+        assert_eq!(primary.id, translated.id, "its own row id is the tag");
         assert_eq!(primary.path, "https://img/es.jpg");
-        assert_eq!(primary.id, translated_image_id(m.id, "https://img/es.jpg"));
-        assert_ne!(primary.id, server_id);
         assert_eq!(
             m.images
                 .primary
@@ -727,7 +720,18 @@ mod tests {
     }
 
     #[test]
-    fn deep_apply_translates_parents_and_relations() {
+    fn stored_titles_win_over_search_titles() {
+        let m = movie("The Matrix");
+        let other = movie("Other");
+        let t = texts([translation(m.id, Some("Matrix (editado)"), None)]).with_titles(
+            [(m.id, "Matrix".to_string()), (other.id, "Otra".to_string())].into(),
+        );
+        assert_eq!(t.title(&m.id), Some("Matrix (editado)"));
+        assert_eq!(t.title(&other.id), Some("Otra"));
+    }
+
+    #[test]
+    fn localize_translates_parents_and_relations() {
         let series = movie("Breaking Bad");
         let season = movie("Season 1");
         let genre = Media {
@@ -745,18 +749,13 @@ mod tests {
         collect_translatable_ids(&episode, &mut ids);
         assert_eq!(ids, vec![episode.id, season.id, series.id, genre.id]);
 
-        let by_id: HashMap<Uuid, MediaTranslation> = [
-            (episode.id, translation(episode.id, Some("Piloto"), None)),
-            (season.id, translation(season.id, Some("Temporada 1"), None)),
-            (
-                series.id,
-                translation(series.id, Some("Breaking Bad ES"), None),
-            ),
-            (genre.id, translation(genre.id, Some("Drama ES"), None)),
-        ]
-        .into_iter()
-        .collect();
-        apply_translations_deep(&mut episode, &by_id);
+        texts([
+            translation(episode.id, Some("Piloto"), None),
+            translation(season.id, Some("Temporada 1"), None),
+            translation(series.id, Some("Breaking Bad ES"), None),
+            translation(genre.id, Some("Drama ES"), None),
+        ])
+        .localize(&mut episode);
         assert_eq!(episode.title, "Piloto");
         assert_eq!(
             episode
@@ -821,60 +820,123 @@ mod tests {
         m
     }
 
+    fn poster(language: &str, url: &str) -> TranslatedText {
+        TranslatedText {
+            language: lang(language),
+            title: None,
+            description: None,
+            primary_image: Some(url.into()),
+        }
+    }
+
+    async fn translated_primary(
+        db: &SqlitePool,
+        m: &Media,
+        language: &str,
+    ) -> Option<MediaImage> {
+        MediaImage::get_translated(db, &[m.id], &lang(language), ImageKind::Primary)
+            .await
+            .unwrap()
+            .remove(&m.id)
+    }
+
     #[tokio::test]
-    async fn primary_image_for_tag_finds_the_tagged_image() {
+    async fn translated_posters_are_image_rows_in_their_language() {
         let db = test_db().await;
-        let m = insert_movie(&db, "The Matrix").await;
+        let mut m = insert_movie(&db, "The Matrix").await;
+        m.set_image(ImageKind::Primary, "https://img/server.jpg".into());
+        MediaImage::sync_from_media(&db, m.id, &m.images)
+            .await
+            .unwrap();
         MediaTranslation::upsert_provider(
             &db,
-            &[(
-                m.id,
-                TranslatedText {
-                    language: lang("es"),
-                    title: None,
-                    description: None,
-                    primary_image: Some("https://img/es.jpg".into()),
-                },
-            )],
+            &[(m.id, poster("es", "https://img/es.jpg"))],
         )
         .await
         .unwrap();
-        let tag = translated_image_id(m.id, "https://img/es.jpg");
+
+        let es = translated_primary(&db, &m, "es")
+            .await
+            .unwrap();
+        assert_eq!(es.path, "https://img/es.jpg");
         assert_eq!(
-            MediaTranslation::primary_image_for_tag(&db, m.id, tag)
+            MediaImage::get_by_id(&db, &es.id)
                 .await
                 .unwrap()
-                .as_deref(),
-            Some("https://img/es.jpg")
+                .unwrap()
+                .path,
+            es.path,
+            "the image endpoint finds it by its tag"
         );
         assert_eq!(
-            MediaTranslation::primary_image_for_tag(&db, m.id, Uuid::new_v4())
+            translated_primary(&db, &m, "es-mx")
                 .await
-                .unwrap(),
-            None
+                .unwrap()
+                .id,
+            es.id,
+            "a regional reader falls back to the bare language"
+        );
+        let stored = MediaImage::get_for_media(&db, &m.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            stored
+                .get(ImageKind::Primary)
+                .unwrap()
+                .path,
+            "https://img/server.jpg",
+            "other readers keep the stored poster"
         );
 
         MediaTranslation::upsert_provider(
             &db,
-            &[(
-                m.id,
-                TranslatedText {
-                    language: lang("es"),
-                    title: Some("Matrix".into()),
-                    description: None,
-                    primary_image: None,
-                },
-            )],
+            &[(m.id, poster("es", "https://img/es2.jpg"))],
         )
         .await
         .unwrap();
-        assert_eq!(
-            MediaTranslation::primary_image_for_tag(&db, m.id, tag)
+        let es2 = translated_primary(&db, &m, "es")
+            .await
+            .unwrap();
+        assert_eq!(es2.path, "https://img/es2.jpg");
+        assert_ne!(es2.id, es.id, "a new poster gets a new tag");
+    }
+
+    #[tokio::test]
+    async fn an_uploaded_poster_shows_in_every_language() {
+        let db = test_db().await;
+        let m = insert_movie(&db, "The Matrix").await;
+        MediaTranslation::upsert_provider(
+            &db,
+            &[(m.id, poster("es", "https://img/es.jpg"))],
+        )
+        .await
+        .unwrap();
+        MediaImage::save(
+            &db,
+            m.id,
+            ImageKind::Primary,
+            "/data/upload.jpg",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            translated_primary(&db, &m, "es")
                 .await
-                .unwrap()
-                .as_deref(),
-            Some("https://img/es.jpg"),
-            "a refresh without a poster keeps the stored one"
+                .is_none()
+        );
+        MediaTranslation::upsert_provider(
+            &db,
+            &[(m.id, poster("es", "https://img/es.jpg"))],
+        )
+        .await
+        .unwrap();
+        assert!(
+            translated_primary(&db, &m, "es")
+                .await
+                .is_none(),
+            "a refresh doesn't put a provider poster over the upload"
         );
     }
 
@@ -942,34 +1004,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn provider_upsert_respects_manual_locks_and_item_lock() {
+    async fn provider_upsert_keeps_manual_text_and_respects_locks() {
         let db = test_db().await;
         let m = insert_movie(&db, "The Matrix").await;
         let es = lang("es");
-        MediaTranslation::set_manual(
-            &db,
-            m.id,
-            &es,
-            Some("Matrix (editado)"),
-            None,
-            &[MetadataField::Name],
-        )
-        .await
-        .unwrap();
-        MediaTranslation::upsert_provider(
-            &db,
-            &[(
-                m.id,
-                TranslatedText {
-                    language: es.clone(),
-                    title: Some("Matrix".into()),
-                    description: Some("Neo…".into()),
-                    primary_image: None,
-                },
-            )],
-        )
-        .await
-        .unwrap();
+        MediaTranslation::set_manual(&db, m.id, &es, Some("Matrix (editado)"), None)
+            .await
+            .unwrap();
+        let refresh = |title: &str, description: &str| TranslatedText {
+            language: es.clone(),
+            title: Some(title.into()),
+            description: Some(description.into()),
+            primary_image: None,
+        };
+        MediaTranslation::upsert_provider(&db, &[(m.id, refresh("Matrix", "Neo…"))])
+            .await
+            .unwrap();
         let t = &MediaTranslation::get_for_media_ids(&db, &[m.id], &es)
             .await
             .unwrap()[&m.id];
@@ -982,9 +1032,32 @@ mod tests {
             t.description
                 .as_deref(),
             Some("Neo…"),
-            "unlocked field still refreshes"
+            "a field the admin left empty still refreshes"
         );
         assert_eq!(t.source, TranslationSource::Manual);
+
+        // Name/Overview locked on the item lock them in every language.
+        let named = insert_movie(&db, "Named").await;
+        sqlx::query("UPDATE media SET locked_fields = '[\"Overview\"]' WHERE id = ?")
+            .bind(named.id)
+            .execute(&db)
+            .await
+            .unwrap();
+        MediaTranslation::upsert_provider(
+            &db,
+            &[(named.id, refresh("Nombrado", "Texto"))],
+        )
+        .await
+        .unwrap();
+        let t = &MediaTranslation::get_for_media_ids(&db, &[named.id], &es)
+            .await
+            .unwrap()[&named.id];
+        assert_eq!(
+            t.title
+                .as_deref(),
+            Some("Nombrado")
+        );
+        assert_eq!(t.description, None);
 
         let locked = insert_movie(&db, "Locked").await;
         sqlx::query("UPDATE media SET is_locked = 1 WHERE id = ?")
@@ -994,15 +1067,7 @@ mod tests {
             .unwrap();
         MediaTranslation::upsert_provider(
             &db,
-            &[(
-                locked.id,
-                TranslatedText {
-                    language: es.clone(),
-                    title: Some("Bloqueado".into()),
-                    description: None,
-                    primary_image: None,
-                },
-            )],
+            &[(locked.id, refresh("Bloqueado", "Texto"))],
         )
         .await
         .unwrap();
@@ -1020,7 +1085,7 @@ mod tests {
         tag: &str,
     ) -> Option<MediaTranslation> {
         sqlx::query_as(
-            "SELECT media_id, language, title, description, primary_image, source, locked_fields \
+            "SELECT media_id, language, title, description, source \
              FROM media_translations WHERE media_id = ? AND language = ?",
         )
         .bind(media_id)
@@ -1035,16 +1100,9 @@ mod tests {
         let db = test_db().await;
         let mut m = insert_movie(&db, "The Matrix").await;
         m.description = None;
-        MediaTranslation::save_edit(
-            &db,
-            &m,
-            &lang("es"),
-            Some("The Matrix"),
-            Some(""),
-            Some(&[MetadataField::Genres]),
-        )
-        .await
-        .unwrap();
+        MediaTranslation::save_edit(&db, &m, &lang("es"), Some("The Matrix"), Some(""))
+            .await
+            .unwrap();
         assert!(
             stored(&db, m.id, "es")
                 .await
@@ -1056,14 +1114,13 @@ mod tests {
     async fn save_edit_stores_only_the_edited_field() {
         let db = test_db().await;
         let mut m = insert_movie(&db, "The Matrix").await;
-        m.description = Some("A hacker…".into());
+        m.description = NonEmptyString::try_new("A hacker…".to_string()).ok();
         MediaTranslation::save_edit(
             &db,
             &m,
             &lang("es"),
             Some("Matrix (edición)"),
             Some("A hacker…"),
-            Some(&[]),
         )
         .await
         .unwrap();
@@ -1080,73 +1137,40 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn save_edit_locks_provider_text_in_place() {
+    async fn save_edit_keeps_an_edit_through_refreshes() {
         let db = test_db().await;
         let m = insert_movie(&db, "The Matrix").await;
         let es = lang("es");
-        MediaTranslation::upsert_provider(
-            &db,
-            &[(
-                m.id,
-                TranslatedText {
-                    language: es.clone(),
-                    title: Some("Matrix".into()),
-                    description: Some("Neo…".into()),
-                    primary_image: None,
-                },
-            )],
-        )
-        .await
-        .unwrap();
+        let refresh = |title: &str| TranslatedText {
+            language: es.clone(),
+            title: Some(title.into()),
+            description: Some("Neo…".into()),
+            primary_image: None,
+        };
+        MediaTranslation::upsert_provider(&db, &[(m.id, refresh("Matrix"))])
+            .await
+            .unwrap();
         MediaTranslation::save_edit(
             &db,
             &m,
             &es,
-            Some("Matrix"),
+            Some("Matrix (editado)"),
             Some("Neo…"),
-            Some(&[MetadataField::Name, MetadataField::Cast]),
         )
         .await
         .unwrap();
-        let t = stored(&db, m.id, "es")
+        MediaTranslation::upsert_provider(&db, &[(m.id, refresh("Matrix (nuevo)"))])
             .await
             .unwrap();
-        assert_eq!(t.locked_fields, Some(vec![MetadataField::Name]));
-        assert_eq!(
-            t.title
-                .as_deref(),
-            Some("Matrix")
-        );
-
-        MediaTranslation::upsert_provider(
-            &db,
-            &[(
-                m.id,
-                TranslatedText {
-                    language: es.clone(),
-                    title: Some("Matrix (nuevo)".into()),
-                    description: Some("Neo (nuevo)…".into()),
-                    primary_image: None,
-                },
-            )],
-        )
-        .await
-        .unwrap();
         let t = stored(&db, m.id, "es")
             .await
             .unwrap();
         assert_eq!(
             t.title
                 .as_deref(),
-            Some("Matrix"),
-            "locked"
+            Some("Matrix (editado)")
         );
-        assert_eq!(
-            t.description
-                .as_deref(),
-            Some("Neo (nuevo)…"),
-            "unlocked"
-        );
+        assert_eq!(t.source, TranslationSource::Manual);
     }
 
     #[tokio::test]
@@ -1154,10 +1178,10 @@ mod tests {
         let db = test_db().await;
         let m = insert_movie(&db, "The Matrix").await;
         let es = lang("es");
-        MediaTranslation::set_manual(&db, m.id, &es, Some("Matrix"), None, &[])
+        MediaTranslation::set_manual(&db, m.id, &es, Some("Matrix"), None)
             .await
             .unwrap();
-        MediaTranslation::save_edit(&db, &m, &es, Some(""), None, Some(&[]))
+        MediaTranslation::save_edit(&db, &m, &es, Some(""), None)
             .await
             .unwrap();
         assert!(
@@ -1186,7 +1210,7 @@ mod tests {
         .await
         .unwrap();
         let pt_br = lang("pt-br");
-        MediaTranslation::save_edit(&db, &m, &pt_br, Some("Matrix PT"), None, None)
+        MediaTranslation::save_edit(&db, &m, &pt_br, Some("Matrix PT"), None)
             .await
             .unwrap();
         assert!(
@@ -1195,7 +1219,7 @@ mod tests {
                 .is_none(),
             "the shown pt text is not an edit"
         );
-        MediaTranslation::save_edit(&db, &m, &pt_br, Some("Matrix BR"), None, None)
+        MediaTranslation::save_edit(&db, &m, &pt_br, Some("Matrix BR"), None)
             .await
             .unwrap();
         assert_eq!(
@@ -1213,34 +1237,6 @@ mod tests {
                 .title
                 .as_deref(),
             Some("Matrix PT")
-        );
-    }
-
-    #[tokio::test]
-    async fn translation_locks_replace_global_name_and_overview_locks() {
-        let db = test_db().await;
-        let mut m = insert_movie(&db, "The Matrix").await;
-        let es = lang("es");
-        m.locked_fields = vec![MetadataField::Name, MetadataField::Genres];
-        m.resolve_translation(&db, Some(&es))
-            .await;
-        assert_eq!(m.locked_fields, vec![MetadataField::Genres]);
-
-        MediaTranslation::set_manual(
-            &db,
-            m.id,
-            &es,
-            None,
-            Some("Neo…"),
-            &[MetadataField::Overview],
-        )
-        .await
-        .unwrap();
-        m.resolve_translation(&db, Some(&es))
-            .await;
-        assert_eq!(
-            m.locked_fields,
-            vec![MetadataField::Genres, MetadataField::Overview]
         );
     }
 
@@ -1354,16 +1350,9 @@ mod tests {
             .await
             .unwrap();
         }
-        MediaTranslation::set_manual(
-            &db,
-            m.id,
-            &lang("de"),
-            Some("Matrix DE"),
-            None,
-            &[],
-        )
-        .await
-        .unwrap();
+        MediaTranslation::set_manual(&db, m.id, &lang("de"), Some("Matrix DE"), None)
+            .await
+            .unwrap();
         let removed = MediaTranslation::prune_provider_rows(
             &db,
             &[lang("es-mx")]
@@ -1410,14 +1399,41 @@ mod tests {
         out
     }
 
+    /// The titles a reader of the filter's language sees, in result order.
     async fn titles(db: &SqlitePool, filter: crate::db::MediaFilter) -> Vec<String> {
-        Media::get_by_filter(db, &filter)
+        let records = Media::get_by_filter(db, &filter)
             .await
             .unwrap()
-            .records
+            .records;
+        let translations = Translations::load(
+            db,
+            filter
+                .metadata_language
+                .as_ref(),
+            &records,
+        )
+        .await;
+        records
             .into_iter()
-            .map(|m| m.title)
+            .map(|m| {
+                translations
+                    .title(&m.id)
+                    .map_or(m.title, str::to_string)
+            })
             .collect()
+    }
+
+    #[tokio::test]
+    async fn filtered_rows_keep_the_server_language() {
+        let db = test_db().await;
+        seed_translated_movies(&db).await;
+        let mut f = movie_filter(Some("es"));
+        f.title_contains = Some("chihiro".into());
+        let records = Media::get_by_filter(&db, &f)
+            .await
+            .unwrap()
+            .records;
+        assert_eq!(records[0].title, "Spirited Away");
     }
 
     fn movie_filter(language: Option<&str>) -> crate::db::MediaFilter {

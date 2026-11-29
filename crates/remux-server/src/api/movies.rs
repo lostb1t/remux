@@ -81,7 +81,6 @@ pub(super) async fn build_recommendations(
             sort_order: vec![api::SortOrder::Descending],
             limit: Some(7),
             total_count: false,
-            metadata_language: metadata_language.cloned(),
             ..Default::default()
         },
     )
@@ -108,7 +107,6 @@ pub(super) async fn build_recommendations(
             sort_by: vec![api::ItemSortBy::Random],
             limit: Some(10),
             total_count: false,
-            metadata_language: metadata_language.cloned(),
             ..Default::default()
         },
     )
@@ -221,7 +219,7 @@ async fn build_similar_categories(
         if genre_ids.is_empty() {
             continue;
         }
-        let items: Vec<_> = db::Media::get_by_filter(
+        let items: Vec<db::Media> = db::Media::get_by_filter(
             db,
             &db::MediaFilter {
                 kind: Some(vec![kind.clone()]),
@@ -232,7 +230,6 @@ async fn build_similar_categories(
                 sort_order: vec![api::SortOrder::Descending],
                 limit: Some(item_limit + 1),
                 total_count: false,
-                metadata_language: metadata_language.cloned(),
                 ..Default::default()
             },
         )
@@ -241,18 +238,30 @@ async fn build_similar_categories(
         .into_iter()
         .filter(|m| m.id != baseline.id)
         .take(item_limit as usize)
-        .map(|m| api::db_media_to_item(m, false))
-        .collect();
+        .collect::<Vec<_>>();
         if items.is_empty() {
             continue;
         }
+        let translations = db::Translations::load(
+            db,
+            metadata_language,
+            items
+                .iter()
+                .chain([&baseline]),
+        )
+        .await;
+        let items: Vec<_> = items
+            .into_iter()
+            .map(|m| api::db_media_to_item(m, false, &translations))
+            .collect();
         cats.push(api::RecommendationDto {
             category_id: Some(baseline.id),
             recommendation_type: rec_type,
             baseline_item_name: Some(
-                baseline
-                    .title
-                    .clone(),
+                translations
+                    .title(&baseline.id)
+                    .unwrap_or(&baseline.title)
+                    .to_string(),
             ),
             baseline_item_id: Some(baseline.id),
             items,
@@ -305,7 +314,7 @@ async fn build_actor_categories(
                 continue;
             }
 
-            let items: Vec<_> = db::Media::get_by_filter(
+            let items: Vec<db::Media> = db::Media::get_by_filter(
                 db,
                 &db::MediaFilter {
                     kind: Some(vec![kind.clone()]),
@@ -316,7 +325,6 @@ async fn build_actor_categories(
                     sort_order: vec![api::SortOrder::Descending],
                     limit: Some(item_limit + 2),
                     total_count: false,
-                    metadata_language: metadata_language.cloned(),
                     ..Default::default()
                 },
             )
@@ -324,8 +332,13 @@ async fn build_actor_categories(
             .records
             .into_iter()
             .take(item_limit as usize)
-            .map(|m| api::db_media_to_item(m, false))
             .collect();
+            let translations =
+                db::Translations::load(db, metadata_language, &items).await;
+            let items: Vec<_> = items
+                .into_iter()
+                .map(|m| api::db_media_to_item(m, false, &translations))
+                .collect();
 
             if !items.is_empty() {
                 cats.push(api::RecommendationDto {

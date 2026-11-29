@@ -95,13 +95,6 @@ pub struct SeriesEndpoint {
 }
 
 impl SeriesEndpoint {
-    /// Also return title/overview in every language TMDB has.
-    pub fn with_translations(mut self) -> Self {
-        self.append_to_response
-            .push("translations".to_string());
-        self
-    }
-
     pub fn new(id: i64, language: Option<String>) -> Self {
         Self {
             id,

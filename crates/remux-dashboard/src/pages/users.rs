@@ -2,8 +2,8 @@ use crate::{components::*, pages::streams::StreamFilterEditor, state::AppState};
 use dioxus::prelude::*;
 use remux_sdks::remux::{
     AddonDto, AdminSetPassword, CollectionFilter, CreateUser, CultureDto, DeleteUser,
-    FilterGroup, FilterMatchMode, FilterRule, GetCultures, GetUserAddons, GetUsers, ListAddons,
-    SetUserAddons, StreamFilter, StreamRule, SubtitleMode, UpdateUser,
+    FilterGroup, FilterMatchMode, FilterRule, GetCultures, GetUserAddons, GetUsers,
+    ListAddons, SetUserAddons, StreamFilter, StreamRule, SubtitleMode, UpdateUser,
     UpdateUserConfiguration, UpdateUserPolicy, UserConfiguration,
     UserConfigurationRemux, UserDto,
 };
@@ -359,8 +359,9 @@ pub fn UserForm(
             })
             .and_then(|r| {
                 r.metadata_language
-                    .clone()
+                    .as_ref()
             })
+            .map(ToString::to_string)
             .unwrap_or_default()
     });
     let mut cultures: Signal<Vec<CultureDto>> = use_signal(Vec::new);
@@ -597,10 +598,12 @@ pub fn UserForm(
                         } else {
                             Some(subtitle_language_snapshot)
                         };
-                    // Sent even when empty: an empty value clears the stored
-                    // language, while an absent `remux` object keeps it.
+                    // Sent even when unset: that clears the stored language,
+                    // while an absent `remux` object keeps it.
                     cfg.remux = Some(UserConfigurationRemux {
-                        metadata_language: Some(metadata_language_snapshot),
+                        metadata_language: metadata_language_snapshot
+                            .parse()
+                            .ok(),
                     });
                     client
                         .execute(UpdateUserConfiguration {
@@ -656,9 +659,9 @@ pub fn UserForm(
                         } else {
                             Some(subtitle_language_snapshot)
                         };
-                    if !metadata_language_snapshot.is_empty() {
+                    if let Ok(language) = metadata_language_snapshot.parse() {
                         cfg.remux = Some(UserConfigurationRemux {
-                            metadata_language: Some(metadata_language_snapshot),
+                            metadata_language: Some(language),
                         });
                     }
                     if cfg.subtitle_mode != SubtitleMode::Default

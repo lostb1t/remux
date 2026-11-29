@@ -466,19 +466,33 @@ impl AuthSession {
             .configuration
             .as_ref()?
             .0;
-        remux_sdks::remux::MetadataLanguage::parse_pref(
-            config
-                .remux
-                .as_ref()?
-                .metadata_language
-                .as_deref(),
-        )?;
+        config
+            .remux
+            .as_ref()?
+            .metadata_language
+            .as_ref()?;
         let server = db::Settings::get_config_or_default(db).await;
         config.metadata_language_override(
             server
                 .preferred_metadata_language
                 .as_deref(),
         )
+    }
+    /// What this user sees instead of the server-language text and Primary
+    /// image of `media`, for turning it into a response.
+    pub async fn translations<'a>(
+        &self,
+        db: &SqlitePool,
+        media: impl IntoIterator<Item = &'a db::Media>,
+    ) -> db::Translations {
+        db::Translations::load(
+            db,
+            self.metadata_language(db)
+                .await
+                .as_ref(),
+            media,
+        )
+        .await
     }
 }
 

@@ -7,7 +7,6 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::sync::Mutex;
 use tracing::{debug, warn};
 use uuid::Uuid;
 
@@ -1495,16 +1494,14 @@ async fn fetch_tmdb_meta(
                         .preferred_metadata_language
                         .clone(),
                 )
-                .with_image_languages(
-                    with_translation_image_languages(
-                        thumb_and_logo_languages(
-                            config
-                                .preferred_metadata_language
-                                .as_deref(),
-                        ),
-                        &langs,
+                .with_image_languages(with_translation_image_languages(
+                    thumb_and_logo_languages(
+                        config
+                            .preferred_metadata_language
+                            .as_deref(),
                     ),
-                )
+                    &langs,
+                ))
                 .with_videos(thumb_and_logo_languages(
                     config
                         .preferred_metadata_language
@@ -1725,16 +1722,14 @@ async fn fetch_tmdb_meta(
                         .preferred_metadata_language
                         .clone(),
                 )
-                .with_image_languages(
-                    with_translation_image_languages(
-                        thumb_and_logo_languages(
-                            config
-                                .preferred_metadata_language
-                                .as_deref(),
-                        ),
-                        &langs,
+                .with_image_languages(with_translation_image_languages(
+                    thumb_and_logo_languages(
+                        config
+                            .preferred_metadata_language
+                            .as_deref(),
                     ),
-                )
+                    &langs,
+                ))
                 .with_videos(thumb_and_logo_languages(
                     config
                         .preferred_metadata_language
@@ -3754,6 +3749,8 @@ mod tests {
                 .map(String::as_str),
             Some("The first season.")
         );
+    }
+
     async fn set_user_language(ctx: &AppContext, language: &str) {
         sqlx::query(
             "UPDATE users SET configuration = json_set(COALESCE(configuration, '{}'), \
@@ -4096,10 +4093,19 @@ mod tests {
             .parse()
             .unwrap();
 
-        let titles = |results: Vec<db::Media>| -> Vec<String> {
+        // What a reader sees: the title in their language where there is one.
+        let titles = |(results, mut translated): (
+            Vec<db::Media>,
+            HashMap<Uuid, String>,
+        )|
+         -> Vec<String> {
             results
                 .into_iter()
-                .map(|m| m.title)
+                .map(|m| {
+                    translated
+                        .remove(&m.id)
+                        .unwrap_or(m.title)
+                })
                 .collect()
         };
         let results = ctx
@@ -4174,7 +4180,12 @@ mod tests {
             "{:?}",
             started.elapsed()
         );
-        assert_eq!(results[0].title, "Spirited Away");
+        assert_eq!(results.0[0].title, "Spirited Away");
+        assert!(
+            results
+                .1
+                .is_empty()
+        );
     }
 
     #[tokio::test]

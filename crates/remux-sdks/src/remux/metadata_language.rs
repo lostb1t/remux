@@ -6,7 +6,17 @@ use std::{fmt, str::FromStr};
 ///
 /// Only ASCII letters, digits and a single `-` can appear in the inner
 /// string, so it is safe to embed as a SQL string literal.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde_with::SerializeDisplay,
+    serde_with::DeserializeFromStr,
+)]
 pub struct MetadataLanguage(String);
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -55,13 +65,24 @@ impl MetadataLanguage {
             || (self.base() == self.as_str() && self.base() == default.base())
     }
 
-    /// Parse an optional preference, treating `None`, empty strings and
-    /// unparseable tags as unset.
-    pub fn parse_pref(pref: Option<&str>) -> Option<Self> {
-        pref.and_then(|s| {
-            s.parse()
-                .ok()
+    /// Deserialize an optional tag where an empty string, like `null`,
+    /// means unset. Any other value must be a valid tag.
+    pub fn deserialize_optional<'de, D>(
+        deserializer: D,
+    ) -> Result<Option<Self>, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let tag: Option<String> = serde::Deserialize::deserialize(deserializer)?;
+        tag.filter(|t| {
+            !t.trim()
+                .is_empty()
         })
+        .map(|t| {
+            t.parse()
+                .map_err(serde::de::Error::custom)
+        })
+        .transpose()
     }
 }
 
@@ -152,11 +173,30 @@ mod tests {
         assert_eq!(lang("es").fallbacks(), vec!["es"]);
     }
 
+    #[derive(Debug, serde::Deserialize)]
+    struct Pref {
+        #[serde(default, deserialize_with = "MetadataLanguage::deserialize_optional")]
+        language: Option<MetadataLanguage>,
+    }
+
+    fn pref(json: &str) -> Result<Option<MetadataLanguage>, serde_json::Error> {
+        serde_json::from_str::<Pref>(json).map(|p| p.language)
+    }
+
     #[test]
-    fn parse_pref_treats_empty_and_invalid_as_unset() {
-        assert_eq!(MetadataLanguage::parse_pref(None), None);
-        assert_eq!(MetadataLanguage::parse_pref(Some("")), None);
-        assert_eq!(MetadataLanguage::parse_pref(Some("??")), None);
-        assert_eq!(MetadataLanguage::parse_pref(Some("fr")), Some(lang("fr")));
+    fn optional_tag_treats_empty_as_unset_and_rejects_invalid() {
+        assert_eq!(pref("{}").unwrap(), None);
+        assert_eq!(pref(r#"{"language": null}"#).unwrap(), None);
+        assert_eq!(pref(r#"{"language": ""}"#).unwrap(), None);
+        assert_eq!(
+            pref(r#"{"language": "pt-BR"}"#).unwrap(),
+            Some(lang("pt-br"))
+        );
+        assert!(pref(r#"{"language": "english"}"#).is_err());
+    }
+
+    #[test]
+    fn serializes_as_the_normalized_tag() {
+        assert_eq!(serde_json::to_string(&lang("pt-BR")).unwrap(), r#""pt-br""#);
     }
 }

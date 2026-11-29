@@ -1692,7 +1692,7 @@ pub struct MediaFilter {
     pub any_provider_ids: Option<api::AnyProviderIds>,
     /// The requesting user's metadata language when it differs from the
     /// server default. Title search, name sorting and name-range filters
-    /// use the translated title, and returned rows get translated text.
+    /// use the translated title. Returned rows keep the server language.
     #[sqlx(skip)]
     #[serde(skip)]
     pub metadata_language: Option<remux_sdks::remux::MetadataLanguage>,
@@ -3293,7 +3293,8 @@ impl Media {
                         .push_bind(img.height);
                 });
                 qb.push(
-                    " ON CONFLICT (media_id, image_type, image_index) DO UPDATE SET \
+                    " ON CONFLICT (media_id, image_type, image_index) WHERE language IS NULL \
+                     DO UPDATE SET \
                        id = excluded.id, path = excluded.path, \
                        width = excluded.width, height = excluded.height \
                      WHERE media_images.path LIKE 'http%' \
@@ -6613,14 +6614,6 @@ impl Media {
         }
 
         Self::preload_parents(db, &mut records).await;
-        Self::resolve_translations(
-            db,
-            &mut records,
-            filter
-                .metadata_language
-                .as_ref(),
-        )
-        .await;
 
         if filter.include_user_state {
             let uid = filter
@@ -14931,8 +14924,12 @@ mod tests {
         Media::preload_parents(&db, &mut records).await;
 
         let series_tag = |m: &Media| {
-            crate::api::models::db_media_to_item(m.clone(), true)
-                .series_primary_image_tag
+            crate::api::models::db_media_to_item(
+                m.clone(),
+                true,
+                &crate::db::Translations::none(),
+            )
+            .series_primary_image_tag
         };
         let expected = series_tag(&records[0]);
         assert!(expected.is_some(), "season 1 has no series poster tag");
@@ -14940,8 +14937,11 @@ mod tests {
             assert_eq!(series_tag(m), expected, "{:?} {:?}", m.kind, m.idx);
         }
         // Season 2 has no poster of its own: clients show the series poster.
-        let season2_dto =
-            crate::api::models::db_media_to_item(records[1].clone(), true);
+        let season2_dto = crate::api::models::db_media_to_item(
+            records[1].clone(),
+            true,
+            &crate::db::Translations::none(),
+        );
         assert!(
             season2_dto
                 .image_tags

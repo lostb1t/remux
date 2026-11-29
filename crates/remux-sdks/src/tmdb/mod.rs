@@ -79,8 +79,8 @@ pub fn default_append_to_response() -> Vec<String> {
     ]
 }
 
-/// `append_to_response=translations`: the overview in each language TMDB has
-/// one for.
+/// `append_to_response=translations`: the title and overview in each language
+/// TMDB has them in.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct Translations {
     #[serde(default)]
@@ -92,21 +92,25 @@ pub struct Translation {
     #[serde(default)]
     pub iso_639_1: String,
     #[serde(default)]
+    pub iso_3166_1: String,
+    #[serde(default)]
     pub data: TranslationData,
 }
 
+/// Movies carry `title`, series carry `name`; either is empty when the
+/// translated title equals the original.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct TranslationData {
+    pub title: Option<String>,
+    pub name: Option<String>,
     pub overview: Option<String>,
 }
 
 impl Translations {
-    /// The first non-empty overview in `language` (ISO 639-1), from any
-    /// country's translation.
+    /// The first non-empty overview in `language` (ISO 639-1), from the
+    /// language's home country first, then any other.
     pub fn overview(&self, language: &str) -> Option<remux_utils::NonEmptyString> {
-        self.translations
-            .iter()
-            .filter(|t| t.iso_639_1 == language)
+        self.in_language(language, None)
             .find_map(|t| {
                 t.data
                     .overview

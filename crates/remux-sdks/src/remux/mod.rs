@@ -3507,9 +3507,10 @@ pub struct UserConfiguration {
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
 pub struct UserConfigurationRemux {
-    /// Language for titles, descriptions and genre names. Unset or empty
+    /// Language for titles, descriptions and genre names. Unset (or empty)
     /// means the server's `preferred_metadata_language`.
-    pub metadata_language: Option<String>,
+    #[serde(default, deserialize_with = "MetadataLanguage::deserialize_optional")]
+    pub metadata_language: Option<MetadataLanguage>,
 }
 
 impl UserConfiguration {
@@ -3533,15 +3534,15 @@ impl UserConfiguration {
         &self,
         server_metadata_language: Option<&str>,
     ) -> Option<MetadataLanguage> {
-        let user = MetadataLanguage::parse_pref(
-            self.remux
-                .as_ref()
-                .and_then(|r| {
-                    r.metadata_language
-                        .as_deref()
-                }),
-        )?;
-        let server = MetadataLanguage::parse_pref(server_metadata_language);
+        let user = self
+            .remux
+            .as_ref()?
+            .metadata_language
+            .clone()?;
+        let server: Option<MetadataLanguage> = server_metadata_language.and_then(|s| {
+            s.parse()
+                .ok()
+        });
         (!server.is_some_and(|s| user.is_covered_by(&s))).then_some(user)
     }
 }
@@ -9430,7 +9431,10 @@ mod tests {
     fn user_cfg_with_metadata_language(lang: &str) -> UserConfiguration {
         UserConfiguration {
             remux: Some(UserConfigurationRemux {
-                metadata_language: Some(lang.to_string()),
+                metadata_language: (!lang.is_empty()).then(|| {
+                    lang.parse()
+                        .unwrap()
+                }),
             }),
             ..Default::default()
         }
@@ -9486,10 +9490,18 @@ mod tests {
             explicit
                 .remux
                 .unwrap()
-                .metadata_language
-                .as_deref(),
-            Some("")
+                .metadata_language,
+            None
         );
+    }
+
+    #[test]
+    fn user_configuration_rejects_an_invalid_metadata_language() {
+        let json = serde_json::json!({ "remux": { "metadata_language": "english" } });
+        assert!(serde_json::from_value::<UserConfiguration>(json).is_err());
+        let json = serde_json::json!({ "remux": { "metadata_language": "" } });
+        let cfg: UserConfiguration = serde_json::from_value(json).unwrap();
+        assert_eq!(cfg.remux, Some(UserConfigurationRemux::default()));
     }
 
     #[test]

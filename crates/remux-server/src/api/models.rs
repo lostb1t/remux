@@ -377,27 +377,37 @@ fn community_rating(media: &db::Media) -> Option<f64> {
     }
 }
 
-pub fn db_media_to_item(media: db::Media, hide_sources: bool) -> BaseItemDto {
-    db_media_to_item_inner(media, hide_sources, true)
+/// The response item for `media`, in the language of `translations`
+/// (`db::Translations::none()` for the server language).
+pub fn db_media_to_item(
+    media: db::Media,
+    hide_sources: bool,
+    translations: &db::Translations,
+) -> BaseItemDto {
+    db_media_to_item_inner(media, hide_sources, true, translations)
 }
 
 pub fn db_media_to_item_for_list(
     media: db::Media,
     hide_sources: bool,
     fields: Option<&[ItemFields]>,
+    translations: &db::Translations,
 ) -> BaseItemDto {
     let include_sources = fields.is_some_and(|fields| {
         fields.contains(&ItemFields::MediaSources) || fields.contains(&ItemFields::Path)
     });
-    db_media_to_item_inner(media, hide_sources, include_sources)
+    db_media_to_item_inner(media, hide_sources, include_sources, translations)
 }
 
 fn db_media_to_item_inner(
-    media: db::Media,
+    mut media: db::Media,
     hide_sources: bool,
     include_sources: bool,
+    translations: &db::Translations,
 ) -> BaseItemDto {
     use crate::common::ToRunTimeTicks;
+
+    translations.localize(&mut media);
 
     let type_ = media
         .kind
@@ -1378,7 +1388,11 @@ mod community_rating_tests {
     fn episodes_show_the_provider_score() {
         let episode = media(db::MediaKind::Episode, 6.57, Some((8.25, 22)));
         assert_eq!(community_rating(&episode), Some(8.25));
-        assert_eq!(db_media_to_item(episode, false).community_rating, Some(8.3));
+        assert_eq!(
+            db_media_to_item(episode, false, &db::Translations::none())
+                .community_rating,
+            Some(8.3)
+        );
     }
 
     #[test]
@@ -1419,7 +1433,7 @@ mod stream_row_tests {
         let mut media = row.clone();
         media.sources = Some(vec![row.clone()]);
 
-        let item = db_media_to_item(media, false);
+        let item = db_media_to_item(media, false, &db::Translations::none());
 
         let sources = item
             .media_sources
@@ -1438,7 +1452,7 @@ mod stream_row_tests {
         media.sources = Some(vec![row]);
 
         assert!(
-            db_media_to_item(media, true)
+            db_media_to_item(media, true, &db::Translations::none())
                 .media_sources
                 .is_none()
         );

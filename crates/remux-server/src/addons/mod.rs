@@ -3230,6 +3230,8 @@ impl AddonService {
         }
     }
 
+    /// Search results in the server language, with their titles in
+    /// `language` when the addons have them, by result id.
     pub async fn search(
         &self,
         kind: &db::MediaKind,
@@ -3238,7 +3240,7 @@ impl AddonService {
         ctx: &AppContext,
         user_id: Option<Uuid>,
         language: Option<&remux_sdks::remux::MetadataLanguage>,
-    ) -> Result<Vec<db::Media>> {
+    ) -> Result<(Vec<db::Media>, HashMap<Uuid, String>)> {
         let override_ids = match user_id {
             Some(uid) => addon::user_addon_override(&ctx.db, uid)
                 .await
@@ -3279,7 +3281,7 @@ impl AddonService {
         }
         // `join_all` keeps priority order; on a duplicate the higher-priority
         // copy's data wins below.
-        let per_addon: Vec<Vec<db::Media>> = futures::future::join_all(
+        let per_addon: Vec<(Vec<db::Media>, HashMap<Uuid, String>)> = futures::future::join_all(
             searches
                 .iter()
                 .map(|(r, search)| async move {
@@ -3349,17 +3351,16 @@ impl AddonService {
             .map(|(m, _)| m)
             .collect();
         merged.truncate(limit);
-        // The store is shared by all users: cache server-language text only.
         for m in &merged {
             ctx.store
                 .save(m.id.to_string(), m.clone(), Duration::from_secs(3600));
         }
-        for m in &mut merged {
-            if let Some(title) = translated.remove(&m.id) {
-                m.title = title;
-            }
-        }
-        Ok(merged)
+        translated.retain(|id, _| {
+            merged
+                .iter()
+                .any(|m| m.id == *id)
+        });
+        Ok((merged, translated))
     }
 
     #[tracing::instrument(skip_all, fields(title = %media.title, kind = %media.kind))]
@@ -6538,9 +6539,10 @@ mod tests {
         limit: usize,
     ) -> Vec<String> {
         service
-            .search(&db::MediaKind::Movie, query, limit, ctx, None)
+            .search(&db::MediaKind::Movie, query, limit, ctx, None, None)
             .await
             .unwrap()
+            .0
             .into_iter()
             .map(|m| m.title)
             .collect()

@@ -2,29 +2,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Endpoint, remux::MetadataLanguage};
 
-/// `append_to_response=translations` payload for movies and series.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct Translations {
-    #[serde(default)]
-    pub translations: Vec<Translation>,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct Translation {
-    pub iso_639_1: String,
-    pub iso_3166_1: String,
-    #[serde(default)]
-    pub data: TranslationData,
-}
-
-/// Movies carry `title`, series carry `name`; either may be empty when the
-/// translated title equals the original.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct TranslationData {
-    pub title: Option<String>,
-    pub name: Option<String>,
-    pub overview: Option<String>,
-}
+#[cfg(test)]
+use super::TranslationData;
+use super::{Translation, Translations};
 
 fn non_empty(s: Option<&String>) -> Option<String> {
     s.map(|s| s.trim())
@@ -45,97 +25,70 @@ fn default_region(base: &str) -> String {
 }
 
 impl Translations {
-    /// Title and overview for `language`. A region-tagged language
-    /// (`pt-br`) wants that exact region; a bare one (`es`) prefers the
-    /// language's home region, then any region. Empty fields are filled from
-    /// the other regions of the same language.
-    pub fn text_for(
-        &self,
-        language: &MetadataLanguage,
-    ) -> (Option<String>, Option<String>) {
-        let base = language.base();
-        let wanted_region = if base == language.as_str() {
-            default_region(base)
-        } else {
-            language.as_str()[base.len() + 1..].to_ascii_uppercase()
-        };
+    /// Translations in `base` (ISO 639-1). With `region`, only that
+    /// country's; without, the language's home country first, then the rest
+    /// in TMDB's order.
+    pub(super) fn in_language<'a>(
+        &'a self,
+        base: &'a str,
+        region: Option<&'a str>,
+    ) -> impl Iterator<Item = &'a Translation> + 'a {
+        let home = default_region(base);
         let mut same_language: Vec<&Translation> = self
             .translations
             .iter()
             .filter(|t| {
                 t.iso_639_1
                     .eq_ignore_ascii_case(base)
+                    && region.is_none_or(|r| {
+                        t.iso_3166_1
+                            .eq_ignore_ascii_case(r)
+                    })
             })
             .collect();
-        if same_language.is_empty() {
-            return (None, None);
-        }
-        let region_tagged = base != language.as_str();
-        if region_tagged
-            && !same_language
-                .iter()
-                .any(|t| {
-                    t.iso_3166_1
-                        .eq_ignore_ascii_case(&wanted_region)
-                })
-        {
-            return (None, None);
-        }
         same_language.sort_by_key(|t| {
             !t.iso_3166_1
-                .eq_ignore_ascii_case(&wanted_region)
+                .eq_ignore_ascii_case(&home)
         });
-        let title = if region_tagged {
-            non_empty(
-                same_language[0]
-                    .data
-                    .title
-                    .as_ref(),
-            )
-            .or_else(|| {
+        same_language.into_iter()
+    }
+
+    /// Title and overview for `language`. A region-tagged language
+    /// (`pt-br`) wants that exact region; a bare one (`es`) takes each field
+    /// from the language's home region, else from any region.
+    pub fn text_for(
+        &self,
+        language: &MetadataLanguage,
+    ) -> (Option<String>, Option<String>) {
+        let base = language.base();
+        let region = language
+            .as_str()
+            .get(base.len() + 1..);
+        let title = self
+            .in_language(base, region)
+            .find_map(|t| {
                 non_empty(
-                    same_language[0]
-                        .data
-                        .name
+                    t.data
+                        .title
                         .as_ref(),
                 )
-            })
-        } else {
-            same_language
-                .iter()
-                .find_map(|t| {
+                .or_else(|| {
                     non_empty(
                         t.data
-                            .title
-                            .as_ref(),
-                    )
-                    .or_else(|| {
-                        non_empty(
-                            t.data
-                                .name
-                                .as_ref(),
-                        )
-                    })
-                })
-        };
-        let overview = if region_tagged {
-            non_empty(
-                same_language[0]
-                    .data
-                    .overview
-                    .as_ref(),
-            )
-        } else {
-            same_language
-                .iter()
-                .find_map(|t| {
-                    non_empty(
-                        t.data
-                            .overview
+                            .name
                             .as_ref(),
                     )
                 })
-        };
+            });
+        let overview = self
+            .in_language(base, region)
+            .find_map(|t| {
+                non_empty(
+                    t.data
+                        .overview
+                        .as_ref(),
+                )
+            });
         (title, overview)
     }
 }

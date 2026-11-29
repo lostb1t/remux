@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use anyhow::Context;
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Path, State, rejection::JsonRejection},
     http::header,
     response::IntoResponse,
 };
@@ -84,8 +84,10 @@ pub async fn user_configuration_update(
     State(state): State<AppState>,
     session: auth::AuthSession,
     Path(user_id): Path<Uuid>,
-    Json(mut payload): Json<api::UserConfiguration>,
+    payload: std::result::Result<Json<api::UserConfiguration>, JsonRejection>,
 ) -> Result<impl IntoResponse> {
+    let Json(mut payload) =
+        payload.context_bad_request("Invalid user configuration")?;
     require_self_or_admin(user_id, &session)?;
     let target_id = user_id;
     normalize_ordered_views(
@@ -119,8 +121,10 @@ pub async fn user_configuration_update(
 pub async fn user_configuration_legacy(
     State(state): State<AppState>,
     session: auth::AuthSession,
-    Json(mut payload): Json<api::UserConfiguration>,
+    payload: std::result::Result<Json<api::UserConfiguration>, JsonRejection>,
 ) -> Result<impl IntoResponse> {
+    let Json(mut payload) =
+        payload.context_bad_request("Invalid user configuration")?;
     let target_id = session
         .user
         .id;
@@ -1343,8 +1347,9 @@ pub async fn update_user(
     State(state): State<AppState>,
     session: auth::AuthSession,
     Path(user_id): Path<Uuid>,
-    Json(payload): Json<api::UserDto>,
+    payload: std::result::Result<Json<api::UserDto>, JsonRejection>,
 ) -> Result<impl IntoResponse> {
+    let Json(payload) = payload.context_bad_request("Invalid user")?;
     require_self_or_admin(user_id, &session)?;
     let mut user = db::User::get_by_id(
         &state
@@ -1823,7 +1828,7 @@ pub async fn userviews(
 
     let mut items = libraries
         .into_iter()
-        .map(|m| api::db_media_to_item(m, false))
+        .map(|m| api::db_media_to_item(m, false, &db::Translations::none()))
         .collect::<Vec<api::BaseItemDto>>();
 
     // Inject a synthetic Live TV view if any enabled channels exist
@@ -1834,7 +1839,12 @@ pub async fn userviews(
     let count = items.len() as i64;
     let result = ItemsQueryResultBuilder::with_dtos(session, items, count)
         .with_client_patches()
-        .build();
+        .build(
+            &state
+                .ctx
+                .db,
+        )
+        .await;
     Ok(Json(api::BaseItemDtoQueryResult {
         items: result.items,
         total_record_count: result.total_count,
@@ -1926,7 +1936,12 @@ async fn resume_items(
         .await?
         .with_permissions()
         .with_client_patches()
-        .build();
+        .build(
+            &state
+                .ctx
+                .db,
+        )
+        .await;
     let mut total = result.total_count;
     let mut items = result.items;
     if unified {
@@ -1983,11 +1998,16 @@ async fn resume_items(
                     *term = format!("local:{term}");
                 }
             }
-            let next_up = get_items(state, session, query, false)
+            let next_up = get_items(state.clone(), session, query, false)
                 .await?
                 .with_permissions()
                 .with_client_patches()
-                .build()
+                .build(
+                    &state
+                        .ctx
+                        .db,
+                )
+                .await
                 .items;
             if q.enable_total_record_count
                 .unwrap_or(true)

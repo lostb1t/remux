@@ -42,7 +42,7 @@ pub async fn music_search(
         }));
     }
 
-    let results = state
+    let (results, _) = state
         .ctx
         .addons
         .search(
@@ -61,7 +61,7 @@ pub async fn music_search(
 
     let items: Vec<api::BaseItemDto> = results
         .into_iter()
-        .map(|m| api::models::db_media_to_item(m, false))
+        .map(|m| api::models::db_media_to_item(m, false, &db::Translations::none()))
         .collect();
 
     let total = items.len() as i64;
@@ -161,5 +161,9 @@ pub async fn insert_track(
     )
     .await?;
 
-    Ok(Json(api::models::db_media_to_item(media, false)))
+    Ok(Json(api::models::db_media_to_item(
+        media,
+        false,
+        &db::Translations::none(),
+    )))
 }

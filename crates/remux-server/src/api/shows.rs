@@ -46,11 +46,16 @@ pub async fn shows_seasons(
         q.sort_by = Some(vec![api::ItemSortBy::IndexNumber]);
         q.sort_order = Some(vec![api::SortOrder::Ascending]);
     }
-    let items = get_items(state, session.clone(), q.clone(), true)
+    let items = get_items(state.clone(), session.clone(), q.clone(), true)
         .await?
         .with_permissions()
         .with_client_patches()
-        .build();
+        .build(
+            &state
+                .ctx
+                .db,
+        )
+        .await;
 
     Ok(Json(serde_json::json!({
         "Items": items.serialized_items(),
@@ -125,7 +130,12 @@ pub async fn shows_episodes(
             let all = get_items(state.clone(), session.clone(), all_q, false)
                 .await?
                 .with_client_patches()
-                .build();
+                .build(
+                    &state
+                        .ctx
+                        .db,
+                )
+                .await;
             if let Some(pos) = all
                 .items
                 .iter()
@@ -135,11 +145,16 @@ pub async fn shows_episodes(
             }
         }
     }
-    let items = get_items(state, session.clone(), q.clone(), true)
+    let items = get_items(state.clone(), session.clone(), q.clone(), true)
         .await?
         .with_permissions()
         .with_client_patches()
-        .build();
+        .build(
+            &state
+                .ctx
+                .db,
+        )
+        .await;
 
     Ok(Json(serde_json::json!({
         "Items": items.serialized_items(),
@@ -302,21 +317,6 @@ pub async fn shows_nextup(
         &mut enriched,
     )
     .await;
-    db::Media::resolve_translations(
-        &state
-            .ctx
-            .db,
-        &mut enriched,
-        session
-            .metadata_language(
-                &state
-                    .ctx
-                    .db,
-            )
-            .await
-            .as_ref(),
-    )
-    .await;
     let mut ep = enriched.remove(0);
     ep.images = db::MediaImage::get_for_media(
         &state
@@ -327,7 +327,15 @@ pub async fn shows_nextup(
     .await
     .unwrap_or_default();
 
-    let mut item = api::db_media_to_item(ep.clone(), false);
+    let translations = session
+        .translations(
+            &state
+                .ctx
+                .db,
+            [&ep],
+        )
+        .await;
+    let mut item = api::db_media_to_item(ep.clone(), false, &translations);
     if let Some(s) = state_for(&ep) {
         item.user_data = Some(api::db_state_to_dto(s.clone(), &ep));
     }
@@ -585,11 +593,16 @@ async fn shows_nextup_all(
     query.strict_item_filters = true;
     query.start_index = None;
     query.limit = Some(order.len() as u32);
-    let mut items = get_items(state, session, query, false)
+    let mut items = get_items(state.clone(), session, query, false)
         .await?
         .with_permissions()
         .with_client_patches()
-        .build()
+        .build(
+            &state
+                .ctx
+                .db,
+        )
+        .await
         .items;
     items.sort_by_key(|item| order[&item.id]);
     let total = items.len() as i64;
@@ -726,18 +739,19 @@ pub async fn shows_upcoming(
                         .as_ref()
                 })
                 .cloned(),
-            metadata_language: session
-                .metadata_language(
-                    &state
-                        .ctx
-                        .db,
-                )
-                .await,
             ..Default::default()
         },
     )
     .await?;
 
+    let translations = session
+        .translations(
+            &state
+                .ctx
+                .db,
+            &result.records,
+        )
+        .await;
     let items = result
         .records
         .into_iter()
@@ -747,6 +761,7 @@ pub async fn shows_upcoming(
                 false,
                 q.fields
                     .as_deref(),
+                &translations,
             )
         })
         .collect::<Vec<_>>();
