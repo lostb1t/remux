@@ -1732,6 +1732,21 @@ pub struct StreamGroupData {
     pub created_at: String,
 }
 
+/// When each addon last fetched streams for an item: item id → addon id →
+/// fetch time. Only the last minute decides whether to fetch again
+/// (`STREAMS_TTL_SECS`), and a restart just fetches once more, so it lives in
+/// memory. Entries outlast that minute so an addon whose latest fetch
+/// returned nothing keeps its older rows hidden; rows older than a day are
+/// deleted anyway.
+static STREAM_FETCHES: LazyLock<
+    moka::sync::Cache<Uuid, Arc<HashMap<Uuid, NaiveDateTime>>>,
+> = LazyLock::new(|| {
+    moka::sync::Cache::builder()
+        .max_capacity(100_000)
+        .time_to_live(std::time::Duration::from_secs(24 * 60 * 60))
+        .build()
+});
+
 #[derive(Debug, Clone, default2::Default, Serialize, Deserialize, sqlx::FromRow)]
 pub struct Media {
     // shared
@@ -7622,19 +7637,27 @@ impl Media {
         Ok(state)
     }
 
-    /// When each addon last fetched streams for item `media_id`.
-    pub async fn stream_addons_refreshed(
-        db: &SqlitePool,
+    /// When each addon last fetched streams for item `media_id`, as far as
+    /// this process knows (see [`STREAM_FETCHES`]).
+    pub fn stream_addons_refreshed(
         media_id: Uuid,
-    ) -> Result<HashMap<Uuid, NaiveDateTime>> {
-        Ok(sqlx::query_as::<_, (Uuid, NaiveDateTime)>(
-            "SELECT addon_id, refreshed_at FROM media_stream_addons WHERE media_id = ?",
-        )
-        .bind(media_id)
-        .fetch_all(db)
-        .await?
-        .into_iter()
-        .collect())
+    ) -> Arc<HashMap<Uuid, NaiveDateTime>> {
+        STREAM_FETCHES
+            .get(&media_id)
+            .unwrap_or_default()
+    }
+
+    /// Records that `addons` fetched streams for item `media_id` at `at`.
+    /// Callers hold the item's stream lock, so the read-modify-write can't
+    /// lose another fetch.
+    pub fn record_stream_fetches(media_id: Uuid, addons: &[Uuid], at: NaiveDateTime) {
+        let mut fetches = (*Self::stream_addons_refreshed(media_id)).clone();
+        fetches.extend(
+            addons
+                .iter()
+                .map(|addon| (*addon, at)),
+        );
+        STREAM_FETCHES.insert(media_id, Arc::new(fetches));
     }
 
     /// Expires item `media_id`'s stream cache, for every addon, so the next
@@ -7644,10 +7667,7 @@ impl Media {
             .bind(media_id)
             .execute(db)
             .await?;
-        sqlx::query("DELETE FROM media_stream_addons WHERE media_id = ?")
-            .bind(media_id)
-            .execute(db)
-            .await?;
+        STREAM_FETCHES.invalidate(&media_id);
         Ok(())
     }
 
@@ -7674,10 +7694,31 @@ impl Media {
 
             // Serve an addon's rows only when the addon is in scope and they
             // come from its latest fetch; older ones may have expired URLs.
-            // Rows without an addon follow the item's `streams_refreshed_at`.
-            // Hidden rows stay in the DB so an ongoing playback session can
-            // still reach them by direct ID.
-            let fetched = Self::stream_addons_refreshed(db, self.id).await?;
+            // That fetch is the one in `STREAM_FETCHES`, which also covers a
+            // fetch that returned nothing, or else (after a restart) the
+            // addon's newest rows. Rows without an addon follow the item's
+            // `streams_refreshed_at`. Hidden rows stay in the DB so an ongoing
+            // playback session can still reach them by direct ID.
+            let recorded = Self::stream_addons_refreshed(self.id);
+            let mut newest: HashMap<Uuid, NaiveDateTime> = HashMap::new();
+            for s in &sources {
+                if let Some(addon) = s
+                    .stream_info
+                    .as_ref()
+                    .and_then(|si| si.addon_id)
+                {
+                    let at = newest
+                        .entry(addon)
+                        .or_insert(s.updated_at);
+                    *at = (*at).max(s.updated_at);
+                }
+            }
+            let latest_fetch = |addon: &Uuid| {
+                recorded
+                    .get(addon)
+                    .or_else(|| newest.get(addon))
+                    .copied()
+            };
             let scope = self
                 .stream_scope
                 .as_deref();
@@ -7689,9 +7730,7 @@ impl Media {
                 {
                     Some(addon) => {
                         scope.is_none_or(|ids| ids.contains(&addon))
-                            && fetched
-                                .get(&addon)
-                                .is_some_and(|r| s.updated_at >= *r)
+                            && latest_fetch(&addon).is_some_and(|r| s.updated_at >= r)
                     }
                     None => self
                         .streams_refreshed_at

@@ -1322,17 +1322,10 @@ pub(crate) const STREAMS_TTL_SECS: i64 = 60;
 
 /// The addons among `addons` with no streams fetched for `media_id`, or
 /// fetched more than [`STREAMS_TTL_SECS`] ago.
-async fn stale_stream_addons(
-    db: &SqlitePool,
-    media_id: Uuid,
-    addons: &[Uuid],
-) -> Result<Vec<Uuid>> {
-    if addons.is_empty() {
-        return Ok(vec![]);
-    }
-    let fresh = db::Media::stream_addons_refreshed(db, media_id).await?;
+fn stale_stream_addons(media_id: Uuid, addons: &[Uuid]) -> Vec<Uuid> {
+    let fresh = db::Media::stream_addons_refreshed(media_id);
     let now = chrono::Utc::now().naive_utc();
-    Ok(addons
+    addons
         .iter()
         .copied()
         .filter(|id| {
@@ -1340,7 +1333,7 @@ async fn stale_stream_addons(
                 .get(id)
                 .is_some_and(|r| (now - *r).num_seconds() < STREAMS_TTL_SECS)
         })
-        .collect())
+        .collect()
 }
 
 /// The ids of the stream addons among `addons`, in the same order.
@@ -3776,9 +3769,9 @@ impl AddonService {
     /// Fetches `media`'s streams from the user's stream addons whose rows for
     /// it are missing or older than [`STREAMS_TTL_SECS`], and leaves the
     /// user's scope on `media` so [`db::Media::streams`] serves only those
-    /// addons' rows. Freshness is kept per (item, addon) in
-    /// `media_stream_addons`, so users whose addon sets overlap share the
-    /// fetches of the addons they have in common.
+    /// addons' rows. Freshness is kept per (item, addon) in memory
+    /// (`db::Media::record_stream_fetches`), so users whose addon sets
+    /// overlap share the fetches of the addons they have in common.
     #[tracing::instrument(skip_all, fields(title = %media.title, kind = %media.kind))]
     pub async fn refresh_streams(
         &self,
@@ -3814,10 +3807,7 @@ impl AddonService {
             .collect();
 
         // Fast path: every addon in scope fetched recently — skip the lock.
-        if stale_stream_addons(&ctx.db, media.id, &candidates)
-            .await?
-            .is_empty()
-        {
+        if stale_stream_addons(media.id, &candidates).is_empty() {
             return Ok(());
         }
 
@@ -3828,7 +3818,7 @@ impl AddonService {
 
         // Re-check after acquiring lock — another task may have just fetched
         // some of these addons.
-        let stale = stale_stream_addons(&ctx.db, media.id, &candidates).await?;
+        let stale = stale_stream_addons(media.id, &candidates);
         if stale.is_empty() {
             return Ok(());
         }
@@ -3991,17 +3981,7 @@ impl AddonService {
         // Stamp every addon that was due, including those that returned
         // nothing or failed: their older rows stop being served, and they are
         // asked again once the TTL runs out rather than on every request.
-        for addon_id in &stale {
-            sqlx::query(
-                "INSERT INTO media_stream_addons (media_id, addon_id, refreshed_at) VALUES (?, ?, ?)
-                 ON CONFLICT (media_id, addon_id) DO UPDATE SET refreshed_at = excluded.refreshed_at",
-            )
-            .bind(media.id)
-            .bind(addon_id)
-            .bind(now)
-            .execute(&ctx.db)
-            .await?;
-        }
+        db::Media::record_stream_fetches(media.id, &stale, now);
         media.sources = None;
 
         // delete stale items
@@ -6773,19 +6753,13 @@ mod tests {
     }
 
     /// Ages one addon's fetch for `movie_id` past the TTL.
-    async fn expire_addon(ctx: &AppContext, movie_id: Uuid, addon_id: Uuid) {
-        sqlx::query(
-            "UPDATE media_stream_addons SET refreshed_at = ? WHERE media_id = ? AND addon_id = ?",
-        )
-        .bind(
+    fn expire_addon(movie_id: Uuid, addon_id: Uuid) {
+        db::Media::record_stream_fetches(
+            movie_id,
+            &[addon_id],
             chrono::Utc::now().naive_utc()
                 - chrono::Duration::seconds(STREAMS_TTL_SECS + 1),
-        )
-        .bind(movie_id)
-        .bind(addon_id)
-        .execute(&ctx.db)
-        .await
-        .unwrap();
+        );
     }
 
     // Regression: stream rows hang off the item, so the 60 s TTL used to hand
@@ -6838,7 +6812,7 @@ mod tests {
 
         for mode in [1, 2] {
             // B's fetch runs out and B now has nothing (1) or is down (2).
-            expire_addon(ctx, movie, ids[1]).await;
+            expire_addon(movie, ids[1]);
             stubs[1].set_mode(mode);
             let b_calls = stubs[1].calls();
             assert!(
@@ -6855,7 +6829,7 @@ mod tests {
             assert_eq!(stubs[0].calls(), 1);
             assert_eq!(stubs[1].calls(), b_calls + 1);
             // B answers again after its TTL.
-            expire_addon(ctx, movie, ids[1]).await;
+            expire_addon(movie, ids[1]);
             stubs[1].set_mode(0);
             assert_eq!(urls_for(ctx, movie, only_b).await, ["http://b/coco.mkv"]);
         }
@@ -6932,5 +6906,41 @@ mod tests {
         );
         assert_eq!(stubs[0].calls(), 2);
         assert_eq!(stubs[1].calls(), 2);
+    }
+
+    // The fetch times live in memory. After a restart, a caller that reads
+    // without refreshing first still gets each addon's newest rows.
+    #[tokio::test]
+    async fn streams_are_served_from_the_newest_rows_after_a_restart() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let (ids, _stubs, movie) =
+            stream_fixture(ctx, &["http://a/coco.mkv", "http://b/coco.mkv"]).await;
+        let ab = user_with_addons(ctx, "ab", &[ids[0], ids[1]]).await;
+        urls_for(ctx, movie, ab).await;
+        // What a restart forgets.
+        db::Media::invalidate_streams(&ctx.db, movie)
+            .await
+            .unwrap();
+
+        let mut media = db::Media::get_by_id(&ctx.db, &movie)
+            .await
+            .unwrap()
+            .unwrap();
+        media.stream_scope = Some(
+            ctx.addons
+                .stream_scope(&ctx.db, Some(ab))
+                .await,
+        );
+        assert_eq!(
+            media
+                .streams(&ctx.db)
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
     }
 }
