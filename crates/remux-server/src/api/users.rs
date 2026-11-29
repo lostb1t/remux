@@ -5020,6 +5020,50 @@ mod e2e_tests {
         assert!(state.play_count > 0);
     }
 
+    /// `LastPlayedDate` is served as UTC, so marking an item played must store
+    /// UTC too. Storing local time put manual marks hours off on servers with a
+    /// non-UTC `TZ` (an hour in the future under `TZ=Europe/Berlin`).
+    #[tokio::test]
+    async fn mark_played_stores_utc() {
+        use chrono::Utc;
+        let (_server, guard, _token) = authenticated_server().await;
+        let db = &guard
+            .0
+            .db;
+        let user: db::User = sqlx::query_as("SELECT * FROM users LIMIT 1")
+            .fetch_one(db)
+            .await
+            .unwrap();
+        let mut media = db::Media {
+            id: Uuid::new_v4(),
+            title: "Clock".into(),
+            kind: db::MediaKind::Movie,
+            external_ids: db::ExternalIds {
+                imdb: db::NonEmptyString::try_new("tt3300011".to_string()).ok(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        media
+            .save(db)
+            .await
+            .unwrap();
+        let state = media
+            .mark_played(db, &user, false, None)
+            .await
+            .unwrap();
+        let played_at = state
+            .played_at
+            .expect("marking played sets played_at");
+        let drift = (played_at - Utc::now().naive_utc())
+            .num_seconds()
+            .abs();
+        assert!(
+            drift < 60,
+            "played_at {played_at} is {drift}s away from UTC now"
+        );
+    }
+
     #[tokio::test]
     async fn post_delete_unplayed_alias() {
         let (server, ctx, token) = authenticated_server().await;
