@@ -207,7 +207,12 @@ impl StremioService {
                     skip: (offset != 0).then_some(offset),
                 }))
                 .await;
-            let page = page?.metas_detailed;
+            // Some addons end their pages with a 404 instead of an empty page.
+            let page = match page {
+                Ok(page) => page.metas_detailed,
+                Err(e) if offset != 0 && is_404(&e) => break,
+                Err(e) => return Err(e.into()),
+            };
             if page.is_empty() {
                 break;
             }
@@ -485,6 +490,47 @@ mod tests {
         );
         first.assert_hits(1);
         second.assert_hits(1);
+    }
+
+    #[tokio::test]
+    async fn native_epg_404_after_first_page_ends_the_guide() {
+        let server = httpmock::MockServer::start();
+        server.mock(|when, then| {
+            when.path("/catalog/tv/channels/date=2026-11-30.json");
+            then.json_body(
+                serde_json::json!({"metasDetailed": [{"id": "station:one"}]}),
+            );
+        });
+        let past_end = server.mock(|when, then| {
+            when.path("/catalog/tv/channels/date=2026-11-30&skip=1.json");
+            then.status(404);
+        });
+        let service = StremioService::from_url(&server.base_url()).unwrap();
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
+        let channels = service
+            .get_guide("channels", date, true)
+            .await
+            .unwrap();
+
+        assert_eq!(channels.len(), 1);
+        past_end.assert_hits(1);
+    }
+
+    #[tokio::test]
+    async fn native_epg_first_page_404_is_an_error() {
+        let server = httpmock::MockServer::start();
+        server.mock(|when, then| {
+            when.path("/catalog/tv/channels/date=2026-11-30.json");
+            then.status(404);
+        });
+        let service = StremioService::from_url(&server.base_url()).unwrap();
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
+        assert!(
+            service
+                .get_guide("channels", date, true)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
