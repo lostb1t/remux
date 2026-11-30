@@ -494,6 +494,9 @@ impl CatalogAddon for StremioAddon {
     }
 }
 
+/// How many UTC days of a native Stremio guide to import, starting today.
+const NATIVE_GUIDE_MAX_DAYS: u64 = 7;
+
 async fn refresh_dated_guides(
     pool: &SqlitePool,
     service: &stremio_service::StremioService,
@@ -505,7 +508,9 @@ async fn refresh_dated_guides(
     let mut refreshed_channels = HashSet::new();
     let mut total = 0;
     for &(catalog, supports_skip) in catalogs {
-        for date in [today, today + chrono::Days::new(1)] {
+        // Read ahead day by day until the provider runs out of programmes.
+        for offset in 0..NATIVE_GUIDE_MAX_DAYS {
+            let date = today + chrono::Days::new(offset);
             match service
                 .get_guide(catalog, date, supports_skip)
                 .await
@@ -514,11 +519,15 @@ async fn refresh_dated_guides(
                     let (count, channels) = import_guide_programs(pool, guide).await?;
                     total += count;
                     refreshed_channels.extend(channels);
+                    if count == 0 {
+                        break;
+                    }
                 }
                 Err(e) => {
                     complete = false;
                     let error = crate::playback::probe::redact_urls_in(&e.to_string());
                     warn!(%date, %catalog, error = %error, "failed to fetch dated Stremio guide");
+                    break;
                 }
             }
         }
@@ -2442,6 +2451,72 @@ mod tests {
         );
         today_mock.assert_hits(2);
         tomorrow_mock.assert_hits(1);
+    }
+
+    async fn guide_days_requested(served_days: u64) -> Vec<usize> {
+        let pool = db::connect("sqlite::memory:", 10_000)
+            .await
+            .unwrap();
+        db::migrate(&pool)
+            .await
+            .unwrap();
+        let channel = db::Media {
+            id: common::stable_media_uuid(&db::MediaKind::TvChannel, "station:one"),
+            title: "One".to_owned(),
+            kind: db::MediaKind::TvChannel,
+            enabled: true,
+            ..Default::default()
+        };
+        db::Media::upsert(&pool, &[channel])
+            .await
+            .unwrap();
+
+        let server = httpmock::MockServer::start();
+        let started = chrono::Utc::now();
+        let today = started.date_naive();
+        let mocks: Vec<_> = (0..=NATIVE_GUIDE_MAX_DAYS)
+            .map(|offset| {
+                let date = today + chrono::Days::new(offset);
+                let videos = if offset < served_days {
+                    serde_json::json!([{
+                        "id": format!("news-{date}"),
+                        "title": "News",
+                        "startTime": format!("{date}T20:00:00Z"),
+                        "endTime": format!("{date}T20:30:00Z")
+                    }])
+                } else {
+                    serde_json::json!([])
+                };
+                server.mock(|when, then| {
+                    when.path(format!("/catalog/tv/channels/date={date}.json"));
+                    then.json_body(serde_json::json!({"metasDetailed": [{
+                        "id": "station:one",
+                        "videos": videos
+                    }]}));
+                })
+            })
+            .collect();
+        let service =
+            stremio_service::StremioService::from_url(&server.base_url()).unwrap();
+        let total =
+            refresh_dated_guides(&pool, &service, &[("channels", false)], started)
+                .await
+                .unwrap();
+        assert_eq!(total as u64, served_days.min(NATIVE_GUIDE_MAX_DAYS));
+        mocks
+            .iter()
+            .map(|mock| mock.hits())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn native_epg_reads_ahead_until_a_day_has_no_programmes() {
+        assert_eq!(guide_days_requested(3).await, vec![1, 1, 1, 1, 0, 0, 0, 0]);
+    }
+
+    #[tokio::test]
+    async fn native_epg_reads_at_most_a_week_ahead() {
+        assert_eq!(guide_days_requested(30).await, vec![1, 1, 1, 1, 1, 1, 1, 0]);
     }
 
     #[tokio::test]
