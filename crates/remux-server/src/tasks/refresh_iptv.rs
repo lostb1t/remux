@@ -230,7 +230,7 @@ impl Task for RefreshIptvTask {
                 .simple()
                 .to_string();
             let channel_refs: Vec<(Uuid, Option<String>, String)> = sqlx::query_as(
-                "SELECT id, tvg_id, title FROM media \
+                "SELECT id, COALESCE(guide_id, tvg_id), title FROM media \
                  WHERE kind = 'tv_channel' \
                    AND json_extract(external_ids, '$.iptv_source_id') = ? \
                    AND enabled = TRUE",
@@ -351,5 +351,105 @@ mod tests {
         assert_eq!(titles, vec!["Custom guide".to_string()]);
         custom_guide.assert_hits(1);
         provider_guide.assert_hits(0);
+    }
+
+    /// A guide id pinned on a channel survives the channel import and is used
+    /// instead of the provider's `tvg_id`.
+    #[tokio::test]
+    async fn a_pinned_guide_id_is_kept_and_used() {
+        let (server, guard, token) = authenticated_server().await;
+        let ctx = guard
+            .0
+            .clone();
+        let provider = httpmock::MockServer::start();
+        provider.mock(|when, then| {
+            when.path("/player_api.php")
+                .query_param("action", "get_live_categories");
+            then.status(200)
+                .json_body(json!([]));
+        });
+        provider.mock(|when, then| {
+            when.path("/player_api.php")
+                .query_param("action", "get_live_streams");
+            then.status(200)
+                .json_body(json!([
+                    { "name": "Channel 1", "stream_id": 1, "epg_channel_id": "wrong.id" }
+                ]));
+        });
+        provider.mock(|when, then| {
+            when.path("/xmltv.php");
+            then.status(200)
+                .body(guide("Pinned guide"));
+        });
+
+        server
+            .post("/addons")
+            .add_header(
+                AUTHORIZATION,
+                HeaderValue::from_str(&auth_header_with_token(&token)).unwrap(),
+            )
+            .json(&json!({
+                "preset": {
+                    "kind": "iptv-xtream",
+                    "config": {
+                        "server_url": provider.base_url(),
+                        "username": "user",
+                        "password": "pass",
+                        "enable_new_channels": true,
+                    }
+                },
+                "name": "Xtream",
+                "resources": ["catalog", "stream"],
+            }))
+            .await
+            .assert_status(http::StatusCode::CREATED);
+
+        let tasks = Arc::new(
+            TaskService::new(ctx.clone())
+                .await
+                .unwrap(),
+        );
+        let refresh = || {
+            RefreshIptvTask.run(
+                ctx.clone(),
+                tasks.clone(),
+                ProgressReporter::new(Default::default()),
+            )
+        };
+        let programmes = || async {
+            sqlx::query_scalar::<_, String>(
+                "SELECT title FROM media WHERE kind = 'tv_program'",
+            )
+            .fetch_all(&ctx.db)
+            .await
+            .unwrap()
+        };
+
+        refresh()
+            .await
+            .unwrap();
+        assert!(
+            programmes()
+                .await
+                .is_empty()
+        );
+
+        sqlx::query("UPDATE media SET guide_id = 'ch1' WHERE kind = 'tv_channel'")
+            .execute(&ctx.db)
+            .await
+            .unwrap();
+        refresh()
+            .await
+            .unwrap();
+
+        assert_eq!(programmes().await, vec!["Pinned guide".to_string()]);
+        let (tvg_id, guide_id): (Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT tvg_id, guide_id FROM media WHERE kind = 'tv_channel'",
+        )
+        .fetch_one(&ctx.db)
+        .await
+        .unwrap();
+        assert_eq!(tvg_id.as_deref(), Some("wrong.id"));
+        assert_eq!(guide_id.as_deref(), Some("ch1"));
     }
 }

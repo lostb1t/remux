@@ -1927,6 +1927,10 @@ pub struct Media {
     pub sort_order: Option<i64>,
     /// User-defined name override; takes precedence over `title` for display.
     pub custom_name: Option<String>,
+    /// Admin-pinned XMLTV channel id; the guide import uses it instead of
+    /// `tvg_id`. Set only by the channel PATCH, never by an import.
+    #[sqlx(default)]
+    pub guide_id: Option<String>,
     pub program_kind: Option<ProgramKind>,
 
     // --- playlist ownership ---
