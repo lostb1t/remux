@@ -24,6 +24,25 @@ use super::{
     session::{SegmentContainer, TranscodeSession, TranscodeState},
 };
 
+/// Pick the video bitrate for a transcode: the lowest of the source bitrate,
+/// the client's requested `VideoBitRate` and its `MaxStreamingBitrate`, using
+/// whichever of them are known. Without this, an unprobed source bitrate left
+/// ffmpeg with no `-b:v`, so the encoder picked its own rate and ignored the
+/// client's limit. Zero, negative and out-of-range values are treated as
+/// unknown.
+pub(crate) fn effective_video_bitrate(
+    source_bitrate: Option<i64>,
+    requested_bitrate: Option<i64>,
+    max_bitrate: Option<i64>,
+) -> Option<u32> {
+    [source_bitrate, requested_bitrate, max_bitrate]
+        .into_iter()
+        .flatten()
+        .filter_map(|value| u32::try_from(value).ok())
+        .filter(|&value| value > 0)
+        .min()
+}
+
 pub async fn detect_hardware_acceleration() -> HardwareAccelerationType {
     let detected = probe_hw_accel().await;
     info!(hw_accel = ?detected, "Hardware acceleration detected");
@@ -2740,6 +2759,67 @@ mod tests {
             h264_crf: 23,
             normalize_audio_loudness: false,
         }
+    }
+
+    #[test]
+    fn requested_bitrate_is_used_when_source_bitrate_is_missing() {
+        let bitrate = effective_video_bitrate(None, Some(4_000_000), None);
+        assert_eq!(bitrate, Some(4_000_000));
+
+        let hls_args = build_hls_args(&TranscodeParams {
+            video_codec: "libx264".into(),
+            accelerator: Box::new(qsv()),
+            video_bitrate: bitrate,
+            ..default_hls(PathBuf::from("/tmp/test_hls_missing_source_bitrate"))
+        });
+        assert_eq!(arg_after(&hls_args, "-b:v"), Some("4000000"));
+
+        let progressive_args = build_progressive_args(&ProgressiveTranscodeParams {
+            video_codec: "libx264".into(),
+            accelerator: Box::new(qsv()),
+            video_bitrate: bitrate,
+            ..default_progressive()
+        });
+        assert_eq!(arg_after(&progressive_args, "-b:v"), Some("4000000"));
+    }
+
+    #[test]
+    fn source_bitrate_and_streaming_cap_are_preserved() {
+        assert_eq!(
+            effective_video_bitrate(Some(8_000_000), Some(4_000_000), Some(3_000_000)),
+            Some(3_000_000)
+        );
+        assert_eq!(
+            effective_video_bitrate(Some(2_000_000), Some(4_000_000), Some(3_000_000)),
+            Some(2_000_000)
+        );
+        assert_eq!(
+            effective_video_bitrate(Some(2_000_000), None, None),
+            Some(2_000_000)
+        );
+    }
+
+    #[test]
+    fn streaming_cap_is_used_when_nothing_else_is_known() {
+        assert_eq!(
+            effective_video_bitrate(None, None, Some(8_000_000)),
+            Some(8_000_000)
+        );
+        assert_eq!(
+            effective_video_bitrate(None, Some(10_000_000), Some(8_000_000)),
+            Some(8_000_000)
+        );
+        assert_eq!(effective_video_bitrate(None, None, None), None);
+    }
+
+    #[test]
+    fn non_positive_bitrates_are_ignored() {
+        assert_eq!(effective_video_bitrate(None, Some(0), None), None);
+        assert_eq!(effective_video_bitrate(None, Some(-1), None), None);
+        assert_eq!(
+            effective_video_bitrate(Some(2_000_000), Some(-1), None),
+            Some(2_000_000)
+        );
     }
 
     #[test]
