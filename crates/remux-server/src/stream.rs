@@ -486,17 +486,61 @@ impl StreamInfo {
         matches!(self.descriptor, StreamDescriptor::Torrent { .. })
     }
 
+    /// True when the file is fetched as it is, with no service in between:
+    /// not a torrent, not an NZB, and no debrid service named or reporting a
+    /// cache state. Such a stream is as ready to play as a confirmed cache
+    /// hit. Seeders or a torrent hash on an HTTP stream mean a torrent
+    /// fetched through a service that didn't name itself, so they count as
+    /// a service too. `usenet_indexer` doesn't: some addons fill it with the
+    /// source of any stream, plain HTTP included. Also holds on the
+    /// `to_public_json` view.
+    pub fn is_direct(&self) -> bool {
+        !self.is_p2p()
+            && self
+                .service_id
+                .is_none()
+            && self
+                .service_cached
+                .is_none()
+            && self
+                .seeders
+                .is_none()
+            && self
+                .torrent_info_hash
+                .is_none()
+            && self
+                .nzb_url
+                .is_none()
+            && self
+                .usenet_guid
+                .is_none()
+    }
+
     /// Redacted view for `remux.provider_info` in API responses. `descriptor`
     /// carries provider credentials (debrid keys in the URL, IPTV
     /// username/password, upstream request headers) that must never reach a
     /// non-admin client — no client reads it, the only consumer is
-    /// `device_profile.rs` reading `filename` back out, which stays. Internal
+    /// `device_profile.rs` reading `filename` back out, which stays. A torrent
+    /// keeps only its kind and info hash (trackers can carry passkeys), so
+    /// ranking can tell it from a direct link. Internal
     /// persistence (`db::Media.stream_info`) uses `StreamInfo`'s own
     /// `Serialize` impl directly and keeps `descriptor` intact.
     pub fn to_public_json(&self) -> Option<serde_json::Value> {
         let mut value = serde_json::to_value(self).ok()?;
         if let Some(obj) = value.as_object_mut() {
             obj.remove("descriptor");
+            if let StreamDescriptor::Torrent { info_hash, .. } = &self.descriptor {
+                let torrent = StreamDescriptor::Torrent {
+                    info_hash: info_hash.clone(),
+                    file_hint: None,
+                    file_idx: None,
+                    trackers: Vec::new(),
+                };
+                obj.insert(
+                    "descriptor".to_string(),
+                    serde_json::to_value(torrent).ok()?,
+                );
+            }
         }
         Some(value)
     }
@@ -1291,6 +1335,87 @@ mod tests {
         };
         assert_eq!(trackers.len(), 1);
         assert_eq!(trackers[0].as_ref(), "udp://opentor.net:6969");
+    }
+
+    #[test]
+    fn public_json_keeps_only_a_torrents_kind_and_hash() {
+        let torrent = StreamInfo {
+            descriptor: StreamDescriptor::Torrent {
+                info_hash: "abc".to_string(),
+                file_hint: Some("Movie.mkv".to_string()),
+                file_idx: Some(2),
+                trackers: vec![
+                    TrackerUrl::try_new("udp://t.example:1/passkey").unwrap(),
+                ],
+            },
+            ..Default::default()
+        };
+        let public = torrent
+            .to_public_json()
+            .unwrap();
+        assert_eq!(
+            public["descriptor"],
+            serde_json::json!({"Torrent": {
+                "info_hash": "abc", "file_hint": null, "file_idx": null, "trackers": []
+            }})
+        );
+        let round_trip: StreamInfo = serde_json::from_value(public).unwrap();
+        assert!(round_trip.is_p2p() && !round_trip.is_direct());
+
+        let http = StreamInfo {
+            descriptor: StreamDescriptor::http(
+                "https://user:pass@example.com/movie.mkv",
+            ),
+            ..Default::default()
+        };
+        let public = http
+            .to_public_json()
+            .unwrap();
+        assert!(
+            public
+                .get("descriptor")
+                .is_none()
+        );
+        let round_trip: StreamInfo = serde_json::from_value(public).unwrap();
+        assert!(round_trip.is_direct());
+    }
+
+    #[test]
+    fn a_stream_with_any_sign_of_a_service_is_not_direct() {
+        let direct = StreamInfo {
+            descriptor: StreamDescriptor::http("https://example.com/movie.mkv"),
+            ..Default::default()
+        };
+        assert!(direct.is_direct());
+        for service in [
+            StreamInfo {
+                service_id: Some("realdebrid".into()),
+                ..direct.clone()
+            },
+            StreamInfo {
+                service_cached: Some(false),
+                ..direct.clone()
+            },
+            StreamInfo {
+                seeders: Some(12),
+                ..direct.clone()
+            },
+            StreamInfo {
+                torrent_info_hash: Some("abc".into()),
+                ..direct.clone()
+            },
+            StreamInfo {
+                nzb_url: Some("https://indexer.example/getnzb?id=1".into()),
+                ..direct.clone()
+            },
+        ] {
+            assert!(!service.is_direct(), "{service:?}");
+        }
+        let labelled = StreamInfo {
+            usenet_indexer: Some("IPTV".into()),
+            ..direct
+        };
+        assert!(labelled.is_direct(), "a source label alone is no service");
     }
 
     #[test]

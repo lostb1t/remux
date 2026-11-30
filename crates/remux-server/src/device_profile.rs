@@ -962,6 +962,9 @@ impl ProfileConditionExt for ProfileCondition {
 pub struct MediaSourceRank {
     four_k_fit: FourKFit,
     cached: bool,
+    /// A stream with no service behind it (`StreamInfo::is_direct`). Only
+    /// `AddonOrder` counts it as ready to play alongside a cache hit.
+    direct: bool,
     bitrate_plausibility_tier: u8,
     transcode_cost_tier: u8,
     resolution_tier: u8,
@@ -974,12 +977,14 @@ pub struct MediaSourceRank {
     bitrate: i64,
 }
 
-/// Compared lexicographically. Best/Compatibility put resolution fit ahead
-/// of cache availability and playback cost. Quality ignores resolution fit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+/// Compared lexicographically. Best/Compatibility/AddonOrder put resolution
+/// fit ahead of cache availability and playback cost. Quality ignores
+/// resolution fit. AddonOrder fills only the first four fields.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct MediaSourceSortKey {
     resolution_fit: u8,
-    cached: bool,
+    /// A confirmed cache hit; under AddonOrder also a direct stream.
+    ready: bool,
     plausibility_before_cost: u8,
     cost: u8,
     plausibility_after_cost: u8,
@@ -1096,15 +1101,19 @@ impl MediaSourceRank {
     /// Sort key for `mode` — a *greater* value is a *better* match. Compared
     /// lexicographically, most significant tier first.
     ///
-    /// Best/Compatibility favor a suitable resolution first. A confirmed
-    /// upstream cache hit wins among sources with the same fit tier. Then
-    /// `Compatibility` puts
+    /// Best/Compatibility/AddonOrder favor a suitable resolution first. A
+    /// confirmed upstream cache hit wins among sources with the same fit
+    /// tier. Then `Compatibility` puts
     /// `transcode_cost_tier` first: a version that direct
     /// plays (or only needs a cheap remux) always outranks one that needs a
     /// real re-encode, no matter how much better it looks on paper. `Best`
     /// and `Quality` first demote only severely under-bitrated video sources.
     /// `Quality` drops cost from the key entirely — best quality wins even if
-    /// it means transcoding. `Disabled` has no key; callers must not sort.
+    /// it means transcoding. `AddonOrder` stops after resolution fit,
+    /// readiness, bitrate plausibility and `Best`'s cost, and counts a direct
+    /// stream as ready like a cache hit; every other tie is left to the
+    /// stable sort, so the addons' order decides. `Disabled` has no key;
+    /// callers must not sort.
     /// All HDR formats share a primary tier; release quality and bitrate
     /// outrank HDR subtype, which is only a late tie-breaker.
     ///
@@ -1122,11 +1131,13 @@ impl MediaSourceRank {
             // both are low-overhead, so quality (the rest of the tuple)
             // picks the winner between them. Audio (2) and video (1)
             // re-encodes stay distinct and still rank below both.
-            SortMediaSourcesMode::Best => match self.transcode_cost_tier {
-                4 | 3 => 2,
-                2 => 1,
-                _ => 0,
-            },
+            SortMediaSourcesMode::Best | SortMediaSourcesMode::AddonOrder => {
+                match self.transcode_cost_tier {
+                    4 | 3 => 2,
+                    2 => 1,
+                    _ => 0,
+                }
+            }
             // Every source ties on this field, so the rest of the tuple
             // (pure quality) decides the order.
             SortMediaSourcesMode::Quality => 0,
@@ -1150,14 +1161,26 @@ impl MediaSourceRank {
                 mode,
                 SortMediaSourcesMode::Best | SortMediaSourcesMode::Compatibility
             );
+        let resolution_fit = match mode {
+            SortMediaSourcesMode::Best
+            | SortMediaSourcesMode::Compatibility
+            | SortMediaSourcesMode::AddonOrder => {
+                u8::from(self.four_k_fit != FourKFit::Unsupported)
+            }
+            _ => 0,
+        };
+        if mode == SortMediaSourcesMode::AddonOrder {
+            return MediaSourceSortKey {
+                resolution_fit,
+                ready: self.cached || self.direct,
+                plausibility_before_cost,
+                cost,
+                ..Default::default()
+            };
+        }
         MediaSourceSortKey {
-            resolution_fit: match mode {
-                SortMediaSourcesMode::Best | SortMediaSourcesMode::Compatibility => {
-                    u8::from(self.four_k_fit != FourKFit::Unsupported)
-                }
-                _ => 0,
-            },
-            cached: self.cached,
+            resolution_fit,
+            ready: self.cached,
             plausibility_before_cost,
             cost,
             plausibility_after_cost,
@@ -1657,6 +1680,9 @@ impl MediaSourceCapabilityExt for MediaSourceInfo {
                 .as_ref()
                 .and_then(|info| info.service_cached)
                 == Some(true),
+            direct: stream_info
+                .as_ref()
+                .is_some_and(crate::stream::StreamInfo::is_direct),
             bitrate_plausibility_tier: bitrate_plausibility_tier(self, video),
             transcode_cost_tier: transcode_cost_tier(reasons),
             resolution_tier: raw_resolution_tier,
@@ -1695,10 +1721,10 @@ impl MediaSourceCapabilityExt for MediaSourceInfo {
 mod tests {
     use super::{
         CodecProfileExt, DeviceProfileExt, FourKFit, MediaSourceCapabilityExt,
-        MediaSourceRank, MediaSourceSortKey, SourceRankingContext, SubtitleCodec,
-        explicit_4k_resolution_support, failed_condition_reason, four_k_fit,
-        keeps_embedded_subtitle, subtitle_burn_reason, subtitle_codec_deliverable,
-        transcode_cost_tier,
+        MediaSourceRank, MediaSourceSortKey, SourceAssessment, SourceRankingContext,
+        SubtitleCodec, explicit_4k_resolution_support, failed_condition_reason,
+        four_k_fit, keeps_embedded_subtitle, subtitle_burn_reason,
+        subtitle_codec_deliverable, transcode_cost_tier,
     };
     use remux_sdks::remux::{
         AudioCodec, CodecProfile, CodecProfileType, DeviceProfile, DirectPlayProfile,
@@ -3864,6 +3890,261 @@ mod tests {
         }
     }
 
+    fn addon_order(rank: MediaSourceRank) -> MediaSourceSortKey {
+        rank.sort_key(SortMediaSourcesMode::AddonOrder)
+    }
+
+    /// A plain file from an addon, with no service behind it.
+    fn direct_info(filename: &str) -> crate::stream::StreamInfo {
+        crate::stream::StreamInfo {
+            descriptor: crate::stream::StreamDescriptor::http(
+                "https://media.example/file.mkv",
+            ),
+            filename: Some(filename.to_string()),
+            ..Default::default()
+        }
+    }
+
+    /// A debrid service's link to a torrent's file, with the given cache state.
+    fn debrid_info(filename: &str, cached: Option<bool>) -> crate::stream::StreamInfo {
+        crate::stream::StreamInfo {
+            descriptor: crate::stream::StreamDescriptor::http(
+                "https://debrid.example/dl/1",
+            ),
+            filename: Some(filename.to_string()),
+            service_id: Some("debrid".to_string()),
+            service_cached: cached,
+            torrent_info_hash: Some("0123456789abcdef".to_string()),
+            ..Default::default()
+        }
+    }
+
+    /// A torrent Remux would fetch from the swarm itself.
+    fn torrent_info(filename: &str) -> crate::stream::StreamInfo {
+        crate::stream::StreamInfo {
+            descriptor: crate::stream::StreamDescriptor::Torrent {
+                info_hash: "0123456789abcdef".to_string(),
+                file_hint: None,
+                file_idx: None,
+                trackers: Vec::new(),
+            },
+            filename: Some(filename.to_string()),
+            ..Default::default()
+        }
+    }
+
+    /// `source` carrying `info` the way the API carries it.
+    fn from_addon(
+        mut source: MediaSourceInfo,
+        bitrate: i64,
+        info: crate::stream::StreamInfo,
+    ) -> MediaSourceInfo {
+        source.bitrate = Some(bitrate);
+        source.remux = Some(remux_sdks::remux::MediaSourceRemuxInfo {
+            provider_info: info.to_public_json(),
+            source: None,
+        });
+        source
+    }
+
+    fn plays(width: i64) -> MediaSourceInfo {
+        source_with(
+            video_stream(width, Some(VideoRangeType::Sdr)),
+            audio_stream("ac3", 6),
+            true,
+        )
+    }
+
+    fn addon_order_key(source: &MediaSourceInfo) -> MediaSourceSortKey {
+        addon_order(source.capability_rank(None, &source.transcoding_reasons))
+    }
+
+    #[test]
+    fn addon_order_counts_a_cache_hit_and_a_direct_stream_as_equally_ready() {
+        let cached = from_addon(
+            plays(1920),
+            8_000_000,
+            debrid_info("Movie.2024.1080p.BluRay.REMUX-GROUP.mkv", Some(true)),
+        );
+        let direct = from_addon(
+            plays(1920),
+            3_000_000,
+            direct_info("Movie.2024.1080p.WEBRip-OTHER.mkv"),
+        );
+        assert_eq!(addon_order_key(&cached), addon_order_key(&direct));
+
+        // Best still counts only the cache hit as ready.
+        let rank = |source: &MediaSourceInfo| {
+            source.capability_rank(None, &source.transcoding_reasons)
+        };
+        assert!(best(rank(&cached)) > best(rank(&direct)));
+    }
+
+    #[test]
+    fn addon_order_puts_uncached_and_torrent_streams_below_ready_ones() {
+        let cached = from_addon(
+            plays(1920),
+            8_000_000,
+            debrid_info("Movie.1080p.WEB-DL.mkv", Some(true)),
+        );
+        let direct = from_addon(plays(1920), 8_000_000, direct_info("Movie.1080p.mkv"));
+        let name = "Movie.2160p.BluRay.REMUX.mkv";
+        for not_ready in [
+            debrid_info(name, Some(false)),
+            debrid_info(name, None),
+            torrent_info(name),
+        ] {
+            let other = from_addon(plays(3840), 80_000_000, not_ready.clone());
+            assert!(
+                addon_order_key(&cached) > addon_order_key(&other),
+                "{not_ready:?}"
+            );
+            assert!(
+                addon_order_key(&direct) > addon_order_key(&other),
+                "{not_ready:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn addon_order_puts_4k_beyond_the_devices_ceiling_last() {
+        let ceiling = hevc_resolution_ceiling("1920", "1080");
+        let key = |source: &MediaSourceInfo| {
+            let mut rank =
+                source.capability_rank(Some(&ceiling), &source.transcoding_reasons);
+            rank.four_k_fit = four_k_fit(source, Some(&ceiling), false);
+            addon_order(rank)
+        };
+        let mut video = video_stream(3840, Some(VideoRangeType::Sdr));
+        video.height = Some(2160);
+        video.codec = Some("hevc".to_string());
+        let uhd = from_addon(
+            source_with(video, audio_stream("ac3", 6), true),
+            20_000_000,
+            direct_info("Movie.2160p.WEB-DL.mkv"),
+        );
+        let hd_uncached = from_addon(
+            plays(1920),
+            8_000_000,
+            debrid_info("Movie.1080p.WEB-DL.mkv", Some(false)),
+        );
+        assert!(key(&hd_uncached) > key(&uhd));
+    }
+
+    #[test]
+    fn addon_order_puts_sound_then_picture_conversion_below_a_version_that_plays() {
+        let with_reason = |reason: Option<TranscodeReason>| {
+            let mut source =
+                from_addon(plays(1920), 8_000_000, direct_info("Movie.1080p.mkv"));
+            if let Some(reason) = reason {
+                source
+                    .transcoding_reasons
+                    .insert(reason);
+            }
+            addon_order_key(&source)
+        };
+        let direct_play = with_reason(None);
+        let remux_only = with_reason(Some(TranscodeReason::ContainerNotSupported(
+            "test".to_string(),
+        )));
+        let sound = with_reason(Some(TranscodeReason::AudioCodecNotSupported(
+            "test".to_string(),
+        )));
+        let picture = with_reason(Some(TranscodeReason::VideoCodecNotSupported(
+            "test".to_string(),
+        )));
+        assert_eq!(direct_play, remux_only);
+        assert!(direct_play > sound);
+        assert!(sound > picture);
+    }
+
+    #[test]
+    fn addon_order_puts_an_implausible_bitrate_below_a_plausible_one() {
+        let mut starved =
+            from_addon(plays(1920), 300_000, direct_info("Movie.1080p.mkv"));
+        starved.media_streams[0].height = Some(1080);
+        let fine = from_addon(plays(1920), 8_000_000, direct_info("Movie.1080p.mkv"));
+        assert!(addon_order_key(&fine) > addon_order_key(&starved));
+    }
+
+    #[test]
+    fn addon_order_keeps_the_input_order_of_versions_that_play_alike() {
+        let profile = DeviceProfile {
+            direct_play_profiles: vec![DirectPlayProfile {
+                container: None,
+                video_codec: None,
+                audio_codec: None,
+                type_: Some(DlnaProfileType::Video),
+            }],
+            ..Default::default()
+        };
+        let mut hdr = plays(3840);
+        hdr.media_streams[0].video_range_type = Some(VideoRangeType::Hdr10);
+        let input = vec![
+            (
+                "low",
+                from_addon(plays(1280), 2_000_000, direct_info("Movie.720p.HDTV.mkv")),
+            ),
+            (
+                "remux",
+                from_addon(
+                    plays(1920),
+                    35_000_000,
+                    debrid_info("Movie.1080p.BluRay.REMUX.mkv", Some(true)),
+                ),
+            ),
+            (
+                "uhd",
+                from_addon(
+                    hdr,
+                    60_000_000,
+                    debrid_info("Movie.2160p.WEB-DL.HDR.mkv", Some(true)),
+                ),
+            ),
+            (
+                "untagged",
+                from_addon(plays(1920), 9_000_000, direct_info("Movie.mkv")),
+            ),
+        ];
+        let order =
+            |mode: SortMediaSourcesMode,
+             mut sources: Vec<(&'static str, MediaSourceInfo)>| {
+                let ranking = SourceRankingContext {
+                    mode,
+                    device_profile: Some(&profile),
+                    is_4k_capable: true,
+                    subtitle_mode: EmbeddedSubtitleHandling::default(),
+                    explicit_subtitle_index: None,
+                    max_bitrate: None,
+                };
+                crate::services::StreamService::rank_sources(
+                    &mut sources,
+                    ranking,
+                    |(_, source)| (source.clone(), false),
+                );
+                sources
+                    .into_iter()
+                    .map(|(name, _)| name)
+                    .collect::<Vec<_>>()
+            };
+
+        assert_eq!(
+            order(SortMediaSourcesMode::AddonOrder, input.clone()),
+            ["low", "remux", "uhd", "untagged"]
+        );
+        let mut reversed = input.clone();
+        reversed.reverse();
+        assert_eq!(
+            order(SortMediaSourcesMode::AddonOrder, reversed),
+            ["untagged", "uhd", "remux", "low"]
+        );
+        assert_eq!(
+            order(SortMediaSourcesMode::Best, input),
+            ["uhd", "remux", "untagged", "low"],
+            "Best reorders the same list"
+        );
+    }
+
     #[test]
     fn quality_source_tier_prefers_remux_over_bluray_over_webdl_at_equal_technical_quality()
      {
@@ -3957,35 +4238,22 @@ mod tests {
         name: String,
         filename: String,
         #[serde(default)]
+        service_id: Option<String>,
+        #[serde(default)]
         service_cached: Option<bool>,
         probe_data: MediaSourceInfo,
     }
 
-    /// The saved Backrooms probes exercise the real client ranking path. The
-    /// expected order is a separate JSON fixture so changes to any position
-    /// show up as a reviewable test failure, not just changed console output.
-    #[test]
-    fn backrooms_web_best_mode_ranking() {
+    /// The Backrooms sources in fixture order, each with its assessment
+    /// under `ranking`: (filename, name, source, assessment).
+    fn backrooms_web_sources(
+        ranking: &SourceRankingContext<'_>,
+    ) -> Vec<(String, String, MediaSourceInfo, SourceAssessment)> {
         let fixtures: Vec<BackroomsSourceFixture> =
             serde_json::from_str(include_str!("testdata/backrooms_web_sources.json"))
                 .expect("Backrooms fixture must deserialize");
         assert_eq!(fixtures.len(), 28);
-        let expected_order: Vec<String> = serde_json::from_str(include_str!(
-            "testdata/backrooms_web_best_order.json"
-        ))
-        .expect("Backrooms expected order must deserialize");
-        assert_eq!(expected_order.len(), fixtures.len());
-
-        let profile = jellyfin_web_real_profile();
-        let ranking = SourceRankingContext {
-            mode: SortMediaSourcesMode::Best,
-            device_profile: Some(&profile),
-            is_4k_capable: true,
-            subtitle_mode: EmbeddedSubtitleHandling::default(),
-            explicit_subtitle_index: None,
-            max_bitrate: None,
-        };
-        let mut ranked: Vec<_> = fixtures
+        fixtures
             .into_iter()
             .map(|fixture| {
                 let media = crate::db::Media {
@@ -3998,6 +4266,7 @@ mod tests {
                                 .filename
                                 .clone(),
                         ),
+                        service_id: fixture.service_id,
                         service_cached: fixture.service_cached,
                         ..Default::default()
                     }),
@@ -4018,7 +4287,30 @@ mod tests {
                 let assessment = ranking.assess(&source, false);
                 (fixture.filename, fixture.name, source, assessment)
             })
-            .collect();
+            .collect()
+    }
+
+    /// The saved Backrooms probes exercise the real client ranking path. The
+    /// expected order is a separate JSON fixture so changes to any position
+    /// show up as a reviewable test failure, not just changed console output.
+    #[test]
+    fn backrooms_web_best_mode_ranking() {
+        let expected_order: Vec<String> = serde_json::from_str(include_str!(
+            "testdata/backrooms_web_best_order.json"
+        ))
+        .expect("Backrooms expected order must deserialize");
+        assert_eq!(expected_order.len(), 28);
+
+        let profile = jellyfin_web_real_profile();
+        let ranking = SourceRankingContext {
+            mode: SortMediaSourcesMode::Best,
+            device_profile: Some(&profile),
+            is_4k_capable: true,
+            subtitle_mode: EmbeddedSubtitleHandling::default(),
+            explicit_subtitle_index: None,
+            max_bitrate: None,
+        };
+        let mut ranked = backrooms_web_sources(&ranking);
         ranked.sort_by_cached_key(|(_, _, _, assessment)| {
             std::cmp::Reverse(assessment.sort_key(SortMediaSourcesMode::Best))
         });
@@ -4093,6 +4385,83 @@ mod tests {
                     .map(TranscodeReason::name)
                     .collect::<Vec<_>>(),
             );
+        }
+    }
+
+    /// The same sources under `AddonOrder`: only device fit, readiness,
+    /// bitrate plausibility and cost move a source, so the fixture's own order
+    /// decides among sources equal on those.
+    #[test]
+    fn backrooms_web_addon_order_ranking() {
+        let expected_order: Vec<String> = serde_json::from_str(include_str!(
+            "testdata/backrooms_web_addon_order.json"
+        ))
+        .expect("Backrooms expected order must deserialize");
+        assert_eq!(expected_order.len(), 28);
+
+        let profile = jellyfin_web_real_profile();
+        let ranking = SourceRankingContext {
+            mode: SortMediaSourcesMode::AddonOrder,
+            device_profile: Some(&profile),
+            is_4k_capable: true,
+            subtitle_mode: EmbeddedSubtitleHandling::default(),
+            explicit_subtitle_index: None,
+            max_bitrate: None,
+        };
+        let sources = backrooms_web_sources(&ranking);
+        let key_of = |index: usize| {
+            sources[index]
+                .3
+                .sort_key(SortMediaSourcesMode::AddonOrder)
+        };
+        let mut ranked: Vec<usize> = (0..sources.len()).collect();
+        crate::services::StreamService::rank_sources(&mut ranked, ranking, |index| {
+            (
+                sources[*index]
+                    .2
+                    .clone(),
+                false,
+            )
+        });
+
+        println!("\n--- Backrooms / Jellyfin Web / AddonOrder mode ---");
+        for (position, index) in ranked
+            .iter()
+            .enumerate()
+        {
+            let (_, name, _, assessment) = &sources[*index];
+            println!(
+                "#{:02} from #{index:02} key={:?} decision={} name={name}",
+                position + 1,
+                key_of(*index),
+                assessment.playback_label(),
+            );
+        }
+        let actual_order: Vec<&str> = ranked
+            .iter()
+            .map(|index| {
+                sources[*index]
+                    .0
+                    .as_str()
+            })
+            .collect();
+        assert_eq!(actual_order, expected_order);
+
+        let top = (0..sources.len())
+            .map(key_of)
+            .max()
+            .unwrap();
+        let first_of_top = (0..sources.len())
+            .find(|index| key_of(*index) == top)
+            .unwrap();
+        assert_eq!(
+            ranked[0], first_of_top,
+            "the first source is the earliest of the most compatible ones"
+        );
+        for pair in ranked.windows(2) {
+            if key_of(pair[0]) == key_of(pair[1]) {
+                assert!(pair[0] < pair[1], "equal keys keep the fixture order");
+            }
         }
     }
 

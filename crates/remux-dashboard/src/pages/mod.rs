@@ -30,6 +30,9 @@ fn stream_sorting_description(mode: SortMediaSourcesMode) -> &'static str {
         SortMediaSourcesMode::Quality => {
             "Best quality (resolution, HDR, bit depth, audio) always wins, even if it means transcoding."
         }
+        SortMediaSourcesMode::AddonOrder => {
+            "Among streams suited to the device, prefer cached or direct ones that play without transcoding. Otherwise keep the addons' order."
+        }
     }
 }
 
