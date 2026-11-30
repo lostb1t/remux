@@ -9,6 +9,7 @@ use futures::{
     stream::{self, Stream, StreamExt},
 };
 use std::{
+    collections::HashSet,
     pin::Pin,
     time::{Duration, Instant},
 };
@@ -186,6 +187,48 @@ impl StremioService {
             )
             .await?
             .subtitles)
+    }
+
+    pub async fn get_guide(
+        &self,
+        catalog_id: &str,
+        date: chrono::NaiveDate,
+        supports_skip: bool,
+    ) -> Result<Vec<sdks::stremio::GuideChannel>> {
+        let mut channels = Vec::new();
+        let mut seen = HashSet::new();
+        let mut offset = 0;
+        loop {
+            let page = self
+                .client
+                .execute(self.ep(sdks::stremio::GuideEndpoint {
+                    catalog_id: catalog_id.to_owned(),
+                    date,
+                    skip: (offset != 0).then_some(offset),
+                }))
+                .await;
+            let page = match page {
+                Ok(page) => page.metas_detailed,
+                Err(e) if offset != 0 && is_404(&e) => break,
+                Err(e) => return Err(e.into()),
+            };
+            offset += page.len();
+            let previous_len = channels.len();
+            channels.extend(
+                page.into_iter()
+                    .filter(|channel| {
+                        seen.insert(
+                            channel
+                                .id
+                                .clone(),
+                        )
+                    }),
+            );
+            if !supports_skip || channels.len() == previous_len {
+                break;
+            }
+        }
+        Ok(channels)
     }
 
     pub async fn get_catalog_stream(
@@ -391,6 +434,44 @@ impl StremioService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn native_epg_reads_dated_pages_and_advances_by_channel_count() {
+        let server = httpmock::MockServer::start();
+        let first = server.mock(|when, then| {
+            when.path("/catalog/tv/channels/date=2026-11-30.json");
+            then.json_body(serde_json::json!({"metasDetailed": [{
+                "id": "station:one",
+                "videos": [{
+                    "id": "evening-news",
+                    "title": "Evening News",
+                    "startTime": "2026-11-30T20:00:00Z",
+                    "endTime": "2026-11-30T20:30:00Z"
+                }]
+            }]}));
+        });
+        let second = server.mock(|when, then| {
+            when.path("/catalog/tv/channels/date=2026-11-30&skip=1.json");
+            then.json_body(serde_json::json!({"metasDetailed": []}));
+        });
+        let svc = StremioService::from_url(&server.base_url()).unwrap();
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
+        let pages = svc
+            .get_guide("channels", date, true)
+            .await
+            .unwrap();
+
+        assert_eq!(pages.len(), 1);
+        assert_eq!(pages[0].id, "station:one");
+        assert_eq!(
+            pages[0].videos[0]
+                .title
+                .as_deref(),
+            Some("Evening News")
+        );
+        first.assert_hits(1);
+        second.assert_hits(1);
+    }
 
     #[test]
     fn is_404_matches_only_404_status() {

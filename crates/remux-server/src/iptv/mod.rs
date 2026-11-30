@@ -167,21 +167,32 @@ pub async fn stream_import_epg(
     .execute(&ctx.db)
     .await?;
 
-    for chunk in channels.chunks(200) {
+    let channel_ids: Vec<_> = channels
+        .iter()
+        .map(|(id, _)| *id)
+        .collect();
+    prune_expired_programs(&ctx.db, &channel_ids).await?;
+    Ok(total)
+}
+
+pub(crate) async fn prune_expired_programs(
+    pool: &sqlx::SqlitePool,
+    channel_ids: &[Uuid],
+) -> Result<()> {
+    for chunk in channel_ids.chunks(200) {
         let mut qb = sqlx::QueryBuilder::new(
             "DELETE FROM media WHERE kind = 'tv_program' AND live_end < datetime('now', '-1 day') AND parent_id IN (",
         );
         let mut sep = qb.separated(", ");
-        for (id, _) in chunk {
+        for id in chunk {
             sep.push_bind(*id);
         }
         qb.push(")");
         qb.build()
-            .execute(&ctx.db)
+            .execute(pool)
             .await?;
     }
-
-    Ok(total)
+    Ok(())
 }
 
 /// Map a free-text category/group string to a `ProgramKind`.

@@ -97,6 +97,14 @@ pub struct Manifest {
     pub catalogs: Vec<Catalog>,
     pub id_prefixes: Option<Vec<String>>,
     pub logo: Option<String>,
+    pub behavior_hints: Option<ManifestBehaviorHints>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManifestBehaviorHints {
+    #[serde(default)]
+    pub epg_provider: bool,
 }
 
 impl Manifest {
@@ -258,6 +266,53 @@ impl Endpoint for CatalogEndpoint {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CatalogResponse {
     pub metas: Vec<Meta>,
+}
+
+#[derive(Debug, Clone)]
+pub struct GuideEndpoint {
+    pub catalog_id: String,
+    pub date: chrono::NaiveDate,
+    pub skip: Option<usize>,
+}
+
+impl Endpoint for GuideEndpoint {
+    type Output = GuideResponse;
+
+    fn path(&self) -> String {
+        let mut path = format!("/catalog/tv/{}/date={}", self.catalog_id, self.date);
+        if let Some(skip) = self.skip {
+            path.push_str(&format!("&skip={skip}"));
+        }
+        path.push_str(".json");
+        path
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GuideResponse {
+    pub metas_detailed: Vec<GuideChannel>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GuideChannel {
+    pub id: String,
+    #[serde(default)]
+    pub videos: Vec<GuideProgram>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GuideProgram {
+    pub id: String,
+    pub title: Option<String>,
+    pub name: Option<String>,
+    pub start_time: Option<DateTime<Utc>>,
+    pub end_time: Option<DateTime<Utc>>,
+    pub overview: Option<String>,
+    pub thumbnail: Option<String>,
+    #[serde(default)]
+    pub genres: Vec<String>,
 }
 
 // #[skip_serializing_none]

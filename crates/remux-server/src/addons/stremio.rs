@@ -4,15 +4,20 @@ use futures::{Stream, StreamExt};
 use nutype::nutype;
 
 use sqlx::SqlitePool;
-use std::{pin::Pin, sync::Arc, time::Instant};
+use std::{
+    collections::{HashMap, HashSet},
+    pin::Pin,
+    sync::Arc,
+    time::Instant,
+};
 use tracing::{debug, warn};
 use uuid::Uuid;
 
 use super::{
     AddonCapabilities, AddonKind, AddonMetadata, AddonOption, AddonOptionType,
     AddonPreset, AddonPresetRegistration, CatalogAddon, CatalogInfo, CatalogStream,
-    MediaKind, MetaAddon, ResourceType, SearchAddon, StreamAddon, SubtitleAddon,
-    SubtitleInfo, SubtitleQuery, TreeAddon,
+    MediaKind, MetaAddon, ResolvedCatalog, ResourceType, SearchAddon, StreamAddon,
+    SubtitleAddon, SubtitleInfo, SubtitleQuery, TreeAddon,
 };
 use crate::{
     AppContext, common, db, sdks,
@@ -259,6 +264,77 @@ impl AddonKind for StremioAddon {
 
 #[async_trait]
 impl CatalogAddon for StremioAddon {
+    async fn refresh_catalog_guides(
+        &self,
+        ctx: &AppContext,
+        catalogs: &[ResolvedCatalog],
+    ) -> Result<usize> {
+        if !catalogs
+            .iter()
+            .any(|catalog| catalog.enabled)
+        {
+            return Ok(0);
+        }
+        let svc = self.service()?;
+        let manifest = svc
+            .get_manifest()
+            .await?;
+        if !manifest
+            .behavior_hints
+            .is_some_and(|hints| hints.epg_provider)
+        {
+            return Ok(0);
+        }
+        let today = chrono::Utc::now().date_naive();
+        let mut total = 0;
+        for resolved in catalogs
+            .iter()
+            .filter(|catalog| catalog.enabled)
+        {
+            let Some(("tv", id)) = resolved
+                .provider_catalog_id
+                .split_once(':')
+            else {
+                continue;
+            };
+            let Some(catalog) = manifest
+                .catalogs
+                .iter()
+                .find(|catalog| {
+                    catalog.kind == "tv"
+                        && catalog.id == id
+                        && catalog
+                            .extra
+                            .iter()
+                            .any(|extra| extra.name == "date")
+                })
+            else {
+                continue;
+            };
+            let supports_skip = catalog
+                .extra
+                .iter()
+                .any(|extra| extra.name == "skip");
+            // A local guide day can straddle midnight UTC.
+            for date in [
+                today,
+                today + chrono::Days::new(1),
+                today - chrono::Days::new(1),
+            ] {
+                match svc
+                    .get_guide(id, date, supports_skip)
+                    .await
+                {
+                    Ok(guide) => total += import_guide_programs(&ctx.db, guide).await?,
+                    Err(_) => {
+                        warn!(date = %date, catalog = %resolved.catalog_id, "failed to fetch dated Stremio guide")
+                    }
+                }
+            }
+        }
+        Ok(total)
+    }
+
     async fn catalog_list(&self, _ctx: &AppContext) -> Result<Vec<CatalogInfo>> {
         let svc = self.service()?;
         let manifest = svc
@@ -432,6 +508,113 @@ impl CatalogAddon for StremioAddon {
 
         Ok(Some(CatalogStream::new(Box::pin(stream), completeness)))
     }
+}
+
+async fn import_guide_programs(
+    pool: &SqlitePool,
+    guide: Vec<sdks::stremio::GuideChannel>,
+) -> Result<usize> {
+    let guide: HashMap<_, _> = guide
+        .into_iter()
+        .map(|row| {
+            (
+                common::stable_media_uuid(&db::MediaKind::TvChannel, &row.id),
+                row,
+            )
+        })
+        .collect();
+    let channel_ids: Vec<_> = guide
+        .keys()
+        .copied()
+        .collect();
+    let channels = db::Media::get_by_ids(pool, &channel_ids).await?;
+    let programs: HashMap<_, _> = channels
+        .iter()
+        .filter(|channel| channel.kind == db::MediaKind::TvChannel && channel.enabled)
+        .flat_map(|channel| {
+            let row = &guide[&channel.id];
+            row.videos
+                .iter()
+                .filter_map(move |video| guide_program(channel, &row.id, video))
+        })
+        .map(|program| (program.id, program))
+        .collect();
+    let rows: Vec<_> = programs
+        .into_values()
+        .collect();
+    for batch in rows.chunks(500) {
+        db::Media::upsert(pool, batch).await?;
+    }
+    let refreshed_channels: HashSet<_> = rows
+        .iter()
+        .filter_map(|row| row.parent_id)
+        .collect();
+    let refreshed_channels: Vec<_> = refreshed_channels
+        .into_iter()
+        .collect();
+    crate::iptv::prune_expired_programs(pool, &refreshed_channels).await?;
+    Ok(rows.len())
+}
+
+fn guide_program(
+    channel: &db::Media,
+    stremio_channel_id: &str,
+    video: &sdks::stremio::GuideProgram,
+) -> Option<db::Media> {
+    let start = video.start_time?;
+    let end = video.end_time?;
+    if end <= start
+        || video
+            .id
+            .is_empty()
+    {
+        return None;
+    }
+    let title = video
+        .title
+        .as_deref()
+        .or(video
+            .name
+            .as_deref())?
+        .trim();
+    if title.is_empty() {
+        return None;
+    }
+    let mut media = db::Media {
+        id: Uuid::new_v5(
+            &channel.id,
+            video
+                .id
+                .as_bytes(),
+        ),
+        kind: db::MediaKind::TvProgram,
+        parent_id: Some(channel.id),
+        title: title.to_owned(),
+        live_start: Some(start.naive_utc()),
+        live_end: Some(end.naive_utc()),
+        description: video
+            .overview
+            .clone()
+            .and_then(|text| db::NonEmptyString::try_new(text).ok()),
+        external_ids: db::ExternalIds {
+            stremio_live_channel_id: Some(stremio_channel_id.to_owned()),
+            ..Default::default()
+        },
+        program_kind: video
+            .genres
+            .iter()
+            .find_map(|genre| crate::iptv::parse_program_kind(genre))
+            .or_else(|| {
+                channel
+                    .program_kind
+                    .clone()
+            }),
+        ..Default::default()
+    };
+    if let Some(thumbnail) = &video.thumbnail {
+        media.set_image(db::ImageKind::Primary, thumbnail.clone());
+    }
+    Some(media)
 }
 
 #[async_trait]
@@ -2115,6 +2298,100 @@ async fn stremio_streams(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn native_epg_import_keeps_programmes_on_enabled_channels() {
+        let pool = db::connect("sqlite::memory:", 10_000)
+            .await
+            .unwrap();
+        db::migrate(&pool)
+            .await
+            .unwrap();
+        let channel_id = |id| common::stable_media_uuid(&db::MediaKind::TvChannel, id);
+        let channel = db::Media {
+            id: channel_id("station:one"),
+            title: "One".to_owned(),
+            kind: db::MediaKind::TvChannel,
+            enabled: true,
+            ..Default::default()
+        };
+        let disabled = db::Media {
+            id: channel_id("station:disabled"),
+            title: "Disabled".to_owned(),
+            enabled: false,
+            ..channel.clone()
+        };
+        db::Media::upsert(&pool, &[channel.clone(), disabled])
+            .await
+            .unwrap();
+        let programme = serde_json::json!({
+            "id": "evening-news",
+            "title": "Evening News",
+            "startTime": "2099-11-30T21:00:00+01:00",
+            "endTime": "2099-11-30T21:30:00+01:00",
+            "genres": ["news"]
+        });
+        let undated =
+            serde_json::json!({"id": "undated", "title": "No programme times"});
+        let guide: Vec<sdks::stremio::GuideChannel> =
+            serde_json::from_value(serde_json::json!([
+                {"id": "station:one", "videos": [programme, undated]},
+                {"id": "station:disabled", "videos": [programme]},
+                {"id": "station:unknown", "videos": [programme]},
+            ]))
+            .unwrap();
+        assert_eq!(
+            import_guide_programs(&pool, guide.clone())
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            import_guide_programs(&pool, guide)
+                .await
+                .unwrap(),
+            1
+        );
+
+        let programs = db::Media::get_by_filter(
+            &pool,
+            &db::MediaFilter {
+                kind: Some(vec![db::MediaKind::TvProgram]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .records;
+        assert_eq!(programs.len(), 1);
+        let programme = &programs[0];
+        assert_eq!(programme.parent_id, Some(channel.id));
+        assert_eq!(programme.title, "Evening News");
+        assert_eq!(
+            programme
+                .live_start
+                .unwrap()
+                .to_string(),
+            "2099-11-30 20:00:00"
+        );
+        assert_eq!(
+            programme
+                .live_end
+                .unwrap()
+                .to_string(),
+            "2099-11-30 20:30:00"
+        );
+        assert_eq!(programme.program_kind, Some(db::ProgramKind::News));
+        assert_eq!(
+            programme.candidate_ids(None),
+            vec!["station:one".to_owned()]
+        );
+        assert!(
+            db::Media::find_existing_id_by_ext(&pool, programme)
+                .await
+                .is_none()
+        );
+    }
 
     #[test]
     fn string_resources_inherit_manifest_types_and_id_prefixes() {
