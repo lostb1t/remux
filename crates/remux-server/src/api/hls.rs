@@ -636,7 +636,7 @@ async fn create_hls_session(
         let session_video_bitrate = if video_codec.is_copy() {
             None
         } else {
-            crate::playback::engine::effective_video_bitrate(
+            Some(crate::playback::engine::effective_video_bitrate(
                 resolved_media
                     .probe_data
                     .as_ref()
@@ -644,7 +644,7 @@ async fn create_hls_session(
                 q.video_bit_rate
                     .map(i64::from),
                 q.max_streaming_bitrate,
-            )
+            ))
         };
         let session_hw_accel = if video_codec.is_copy() {
             None

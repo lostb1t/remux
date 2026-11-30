@@ -1851,14 +1851,14 @@ async fn videos_stream_inner(
         max_height: q
             .max_height
             .map(|v| v as u32),
-        video_bitrate: crate::playback::engine::effective_video_bitrate(
+        video_bitrate: Some(crate::playback::engine::effective_video_bitrate(
             media
                 .probe_data
                 .as_ref()
                 .and_then(|p| p.video_bitrate()),
             q.video_bit_rate,
             q.max_streaming_bitrate,
-        ),
+        )),
         audio_bitrate: q
             .audio_bit_rate
             .map(|v| v as u32),
