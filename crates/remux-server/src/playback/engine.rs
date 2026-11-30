@@ -24,6 +24,35 @@ use super::{
     session::{SegmentContainer, TranscodeSession, TranscodeState},
 };
 
+/// Assumed source video bitrate when the probe couldn't tell (live feeds,
+/// failed probes). Hardware encoders treat `-b:v` as a target, so without
+/// this a high client cap (100+ Mbps on a LAN) would become the encode rate.
+const UNKNOWN_SOURCE_VIDEO_BITRATE: u32 = 5_000_000;
+
+/// Pick the video bitrate for a transcode: the lowest of the source bitrate
+/// (or `UNKNOWN_SOURCE_VIDEO_BITRATE` when unknown), the client's requested
+/// `VideoBitRate` and its `MaxStreamingBitrate`. Zero, negative and
+/// out-of-range values are treated as unknown.
+pub(crate) fn effective_video_bitrate(
+    source_bitrate: Option<i64>,
+    requested_bitrate: Option<i64>,
+    max_bitrate: Option<i64>,
+) -> u32 {
+    let known = |value: Option<i64>| {
+        value
+            .and_then(|value| u32::try_from(value).ok())
+            .filter(|&value| value > 0)
+    };
+    [
+        known(source_bitrate).unwrap_or(UNKNOWN_SOURCE_VIDEO_BITRATE),
+        known(requested_bitrate).unwrap_or(u32::MAX),
+        known(max_bitrate).unwrap_or(u32::MAX),
+    ]
+    .into_iter()
+    .min()
+    .unwrap_or(UNKNOWN_SOURCE_VIDEO_BITRATE)
+}
+
 pub async fn detect_hardware_acceleration() -> HardwareAccelerationType {
     let detected = probe_hw_accel().await;
     info!(hw_accel = ?detected, "Hardware acceleration detected");
@@ -2740,6 +2769,79 @@ mod tests {
             h264_crf: 23,
             normalize_audio_loudness: false,
         }
+    }
+
+    #[test]
+    fn requested_bitrate_is_used_when_source_bitrate_is_missing() {
+        let bitrate = Some(effective_video_bitrate(None, Some(4_000_000), None));
+        assert_eq!(bitrate, Some(4_000_000));
+
+        let hls_args = build_hls_args(&TranscodeParams {
+            video_codec: "libx264".into(),
+            accelerator: Box::new(qsv()),
+            video_bitrate: bitrate,
+            ..default_hls(PathBuf::from("/tmp/test_hls_missing_source_bitrate"))
+        });
+        assert_eq!(arg_after(&hls_args, "-b:v"), Some("4000000"));
+
+        let progressive_args = build_progressive_args(&ProgressiveTranscodeParams {
+            video_codec: "libx264".into(),
+            accelerator: Box::new(qsv()),
+            video_bitrate: bitrate,
+            ..default_progressive()
+        });
+        assert_eq!(arg_after(&progressive_args, "-b:v"), Some("4000000"));
+    }
+
+    #[test]
+    fn source_bitrate_and_streaming_cap_are_preserved() {
+        assert_eq!(
+            effective_video_bitrate(Some(8_000_000), Some(4_000_000), Some(3_000_000)),
+            3_000_000
+        );
+        assert_eq!(
+            effective_video_bitrate(Some(2_000_000), Some(4_000_000), Some(3_000_000)),
+            2_000_000
+        );
+        assert_eq!(
+            effective_video_bitrate(Some(2_000_000), None, None),
+            2_000_000
+        );
+        // A known source above the default keeps its own rate.
+        assert_eq!(
+            effective_video_bitrate(Some(20_000_000), None, Some(150_000_000)),
+            20_000_000
+        );
+    }
+
+    #[test]
+    fn unknown_source_bitrate_assumes_the_default() {
+        // A high LAN cap must not become the encode target.
+        assert_eq!(
+            effective_video_bitrate(None, None, Some(150_000_000)),
+            UNKNOWN_SOURCE_VIDEO_BITRATE
+        );
+        assert_eq!(
+            effective_video_bitrate(None, None, None),
+            UNKNOWN_SOURCE_VIDEO_BITRATE
+        );
+        // A lower client cap still wins.
+        assert_eq!(
+            effective_video_bitrate(None, Some(10_000_000), Some(1_500_000)),
+            1_500_000
+        );
+    }
+
+    #[test]
+    fn non_positive_bitrates_are_ignored() {
+        assert_eq!(
+            effective_video_bitrate(Some(0), Some(-1), Some(0)),
+            UNKNOWN_SOURCE_VIDEO_BITRATE
+        );
+        assert_eq!(
+            effective_video_bitrate(Some(2_000_000), Some(-1), None),
+            2_000_000
+        );
     }
 
     #[test]

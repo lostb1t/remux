@@ -2194,6 +2194,8 @@ pub struct VideoStreamQuery {
     /// from the client's DeviceProfile at PlaybackInfo time.
     pub video_codec_tag: Option<String>,
     pub video_bit_rate: Option<i64>,
+    /// Remux puts this on the transcode URLs it hands out (`decision.rs`).
+    pub max_streaming_bitrate: Option<i64>,
     pub audio_bit_rate: Option<i64>,
     pub audio_channels: Option<i64>,
     pub max_audio_channels: Option<i64>,
@@ -9211,6 +9213,18 @@ mod tests {
         assert!(!refresh.replace_all_images);
         assert!(refresh.recursive);
         assert!(!refresh.regenerate_trickplay);
+    }
+
+    #[test]
+    fn video_stream_query_reads_max_streaming_bitrate() {
+        // The progressive transcode URL that decision.rs hands out carries the
+        // cap as `MaxStreamingBitrate`; the stream endpoint has to see it.
+        let stream: VideoStreamQuery = serde_urlencoded::from_str(
+            "VideoCodec=h264&MaxStreamingBitrate=8000000&VideoBitRate=6000000",
+        )
+        .unwrap();
+        assert_eq!(stream.max_streaming_bitrate, Some(8_000_000));
+        assert_eq!(stream.video_bit_rate, Some(6_000_000));
     }
 
     #[test]

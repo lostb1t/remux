@@ -1185,6 +1185,9 @@ pub struct ExternalIds {
     /// Raw addon-specific ID for content that has no IMDB/TMDB/TVDB equivalent.
     /// Derived from the Stremio `meta.id` when no known provider prefix matches.
     pub custom_stremio_id: Option<String>,
+    /// An EPG programme plays its channel. This is a playback ID, not the
+    /// programme's external identity used for deduplication.
+    pub stremio_live_channel_id: Option<String>,
     /// The addon's own non-standard Stremio type string (e.g. "anime"). The
     /// addon's `/meta/{type}/{id}.json` and `/stream/{type}/{id}.json` routes
     /// require this exact string — losing it causes later lookups to 404.
@@ -1408,6 +1411,11 @@ impl ExternalIds {
         episode: Option<i64>,
         grandparent_ext: Option<&ExternalIds>,
     ) -> Vec<String> {
+        if matches!(kind, MediaKind::TvProgram)
+            && let Some(channel_id) = &self.stremio_live_channel_id
+        {
+            return vec![channel_id.clone()];
+        }
         match kind {
             MediaKind::Movie
             | MediaKind::Series

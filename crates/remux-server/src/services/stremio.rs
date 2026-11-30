@@ -9,6 +9,7 @@ use futures::{
     stream::{self, Stream, StreamExt},
 };
 use std::{
+    collections::HashSet,
     pin::Pin,
     time::{Duration, Instant},
 };
@@ -186,6 +187,57 @@ impl StremioService {
             )
             .await?
             .subtitles)
+    }
+
+    pub async fn get_guide(
+        &self,
+        catalog_id: &str,
+        date: chrono::NaiveDate,
+        supports_skip: bool,
+    ) -> Result<Vec<sdks::stremio::GuideChannel>> {
+        let mut channels = Vec::new();
+        let mut seen = HashSet::new();
+        let mut offset = 0;
+        loop {
+            let page = self
+                .client
+                .execute(self.ep(sdks::stremio::GuideEndpoint {
+                    catalog_id: catalog_id.to_owned(),
+                    date,
+                    skip: (offset != 0).then_some(offset),
+                }))
+                .await;
+            // Some addons end their pages with a 404 instead of an empty page.
+            let page = match page {
+                Ok(page) => page.metas_detailed,
+                Err(e) if offset != 0 && is_404(&e) => break,
+                Err(e) => return Err(e.into()),
+            };
+            if page.is_empty() {
+                break;
+            }
+            offset += page.len();
+            let previous_len = channels.len();
+            channels.extend(
+                page.into_iter()
+                    .filter(|channel| {
+                        seen.insert(
+                            channel
+                                .id
+                                .clone(),
+                        )
+                    }),
+            );
+            if !supports_skip {
+                break;
+            }
+            if channels.len() == previous_len {
+                return Err(anyhow!(
+                    "Stremio guide pagination stopped advancing at offset {offset}"
+                ));
+            }
+        }
+        Ok(channels)
     }
 
     pub async fn get_catalog_stream(
@@ -391,6 +443,119 @@ impl StremioService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn native_epg_reads_dated_pages_and_advances_by_channel_count() {
+        let server = httpmock::MockServer::start();
+        let first = server.mock(|when, then| {
+            when.path("/catalog/tv/channels/date=2026-11-30.json");
+            then.json_body(serde_json::json!({"metasDetailed": [{
+                "id": "station:one",
+                "videos": [{
+                    "id": "evening-news",
+                    "title": "Evening News",
+                    "startTime": "2026-11-30T20:00:00Z",
+                    "endTime": "2026-11-30T20:30:00Z"
+                }, {
+                    "id": "bad-timestamp",
+                    "title": "Unscheduled",
+                    "startTime": "not a timestamp",
+                    "endTime": "2026-11-30T21:00:00Z"
+                }]
+            }]}));
+        });
+        let second = server.mock(|when, then| {
+            when.path("/catalog/tv/channels/date=2026-11-30&skip=1.json");
+            then.json_body(serde_json::json!({"metasDetailed": []}));
+        });
+        let svc = StremioService::from_url(&server.base_url()).unwrap();
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
+        let pages = svc
+            .get_guide("channels", date, true)
+            .await
+            .unwrap();
+
+        assert_eq!(pages.len(), 1);
+        assert_eq!(pages[0].id, "station:one");
+        assert_eq!(
+            pages[0].videos[0]
+                .title
+                .as_deref(),
+            Some("Evening News")
+        );
+        assert!(
+            pages[0].videos[1]
+                .start_time
+                .is_none()
+        );
+        first.assert_hits(1);
+        second.assert_hits(1);
+    }
+
+    #[tokio::test]
+    async fn native_epg_404_after_first_page_ends_the_guide() {
+        let server = httpmock::MockServer::start();
+        server.mock(|when, then| {
+            when.path("/catalog/tv/channels/date=2026-11-30.json");
+            then.json_body(
+                serde_json::json!({"metasDetailed": [{"id": "station:one"}]}),
+            );
+        });
+        let past_end = server.mock(|when, then| {
+            when.path("/catalog/tv/channels/date=2026-11-30&skip=1.json");
+            then.status(404);
+        });
+        let service = StremioService::from_url(&server.base_url()).unwrap();
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
+        let channels = service
+            .get_guide("channels", date, true)
+            .await
+            .unwrap();
+
+        assert_eq!(channels.len(), 1);
+        past_end.assert_hits(1);
+    }
+
+    #[tokio::test]
+    async fn native_epg_first_page_404_is_an_error() {
+        let server = httpmock::MockServer::start();
+        server.mock(|when, then| {
+            when.path("/catalog/tv/channels/date=2026-11-30.json");
+            then.status(404);
+        });
+        let service = StremioService::from_url(&server.base_url()).unwrap();
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
+        assert!(
+            service
+                .get_guide("channels", date, true)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn native_epg_repeated_page_is_not_a_complete_guide() {
+        let server = httpmock::MockServer::start();
+        for path in [
+            "/catalog/tv/channels/date=2026-11-30.json",
+            "/catalog/tv/channels/date=2026-11-30&skip=1.json",
+        ] {
+            server.mock(|when, then| {
+                when.path(path);
+                then.json_body(
+                    serde_json::json!({"metasDetailed": [{"id": "station:one"}]}),
+                );
+            });
+        }
+        let service = StremioService::from_url(&server.base_url()).unwrap();
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
+        assert!(
+            service
+                .get_guide("channels", date, true)
+                .await
+                .is_err()
+        );
+    }
 
     #[test]
     fn is_404_matches_only_404_status() {
