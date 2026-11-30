@@ -923,7 +923,7 @@ impl HttpSource {
         for (k, v) in &upstream_headers {
             match k.as_str() {
                 "content-length" | "content-type" | "accept-ranges"
-                | "content-range" | "last-modified" => {
+                | "content-range" | "last-modified" | "retry-after" => {
                     out.insert(k, v.clone());
                 }
                 _ => {}
@@ -1345,6 +1345,42 @@ mod tests {
                 alive,
                 "{path}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn http_proxy_preserves_rate_limit_backoff() {
+        let server = httpmock::MockServer::start();
+        for retry_after in ["120", "Wed, 21 Oct 2015 07:28:00 GMT"] {
+            let mut upstream = server.mock(|when, then| {
+                when.method(httpmock::Method::GET)
+                    .path("/limited");
+                then.status(429)
+                    .header("Retry-After", retry_after)
+                    .body("rate limited");
+            });
+            let source = HttpSource {
+                url: server.url("/limited"),
+                request_headers: Default::default(),
+                response_headers: Default::default(),
+            };
+            let response = source
+                .serve_inner(&http::HeaderMap::new(), false)
+                .await
+                .unwrap();
+            assert_eq!(response.status(), http::StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(
+                response
+                    .headers()
+                    .get(http::header::RETRY_AFTER),
+                Some(&http::HeaderValue::from_str(retry_after).unwrap())
+            );
+            let body = axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap();
+            assert_eq!(body.as_ref(), b"rate limited");
+            upstream.assert();
+            upstream.delete();
         }
     }
 
