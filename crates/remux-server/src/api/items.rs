@@ -42,7 +42,78 @@ pub struct ItemsQueryResult {
     fields: Option<Vec<api::ItemFields>>,
 }
 
+/// Most episodes a listing loads streams for. A longer listing (every episode
+/// of a long-running show) keeps the plain sources.
+const LISTED_EPISODE_STREAMS_MAX: usize = 50;
+/// Episodes whose streams load at once.
+const LISTED_EPISODE_STREAMS_CONCURRENCY: usize = 4;
+
 impl ItemsQueryResult {
+    /// Gives each listed episode the `MediaSources` its `/Items/{id}` has,
+    /// loading the episodes' streams in parallel. Many clients play from an
+    /// episode listing without opening the episode first, so without this they
+    /// never see the episode's versions. Only when `MediaSources` is asked for.
+    pub async fn with_episode_sources(
+        mut self,
+        state: &AppState,
+        session: &auth::AuthSession,
+    ) -> Self {
+        let wants_sources = self
+            .fields
+            .as_deref()
+            .is_some_and(|f| f.contains(&api::ItemFields::MediaSources));
+        if !wants_sources
+            || session
+                .device
+                .jellyfin_client()
+                .hide_sources()
+        {
+            return self;
+        }
+        let episodes: Vec<(usize, Uuid)> = self
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| item.type_ == api::MediaType::Episode)
+            .map(|(pos, item)| (pos, item.id))
+            .collect();
+        if episodes.len() > LISTED_EPISODE_STREAMS_MAX {
+            return self;
+        }
+
+        use futures::StreamExt;
+        let loaded: Vec<_> = futures::stream::iter(episodes)
+            .map(|(pos, id)| {
+                let state = state.clone();
+                let session = session.clone();
+                async move {
+                    let fields = [api::ItemFields::MediaSources];
+                    let detail =
+                        item_for_user(state, session, id, Some(&fields), None, false)
+                            .await;
+                    (pos, id, detail)
+                }
+            })
+            .buffer_unordered(LISTED_EPISODE_STREAMS_CONCURRENCY)
+            .collect()
+            .await;
+        for (pos, id, detail) in loaded {
+            match detail {
+                Ok(Some(detail)) => {
+                    let item = &mut self.items[pos];
+                    item.media_sources = detail.media_sources;
+                    item.path = detail.path;
+                    item.bitrate = detail.bitrate;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    warn!(item = %id, error = ?e, "failed to load episode sources")
+                }
+            }
+        }
+        self
+    }
+
     pub fn serialized_items(&self) -> Vec<serde_json::Value> {
         serialize_item_list(
             &self.items,
@@ -2444,7 +2515,7 @@ pub async fn item(
     fields: Option<&[api::ItemFields]>,
     resolve_sources: bool,
 ) -> Result<Option<api::BaseItemDto>> {
-    item_for_user(state, session, id, fields, None, resolve_sources).await
+    item_for_user(state, session, id, fields, None, resolve_sources, true).await
 }
 
 /// Query for the single-item routes (`/Items/{id}`, `/Users/{u}/Items/{id}`).
@@ -2504,6 +2575,7 @@ async fn item_for_user(
     fields: Option<&[api::ItemFields]>,
     target_user_id: Option<Uuid>,
     want_streams: bool,
+    warm_segments: bool,
 ) -> Result<Option<api::BaseItemDto>> {
     let server_config = db::Settings::get_config_or_default(
         &state
@@ -2720,7 +2792,9 @@ async fn item_for_user(
     // segment cache in the background so the PlaybackInfo call that follows a
     // few seconds later doesn't pay the cold-fetch cost.
     if needs_streams {
-        if matches!(media.kind, db::MediaKind::Movie | db::MediaKind::Episode) {
+        if warm_segments
+            && matches!(media.kind, db::MediaKind::Movie | db::MediaKind::Episode)
+        {
             warm_providers_cache(&state.ctx, &media);
         }
         // Already logged; the item is served with whatever sources it has.
@@ -3508,6 +3582,7 @@ pub async fn items_get(
                 .as_deref(),
             Some(target.id),
             !single.remux_skip_sources,
+            true,
         )
         .await?
         .context_not_found("item not found")?,

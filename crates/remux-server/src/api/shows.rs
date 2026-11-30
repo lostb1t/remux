@@ -154,6 +154,8 @@ pub async fn shows_episodes(
                 .ctx
                 .db,
         )
+        .await
+        .with_episode_sources(&state, &session)
         .await;
 
     Ok(Json(serde_json::json!({
@@ -2717,5 +2719,91 @@ pub(crate) mod test {
                 Some(expected.len() as i64)
             );
         }
+    }
+
+    #[tokio::test]
+    async fn episodes_list_the_sources_their_details_have() {
+        use crate::integration_test::{auth_header_with_token, authenticated_server};
+        use http::header::HeaderValue;
+
+        let (server, guard, token) = authenticated_server().await;
+        let auth = HeaderValue::from_str(&auth_header_with_token(&token)).unwrap();
+        let db = &guard
+            .0
+            .db;
+        let (series, episodes) =
+            insert_series_with_episodes(db, "SourcesSeries", &["One", "Two"]).await;
+        for episode in &episodes {
+            let filename = format!("{}.1080p.WEB-DL.mkv", episode.title);
+            let mut stream = db::Media {
+                title: filename.clone(),
+                kind: db::MediaKind::Stream,
+                parent_id: Some(episode.id),
+                idx: Some(0),
+                stream_info: Some(crate::stream::StreamInfo {
+                    descriptor: crate::stream::StreamDescriptor::Local(
+                        filename
+                            .clone()
+                            .into(),
+                    ),
+                    filename: Some(filename),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            stream
+                .save(db)
+                .await
+                .unwrap();
+        }
+
+        let body: serde_json::Value = server
+            .get(&format!(
+                "/shows/{}/episodes?Fields=MediaSources",
+                series.id
+            ))
+            .add_header(http::header::AUTHORIZATION, auth.clone())
+            .await
+            .json();
+        let items = body["Items"]
+            .as_array()
+            .unwrap();
+        assert_eq!(items.len(), 2);
+        for item in items {
+            let detail: serde_json::Value = server
+                .get(&format!(
+                    "/items/{}?Fields=MediaSources",
+                    item["Id"]
+                        .as_str()
+                        .unwrap()
+                ))
+                .add_header(http::header::AUTHORIZATION, auth.clone())
+                .await
+                .json();
+            let listed = item["MediaSources"]
+                .as_array()
+                .unwrap();
+            assert_eq!(listed.len(), 1, "the episode's one stream, not stubs");
+            assert_eq!(listed[0]["Path"], detail["MediaSources"][0]["Path"]);
+            assert_eq!(listed[0]["Name"], detail["MediaSources"][0]["Name"]);
+            assert!(
+                listed[0]["Name"]
+                    .as_str()
+                    .is_some_and(|n| n.ends_with(".1080p.WEB-DL.mkv")),
+                "{listed:?}"
+            );
+        }
+
+        // Without MediaSources in Fields nothing is loaded or listed.
+        let body: serde_json::Value = server
+            .get(&format!("/shows/{}/episodes", series.id))
+            .add_header(http::header::AUTHORIZATION, auth)
+            .await
+            .json();
+        assert!(
+            body["Items"][0]
+                .get("MediaSources")
+                .is_none()
+        );
     }
 }
