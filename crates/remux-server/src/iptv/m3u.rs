@@ -68,7 +68,19 @@ fn parse_extinf(line: &str) -> M3uChannel {
     let after = line
         .strip_prefix("#EXTINF:")
         .unwrap_or(line);
-    let (attrs_part, name_part) = match after.find(',') {
+    let mut quoted = false;
+    let delimiter = after
+        .char_indices()
+        .find_map(|(idx, ch)| match ch {
+            '"' => {
+                quoted = !quoted;
+                None
+            }
+            ',' if !quoted => Some(idx),
+            _ => None,
+        });
+    // Preserve best-effort parsing of unclosed quoted attributes.
+    let (attrs_part, name_part) = match delimiter.or_else(|| after.find(',')) {
         Some(idx) => (&after[..idx], after[idx + 1..].trim()),
         None => (after, ""),
     };
@@ -155,6 +167,55 @@ fn extract_attr(s: &str, key: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_extinf_preserves_quoted_commas() {
+        let channel = parse_extinf(
+            r#"#EXTINF:-1 tvg-name="Arts, Culture" tvg-id="arts" group-title="Music, cinéma",Fallback"#,
+        );
+        assert_eq!(channel.name, "Arts, Culture");
+        assert_eq!(
+            channel
+                .tvg_id
+                .as_deref(),
+            Some("arts")
+        );
+        assert_eq!(
+            channel
+                .group
+                .as_deref(),
+            Some("Music, cinéma")
+        );
+    }
+
+    #[test]
+    fn parse_extinf_reads_channel_number_after_quoted_comma() {
+        for attribute in ["tvg-chno", "ch-number"] {
+            let channel = parse_extinf(&format!(
+                r#"#EXTINF:-1 group-title="News, International" {attribute}="42",News, live"#,
+            ));
+            assert_eq!(channel.channel_number, Some(42));
+            assert_eq!(channel.name, "News, live");
+            assert_eq!(
+                channel
+                    .group
+                    .as_deref(),
+                Some("News, International")
+            );
+        }
+    }
+
+    #[test]
+    fn parse_extinf_unclosed_quote_falls_back_to_first_comma() {
+        let channel = parse_extinf(r#"#EXTINF:-1 group-title="News,International"#);
+        assert_eq!(
+            channel
+                .group
+                .as_deref(),
+            Some("News")
+        );
+        assert_eq!(channel.name, "International");
+    }
 
     #[tokio::test]
     async fn test_parse_basic_m3u() {
