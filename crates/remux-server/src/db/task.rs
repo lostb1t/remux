@@ -152,7 +152,7 @@ impl TaskResult {
             r#"
             SELECT *
             FROM task_results
-            WHERE task_id = ?1
+            WHERE LOWER(task_id) = LOWER(?1)
             ORDER BY end_at DESC
             LIMIT 1
             "#,
@@ -160,5 +160,52 @@ impl TaskResult {
         .bind(task_id)
         .fetch_optional(db)
         .await?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn task_history_matches_task_id_case_insensitively() {
+        let db = SqlitePool::connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TABLE task_results (
+                task_id TEXT NOT NULL PRIMARY KEY,
+                start_at DATETIME NOT NULL,
+                end_at DATETIME NOT NULL,
+                status TEXT NOT NULL
+            )",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        let expected = TaskResult::new("RefreshIptv", TaskResultStatus::Completed);
+        expected
+            .save(&db)
+            .await
+            .unwrap();
+        TaskResult::new("RefreshGuide", TaskResultStatus::Failed)
+            .save(&db)
+            .await
+            .unwrap();
+
+        for key in ["RefreshIptv", "refreshiptv", "REFRESHIPTV"] {
+            let result = TaskResult::get_by_task_id(&db, key)
+                .await
+                .unwrap()
+                .expect("history missing for case variant of task ID");
+            assert_eq!(result.task_id, expected.task_id);
+            assert_eq!(result.status, expected.status);
+        }
+        assert!(
+            TaskResult::get_by_task_id(&db, "UnknownTask")
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 }
