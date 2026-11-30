@@ -314,6 +314,34 @@ pub struct Credits {
     pub crew: Vec<CrewMember>,
 }
 
+/// `append_to_response=aggregate_credits` on a series: everyone who was
+/// in any episode, not only the latest season's cast that `credits` has.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct AggregateCredits {
+    #[serde(default)]
+    pub cast: Vec<AggregateCastMember>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct AggregateCastMember {
+    pub id: i64,
+    pub name: String,
+    pub profile_path: Option<String>,
+    #[serde(default)]
+    pub roles: Vec<AggregateRole>,
+    #[serde(default)]
+    pub total_episode_count: i64,
+    #[serde(default)]
+    pub order: i32,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct AggregateRole {
+    pub character: Option<String>,
+    #[serde(default)]
+    pub episode_count: i64,
+}
+
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct ExternalIds {
     pub imdb_id: Option<String>,
