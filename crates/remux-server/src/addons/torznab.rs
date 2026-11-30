@@ -386,17 +386,17 @@ impl TorznabAddon {
     }
 
     async fn fetch_items(&self, query: &str, cat: &str) -> Result<Vec<TorznabItem>> {
-        let search_url = format!(
-            "{}?t=search&q={}&cat={}&limit={}",
-            self.url,
-            urlencoding::encode(query),
-            cat,
-            MAX_CANDIDATES
-        );
+        let mut search_url = url::Url::parse(&self.url)?;
+        search_url
+            .query_pairs_mut()
+            .append_pair("t", "search")
+            .append_pair("q", query)
+            .append_pair("cat", cat)
+            .append_pair("limit", &MAX_CANDIDATES.to_string());
 
         let resp = self
             .client
-            .get(&search_url)
+            .get(search_url)
             .send()
             .await?;
         if !resp
@@ -891,6 +891,40 @@ fn build_client() -> reqwest::Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn search_preserves_existing_query_and_encoding() {
+        let server = httpmock::MockServer::start();
+        let search = server.mock(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path("/api")
+                .query_param("apikey", "test +&key")
+                .query_param("tag", "first")
+                .query_param("tag", "second")
+                .query_param("t", "search")
+                .query_param("q", "Film + cinéma & more")
+                .query_param("cat", "2000")
+                .query_param("limit", &MAX_CANDIDATES.to_string());
+            then.status(200)
+                .body("<rss><channel/></rss>");
+        });
+        let addon = TorznabAddon {
+            url: format!(
+                "{}?apikey=test%20%2B%26key&tag=first&tag=second#unused",
+                server.url("/api")
+            ),
+            name: "Test".into(),
+            client: build_client(),
+        };
+        assert!(
+            addon
+                .fetch_items("Film + cinéma & more", "2000")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        search.assert_hits(1);
+    }
 
     #[test]
     fn parses_torznab_items() {
