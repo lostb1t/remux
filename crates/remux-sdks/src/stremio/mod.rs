@@ -307,12 +307,22 @@ pub struct GuideProgram {
     pub id: String,
     pub title: Option<String>,
     pub name: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_guide_time")]
     pub start_time: Option<DateTime<Utc>>,
+    #[serde(default, deserialize_with = "deserialize_guide_time")]
     pub end_time: Option<DateTime<Utc>>,
     pub overview: Option<String>,
     pub thumbnail: Option<String>,
     #[serde(default)]
     pub genres: Vec<String>,
+}
+
+fn deserialize_guide_time<'de, D>(de: D) -> Result<Option<DateTime<Utc>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<serde_json::Value>::deserialize(de)?
+        .and_then(|value| serde_json::from_value(value).ok()))
 }
 
 // #[skip_serializing_none]

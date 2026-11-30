@@ -285,8 +285,7 @@ impl CatalogAddon for StremioAddon {
         {
             return Ok(0);
         }
-        let today = chrono::Utc::now().date_naive();
-        let mut total = 0;
+        let mut guide_catalogs = Vec::new();
         for resolved in catalogs
             .iter()
             .filter(|catalog| catalog.enabled)
@@ -315,24 +314,9 @@ impl CatalogAddon for StremioAddon {
                 .extra
                 .iter()
                 .any(|extra| extra.name == "skip");
-            // A local guide day can straddle midnight UTC.
-            for date in [
-                today,
-                today + chrono::Days::new(1),
-                today - chrono::Days::new(1),
-            ] {
-                match svc
-                    .get_guide(id, date, supports_skip)
-                    .await
-                {
-                    Ok(guide) => total += import_guide_programs(&ctx.db, guide).await?,
-                    Err(_) => {
-                        warn!(date = %date, catalog = %resolved.catalog_id, "failed to fetch dated Stremio guide")
-                    }
-                }
-            }
+            guide_catalogs.push((id, supports_skip));
         }
-        Ok(total)
+        refresh_dated_guides(&ctx.db, &svc, &guide_catalogs, chrono::Utc::now()).await
     }
 
     async fn catalog_list(&self, _ctx: &AppContext) -> Result<Vec<CatalogInfo>> {
@@ -510,10 +494,68 @@ impl CatalogAddon for StremioAddon {
     }
 }
 
+async fn refresh_dated_guides(
+    pool: &SqlitePool,
+    service: &stremio_service::StremioService,
+    catalogs: &[(&str, bool)],
+    started: chrono::DateTime<chrono::Utc>,
+) -> Result<usize> {
+    let today = started.date_naive();
+    let mut complete = true;
+    let mut refreshed_channels = HashSet::new();
+    let mut total = 0;
+    for &(catalog, supports_skip) in catalogs {
+        for date in [today, today + chrono::Days::new(1)] {
+            match service
+                .get_guide(catalog, date, supports_skip)
+                .await
+            {
+                Ok(guide) => {
+                    let (count, channels) = import_guide_programs(pool, guide).await?;
+                    total += count;
+                    refreshed_channels.extend(channels);
+                }
+                Err(e) => {
+                    complete = false;
+                    let error = crate::playback::probe::redact_urls_in(&e.to_string());
+                    warn!(%date, %catalog, error = %error, "failed to fetch dated Stremio guide");
+                }
+            }
+        }
+    }
+
+    // Catalogs may contain the same channel. Wait until every date and catalog
+    // has been read before deciding which programmes were absent.
+    if complete {
+        let channels: Vec<_> = refreshed_channels
+            .into_iter()
+            .collect();
+        for chunk in channels.chunks(200) {
+            let mut query = sqlx::QueryBuilder::new(
+                "DELETE FROM media WHERE kind = 'tv_program'
+                 AND json_extract(external_ids, '$.stremio_live_channel_id') IS NOT NULL
+                 AND updated_at < ",
+            );
+            query.push_bind(started.naive_utc());
+            query.push(" AND parent_id IN (");
+            let mut ids = query.separated(", ");
+            for &id in chunk {
+                ids.push_bind(id);
+            }
+            query.push(")");
+            query
+                .build()
+                .execute(pool)
+                .await?;
+        }
+    }
+    Ok(total)
+}
+
 async fn import_guide_programs(
     pool: &SqlitePool,
     guide: Vec<sdks::stremio::GuideChannel>,
-) -> Result<usize> {
+) -> Result<(usize, Vec<Uuid>)> {
     let guide: HashMap<_, _> = guide
         .into_iter()
         .map(|row| {
@@ -527,10 +569,13 @@ async fn import_guide_programs(
         .keys()
         .copied()
         .collect();
-    let channels = db::Media::get_by_ids(pool, &channel_ids).await?;
+    let channels: Vec<_> = db::Media::get_by_ids(pool, &channel_ids)
+        .await?
+        .into_iter()
+        .filter(|channel| channel.kind == db::MediaKind::TvChannel && channel.enabled)
+        .collect();
     let programs: HashMap<_, _> = channels
         .iter()
-        .filter(|channel| channel.kind == db::MediaKind::TvChannel && channel.enabled)
         .flat_map(|channel| {
             let row = &guide[&channel.id];
             row.videos
@@ -545,15 +590,13 @@ async fn import_guide_programs(
     for batch in rows.chunks(500) {
         db::Media::upsert(pool, batch).await?;
     }
-    let refreshed_channels: HashSet<_> = rows
-        .iter()
-        .filter_map(|row| row.parent_id)
-        .collect();
-    let refreshed_channels: Vec<_> = refreshed_channels
-        .into_iter()
-        .collect();
-    crate::iptv::prune_expired_programs(pool, &refreshed_channels).await?;
-    Ok(rows.len())
+    Ok((
+        rows.len(),
+        channels
+            .into_iter()
+            .map(|channel| channel.id)
+            .collect(),
+    ))
 }
 
 fn guide_program(
@@ -2300,6 +2343,108 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn native_epg_prunes_only_after_both_days_succeed() {
+        let pool = db::connect("sqlite::memory:", 10_000)
+            .await
+            .unwrap();
+        db::migrate(&pool)
+            .await
+            .unwrap();
+        let channel = db::Media {
+            id: common::stable_media_uuid(&db::MediaKind::TvChannel, "station:one"),
+            title: "One".to_owned(),
+            kind: db::MediaKind::TvChannel,
+            enabled: true,
+            ..Default::default()
+        };
+        let cancelled = db::Media {
+            id: Uuid::new_v4(),
+            title: "Cancelled".to_owned(),
+            kind: db::MediaKind::TvProgram,
+            parent_id: Some(channel.id),
+            external_ids: db::ExternalIds {
+                stremio_live_channel_id: Some("station:one".to_owned()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let listing_program = db::Media {
+            id: Uuid::new_v4(),
+            title: "Catalog event".to_owned(),
+            external_ids: Default::default(),
+            ..cancelled.clone()
+        };
+        db::Media::upsert(
+            &pool,
+            &[channel, cancelled.clone(), listing_program.clone()],
+        )
+        .await
+        .unwrap();
+        sqlx::query("UPDATE media SET updated_at = '2000-01-01 00:00:00' WHERE kind = 'tv_program'")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let server = httpmock::MockServer::start();
+        let service =
+            stremio_service::StremioService::from_url(&server.base_url()).unwrap();
+        let started = chrono::Utc::now();
+        let today = started.date_naive();
+        let tomorrow = today + chrono::Days::new(1);
+        let today_path = format!("/catalog/tv/channels/date={today}.json");
+        let tomorrow_path = format!("/catalog/tv/channels/date={tomorrow}.json");
+        let today_mock = server.mock(|when, then| {
+            when.path(&today_path);
+            then.json_body(serde_json::json!({"metasDetailed": [{
+                "id": "station:one",
+                "videos": [{
+                    "id": "replacement",
+                    "title": "Replacement",
+                    "startTime": format!("{today}T20:00:00Z"),
+                    "endTime": format!("{today}T20:30:00Z")
+                }]
+            }]}));
+        });
+        let mut failed = server.mock(|when, then| {
+            when.path(&tomorrow_path);
+            then.status(404);
+        });
+
+        refresh_dated_guides(&pool, &service, &[("channels", false)], started)
+            .await
+            .unwrap();
+        assert!(
+            db::Media::get_by_id(&pool, &cancelled.id)
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        failed.delete();
+        let tomorrow_mock = server.mock(|when, then| {
+            when.path(&tomorrow_path);
+            then.json_body(serde_json::json!({"metasDetailed": []}));
+        });
+        refresh_dated_guides(&pool, &service, &[("channels", false)], started)
+            .await
+            .unwrap();
+        assert!(
+            db::Media::get_by_id(&pool, &cancelled.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            db::Media::get_by_id(&pool, &listing_program.id)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        today_mock.assert_hits(2);
+        tomorrow_mock.assert_hits(1);
+    }
+
+    #[tokio::test]
     async fn native_epg_import_keeps_programmes_on_enabled_channels() {
         let pool = db::connect("sqlite::memory:", 10_000)
             .await
@@ -2343,13 +2488,15 @@ mod tests {
         assert_eq!(
             import_guide_programs(&pool, guide.clone())
                 .await
-                .unwrap(),
+                .unwrap()
+                .0,
             1
         );
         assert_eq!(
             import_guide_programs(&pool, guide)
                 .await
-                .unwrap(),
+                .unwrap()
+                .0,
             1
         );
 

@@ -198,7 +198,11 @@ impl Task for RefreshIptvTask {
                     Ok(count) => {
                         info!(addon = %addon_id, programs = count, "imported catalog EPG")
                     }
-                    Err(_) => warn!(addon = %addon_id, "failed to import catalog EPG"),
+                    Err(e) => {
+                        let error =
+                            crate::playback::probe::redact_urls_in(&e.to_string());
+                        warn!(addon = %addon_id, error = %error, "failed to import catalog EPG");
+                    }
                 }
             }
             let epg_url = if let Some(url) = custom_epg_url {

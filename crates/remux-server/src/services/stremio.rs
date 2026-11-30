@@ -207,11 +207,10 @@ impl StremioService {
                     skip: (offset != 0).then_some(offset),
                 }))
                 .await;
-            let page = match page {
-                Ok(page) => page.metas_detailed,
-                Err(e) if offset != 0 && is_404(&e) => break,
-                Err(e) => return Err(e.into()),
-            };
+            let page = page?.metas_detailed;
+            if page.is_empty() {
+                break;
+            }
             offset += page.len();
             let previous_len = channels.len();
             channels.extend(
@@ -224,8 +223,13 @@ impl StremioService {
                         )
                     }),
             );
-            if !supports_skip || channels.len() == previous_len {
+            if !supports_skip {
                 break;
+            }
+            if channels.len() == previous_len {
+                return Err(anyhow!(
+                    "Stremio guide pagination stopped advancing at offset {offset}"
+                ));
             }
         }
         Ok(channels)
@@ -447,6 +451,11 @@ mod tests {
                     "title": "Evening News",
                     "startTime": "2026-11-30T20:00:00Z",
                     "endTime": "2026-11-30T20:30:00Z"
+                }, {
+                    "id": "bad-timestamp",
+                    "title": "Unscheduled",
+                    "startTime": "not a timestamp",
+                    "endTime": "2026-11-30T21:00:00Z"
                 }]
             }]}));
         });
@@ -469,8 +478,37 @@ mod tests {
                 .as_deref(),
             Some("Evening News")
         );
+        assert!(
+            pages[0].videos[1]
+                .start_time
+                .is_none()
+        );
         first.assert_hits(1);
         second.assert_hits(1);
+    }
+
+    #[tokio::test]
+    async fn native_epg_repeated_page_is_not_a_complete_guide() {
+        let server = httpmock::MockServer::start();
+        for path in [
+            "/catalog/tv/channels/date=2026-11-30.json",
+            "/catalog/tv/channels/date=2026-11-30&skip=1.json",
+        ] {
+            server.mock(|when, then| {
+                when.path(path);
+                then.json_body(
+                    serde_json::json!({"metasDetailed": [{"id": "station:one"}]}),
+                );
+            });
+        }
+        let service = StremioService::from_url(&server.base_url()).unwrap();
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
+        assert!(
+            service
+                .get_guide("channels", date, true)
+                .await
+                .is_err()
+        );
     }
 
     #[test]
