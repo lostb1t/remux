@@ -414,19 +414,16 @@ impl CatalogAddon for IptvAddon {
                 .as_deref()
                 .unwrap_or("");
 
-            let category_kinds =
+            let categories =
                 iptv::fetch_xtream_categories(&client, &self.m3u_url, user, pass).await;
-            debug!(
-                categories = category_kinds.len(),
-                "fetched Xtream categories"
-            );
+            debug!(categories = categories.len(), "fetched Xtream categories");
 
             match iptv::fetch_xtream_channels(
                 &client,
                 &self.m3u_url,
                 user,
                 pass,
-                &category_kinds,
+                &categories,
             )
             .await
             {

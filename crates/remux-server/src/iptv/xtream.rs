@@ -32,14 +32,22 @@ pub struct XtreamCategory {
     pub category_name: Option<String>,
 }
 
-/// Fetch live categories and return a map of `category_id → ProgramKind`.
+/// A live category from `get_live_categories`: its display name and the
+/// programme kind its name maps to, if any.
+#[derive(Debug, Clone)]
+pub struct LiveCategory {
+    pub name: String,
+    pub kind: Option<ProgramKind>,
+}
+
+/// Fetch live categories and return a map of `category_id → LiveCategory`.
 /// Returns an empty map on failure (non-fatal).
 pub async fn fetch_xtream_categories(
     client: &reqwest::Client,
     server: &str,
     username: &str,
     password: &str,
-) -> HashMap<String, ProgramKind> {
+) -> HashMap<String, LiveCategory> {
     let base = server.trim_end_matches('/');
     let url = format!(
         "{}/player_api.php?username={}&password={}&action=get_live_categories",
@@ -58,17 +66,21 @@ pub async fn fetch_xtream_categories(
     else {
         return HashMap::new();
     };
+    categories_by_id(cats)
+}
+
+fn categories_by_id(cats: Vec<XtreamCategory>) -> HashMap<String, LiveCategory> {
     cats.into_iter()
         .filter_map(|c| {
             let id = json_value_to_string(
                 c.category_id
                     .as_ref()?,
             )?;
-            let kind = super::parse_program_kind(
-                c.category_name
-                    .as_deref()?,
-            )?;
-            Some((id, kind))
+            let name = c
+                .category_name
+                .filter(|n| !n.is_empty())?;
+            let kind = super::parse_program_kind(&name);
+            Some((id, LiveCategory { name, kind }))
         })
         .collect()
 }
@@ -83,7 +95,7 @@ pub async fn fetch_xtream_channels(
     server: &str,
     username: &str,
     password: &str,
-    category_kinds: &HashMap<String, ProgramKind>,
+    categories: &HashMap<String, LiveCategory>,
 ) -> Result<Vec<M3uChannel>> {
     let base = server
         .trim_end_matches('/')
@@ -94,7 +106,7 @@ pub async fn fetch_xtream_channels(
     );
     let username = username.to_owned();
     let password = password.to_owned();
-    let category_kinds = category_kinds.clone();
+    let categories = categories.clone();
 
     let resp = client
         .get(&url)
@@ -117,7 +129,7 @@ pub async fn fetch_xtream_channels(
             base: String,
             username: String,
             password: String,
-            category_kinds: HashMap<String, ProgramKind>,
+            categories: HashMap<String, LiveCategory>,
         }
 
         impl<'de> Visitor<'de> for StreamCollector {
@@ -138,7 +150,7 @@ pub async fn fetch_xtream_channels(
                         &self.base,
                         &self.username,
                         &self.password,
-                        &self.category_kinds,
+                        &self.categories,
                     ) {
                         channels.push(ch);
                     }
@@ -151,7 +163,7 @@ pub async fn fetch_xtream_channels(
             base,
             username,
             password,
-            category_kinds,
+            categories,
         })
         .map_err(anyhow::Error::from)
     })
@@ -163,7 +175,7 @@ fn stream_to_channel(
     base: &str,
     username: &str,
     password: &str,
-    category_kinds: &HashMap<String, ProgramKind>,
+    categories: &HashMap<String, LiveCategory>,
 ) -> Option<M3uChannel> {
     let name = s
         .name
@@ -171,13 +183,19 @@ fn stream_to_channel(
     let stream_id = stream_id_to_string(&s.stream_id?)?;
     let stream_url = format!("{}/{}/{}/{}", base, username, password, stream_id);
 
-    let program_kind = s
+    // Most providers send only `category_id` on a stream, so the name comes
+    // from the category list when the stream itself has none.
+    let category = s
         .category_id
         .as_ref()
         .and_then(json_value_to_string)
-        .as_deref()
-        .and_then(|id| category_kinds.get(id))
-        .cloned()
+        .and_then(|id| categories.get(&id));
+
+    let program_kind = category
+        .and_then(|c| {
+            c.kind
+                .clone()
+        })
         .or_else(|| {
             s.category_name
                 .as_deref()
@@ -186,7 +204,13 @@ fn stream_to_channel(
 
     let group = s
         .category_name
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            category.map(|c| {
+                c.name
+                    .clone()
+            })
+        });
 
     Some(M3uChannel {
         tvg_id: s
@@ -554,5 +578,88 @@ fn parse_rating(v: &serde_json::Value) -> Option<f64> {
             .parse()
             .ok(),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn categories() -> HashMap<String, LiveCategory> {
+        categories_by_id(
+            serde_json::from_str(
+                r#"[
+                    {"category_id": "7", "category_name": "Sports HD"},
+                    {"category_id": 12, "category_name": "Kids"},
+                    {"category_id": "13", "category_name": ""},
+                    {"category_name": "No id"}
+                ]"#,
+            )
+            .unwrap(),
+        )
+    }
+
+    fn stream(json: &str) -> M3uChannel {
+        stream_to_channel(
+            serde_json::from_str(json).unwrap(),
+            "http://host",
+            "user",
+            "pass",
+            &categories(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn categories_by_id_keeps_named_categories() {
+        let categories = categories();
+        assert_eq!(categories.len(), 2);
+        assert_eq!(categories["7"].name, "Sports HD");
+        assert_eq!(categories["12"].name, "Kids");
+    }
+
+    #[test]
+    fn stream_without_category_name_takes_group_from_category_list() {
+        let channel = stream(r#"{"name": "Ch 1", "stream_id": 1, "category_id": "7"}"#);
+        assert_eq!(
+            channel
+                .group
+                .as_deref(),
+            Some("Sports HD")
+        );
+        assert_eq!(channel.program_kind, Some(ProgramKind::Sports));
+
+        // Numeric category ids match the same entry.
+        let channel = stream(r#"{"name": "Ch 2", "stream_id": 2, "category_id": 12}"#);
+        assert_eq!(
+            channel
+                .group
+                .as_deref(),
+            Some("Kids")
+        );
+        assert_eq!(channel.program_kind, Some(ProgramKind::Kids));
+    }
+
+    #[test]
+    fn stream_category_name_wins_over_category_list() {
+        let channel = stream(
+            r#"{"name": "Ch 1", "stream_id": 1, "category_id": "7", "category_name": "Own group"}"#,
+        );
+        assert_eq!(
+            channel
+                .group
+                .as_deref(),
+            Some("Own group")
+        );
+    }
+
+    #[test]
+    fn stream_with_unknown_category_has_no_group() {
+        let channel =
+            stream(r#"{"name": "Ch 1", "stream_id": 1, "category_id": "99"}"#);
+        assert_eq!(channel.group, None);
+
+        let channel = stream(r#"{"name": "Ch 2", "stream_id": 2}"#);
+        assert_eq!(channel.group, None);
     }
 }
