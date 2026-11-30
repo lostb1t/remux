@@ -636,18 +636,15 @@ async fn create_hls_session(
         let session_video_bitrate = if video_codec.is_copy() {
             None
         } else {
-            resolved_media
-                .probe_data
-                .as_ref()
-                .and_then(|p| p.video_bitrate())
-                .map(|b| {
-                    let source = b as u32;
-                    let target = q
-                        .video_bit_rate
-                        .map_or(source, |v| source.min(v as u32));
-                    q.max_streaming_bitrate
-                        .map_or(target, |c| target.min(c as u32))
-                })
+            Some(crate::playback::engine::effective_video_bitrate(
+                resolved_media
+                    .probe_data
+                    .as_ref()
+                    .and_then(|p| p.video_bitrate()),
+                q.video_bit_rate
+                    .map(i64::from),
+                q.max_streaming_bitrate,
+            ))
         };
         let session_hw_accel = if video_codec.is_copy() {
             None
@@ -744,18 +741,7 @@ async fn create_hls_session(
             max_height: q
                 .max_height
                 .map(|v| v as u32),
-            video_bitrate: resolved_media
-                .probe_data
-                .as_ref()
-                .and_then(|p| p.video_bitrate())
-                .map(|b| {
-                    let source = b as u32;
-                    let target = q
-                        .video_bit_rate
-                        .map_or(source, |v| source.min(v as u32));
-                    q.max_streaming_bitrate
-                        .map_or(target, |c| target.min(c as u32))
-                }),
+            video_bitrate: session_video_bitrate,
             audio_bitrate: q
                 .audio_bit_rate
                 .map(|v| v as u32),
@@ -1820,6 +1806,7 @@ async fn hls_segment_inner(
                     let audio_channels = s.audio_channels;
                     let subtitle_stream_index = s.subtitle_stream_index;
                     let burn_subtitle = s.burn_subtitle;
+                    let video_bitrate = s.video_bitrate;
                     drop(s);
 
                     // Kill running FFmpeg and clean up stale segments (params
@@ -1877,9 +1864,7 @@ async fn hls_segment_inner(
                         max_height: q
                             .max_height
                             .map(|v| v as u32),
-                        video_bitrate: q
-                            .video_bit_rate
-                            .map(|v| v as u32),
+                        video_bitrate,
                         audio_bitrate: q
                             .audio_bit_rate
                             .map(|v| v as u32),
