@@ -962,6 +962,14 @@ pub trait IndexAddon: Send + Sync {
 #[async_trait]
 pub trait CatalogAddon: Send + Sync {
     async fn catalog_list(&self, ctx: &AppContext) -> Result<Vec<CatalogInfo>>;
+    async fn refresh_catalog_guides(
+        &self,
+        _ctx: &AppContext,
+        _catalogs: &[ResolvedCatalog],
+    ) -> Result<usize> {
+        Ok(0)
+    }
+
     async fn catalog_stream(
         &self,
         ctx: &AppContext,

@@ -163,7 +163,7 @@ impl Task for RefreshIptvTask {
         let epg_progress = progress.scaled(50.0, 100.0);
         let client = reqwest::Client::new();
 
-        for (idx, (runtime, _)) in iptv_runtimes
+        for (idx, (runtime, catalogs)) in iptv_runtimes
             .iter()
             .enumerate()
         {
@@ -187,6 +187,24 @@ impl Task for RefreshIptvTask {
             let custom_epg_url = config["epg_url"]
                 .as_str()
                 .filter(|s| !s.is_empty());
+            if custom_epg_url.is_none()
+                && let Some(source) = &runtime.catalog
+            {
+                match source
+                    .refresh_catalog_guides(&ctx, catalogs)
+                    .await
+                {
+                    Ok(0) => (),
+                    Ok(count) => {
+                        info!(addon = %addon_id, programs = count, "imported catalog EPG")
+                    }
+                    Err(e) => {
+                        let error =
+                            crate::playback::probe::redact_urls_in(&e.to_string());
+                        warn!(addon = %addon_id, error = %error, "failed to import catalog EPG");
+                    }
+                }
+            }
             let epg_url = if let Some(url) = custom_epg_url {
                 url.to_string()
             } else if kind == "iptv-xtream" {
