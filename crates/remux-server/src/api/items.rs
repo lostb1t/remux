@@ -4274,11 +4274,19 @@ pub struct UpdateItemRequest {
     lock_data: Option<bool>,
 }
 
+/// Remux extension: the metadata language an item edit's Name and Overview
+/// are saved in, instead of the admin's own.
+#[derive(Debug, Deserialize)]
+pub struct EditLanguageQuery {
+    language: Option<remux_sdks::remux::MetadataLanguage>,
+}
+
 #[post("/items/{id}")]
 pub async fn update_item(
     State(state): State<AppState>,
     session: auth::AdminSession,
     PlayableItemId { id, .. }: PlayableItemId,
+    Query(edit): Query<EditLanguageQuery>,
     Json(payload): Json<UpdateItemRequest>,
 ) -> Result<StatusCode> {
     let mut media = db::Media::get_by_id(
@@ -4289,12 +4297,14 @@ pub async fn update_item(
     )
     .await?
     .context_not_found("Item not found")?;
-    // Name and Overview are edited in the admin's own metadata language.
+    // Name and Overview are edited in the requested language, or else the
+    // admin's own metadata language.
     let editor_language = session
-        .metadata_language(
+        .editing_language(
             &state
                 .ctx
                 .db,
+            edit.language,
         )
         .await;
 
@@ -10612,6 +10622,65 @@ mod tests {
             .await
             .assert_status(http::StatusCode::NO_CONTENT);
         assert_eq!(description().await, None);
+    }
+
+    /// `?language=` saves Name and Overview for that language's readers and
+    /// leaves the server-language row alone.
+    #[tokio::test]
+    async fn update_item_saves_name_in_the_requested_language() {
+        let (server, guard, token) = authenticated_server().await;
+        let db = &guard
+            .0
+            .db;
+        let auth = auth_header_with_token(&token);
+        let movie =
+            insert_media(db, "Server Title", db::MediaKind::Movie, "tt1000907").await;
+        let update = |query: &str| {
+            server
+                .post(&format!("/items/{}{query}", movie.id))
+                .add_header(
+                    http::header::AUTHORIZATION,
+                    HeaderValue::from_str(&auth).unwrap(),
+                )
+                .json(&serde_json::json!({ "Name": "Titulo", "Overview": "Trama." }))
+        };
+
+        update("?language=es")
+            .await
+            .assert_status(http::StatusCode::NO_CONTENT);
+        let stored = db::Media::get_by_id(db, &movie.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.title, "Server Title");
+        assert_eq!(stored.description, None);
+        let es = db::MediaTranslation::get_for_media_ids(
+            db,
+            &[movie.id],
+            &"es"
+                .parse()
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .remove(&movie.id)
+        .unwrap();
+        assert_eq!(
+            es.title
+                .as_deref(),
+            Some("Titulo")
+        );
+        assert_eq!(
+            es.description
+                .as_deref(),
+            Some("Trama.")
+        );
+        assert_eq!(es.source, db::TranslationSource::Manual);
+
+        update("?language=english")
+            .expect_failure()
+            .await
+            .assert_status(http::StatusCode::BAD_REQUEST);
     }
 
     async fn set_policy_filter(db: &sqlx::SqlitePool, filter: CollectionFilter) {

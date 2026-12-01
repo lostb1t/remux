@@ -478,6 +478,30 @@ impl AuthSession {
                 .as_deref(),
         )
     }
+    /// The language an admin's edit applies to: `requested` when given,
+    /// otherwise their own metadata language. `None` means the server
+    /// language, stored on the media row.
+    pub async fn editing_language(
+        &self,
+        db: &SqlitePool,
+        requested: Option<remux_sdks::remux::MetadataLanguage>,
+    ) -> Option<remux_sdks::remux::MetadataLanguage> {
+        let Some(language) = requested else {
+            return self
+                .metadata_language(db)
+                .await;
+        };
+        let server: Option<remux_sdks::remux::MetadataLanguage> =
+            db::Settings::get_config_or_default(db)
+                .await
+                .preferred_metadata_language
+                .and_then(|s| {
+                    s.parse()
+                        .ok()
+                });
+        (!server.is_some_and(|s| language.is_covered_by(&s))).then_some(language)
+    }
+
     /// What this user sees instead of the server-language text and Primary
     /// image of `media`, for turning it into a response.
     pub async fn translations<'a>(

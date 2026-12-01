@@ -145,6 +145,8 @@ impl MediaImage {
     }
 
     /// User-upload save: INSERT OR REPLACE with a fresh UUID (busts image cache).
+    /// Provider images of `kind` in other languages are dropped so the upload
+    /// shows for every reader without an upload of their own.
     pub async fn save(
         db: &SqlitePool,
         media_id: Uuid,
@@ -188,8 +190,9 @@ impl MediaImage {
         Ok(())
     }
 
-    /// Delete `kind`'s images in every non-default language, so an admin's
-    /// upload or removal applies to every reader.
+    /// Delete `kind`'s provider images in every non-default language, so an
+    /// admin's upload or removal applies to every reader. Images an admin
+    /// uploaded for one language are kept.
     async fn delete_translated(
         db: &SqlitePool,
         media_id: Uuid,
@@ -197,7 +200,8 @@ impl MediaImage {
     ) -> Result<(), sqlx::Error> {
         sqlx::query(
             "DELETE FROM media_images \
-             WHERE media_id = ? AND image_type = ? AND language IS NOT NULL",
+             WHERE media_id = ? AND image_type = ? AND language IS NOT NULL \
+               AND path LIKE 'http%'",
         )
         .bind(media_id)
         .bind(kind.to_string())
@@ -208,8 +212,9 @@ impl MediaImage {
 
     /// Store provider images in non-default languages, as `(media id,
     /// language, kind, url)`. One for a kind whose default image is a local
-    /// file (an upload) is skipped, so the upload shows in every language.
-    /// As in [`Self::sync_from_media`], a changed URL gets a new id.
+    /// file (an upload) is skipped, so the upload shows in every language,
+    /// and an admin's upload for that language is never replaced. As in
+    /// [`Self::sync_from_media`], a changed URL gets a new id.
     pub async fn upsert_translated(
         db: &SqlitePool,
         rows: &[(Uuid, &str, ImageKind, &str)],
@@ -225,7 +230,8 @@ impl MediaImage {
                  ON CONFLICT (media_id, image_type, image_index, language) \
                    WHERE language IS NOT NULL \
                  DO UPDATE SET id = excluded.id, path = excluded.path \
-                 WHERE media_images.path <> excluded.path",
+                 WHERE media_images.path LIKE 'http%' \
+                   AND media_images.path <> excluded.path",
             )
             .bind(Uuid::new_v4())
             .bind(media_id)
@@ -236,6 +242,59 @@ impl MediaImage {
             .await?;
         }
         Ok(())
+    }
+
+    /// Save an admin's upload of `kind` for readers of `language`, with a
+    /// fresh id so clients drop the cached image. Provider refreshes keep it.
+    pub async fn save_translated(
+        db: &SqlitePool,
+        media_id: Uuid,
+        kind: ImageKind,
+        language: &remux_sdks::remux::MetadataLanguage,
+        path: &str,
+        width: Option<i64>,
+        height: Option<i64>,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "INSERT INTO media_images \
+             (id, media_id, image_type, image_index, path, width, height, language) \
+             VALUES (?, ?, ?, 0, ?, ?, ?, ?) \
+             ON CONFLICT (media_id, image_type, image_index, language) \
+               WHERE language IS NOT NULL \
+             DO UPDATE SET id = excluded.id, path = excluded.path, \
+               width = excluded.width, height = excluded.height",
+        )
+        .bind(Uuid::new_v4())
+        .bind(media_id)
+        .bind(kind.to_string())
+        .bind(path)
+        .bind(width)
+        .bind(height)
+        .bind(language.as_str())
+        .execute(db)
+        .await?;
+        Ok(())
+    }
+
+    /// Delete `kind`'s image for readers of exactly `language`, returning
+    /// its path. They see the default image until a refresh stores a
+    /// provider one again.
+    pub async fn delete_for_language(
+        db: &SqlitePool,
+        media_id: Uuid,
+        kind: ImageKind,
+        language: &remux_sdks::remux::MetadataLanguage,
+    ) -> Result<Option<String>, sqlx::Error> {
+        sqlx::query_scalar(
+            "DELETE FROM media_images \
+             WHERE media_id = ? AND image_type = ? AND image_index = 0 AND language = ? \
+             RETURNING path",
+        )
+        .bind(media_id)
+        .bind(kind.to_string())
+        .bind(language.as_str())
+        .fetch_optional(db)
+        .await
     }
 
     /// `kind` images in `language`'s fallback tags (`pt-br`, then `pt`) for
