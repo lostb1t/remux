@@ -346,8 +346,9 @@ pub async fn report_playback_progress(
     {
         data.item_id = report_item_id(&state, &session, &data).await;
     }
-    // Jellyfin clients keep reporting while paused, so the transition is what
-    // marks a real pause; the position is read before the session is updated.
+    // Jellyfin clients report progress every few seconds whether playing or
+    // paused, so only a change of pause state is an event; the state is read
+    // before the session is updated.
     let was_paused = state
         .ctx
         .sessions
@@ -459,7 +460,9 @@ pub async fn report_playback_progress(
                     video_is_copied: current_playback.video_is_copied(),
                 }));
         }
-        if data.is_paused && !was_paused {
+        // A pause, or a resume of a paused session: plain progress reports
+        // emit nothing.
+        if data.is_paused != was_paused {
             state
                 .ctx
                 .signals
@@ -471,7 +474,7 @@ pub async fn report_playback_progress(
                     position_ticks: data
                         .position_ticks
                         .unwrap_or(0),
-                    is_paused: true,
+                    is_paused: data.is_paused,
                     ..PlaybackContext::from_parts(
                         &session,
                         &data,
@@ -1722,6 +1725,11 @@ mod e2e_tests {
 
     use crate::{
         AppContext,
+        addons::media_tracker::{
+            MediaTrackerAddon, MediaTrackerCapabilities, MediaTrackerCredentials,
+            MediaTrackerCtx, MediaTrackerEvent, MediaTrackerEventKind,
+            MediaTrackerResult, MediaTrackerTarget,
+        },
         integration_test::{
             AUTH_HEADER, auth_header_with_token, authenticated_server,
             insert_test_source, seed_movie,
@@ -2195,6 +2203,139 @@ mod e2e_tests {
     }
 
     type Transcode = Arc<tokio::sync::RwLock<TranscodeSession>>;
+
+    /// Records the playback events a connected tracker is sent.
+    #[derive(Default)]
+    struct RecordingTracker(std::sync::Mutex<Vec<&'static str>>);
+
+    impl RecordingTracker {
+        fn sent(&self) -> Vec<&'static str> {
+            self.0
+                .lock()
+                .unwrap()
+                .clone()
+        }
+    }
+
+    impl crate::addons::AddonKind for RecordingTracker {
+        fn id(&self) -> &'static str {
+            "scripted"
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl MediaTrackerAddon for RecordingTracker {
+        fn capabilities(&self) -> MediaTrackerCapabilities {
+            MediaTrackerCapabilities {
+                supported_events: vec![
+                    MediaTrackerEventKind::PlaybackStart,
+                    MediaTrackerEventKind::PlaybackProgress,
+                ],
+                ..Default::default()
+            }
+        }
+
+        async fn on_event(
+            &self,
+            event: &MediaTrackerEvent,
+            _target: &MediaTrackerTarget,
+            _creds: &MediaTrackerCredentials,
+            _ctx: &MediaTrackerCtx,
+        ) -> MediaTrackerResult<()> {
+            let name = match event {
+                MediaTrackerEvent::PlaybackStart { .. } => "start",
+                MediaTrackerEvent::PlaybackProgress {
+                    is_paused: true, ..
+                } => "pause",
+                MediaTrackerEvent::PlaybackProgress {
+                    is_paused: false, ..
+                } => "resume",
+                _ => "other",
+            };
+            self.0
+                .lock()
+                .unwrap()
+                .push(name);
+            Ok(())
+        }
+    }
+
+    /// Clients report progress every few seconds, playing or paused. Only a
+    /// change of pause state reaches a tracker, so a pause, a resume and a
+    /// second pause each arrive once and plain progress costs nothing.
+    #[tokio::test]
+    async fn pause_resume_pause_reach_a_tracker_once_each_and_plain_progress_never() {
+        let (server, guard, token) = authenticated_server().await;
+        let ctx = &guard.0;
+        let auth = auth_header_with_token(&token);
+        let tracker = Arc::new(RecordingTracker::default());
+        let addon = crate::integration_test::register_media_tracker(
+            ctx,
+            "recording",
+            tracker.clone(),
+        )
+        .await;
+        crate::db::UserMediaTracker::new(
+            test_user_id(ctx).await,
+            addon.id,
+            Default::default(),
+            vec![
+                MediaTrackerEventKind::PlaybackStart,
+                MediaTrackerEventKind::PlaybackProgress,
+            ],
+        )
+        .upsert(&ctx.db)
+        .await
+        .unwrap();
+        let item = seed_movie(ctx)
+            .await
+            .id;
+        let state = |minutes: i64, paused: bool| {
+            json!({
+                "ItemId": item,
+                "PlaySessionId": "psid",
+                "PositionTicks": minutes * 60 * 10_000_000i64,
+                "IsPaused": paused,
+            })
+        };
+        let arrived = async |n: usize| {
+            for _ in 0..200 {
+                if tracker
+                    .sent()
+                    .len()
+                    >= n
+                {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+
+        report(&server, &auth, "/sessions/playing", state(0, false)).await;
+        arrived(1).await;
+        for (minutes, paused, expected) in [
+            (1, false, 1),
+            (2, false, 1),
+            (3, true, 2),
+            (3, true, 2),
+            (4, false, 3),
+            (5, false, 3),
+            (6, true, 4),
+            (6, true, 4),
+        ] {
+            report(
+                &server,
+                &auth,
+                "/sessions/playing/progress",
+                state(minutes, paused),
+            )
+            .await;
+            arrived(expected).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+        assert_eq!(tracker.sent(), ["start", "pause", "resume", "pause"]);
+    }
 
     async fn test_user_id(ctx: &AppContext) -> Uuid {
         crate::db::User::get_by_username(&ctx.db, "test")

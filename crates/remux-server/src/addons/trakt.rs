@@ -10,11 +10,7 @@ use remux_sdks::{
     trakt::{self, TraktAuth},
 };
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 use uuid::Uuid;
 
 use super::{
@@ -162,9 +158,6 @@ pub struct TraktAddon {
     client: RestClient<TraktAuth>,
     /// `/oauth` calls: sent once, never parked (see `trakt_oauth_client`).
     oauth: RestClient<TraktAuth>,
-    /// Items each token is scrobbling, and whether they are paused. Clients
-    /// report progress every few seconds; only a pause or a resume is sent.
-    paused: Mutex<HashMap<String, bool>>,
 }
 
 impl TraktAddon {
@@ -184,24 +177,7 @@ impl TraktAddon {
             client_secret,
             client,
             oauth,
-            paused: Mutex::default(),
         })
-    }
-
-    /// Records the item's new pause state, and says whether it changed.
-    fn set_paused(&self, key: &str, paused: bool) -> bool {
-        let mut map = self
-            .paused
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        map.insert(key.to_string(), paused) != Some(paused)
-    }
-
-    fn forget(&self, key: &str) {
-        self.paused
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(key);
     }
 
     async fn scrobble(
@@ -651,7 +627,6 @@ impl MediaTrackerAddon for TraktAddon {
         match event {
             MediaTrackerEvent::PlaybackStart { position_ticks } => {
                 let item = scrobble_item(target)?;
-                self.set_paused(&format!("{access_token}{item}"), false);
                 self.scrobble(
                     access_token,
                     Start,
@@ -664,15 +639,13 @@ impl MediaTrackerAddon for TraktAddon {
                 position_ticks,
                 is_paused,
             } => {
-                let item = scrobble_item(target)?;
-                if !self.set_paused(&format!("{access_token}{item}"), *is_paused) {
-                    return Ok(());
-                }
+                // Only pauses and resumes get here: a resume starts the
+                // scrobble again, as Trakt expects.
                 let action = if *is_paused { Pause } else { Start };
                 self.scrobble(
                     access_token,
                     action,
-                    item,
+                    scrobble_item(target)?,
                     progress_percent(*position_ticks, target),
                 )
                 .await
@@ -682,7 +655,6 @@ impl MediaTrackerAddon for TraktAddon {
                 played,
             } => {
                 let item = scrobble_item(target)?;
-                self.forget(&format!("{access_token}{item}"));
                 let progress =
                     stop_progress(progress_percent(*position_ticks, target), *played);
                 self.scrobble(access_token, Stop, item, progress)
@@ -1216,8 +1188,11 @@ mod tests {
 
     const MINUTE: i64 = 60 * TICKS_PER_SECOND;
 
+    /// Pause and resume each arrive once, from the session: a pause is
+    /// scrobble/pause, a resume starts the scrobble again, and a second pause
+    /// after a resume is sent too.
     #[tokio::test]
-    async fn playback_scrobbles_start_pause_resume_and_stop_once_each() {
+    async fn pause_resume_and_pause_again_scrobble_pause_start_pause() {
         let server = MockServer::start();
         let item = json!({ "movie": { "ids": { "tmdb": 949 } } });
         let scrobble = |action: &str, progress: f64| {
@@ -1234,7 +1209,8 @@ mod tests {
         };
         let start = scrobble("start", 0.0);
         let pause = scrobble("pause", 25.0);
-        let resume = scrobble("start", 50.0);
+        let resume = scrobble("start", 25.0);
+        let pause_again = scrobble("pause", 50.0);
         let stop = scrobble("stop", 100.0);
         let trakt = addon(&server);
         let target = movie(Some(100 * 60));
@@ -1250,26 +1226,16 @@ mod tests {
                     .unwrap()
             }
         };
+        let progress =
+            |minutes: i64, is_paused: bool| MediaTrackerEvent::PlaybackProgress {
+                position_ticks: minutes * MINUTE,
+                is_paused,
+            };
 
         send(MediaTrackerEvent::PlaybackStart { position_ticks: 0 }).await;
-        // Plain progress reports send nothing.
-        send(MediaTrackerEvent::PlaybackProgress {
-            position_ticks: 10 * MINUTE,
-            is_paused: false,
-        })
-        .await;
-        for _ in 0..2 {
-            send(MediaTrackerEvent::PlaybackProgress {
-                position_ticks: 25 * MINUTE,
-                is_paused: true,
-            })
-            .await;
-        }
-        send(MediaTrackerEvent::PlaybackProgress {
-            position_ticks: 50 * MINUTE,
-            is_paused: false,
-        })
-        .await;
+        send(progress(25, true)).await;
+        send(progress(25, false)).await;
+        send(progress(50, true)).await;
         // Remux counted it played below Trakt's own 80%: Trakt still gets a play.
         send(MediaTrackerEvent::PlaybackStop {
             position_ticks: 75 * MINUTE,
@@ -1280,6 +1246,7 @@ mod tests {
         start.assert_hits(1);
         pause.assert_hits(1);
         resume.assert_hits(1);
+        pause_again.assert_hits(1);
         stop.assert_hits(1);
     }
 

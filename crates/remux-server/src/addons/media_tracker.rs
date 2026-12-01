@@ -133,6 +133,7 @@ pub enum MediaTrackerEvent {
     PlaybackStart {
         position_ticks: i64,
     },
+    /// Sent only when playback pauses or resumes, never for plain progress.
     PlaybackProgress {
         position_ticks: i64,
         is_paused: bool,
