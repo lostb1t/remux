@@ -973,6 +973,60 @@ where
     Some(tracing_opentelemetry::layer().with_tracer(tracer))
 }
 
+/// Field formatter that is a distinct type per layer. Every `fmt` layer
+/// stores a span's formatted fields in the span's extensions keyed by the
+/// formatter type, so layers sharing one type share (and append to) a single
+/// string: the file layer would write the stdout layer's ANSI escapes, and a
+/// field recorded after span creation (`user`) would be appended once per
+/// layer. A separate `ID` per layer gives each its own copy.
+struct LayerFields<const ID: u8>;
+
+impl<'writer, const ID: u8> fmt::FormatFields<'writer> for LayerFields<ID> {
+    fn format_fields<R: tracing_subscriber::field::RecordFields>(
+        &self,
+        writer: fmt::format::Writer<'writer>,
+        fields: R,
+    ) -> std::fmt::Result {
+        fmt::format::DefaultFields::new().format_fields(writer, fields)
+    }
+
+    fn add_fields(
+        &self,
+        current: &'writer mut fmt::FormattedFields<Self>,
+        fields: &tracing::span::Record<'_>,
+    ) -> std::fmt::Result {
+        if !current
+            .fields
+            .is_empty()
+        {
+            current
+                .fields
+                .push(' ');
+        }
+        self.format_fields(current.as_writer(), fields)
+    }
+}
+
+/// Plain-text (no ANSI) layer for the rolling log file, with its own field
+/// formatter so it never reuses the stdout layer's coloured span fields.
+fn file_fmt_layer<S, W>(writer: W) -> impl tracing_subscriber::Layer<S>
+where
+    S: tracing::Subscriber + for<'span> tracing_subscriber::registry::LookupSpan<'span>,
+    W: for<'w> fmt::MakeWriter<'w> + 'static,
+{
+    fmt::layer()
+        .fmt_fields(LayerFields::<1>)
+        .with_ansi(false)
+        // Daily rolling filenames are UTC; explicit UTC timestamps keep
+        // entries immediately after midnight on the matching date.
+        .with_timer(fmt::time::ChronoUtc::new("%+".to_string()))
+        .with_target(true)
+        .with_line_number(true)
+        .with_file(false)
+        .compact()
+        .with_writer(writer)
+}
+
 /// `otlp_endpoint`: when set (e.g. `http://jaeger-collector:4317`), tracing spans are
 /// also exported via OTLP — see `Config::otlp_endpoint`. Gated by the same
 /// `RUST_LOG`/`EnvFilter` as normal log output, so raising the level to see
@@ -1001,18 +1055,7 @@ pub fn setup_logging(
             .max_log_files(max_log_files)
             .build(dir);
         match appender {
-            Ok(appender) => Some(
-                fmt::layer()
-                    .with_ansi(false)
-                    // Daily rolling filenames are UTC; explicit UTC timestamps keep
-                    // entries immediately after midnight on the matching date.
-                    .with_timer(fmt::time::ChronoUtc::new("%+".to_string()))
-                    .with_target(true)
-                    .with_line_number(true)
-                    .with_file(false)
-                    .compact()
-                    .with_writer(appender),
-            ),
+            Ok(appender) => Some(file_fmt_layer(appender)),
             Err(error) => {
                 eprintln!("Remux file logging unavailable; continuing with stdout only: {error}");
                 None
@@ -1029,6 +1072,7 @@ pub fn setup_logging(
     // start emitting close events too, at whatever level it happens to be
     // instrumented at (often its default of INFO).
     let refresh_span_layer = fmt::layer()
+        .fmt_fields(LayerFields::<2>)
         .with_timer(fmt::time::ChronoLocal::new("%H:%M:%S".to_string()))
         .with_target(true)
         .with_line_number(true)
@@ -1153,6 +1197,51 @@ mod api_error_log_tests {
         fn make_writer(&'a self) -> Self::Writer {
             self.clone()
         }
+    }
+
+    #[test]
+    fn file_log_has_plain_fields_and_one_user() {
+        use super::{LayerFields, file_fmt_layer};
+        use tracing_subscriber::{fmt, layer::SubscriberExt};
+
+        let file = Capture::default();
+        // Same layer stack as `setup_logging`: an ANSI stdout layer, the
+        // file layer and the refresh-span layer all see the same spans.
+        let subscriber = tracing_subscriber::registry()
+            .with(
+                fmt::layer()
+                    .with_ansi(true)
+                    .with_writer(Capture::default())
+                    .compact(),
+            )
+            .with(file_fmt_layer(file.clone()))
+            .with(
+                fmt::layer()
+                    .fmt_fields(LayerFields::<2>)
+                    .with_ansi(true)
+                    .with_writer(Capture::default())
+                    .compact(),
+            );
+        tracing::subscriber::with_default(subscriber, || {
+            let span = tracing::info_span!("request", user = tracing::field::Empty);
+            let _guard = span.enter();
+            span.record("user", "alice");
+            tracing::info!("hello");
+        });
+        let out = String::from_utf8(
+            file.0
+                .lock()
+                .unwrap()
+                .clone(),
+        )
+        .unwrap();
+        assert!(!out.contains('\u{1b}'), "escape codes in file log: {out:?}");
+        assert_eq!(
+            out.matches("user=")
+                .count(),
+            1,
+            "{out:?}"
+        );
     }
 
     async fn logged(status: StatusCode) -> String {
