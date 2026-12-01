@@ -1473,6 +1473,7 @@ pub async fn users_items_get(
     session: auth::AuthSession,
     Path((_user_id, id)): Path<(Uuid, Uuid)>,
     Query(q): Query<api::GetItemsQuery>,
+    Query(single): Query<super::items::SingleItemQuery>,
 ) -> Result<impl IntoResponse> {
     return Ok(Json(
         item(
@@ -1481,6 +1482,7 @@ pub async fn users_items_get(
             id,
             q.fields
                 .as_deref(),
+            !single.remux_skip_sources,
         )
         .await?
         .context_not_found("item not found")?,

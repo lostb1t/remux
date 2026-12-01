@@ -1118,6 +1118,10 @@ pub async fn get_items(
                 ids[0],
                 q.fields
                     .as_deref(),
+                fields_want_sources(
+                    q.fields
+                        .as_deref(),
+                ),
             )
             .await?;
             if let Some(media) = media {
@@ -1977,8 +1981,28 @@ pub async fn item(
     session: auth::AuthSession,
     id: Uuid,
     fields: Option<&[api::ItemFields]>,
+    resolve_sources: bool,
 ) -> Result<Option<api::BaseItemDto>> {
-    item_for_user(state, session, id, fields, None).await
+    item_for_user(state, session, id, fields, None, resolve_sources).await
+}
+
+/// Query for the single-item routes (`/Items/{id}`, `/Users/{u}/Items/{id}`).
+/// Jellyfin ignores `Fields` there and always returns every field, including
+/// `MediaSources`, and clients rely on that. `RemuxSkipSources` is Remux's own
+/// opt-out, used by the web client's fast first fetch of a detail page, which
+/// loads the sources in a second request.
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct SingleItemQuery {
+    #[serde(rename = "RemuxSkipSources", default)]
+    pub remux_skip_sources: bool,
+}
+
+/// Whether a list request (`/Items?Ids=…`) asked for `MediaSources`. Unlike the
+/// single-item routes, list endpoints honour `Fields` in Jellyfin.
+fn fields_want_sources(fields: Option<&[api::ItemFields]>) -> bool {
+    fields
+        .map(|f| f.contains(&api::ItemFields::MediaSources))
+        .unwrap_or(true)
 }
 
 async fn rank_item_sources(
@@ -2018,10 +2042,8 @@ async fn item_for_user(
     id: Uuid,
     fields: Option<&[api::ItemFields]>,
     target_user_id: Option<Uuid>,
+    want_streams: bool,
 ) -> Result<Option<api::BaseItemDto>> {
-    let want_streams = fields
-        .map(|f| f.contains(&api::ItemFields::MediaSources))
-        .unwrap_or(true);
     let server_config = db::Settings::get_config_or_default(
         &state
             .ctx
@@ -3014,6 +3036,7 @@ pub async fn items_get(
     auth::TargetUser(target): auth::TargetUser,
     Path(id): Path<Uuid>,
     Query(q): Query<api::GetItemsQuery>,
+    Query(single): Query<SingleItemQuery>,
 ) -> Result<impl IntoResponse> {
     return Ok(Json(
         item_for_user(
@@ -3023,6 +3046,7 @@ pub async fn items_get(
             q.fields
                 .as_deref(),
             Some(target.id),
+            !single.remux_skip_sources,
         )
         .await?
         .context_not_found("item not found")?,
@@ -10360,5 +10384,99 @@ mod tests {
         })
         .await;
         assert_visible([true, false, true]).await;
+    }
+
+    /// Like Jellyfin, a single item's response carries its real sources even
+    /// when `Fields` leaves `MediaSources` out (JellyRock sends
+    /// `Chapters,Trickplay,Genres,Studios,People`). Only Remux's own
+    /// `RemuxSkipSources` returns the listing stubs.
+    #[tokio::test]
+    async fn single_item_ignores_fields_for_media_sources() {
+        use crate::api;
+
+        let (server, guard, token) = authenticated_server().await;
+        let auth = auth_header_with_token(&token);
+        let ctx = &guard.0;
+        let now = Utc::now().naive_utc();
+
+        let movie =
+            insert_media(&ctx.db, "Test Movie", db::MediaKind::Movie, "tt7777777")
+                .await;
+        sqlx::query("UPDATE media SET streams_refreshed_at = ? WHERE id = ?")
+            .bind(now)
+            .bind(movie.id)
+            .execute(&ctx.db)
+            .await
+            .unwrap();
+        let mut stream = db::Media {
+            title: "TestMovie.2026.1080p.WEB-DL.H264.mkv".to_string(),
+            kind: db::MediaKind::Stream,
+            parent_id: Some(movie.id),
+            idx: Some(0),
+            stream_info: Some(crate::stream::StreamInfo {
+                descriptor: crate::stream::StreamDescriptor::Local(
+                    "TestMovie.2026.1080p.WEB-DL.H264.mkv".into(),
+                ),
+                filename: Some("TestMovie.2026.1080p.WEB-DL.H264.mkv".to_string()),
+                ..Default::default()
+            }),
+            probe_data: Some(api::MediaSourceInfo {
+                container: Some(VideoContainer::Mkv),
+                bitrate: Some(8_000_000),
+                run_time_ticks: Some(100_000_000),
+                media_streams: vec![api::MediaStream {
+                    codec: Some("h264".to_string()),
+                    type_: api::MediaStreamType::Video,
+                    index: 0,
+                    width: Some(1920),
+                    height: Some(1080),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            created_at: now,
+            updated_at: now,
+            ..Default::default()
+        };
+        stream
+            .save(&ctx.db)
+            .await
+            .unwrap();
+
+        let has_real_source = |item: &serde_json::Value| {
+            item["MediaSources"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| {
+                    s["MediaStreams"]
+                        .as_array()
+                        .is_some_and(|streams| !streams.is_empty())
+                })
+        };
+        for path in [
+            format!("/items/{}", movie.id),
+            format!("/users/{}/items/{}", Uuid::nil(), movie.id),
+        ] {
+            let get = |params: &[(&str, &str)]| {
+                server
+                    .get(&path)
+                    .add_header(
+                        http::header::AUTHORIZATION,
+                        HeaderValue::from_str(&auth).unwrap(),
+                    )
+                    .add_query_params(params)
+            };
+            let detail: serde_json::Value =
+                get(&[("Fields", "Chapters,Trickplay,Genres,Studios,People")])
+                    .await
+                    .json();
+            assert!(has_real_source(&detail), "{path}: {detail}");
+
+            let fast: serde_json::Value = get(&[("RemuxSkipSources", "true")])
+                .await
+                .json();
+            assert!(!has_real_source(&fast), "{path}: {fast}");
+        }
     }
 }
