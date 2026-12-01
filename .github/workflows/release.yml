@@ -65,9 +65,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          # The branch the release was started on: main, or a maintenance
-          # branch such as 0.42.x for a patch release.
-          ref: ${{ github.ref_name }}
+          ref: main
           token: ${{ secrets.GH_TOKEN }}
 
       - name: Install Rust toolchain

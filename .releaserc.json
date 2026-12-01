@@ -1,5 +1,5 @@
 {
-  "branches": ["main", "+([0-9])?(.{+([0-9]),x}).x"],
+  "branches": ["main"],
   "plugins": [
     "@semantic-release/commit-analyzer",
     "@semantic-release/release-notes-generator",
