@@ -107,7 +107,7 @@ pub static JS: &str = r#"
 
 // Async MediaSources loader for the item details page.
 // Patches ApiClient.prototype.getItem (available via window.ApiClient) to skip
-// stream loading on the initial fetch (Fields=ChildCount), making the server
+// stream loading on the initial fetch (RemuxSkipSources=true), making the server
 // respond faster. For Movie/Episode a spinner appears while a second getItem call
 // retrieves MediaSources and populates the track-selection UI.
 (function () {
@@ -336,7 +336,7 @@ pub static JS: &str = r#"
       var capturedIdNoDash = itemId.replace(/-/g, '');
       var baseUrl = self.getUrl('Users/' + userId + '/Items/' + itemId);
       var sep = baseUrl.indexOf('?') >= 0 ? '&' : '?';
-      var fastUrl = baseUrl + sep + 'Fields=ChildCount';
+      var fastUrl = baseUrl + sep + 'RemuxSkipSources=true';
 
       // True when the current URL belongs to this item's detail page.
       // Related-item fetches (next-up cards, season metadata, previews) have IDs

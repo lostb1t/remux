@@ -336,8 +336,11 @@ fn vod_to_media(
         .container_extension
         .as_deref()
         .unwrap_or("mp4");
-    let stream_url =
-        format!("{}/{}/{}/{}.{}", base, username, password, stream_id, ext);
+    // Xtream serves VOD under `/movie/`; the bare path is the live one.
+    let stream_url = format!(
+        "{}/movie/{}/{}/{}.{}",
+        base, username, password, stream_id, ext
+    );
 
     let released_at = v
         .releasedate

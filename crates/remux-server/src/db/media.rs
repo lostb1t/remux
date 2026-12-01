@@ -4039,16 +4039,19 @@ impl Media {
     }
 
     /// Return items of the same kind that share genres with `source_id`, scored by
-    /// genre overlap count (descending).  Both `genre` and `music_genre` kinds are
-    /// included.  Returns empty for episodes and items with no genres (matching
-    /// Jellyfin behaviour).
+    /// the summed rarity of the shared genres (descending).  A genre's weight is
+    /// `ln((N + 1) / n)`, where `N` is the number of items of this kind and `n`
+    /// the number of them that carry the genre, so sharing a niche genre counts for
+    /// more than sharing one most of the library has.  Both `genre` and
+    /// `music_genre` kinds are included.  Returns empty for episodes and items
+    /// with no genres (matching Jellyfin behaviour).
     pub async fn get_similar_by_genres(
         db: &SqlitePool,
         source_id: &Uuid,
         user: &super::User,
         limit: u32,
         offset: u32,
-    ) -> Result<(Vec<(Uuid, i64)>, i64)> {
+    ) -> Result<(Vec<(Uuid, f64)>, i64)> {
         // Get the source item's kind — only primary media types are supported.
         let kind_str: Option<String> =
             sqlx::query_scalar("SELECT kind FROM media WHERE id = ?")
@@ -4084,12 +4087,45 @@ impl Media {
             return Ok((vec![], 0));
         }
 
+        // How many items of this kind carry each shared genre, and how many
+        // items of this kind there are, to weight each genre by its rarity.
+        let mut df_qb = sqlx::QueryBuilder::new(
+            "SELECT mr.right_media_id, COUNT(*) FROM media_relations mr \
+             JOIN media m ON m.id = mr.left_media_id AND m.kind = ",
+        );
+        df_qb.push_bind(&kind_str);
+        df_qb.push(" WHERE mr.right_media_id IN (");
+        let mut sep = df_qb.separated(", ");
+        for gid in &genre_ids {
+            sep.push_bind(*gid);
+        }
+        df_qb.push(") GROUP BY mr.right_media_id");
+        let df: HashMap<Uuid, i64> = df_qb
+            .build_query_as::<(Uuid, i64)>()
+            .fetch_all(db)
+            .await?
+            .into_iter()
+            .collect();
+        let kind_total: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM media WHERE kind = ?")
+                .bind(&kind_str)
+                .fetch_one(db)
+                .await?;
+        let weight = |gid: &Uuid| {
+            let n = df
+                .get(gid)
+                .copied()
+                .unwrap_or(1)
+                .max(1) as f64;
+            ((kind_total as f64 + 1.0) / n).ln()
+        };
+
         // Drive from media_relations using idx_media_relations_right_left so we
         // only visit rows that share one of the target genres, then join to media
         // by primary key to filter by kind. genre_ids are already filtered to
         // genre/music_genre kinds by the query above, so no JOIN back to media g
         // is needed.
-        let base = "SELECT mr.left_media_id as id, COUNT(DISTINCT mr.right_media_id) as score \
+        let base = "SELECT mr.left_media_id as id \
                     FROM media_relations mr \
                     JOIN media m ON m.id = mr.left_media_id AND m.kind = ";
 
@@ -4116,8 +4152,22 @@ impl Media {
             .fetch_one(db)
             .await?;
 
-        // Fetch scored page.
-        let mut qb = sqlx::QueryBuilder::new(base);
+        // Fetch scored page. A (left, right) pair is unique for genres (no
+        // role), so summing per relation row counts each shared genre once.
+        let mut qb = sqlx::QueryBuilder::new(
+            "SELECT mr.left_media_id as id, SUM(CASE mr.right_media_id",
+        );
+        for gid in &genre_ids {
+            qb.push(" WHEN ");
+            qb.push_bind(*gid);
+            qb.push(" THEN ");
+            qb.push_bind(weight(gid));
+        }
+        qb.push(
+            " ELSE 0 END) as score \
+             FROM media_relations mr \
+             JOIN media m ON m.id = mr.left_media_id AND m.kind = ",
+        );
         qb.push_bind(&kind_str);
         qb.push(" AND m.id != ");
         qb.push_bind(source_id);
@@ -4132,12 +4182,14 @@ impl Media {
             push_policy_conditions(&mut qb, policy);
             qb.push(")");
         }
-        qb.push(" GROUP BY mr.left_media_id ORDER BY score DESC LIMIT ");
+        qb.push(
+            " GROUP BY mr.left_media_id ORDER BY score DESC, mr.left_media_id LIMIT ",
+        );
         qb.push_bind(limit as i64);
         qb.push(" OFFSET ");
         qb.push_bind(offset as i64);
 
-        let scored: Vec<(Uuid, i64)> = qb
+        let scored: Vec<(Uuid, f64)> = qb
             .build_query_as()
             .fetch_all(db)
             .await?;
@@ -15820,6 +15872,111 @@ mod genre_ids_filter_tests {
             .collect();
         assert_eq!(ids, kids, "the page holds only visible titles");
         assert_eq!(total, 3, "the total leaves out hidden titles");
+    }
+
+    /// Similar titles weight each shared genre by its rarity: sharing a genre
+    /// few titles have counts for more than sharing one most titles have.
+    #[tokio::test]
+    async fn similar_by_genres_weights_rare_genres_higher() {
+        let db = crate::db::connect("sqlite::memory:", 10_000)
+            .await
+            .unwrap();
+        crate::db::migrate(&db)
+            .await
+            .unwrap();
+        let mut genres = HashMap::new();
+        for name in [
+            "Animation",
+            "Adventure",
+            "Comedy",
+            "Family",
+            "Fantasy",
+            "Action",
+        ] {
+            let mut g = Media {
+                kind: MediaKind::Genre,
+                title: name.into(),
+                ..Default::default()
+            };
+            g.save(&db)
+                .await
+                .unwrap();
+            genres.insert(name, g.id);
+        }
+        let library: [(&str, &[&str]); 12] = [
+            ("Toy Story", &["Animation", "Adventure", "Comedy", "Family"]),
+            ("The Hangover", &["Comedy"]),
+            ("Superbad", &["Comedy"]),
+            ("Mean Girls", &["Comedy"]),
+            ("Bridesmaids", &["Comedy"]),
+            ("Step Brothers", &["Comedy"]),
+            ("Home Alone", &["Comedy", "Family"]),
+            ("Raiders of the Lost Ark", &["Adventure", "Action"]),
+            ("Ratatouille", &["Animation", "Comedy"]),
+            ("Finding Nemo", &["Animation", "Family"]),
+            ("Jumanji", &["Adventure", "Comedy", "Family", "Fantasy"]),
+            ("Up", &["Animation", "Adventure", "Comedy", "Family"]),
+        ];
+        let mut titles = HashMap::new();
+        let mut links = Vec::new();
+        for (i, (title, movie_genres)) in library
+            .iter()
+            .enumerate()
+        {
+            let mut m = Media {
+                kind: MediaKind::Movie,
+                title: (*title).into(),
+                external_ids: ExternalIds {
+                    tmdb: Some(9_000_300 + i as i64),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            m.save(&db)
+                .await
+                .unwrap();
+            titles.insert(m.id, *title);
+            for g in *movie_genres {
+                links.push(MediaRelation {
+                    left_media_id: m.id,
+                    right_media_id: genres[g],
+                    ..Default::default()
+                });
+            }
+        }
+        MediaRelation::upsert(&db, &links)
+            .await
+            .unwrap();
+        let source = titles
+            .iter()
+            .find(|(_, t)| **t == "Toy Story")
+            .map(|(id, _)| *id)
+            .unwrap();
+
+        let user = crate::db::User {
+            policy: Some(sqlx::types::Json(crate::api::UserPolicy::default())),
+            ..Default::default()
+        };
+        let (page, total) = Media::get_similar_by_genres(&db, &source, &user, 6, 0)
+            .await
+            .unwrap();
+        let ranked: Vec<&str> = page
+            .iter()
+            .map(|(id, _)| titles[id])
+            .collect();
+        assert_eq!(
+            ranked,
+            [
+                "Up",
+                "Jumanji",
+                "Finding Nemo",
+                "Ratatouille",
+                "Home Alone",
+                "Raiders of the Lost Ark",
+            ],
+            "titles sharing rarer genres rank first"
+        );
+        assert_eq!(total, 11);
     }
 
     /// A filter without a limit can match more rows than SQLite allows bound
