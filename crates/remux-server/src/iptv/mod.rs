@@ -3,7 +3,7 @@ pub mod xmltv;
 pub mod xtream;
 
 pub use m3u::{M3uChannel, parse_m3u_stream};
-pub use xmltv::{EpgChannel, EpgProgram, XmltvItem, parse_xmltv};
+pub use xmltv::{EpgChannel, XmltvItem, parse_xmltv};
 pub use xtream::{
     fetch_series_list, fetch_vod_streams, fetch_xtream_categories,
     fetch_xtream_channels,
