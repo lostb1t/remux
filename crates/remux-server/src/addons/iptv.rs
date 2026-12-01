@@ -341,23 +341,21 @@ impl NewChannels {
     }
 }
 
-/// A group name matched case-insensitively, where `*` stands for any text.
-/// Kept as the lowercased pieces between the `*`s.
+/// A group name matched case-insensitively as a whole, where `*` stands for
+/// any text.
 #[derive(Debug)]
-struct GroupPattern(Vec<String>);
+struct GroupPattern(regex::Regex);
 
 impl GroupPattern {
     fn parse(pattern: &str) -> Option<Self> {
         let pattern = pattern.trim();
-        (!pattern.is_empty()).then(|| {
-            Self(
-                pattern
-                    .to_lowercase()
-                    .split('*')
-                    .map(str::to_string)
-                    .collect(),
-            )
-        })
+        if pattern.is_empty() {
+            return None;
+        }
+        let pattern = regex::escape(pattern).replace(r"\*", ".*");
+        regex::Regex::new(&format!("(?i)^{pattern}$"))
+            .ok()
+            .map(Self)
     }
 
     fn list(value: &serde_json::Value) -> Vec<Self> {
@@ -371,27 +369,8 @@ impl GroupPattern {
     }
 
     fn matches(&self, group: &str) -> bool {
-        let group = group
-            .trim()
-            .to_lowercase();
-        // `split` always yields at least one piece.
-        let (first, rest) = self
-            .0
-            .split_first()
-            .expect("pattern has a piece");
-        let Some(mut tail) = group.strip_prefix(first.as_str()) else {
-            return false;
-        };
-        let Some((last, middle)) = rest.split_last() else {
-            return tail.is_empty();
-        };
-        for piece in middle {
-            match tail.find(piece.as_str()) {
-                Some(i) => tail = &tail[i + piece.len()..],
-                None => return false,
-            }
-        }
-        tail.ends_with(last.as_str())
+        self.0
+            .is_match(group.trim())
     }
 }
 
@@ -897,6 +876,8 @@ mod tests {
         assert!(!matches("UK*HD", "UK: Sports"));
         assert!(!matches("a*a", "a"));
         assert!(matches("*", "anything"));
+        assert!(matches("UK (HD)", "uk (hd)"));
+        assert!(!matches("U.K", "UxK"));
         assert!(GroupPattern::parse("  ").is_none());
     }
 
