@@ -203,26 +203,105 @@ impl SearchAddon for TmdbAddon {
         &self,
         person: &db::Media,
         ctx: &AppContext,
-    ) -> Result<Vec<db::Media>> {
+        language: Option<&MetadataLanguage>,
+    ) -> Result<(Vec<db::Media>, HashMap<Uuid, String>)> {
         let Some(person_id) = person
             .external_ids
             .tmdb
         else {
-            return Ok(vec![]);
+            return Ok(Default::default());
         };
         let config = crate::db::Settings::get_config(&ctx.db).await?;
-        let credits = tmdb_client(
+        let client = tmdb_client(
             config.get_tmdb_key(),
             &ctx.config
                 .tmdb_base_url,
-        )?
-        .execute(
-            sdks::tmdb::PersonCombinedCreditsEndpoint { person_id }
+        )?;
+        let fetch = |language: Option<String>| {
+            client.execute(
+                sdks::tmdb::PersonCombinedCreditsEndpoint {
+                    person_id,
+                    language,
+                }
                 .with_cache(Duration::from_secs(86400)),
-        )
-        .await?;
-        Ok(person_credit_stubs(&credits))
+            )
+        };
+        // The stubs keep the server-language titles, like search results;
+        // the reader's language only changes what they see.
+        let server_language = config
+            .preferred_metadata_language
+            .clone();
+        let reader_language = language
+            .map(sdks::tmdb::language_param)
+            .filter(|l| server_language.as_ref() != Some(l));
+        let (credits, translated) = futures::join!(fetch(server_language), async {
+            match reader_language {
+                Some(language) => Some(fetch(Some(language)).await),
+                None => None,
+            }
+        });
+        let credits = credits?;
+        let titles = match translated {
+            Some(Ok(translated)) => person_credit_titles(&credits, &translated),
+            Some(Err(error)) => {
+                warn!(%error, "TMDB translated person credits failed");
+                HashMap::new()
+            }
+            None => HashMap::new(),
+        };
+        Ok((person_credit_stubs(&credits), titles))
     }
+}
+
+/// A credit's title, keyed by the id its stub gets.
+fn person_credit_title(c: &sdks::tmdb::PersonCredit) -> Option<(Uuid, &str)> {
+    use sdks::tmdb::CreditMediaType;
+    let (kind, title) = match c.media_type {
+        CreditMediaType::Movie => (
+            db::MediaKind::Movie,
+            c.title
+                .as_deref()?,
+        ),
+        CreditMediaType::Tv => (
+            db::MediaKind::Series,
+            c.name
+                .as_deref()?,
+        ),
+        CreditMediaType::Other => return None,
+    };
+    Some((
+        common::stable_media_uuid(&kind, &format!("tmdb:{}", c.id)),
+        title,
+    ))
+}
+
+/// The titles in `translated` that differ from the server-language ones in
+/// `credits`, keyed by stub id.
+fn person_credit_titles(
+    credits: &sdks::tmdb::PersonCombinedCredits,
+    translated: &sdks::tmdb::PersonCombinedCredits,
+) -> HashMap<Uuid, String> {
+    let all = |c: &sdks::tmdb::PersonCombinedCredits| {
+        c.cast
+            .iter()
+            .chain(
+                c.crew
+                    .iter(),
+            )
+            .filter_map(person_credit_title)
+            .map(|(id, title)| (id, title.to_string()))
+            .collect::<HashMap<Uuid, String>>()
+    };
+    let server = all(credits);
+    all(translated)
+        .into_iter()
+        .filter(|(id, title)| {
+            !title
+                .trim()
+                .is_empty()
+                && server.get(id) != Some(title)
+        })
+        .collect()
 }
 
 /// Talk and news shows: a guest spot there isn't part of a filmography.
@@ -244,6 +323,8 @@ fn person_credit_stubs(credits: &sdks::tmdb::PersonCombinedCredits) -> Vec<db::M
                 .crew
                 .iter(),
         )
+        // Search leaves adult titles out (`include_adult=false`); so do these.
+        .filter(|c| !c.adult)
         .filter(|c| match c.media_type {
             CreditMediaType::Movie => true,
             CreditMediaType::Tv => !c
@@ -4408,7 +4489,8 @@ mod tests {
                         { "id": 129, "media_type": "movie", "title": "Spirited Away", "release_date": "2001-07-20", "popularity": 40.0 },
                         { "id": 4, "media_type": "tv", "name": "Late Show", "first_air_date": "2015-09-08", "genre_ids": [10767, 35] },
                         { "id": 4613, "media_type": "tv", "name": "Band of Brothers", "first_air_date": "2001-09-09", "genre_ids": [18], "popularity": 30.0 },
-                        { "id": 9, "media_type": "movie", "title": "Announced", "release_date": "", "popularity": 1.0 }
+                        { "id": 9, "media_type": "movie", "title": "Announced", "release_date": "", "popularity": 1.0 },
+                        { "id": 77, "media_type": "movie", "title": "Adult", "adult": true, "release_date": "2010-01-01", "popularity": 60.0 }
                     ],
                     "crew": [
                         { "id": 13, "media_type": "movie", "title": "Forrest Gump", "release_date": "1994-06-23", "popularity": 50.0 }
@@ -4449,8 +4531,9 @@ mod tests {
         };
         let first = ctx
             .addons
-            .person_credits(&person, ctx, None)
-            .await;
+            .person_credits(&person, ctx, None, None)
+            .await
+            .0;
         let forrest = common::stable_media_uuid(&db::MediaKind::Movie, "tmdb:13");
         assert!(
             ctx.store
@@ -4461,12 +4544,13 @@ mod tests {
         assert_eq!(
             titles(first),
             vec!["Band of Brothers", "Forrest Gump", "Announced"],
-            "stored titles and talk shows are left out"
+            "stored titles, talk shows and adult titles are left out"
         );
         let again = ctx
             .addons
-            .person_credits(&person, ctx, None)
-            .await;
+            .person_credits(&person, ctx, None, None)
+            .await
+            .0;
         assert_eq!(again.len(), 3);
         credits.assert_hits(1);
 
@@ -4476,9 +4560,65 @@ mod tests {
         };
         assert!(
             ctx.addons
-                .person_credits(&unknown, ctx, None)
+                .person_credits(&unknown, ctx, None, None)
                 .await
+                .0
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn person_credits_show_titles_in_the_readers_language() {
+        let tmdb = httpmock::MockServer::start();
+        let translated = tmdb.mock(|when, then| {
+            when.path("/person/31/combined_credits")
+                .query_param("language", "es");
+            then.status(200)
+                .json_body(serde_json::json!({ "cast": [
+                    { "id": 13, "media_type": "movie", "title": "Forrest Gump", "release_date": "1994-06-23", "popularity": 50.0 },
+                    { "id": 4613, "media_type": "tv", "name": "Hermanos de sangre", "first_air_date": "2001-09-09", "popularity": 30.0 }
+                ]}));
+        });
+        tmdb.mock(|when, then| {
+            when.path("/person/31/combined_credits")
+                .query_param("language", "en");
+            then.status(200)
+                .json_body(serde_json::json!({ "cast": [
+                    { "id": 13, "media_type": "movie", "title": "Forrest Gump", "release_date": "1994-06-23", "popularity": 50.0 },
+                    { "id": 4613, "media_type": "tv", "name": "Band of Brothers", "first_air_date": "2001-09-09", "popularity": 30.0 }
+                ]}));
+        });
+        let guard = ctx_with_tmdb(&tmdb).await;
+        let ctx = &guard.0;
+        let person = db::Media {
+            id: Uuid::new_v4(),
+            title: "Tom Hanks".into(),
+            kind: db::MediaKind::Person,
+            external_ids: db::ExternalIds {
+                tmdb: Some(31),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let es: MetadataLanguage = "es"
+            .parse()
+            .unwrap();
+
+        let (credits, titles) = ctx
+            .addons
+            .person_credits(&person, ctx, None, Some(&es))
+            .await;
+        let band = common::stable_media_uuid(&db::MediaKind::Series, "tmdb:4613");
+        // The stub keeps the server-language title; the reader sees theirs.
+        assert!(
+            credits
+                .iter()
+                .any(|m| m.id == band && m.title == "Band of Brothers")
+        );
+        assert_eq!(
+            titles,
+            HashMap::from([(band, "Hermanos de sangre".to_string())])
+        );
+        translated.assert_hits(1);
     }
 }

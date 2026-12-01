@@ -15,6 +15,7 @@ use http::StatusCode;
 use remux_macros::{delete, get, patch, post, query};
 use remux_utils::merge_option;
 use serde::Deserialize;
+use std::collections::HashMap;
 use tracing::{debug, info, warn};
 use uuid::{Uuid, uuid};
 
@@ -90,6 +91,9 @@ pub struct ItemsQueryResultBuilder {
     /// Per-client override for CollectionType::Mixed. None = leave as Mixed.
     mixed_collection_type: Option<api::CollectionType>,
     fields: Option<Vec<api::ItemFields>>,
+    /// Titles in the reader's language for raw items that have no stored
+    /// translation (remote stubs).
+    titles: HashMap<Uuid, String>,
 }
 
 impl ItemsQueryResultBuilder {
@@ -106,6 +110,7 @@ impl ItemsQueryResultBuilder {
             hide_sources: false,
             mixed_collection_type: None,
             fields: None,
+            titles: HashMap::new(),
         }
     }
 
@@ -122,6 +127,7 @@ impl ItemsQueryResultBuilder {
             hide_sources: false,
             mixed_collection_type: None,
             fields: None,
+            titles: HashMap::new(),
         }
     }
 
@@ -156,6 +162,12 @@ impl ItemsQueryResultBuilder {
         self
     }
 
+    /// Titles the reader sees for remote stubs, as a remote search gives them.
+    fn with_titles(mut self, titles: HashMap<Uuid, String>) -> Self {
+        self.titles = titles;
+        self
+    }
+
     /// Raw items come out in the session user's metadata language.
     pub async fn build(self, db: &sqlx::SqlitePool) -> ItemsQueryResult {
         let fields = self
@@ -163,9 +175,18 @@ impl ItemsQueryResultBuilder {
             .as_deref();
         let translations = match &self.items {
             ItemsSource::Raw(media) => {
-                self.session
+                let translations = self
+                    .session
                     .translations(db, media)
-                    .await
+                    .await;
+                if self
+                    .titles
+                    .is_empty()
+                {
+                    translations
+                } else {
+                    translations.with_titles(self.titles)
+                }
             }
             ItemsSource::Dtos(_) => db::Translations::none(),
         };
@@ -1111,6 +1132,7 @@ pub async fn get_items(
 
     // A person's page: after their titles in the library, the rest of their
     // filmography as remote items, the same as remote search results.
+    let mut remote_titles = HashMap::new();
     if let Some(person_id) = person_filmography_query(&q) {
         let local_on_page = result
             .records
@@ -1130,9 +1152,10 @@ pub async fn get_items(
             None
         };
         if let Some(local_total) = local_total {
-            let remote =
+            let (remote, titles) =
                 remote_person_credits(&state, &session, &q, &server_config, person_id)
                     .await;
+            remote_titles = titles;
             result.total_count += remote.len();
             result
                 .records
@@ -1175,59 +1198,60 @@ pub async fn get_items(
     .with_fields(
         q.fields
             .clone(),
-    ))
+    )
+    .with_titles(remote_titles))
 }
 
-/// The person whose titles `q` lists, when it is a plain filmography request
-/// (one person, no search, no other filter that remote titles can't answer).
+/// The person whose titles `q` lists, when it is a plain filmography request:
+/// one person, and otherwise only the kinds, paging, sort and display
+/// options. Any other parameter is a filter remote titles can't answer, so
+/// this is an allow-list: a filter added later is never answered by mistake.
 fn person_filmography_query(q: &api::GetItemsQuery) -> Option<Uuid> {
-    let unset = |v: &Option<Vec<String>>| {
-        v.as_ref()
-            .is_none_or(|v| v.is_empty())
-    };
     let [person_id] = q
         .person_ids
         .as_deref()?
     else {
         return None;
     };
-    let plain = q
-        .search_term
+    let rest = api::GetItemsQuery {
+        person_ids: None,
+        include_item_types: None,
+        exclude_item_types: None,
+        user_id: None,
+        recursive: false,
+        start_index: None,
+        limit: None,
+        sort_by: None,
+        sort_order: None,
+        fields: None,
+        enable_images: None,
+        image_type_limit: None,
+        enable_image_types: None,
+        enable_user_data: None,
+        enable_total_record_count: None,
+        ..q.clone()
+    };
+    // What is set, leaving out empty lists (`Genres=`, serialized as "").
+    let set = |q: &api::GetItemsQuery| match serde_json::to_value(q) {
+        Ok(serde_json::Value::Object(map)) => Some(
+            map.into_iter()
+                .filter(|(_, v)| {
+                    !(v.is_null()
+                        || v.as_array()
+                            .is_some_and(|a| a.is_empty())
+                        || v.as_str()
+                            .is_some_and(str::is_empty))
+                })
+                .collect::<serde_json::Map<_, _>>(),
+        ),
+        _ => None,
+    };
+    // `promoted` and `strict_item_filters` are internal and not serialized.
+    let plain = rest
+        .promoted
         .is_none()
-        && q.parent_id
-            .is_none()
-        && q.ids
-            .is_none()
-        && q.series_id
-            .is_none()
-        && q.is_favorite
-            .is_none()
-        && q.is_watchlist
-            .is_none()
-        && q.has_trailer
-            .is_none()
-        && q.has_subtitles
-            .is_none()
-        && q.name_starts_with
-            .is_none()
-        && q.name_starts_with_or_greater
-            .is_none()
-        && q.name_less_than
-            .is_none()
-        && q.filters
-            .as_ref()
-            .is_none_or(|f| f.is_empty())
-        && q.years
-            .as_ref()
-            .is_none_or(|y| y.is_empty())
-        && unset(&q.person_types)
-        && unset(&q.genres)
-        && unset(&q.genre_ids)
-        && unset(&q.official_ratings)
-        && unset(&q.tags)
-        && unset(&q.studios)
-        && unset(&q.studio_ids)
-        && unset(&q.any_provider_id_equals);
+        && !rest.strict_item_filters
+        && set(&rest).is_some_and(|r| Some(r) == set(&api::GetItemsQuery::default()));
     if !plain {
         return None;
     }
@@ -1237,21 +1261,22 @@ fn person_filmography_query(q: &api::GetItemsQuery) -> Option<Uuid> {
 }
 
 /// The person's credited titles that aren't stored, of the kinds `q` asks
-/// for, when the user and server allow remote search for those kinds.
+/// for, when the user and server allow remote search for those kinds, with
+/// their titles in the reader's language.
 async fn remote_person_credits(
     state: &AppState,
     session: &auth::AuthSession,
     q: &api::GetItemsQuery,
     cfg: &api::ServerConfiguration,
     person_id: Uuid,
-) -> Vec<db::Media> {
+) -> (Vec<db::Media>, HashMap<Uuid, String>) {
     let user_remote_enabled = session
         .user
         .policy
         .as_ref()
         .map_or(true, |p| p.enable_remote_search);
     if !user_remote_enabled {
-        return vec![];
+        return Default::default();
     }
     let wanted = |kind: &db::MediaKind| {
         let t: api::MediaType = kind
@@ -1267,7 +1292,7 @@ async fn remote_person_credits(
                 .is_some_and(|e| e.contains(&t))
     };
     if !wanted(&db::MediaKind::Movie) && !wanted(&db::MediaKind::Series) {
-        return vec![];
+        return Default::default();
     }
     let Ok(Some(person)) = db::Media::get_by_id(
         &state
@@ -1277,12 +1302,19 @@ async fn remote_person_credits(
     )
     .await
     else {
-        return vec![];
+        return Default::default();
     };
     if person.kind != db::MediaKind::Person {
-        return vec![];
+        return Default::default();
     }
-    let mut credits = state
+    let language = session
+        .metadata_language(
+            &state
+                .ctx
+                .db,
+        )
+        .await;
+    let (mut credits, mut titles) = state
         .ctx
         .addons
         .person_credits(
@@ -1293,10 +1325,16 @@ async fn remote_person_credits(
                     .user
                     .id,
             ),
+            language.as_ref(),
         )
         .await;
     credits.retain(|m| wanted(&m.kind));
-    credits
+    titles.retain(|id, _| {
+        credits
+            .iter()
+            .any(|m| m.id == *id)
+    });
+    (credits, titles)
 }
 
 /// The part of `remote` that falls on this page when it is listed after
@@ -4884,9 +4922,52 @@ mod tests {
                 ]),
                 ..person.clone()
             },
+            // Filters the old check let through.
+            api::GetItemsQuery {
+                media_types: Some(vec![api::MediaType::Movie]),
+                ..person.clone()
+            },
+            api::GetItemsQuery {
+                max_official_rating: Some("PG".into()),
+                ..person.clone()
+            },
+            api::GetItemsQuery {
+                has_theme_song: Some(true),
+                ..person.clone()
+            },
+            api::GetItemsQuery {
+                adjacent_to: Some(id.to_string()),
+                ..person.clone()
+            },
+            api::GetItemsQuery {
+                parent_index_number: Some(1),
+                ..person.clone()
+            },
+            api::GetItemsQuery {
+                is_ignored: Some(false),
+                ..person.clone()
+            },
+            api::GetItemsQuery {
+                promoted: Some(true),
+                ..person.clone()
+            },
         ] {
-            assert_eq!(person_filmography_query(&narrowed), None);
+            assert_eq!(person_filmography_query(&narrowed), None, "{narrowed:?}");
         }
+        // Paging, sort, display options and empty lists keep it plain.
+        let paged = api::GetItemsQuery {
+            recursive: true,
+            start_index: Some(20),
+            limit: Some(20),
+            sort_by: Some(vec![api::ItemSortBy::PremiereDate]),
+            sort_order: Some(vec![api::SortOrder::Descending]),
+            fields: Some(vec![api::ItemFields::Overview]),
+            enable_total_record_count: Some(true),
+            genres: Some(vec![]),
+            exclude_item_types: Some(vec![api::MediaType::Episode]),
+            ..person.clone()
+        };
+        assert_eq!(person_filmography_query(&paged), Some(id));
         assert_eq!(
             person_filmography_query(&api::GetItemsQuery::default()),
             None

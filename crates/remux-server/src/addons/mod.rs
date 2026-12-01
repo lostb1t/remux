@@ -749,6 +749,44 @@ fn child_refresh_force(
     }
 }
 
+/// Merges remote results from several addons (each in its own order, in
+/// priority order) into one list: stored titles get their row's id, and a
+/// title more than one addon returned is kept once, the higher-priority copy
+/// at the best rank any addon gave it.
+async fn merge_remote_results(
+    ctx: &AppContext,
+    per_addon: Vec<Vec<db::Media>>,
+) -> Vec<db::Media> {
+    let (mut results, ranks) = interleaved_ranks(per_addon);
+    // Adopt before deduping: two addons' copies of a stored item end up
+    // with the same id even when they carry different external ids.
+    db::Media::adopt_existing_rows(&ctx.db, &mut results).await;
+    let earliest = |kept: &mut usize, dropped: usize| *kept = (*kept).min(dropped);
+    let mut ranked = db::Media::dedupe_by_title_year_with(
+        db::Media::dedupe_by_identity_with(
+            results
+                .into_iter()
+                .zip(ranks)
+                .collect(),
+            earliest,
+        ),
+        earliest,
+    );
+    ranked.sort_by_key(|(_, rank)| *rank);
+    ranked
+        .into_iter()
+        .map(|(m, _)| m)
+        .collect()
+}
+
+/// Holds remote stubs for an hour, so opening one imports it.
+fn stash_remote_stubs(ctx: &AppContext, stubs: &[db::Media]) {
+    for m in stubs {
+        ctx.store
+            .save(m.id.to_string(), m.clone(), Duration::from_secs(3600));
+    }
+}
+
 /// Flattens the addons' search answers in priority order, with each result's
 /// rank in a round robin over the addons: every addon's first result, then
 /// every addon's second, and so on. Appended one addon after another, a lower
@@ -1084,14 +1122,17 @@ pub trait SearchAddon: Send + Sync {
         std::collections::HashMap::new()
     }
 
-    /// Titles `person` is credited on, as remote stubs like `search` returns.
-    /// Only asked when the person's own page lists their titles.
+    /// Titles `person` is credited on, as remote stubs like `search` returns,
+    /// with their titles in `language` where they differ (like
+    /// `search_titles_in`). Only asked when the person's own page lists
+    /// their titles.
     async fn person_credits(
         &self,
         _person: &db::Media,
         _ctx: &AppContext,
-    ) -> Result<Vec<db::Media>> {
-        Ok(vec![])
+        _language: Option<&remux_sdks::remux::MetadataLanguage>,
+    ) -> Result<(Vec<db::Media>, std::collections::HashMap<Uuid, String>)> {
+        Ok(Default::default())
     }
 }
 
@@ -3259,27 +3300,9 @@ impl AddonService {
         user_id: Option<Uuid>,
         language: Option<&remux_sdks::remux::MetadataLanguage>,
     ) -> Result<(Vec<db::Media>, HashMap<Uuid, String>)> {
-        let override_ids = match user_id {
-            Some(uid) => addon::user_addon_override(&ctx.db, uid)
-                .await
-                .unwrap_or(None),
-            None => None,
-        };
-        let addons: Vec<AddonRuntime> = self
-            .inner
-            .load()
-            .iter()
-            .filter(|r| {
-                r.supports_type(kind)
-                    && r.row
-                        .resources
-                        .contains(&ResourceType::Search)
-                    && r.search
-                        .is_some()
-                    && user_scoped(r, override_ids.as_deref())
-            })
-            .cloned()
-            .collect();
+        let addons = self
+            .search_addons(kind, ctx, user_id)
+            .await;
 
         // Ask every eligible addon concurrently and merge, so an empty answer
         // (Stremio addons always answer) can't hide the others' results.
@@ -3345,34 +3368,10 @@ impl AddonService {
                 results
             })
             .collect();
-        let (mut results, ranks) = interleaved_ranks(per_addon);
-        // Adopt before deduping: two addons' copies of a stored item end up
-        // with the same id even when they carry different external ids.
-        db::Media::adopt_existing_rows(&ctx.db, &mut results).await;
         // Dedupe before truncating, so duplicates don't eat into the limit.
-        // Results stay in priority order so the higher-priority copy is the
-        // one kept, at the best rank any addon gave it.
-        let earliest = |kept: &mut usize, dropped: usize| *kept = (*kept).min(dropped);
-        let mut ranked = db::Media::dedupe_by_title_year_with(
-            db::Media::dedupe_by_identity_with(
-                results
-                    .into_iter()
-                    .zip(ranks)
-                    .collect(),
-                earliest,
-            ),
-            earliest,
-        );
-        ranked.sort_by_key(|(_, rank)| *rank);
-        let mut merged: Vec<db::Media> = ranked
-            .into_iter()
-            .map(|(m, _)| m)
-            .collect();
+        let mut merged = merge_remote_results(ctx, per_addon).await;
         merged.truncate(limit);
-        for m in &merged {
-            ctx.store
-                .save(m.id.to_string(), m.clone(), Duration::from_secs(3600));
-        }
+        stash_remote_stubs(ctx, &merged);
         translated.retain(|id, _| {
             merged
                 .iter()
@@ -3381,28 +3380,25 @@ impl AddonService {
         Ok((merged, translated))
     }
 
-    /// The titles `person` is credited on that aren't stored yet, as remote
-    /// stubs: opening one imports it, the same as a remote search result.
-    /// Asks the person addons the user may search with; nothing is fetched
-    /// for anyone who isn't opening a person page.
-    pub async fn person_credits(
+    /// The search-capable addons for `kind` that `user_id` may use, in
+    /// priority order.
+    async fn search_addons(
         &self,
-        person: &db::Media,
+        kind: &db::MediaKind,
         ctx: &AppContext,
         user_id: Option<Uuid>,
-    ) -> Vec<db::Media> {
+    ) -> Vec<AddonRuntime> {
         let override_ids = match user_id {
             Some(uid) => addon::user_addon_override(&ctx.db, uid)
                 .await
                 .unwrap_or(None),
             None => None,
         };
-        let addons: Vec<AddonRuntime> = self
-            .inner
+        self.inner
             .load()
             .iter()
             .filter(|r| {
-                r.supports_type(&db::MediaKind::Person)
+                r.supports_type(kind)
                     && r.row
                         .resources
                         .contains(&ResourceType::Search)
@@ -3411,9 +3407,26 @@ impl AddonService {
                     && user_scoped(r, override_ids.as_deref())
             })
             .cloned()
-            .collect();
+            .collect()
+    }
+
+    /// The titles `person` is credited on that aren't stored yet, as remote
+    /// stubs: opening one imports it, the same as a remote search result.
+    /// Also returns their titles in `language` where they differ. Asks the
+    /// person addons the user may search with; nothing is fetched for anyone
+    /// who isn't opening a person page.
+    pub async fn person_credits(
+        &self,
+        person: &db::Media,
+        ctx: &AppContext,
+        user_id: Option<Uuid>,
+        language: Option<&remux_sdks::remux::MetadataLanguage>,
+    ) -> (Vec<db::Media>, HashMap<Uuid, String>) {
+        let addons = self
+            .search_addons(&db::MediaKind::Person, ctx, user_id)
+            .await;
         if addons.is_empty() {
-            return vec![];
+            return Default::default();
         }
         let timeout = db::Settings::get_config_or_default(&ctx.db)
             .await
@@ -3427,27 +3440,38 @@ impl AddonService {
                         .map(|s| (r, s))
                 })
                 .map(|(r, search)| async move {
-                    match tokio::time::timeout(timeout, search.person_credits(person, ctx))
-                        .await
+                    match tokio::time::timeout(
+                        timeout,
+                        search.person_credits(person, ctx, language),
+                    )
+                    .await
                     {
                         Ok(Ok(credits)) => credits,
                         Ok(Err(e)) => {
                             warn!(addon = %r.row.name, error = %e, "person credits error");
-                            vec![]
+                            Default::default()
                         }
                         Err(_) => {
                             warn!(addon = %r.row.name, "person credits timed out");
-                            vec![]
+                            Default::default()
                         }
                     }
                 }),
         )
         .await;
-        let mut credits: Vec<db::Media> = per_addon
+        let mut translated: HashMap<Uuid, String> = HashMap::new();
+        let per_addon: Vec<Vec<db::Media>> = per_addon
             .into_iter()
-            .flatten()
+            .map(|(credits, titles)| {
+                for (id, title) in titles {
+                    translated
+                        .entry(id)
+                        .or_insert(title);
+                }
+                credits
+            })
             .collect();
-        db::Media::adopt_existing_rows(&ctx.db, &mut credits).await;
+        let mut credits = merge_remote_results(ctx, per_addon).await;
         // A stored title is already listed from the library.
         let ids: Vec<Uuid> = credits
             .iter()
@@ -3460,13 +3484,14 @@ impl AddonService {
                 .into_iter()
                 .map(|m| m.id)
                 .collect();
-        let mut seen = std::collections::HashSet::new();
-        credits.retain(|m| !stored.contains(&m.id) && seen.insert(m.id));
-        for m in &credits {
-            ctx.store
-                .save(m.id.to_string(), m.clone(), Duration::from_secs(3600));
-        }
-        credits
+        credits.retain(|m| !stored.contains(&m.id));
+        stash_remote_stubs(ctx, &credits);
+        translated.retain(|id, _| {
+            credits
+                .iter()
+                .any(|m| m.id == *id)
+        });
+        (credits, translated)
     }
 
     #[tracing::instrument(skip_all, fields(title = %media.title, kind = %media.kind))]

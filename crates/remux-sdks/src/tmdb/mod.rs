@@ -518,6 +518,8 @@ pub struct PersonCredit {
     pub popularity: Option<f64>,
     #[serde(default)]
     pub genre_ids: Vec<i64>,
+    #[serde(default)]
+    pub adult: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -528,10 +530,13 @@ pub struct PersonCombinedCredits {
     pub crew: Vec<PersonCredit>,
 }
 
-/// `GET /person/{person_id}/combined_credits`
+/// `GET /person/{person_id}/combined_credits`, titles in `language` when set.
+#[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Serialize)]
 pub struct PersonCombinedCreditsEndpoint {
+    #[serde(skip)]
     pub person_id: i64,
+    pub language: Option<String>,
 }
 
 impl Endpoint for PersonCombinedCreditsEndpoint {
@@ -539,6 +544,10 @@ impl Endpoint for PersonCombinedCreditsEndpoint {
 
     fn path(&self) -> String {
         format!("person/{}/combined_credits", self.person_id)
+    }
+
+    fn query_params(&self) -> impl serde::Serialize + '_ {
+        self
     }
 }
 
