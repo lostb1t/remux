@@ -111,6 +111,8 @@ pub async fn get_display_preferences(
     Query(q): Query<DisplayPrefQuery>,
 ) -> Result<impl IntoResponse> {
     let user = if let Some(user_id) = q.user_id {
+        // Only that user or an admin reads or changes their preferences.
+        require_self_or_admin(user_id, &session)?;
         db::User::get_by_id(
             &state
                 .ctx
@@ -175,6 +177,8 @@ pub async fn update_display_preferences(
     Json(payload): Json<api::DisplayPreferencesDto>,
 ) -> Result<impl IntoResponse> {
     let user = if let Some(user_id) = q.user_id {
+        // Only that user or an admin reads or changes their preferences.
+        require_self_or_admin(user_id, &session)?;
         db::User::get_by_id(
             &state
                 .ctx
@@ -3992,6 +3996,91 @@ mod e2e_tests {
             "admin update must write to target user, not to the admin's own config"
         );
         assert_eq!(body["Configuration"]["SubtitleMode"], "Always");
+    }
+
+    /// GHSA-9p6g: display preferences named by `user_id` are only read or
+    /// changed by that user or an admin.
+    #[tokio::test]
+    async fn only_the_user_or_an_admin_uses_display_preferences() {
+        let (server, _ctx, token) = authenticated_server().await;
+        let header = |token: &str| {
+            HeaderValue::from_str(&auth_header_with_token(token)).unwrap()
+        };
+        let mut ids = vec![];
+        let mut tokens = vec![];
+        for name in ["alice", "bob"] {
+            let created = server
+                .post("/users/new")
+                .add_header(http::header::AUTHORIZATION, header(&token))
+                .json(&json!({ "Name": name, "Password": "pw" }))
+                .await;
+            ids.push(
+                created.json::<serde_json::Value>()["Id"]
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+            );
+            let login = server
+                .post("/users/authenticatebyname")
+                .add_header(
+                    http::header::AUTHORIZATION,
+                    HeaderValue::from_static(AUTH_HEADER),
+                )
+                .json(&json!({ "Username": name, "Pw": "pw" }))
+                .await;
+            tokens.push(
+                login.json::<serde_json::Value>()["AccessToken"]
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+            );
+        }
+        let (alice, bob, bob_id) = (&tokens[0], &tokens[1], &ids[1]);
+        let own = "/displaypreferences/usersettings?client=emby";
+        let bobs = format!("{own}&user_id={bob_id}");
+
+        // Bob saves his own preferences.
+        let mut prefs = server
+            .get(own)
+            .add_header(http::header::AUTHORIZATION, header(bob))
+            .await
+            .json::<serde_json::Value>();
+        prefs["SortBy"] = json!("PremiereDate");
+        server
+            .post(own)
+            .add_header(http::header::AUTHORIZATION, header(bob))
+            .json(&prefs)
+            .await
+            .assert_status(http::StatusCode::NO_CONTENT);
+
+        // Alice can neither read nor overwrite them.
+        server
+            .get(&bobs)
+            .add_header(http::header::AUTHORIZATION, header(alice))
+            .expect_failure()
+            .await
+            .assert_status(http::StatusCode::UNAUTHORIZED);
+        prefs["SortBy"] = json!("DateCreated");
+        server
+            .post(&bobs)
+            .add_header(http::header::AUTHORIZATION, header(alice))
+            .json(&prefs)
+            .expect_failure()
+            .await
+            .assert_status(http::StatusCode::UNAUTHORIZED);
+        let after = server
+            .get(own)
+            .add_header(http::header::AUTHORIZATION, header(bob))
+            .await
+            .json::<serde_json::Value>();
+        assert_eq!(after["SortBy"], "PremiereDate");
+
+        // An admin still can.
+        server
+            .get(&bobs)
+            .add_header(http::header::AUTHORIZATION, header(&token))
+            .await
+            .assert_status_ok();
     }
 
     #[tokio::test]
