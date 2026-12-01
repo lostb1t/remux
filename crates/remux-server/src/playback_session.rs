@@ -740,6 +740,25 @@ impl PlaybackSessionManager {
     /// Removes stale sessions for the same device so `get_sessions` always
     /// finds the most recent playback.
     pub async fn insert(&self, mut session: PlaybackSession) {
+        // A play session belongs to the user who started it: a report from
+        // another user with its id must not take it over. A transcode stub
+        // (no user yet) is still taken by the start report that follows it.
+        if let Some(owner) = self
+            .sessions
+            .get(&session.play_session_id)
+            .map(|e| {
+                e.value()
+                    .user_id
+            })
+            && !owner.is_nil()
+            && owner != session.user_id
+        {
+            warn!(
+                play_session_id = %session.play_session_id,
+                "ignoring a playback report for another user's play session"
+            );
+            return;
+        }
         // Remove any previous session for this device (different play_session_id).
         // Unreported transcode stubs are left alone: a start report without
         // (or with another) PlaySessionId must not kill the stream it reports.
@@ -1491,6 +1510,46 @@ mod tests {
             sessions
                 .get(id)
                 .is_some_and(|session| session.served == Some(transcoded()))
+        );
+    }
+
+    /// GHSA-xxxr: a report from another user with someone's play session id
+    /// leaves that session alone; a stub with no user is still taken over.
+    #[tokio::test]
+    async fn a_play_session_stays_with_the_user_who_started_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let sessions = PlaybackSessionManager::new(temp.path());
+        let (alice, bob) = (Uuid::new_v4(), Uuid::new_v4());
+        let started_by = |id: &str, user: Uuid| PlaybackSession {
+            user_id: user,
+            ..playback_session(id, PlayMethod::DirectPlay)
+        };
+
+        sessions
+            .insert(started_by("p1", alice))
+            .await;
+        sessions
+            .insert(started_by("p1", bob))
+            .await;
+        assert_eq!(
+            sessions
+                .get("p1")
+                .map(|s| s.user_id),
+            Some(alice)
+        );
+
+        // A transcode stub has no user yet: its start report takes it.
+        sessions
+            .insert(playback_session("p2", PlayMethod::Transcode))
+            .await;
+        sessions
+            .insert(started_by("p2", bob))
+            .await;
+        assert_eq!(
+            sessions
+                .get("p2")
+                .map(|s| s.user_id),
+            Some(bob)
         );
     }
 
