@@ -401,10 +401,18 @@ pub async fn import_history(
             return Ok(None);
         };
         // Read before the history, so activity landing in between is seen as
-        // a change next time rather than lost.
-        let marker = addon
+        // a change next time rather than lost. The check can only skip work:
+        // if it fails, read the history in full.
+        let marker = match addon
             .activity_marker(&creds, &tctx)
-            .await?;
+            .await
+        {
+            Ok(marker) => marker,
+            Err(e) => {
+                warn!(tracker = %tracker.id, error = %e, "tracker activity check failed, importing in full");
+                None
+            }
+        };
         if recent && marker.is_some() && marker == tracker.activity_marker {
             return Ok(Some((marker, None)));
         }
@@ -1581,6 +1589,7 @@ mod tests {
         imports: std::sync::atomic::AtomicUsize,
         events: std::sync::atomic::AtomicUsize,
         fail: bool,
+        marker_fails: std::sync::atomic::AtomicBool,
     }
 
     impl AddonKind for CountingTracker {
@@ -1622,6 +1631,12 @@ mod tests {
             _creds: &MediaTrackerCredentials,
             _ctx: &MediaTrackerCtx,
         ) -> MediaTrackerResult<Option<String>> {
+            if self
+                .marker_fails
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(MediaTrackerError::retryable("activity check is down"));
+            }
             Ok(self
                 .marker
                 .lock()
@@ -1731,6 +1746,47 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(imports(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_failed_activity_check_imports_in_full() {
+        let (_s, guard) = new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        crate::integration_test::seed_movie(ctx).await;
+        let tracker = Arc::new(CountingTracker::default());
+        *tracker
+            .marker
+            .lock()
+            .unwrap() = Some("a".into());
+        let row = connect_counting(ctx, tracker.clone()).await;
+        let reload = || async {
+            UserMediaTracker::get(&ctx.db, row.id)
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        import_history(ctx, &reload().await)
+            .await
+            .unwrap();
+
+        tracker
+            .marker_fails
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let summary = import_history(ctx, &reload().await)
+            .await
+            .unwrap();
+        assert!(!summary.unchanged);
+        assert_eq!(
+            tracker
+                .imports
+                .load(std::sync::atomic::Ordering::SeqCst),
+            2
+        );
+        let stored = reload().await;
+        assert_eq!(stored.activity_marker, None);
+        assert_eq!(stored.last_error, None);
     }
 
     #[tokio::test]
