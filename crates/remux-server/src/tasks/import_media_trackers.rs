@@ -56,6 +56,7 @@ impl Task for ImportMediaTrackersTask {
                 Ok(summary) => info!(
                     user = %tracker.user_id,
                     addon = %tracker.addon_id,
+                    unchanged = summary.unchanged,
                     marked_played = summary.marked_played,
                     positions_restored = summary.positions_restored,
                     unmatched = summary.unmatched,
@@ -109,6 +110,14 @@ mod tests {
                     .json_body(json!([]));
             });
         }
+        server.mock(|when, then| {
+            when.method(GET)
+                .path("/sync/last_activities");
+            then.status(200)
+                .json_body(
+                    json!({ "movies": { "watched_at": "2024-01-01T10:00:00.000Z" } }),
+                );
+        });
         movies
     }
 
@@ -163,7 +172,7 @@ mod tests {
         ImportMediaTrackersTask
             .run(
                 ctx.clone(),
-                tasks,
+                tasks.clone(),
                 ProgressReporter::new(Arc::new(AtomicU64::new(0))),
             )
             .await
@@ -175,6 +184,17 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(state.play_count, 1);
+
+        // Nothing changed on Trakt: the next run reads only its activity.
+        ImportMediaTrackersTask
+            .run(
+                ctx.clone(),
+                tasks,
+                ProgressReporter::new(Arc::new(AtomicU64::new(0))),
+            )
+            .await
+            .unwrap();
+        assert_eq!(live_movies.hits(), 1);
     }
 
     #[tokio::test]

@@ -133,6 +133,7 @@ pub enum MediaTrackerEvent {
     PlaybackStart {
         position_ticks: i64,
     },
+    /// Sent only when playback pauses or resumes, never for plain progress.
     PlaybackProgress {
         position_ticks: i64,
         is_paused: bool,
@@ -195,6 +196,9 @@ pub struct MediaTrackerTarget {
     pub series: Option<Box<MediaTrackerTarget>>,
     pub season: Option<i64>,
     pub episode: Option<i64>,
+    /// Seconds, when known. Providers that track progress as a percentage
+    /// need it to turn a position into one.
+    pub runtime_secs: Option<i64>,
 }
 
 /// Whether any id here is one a media tracker could key on. `ExternalIds`
@@ -422,6 +426,17 @@ pub trait MediaTrackerAddon: AddonKind + Send + Sync {
         Err(MediaTrackerError::unsupported("history import"))
     }
 
+    /// A cheap token that changes whenever anything `import_history` reads
+    /// changes, so a scheduled import can skip a user with nothing new. `None`
+    /// when the provider offers no such thing, which means always import.
+    async fn activity_marker(
+        &self,
+        _creds: &MediaTrackerCredentials,
+        _ctx: &MediaTrackerCtx,
+    ) -> MediaTrackerResult<Option<String>> {
+        Ok(None)
+    }
+
     /// `None` for a full sweep.
     async fn pull_changes(
         &self,
@@ -625,6 +640,7 @@ mod tests {
             series: None,
             season: None,
             episode: None,
+            runtime_secs: None,
         }
     }
 

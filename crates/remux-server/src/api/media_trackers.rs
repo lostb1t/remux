@@ -1,5 +1,6 @@
 //! A user's connected tracking services (#207): list them with their health,
-//! connect one through its device-code flow, and disconnect it.
+//! connect one through its device-code flow, choose what it is sent, and
+//! disconnect it.
 
 use std::sync::Arc;
 
@@ -9,7 +10,7 @@ use axum::{
     http::StatusCode,
 };
 use chrono::NaiveDateTime;
-use remux_macros::{delete, get, post};
+use remux_macros::{delete, get, post, put};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 use uuid::Uuid;
@@ -17,7 +18,8 @@ use uuid::Uuid;
 use crate::{
     AppContext, AppState, IntoApiError, OptionExt,
     addons::media_tracker::{
-        AuthFlow, DeviceAuthPoll, MediaTrackerAddon, MediaTrackerCtx, MediaTrackerError,
+        AuthFlow, DeviceAuthPoll, MediaTrackerAddon, MediaTrackerCtx,
+        MediaTrackerError, MediaTrackerEventKind,
     },
     db::{self, MediaTrackerErrorKind, MediaTrackerStatus, UserMediaTracker, auth},
     services::media_tracker::import_history,
@@ -38,6 +40,17 @@ pub struct MediaTrackerConnectionDto {
     pub last_error_at: Option<NaiveDateTime>,
     pub last_error: Option<String>,
     pub last_error_kind: Option<MediaTrackerErrorKind>,
+    /// What the tracker can be sent.
+    pub supported_events: Vec<MediaTrackerEventKind>,
+    /// What this connection is sent. Empty turns pushing off. Before a
+    /// connection exists, what a new one would be sent.
+    pub event_filters: Vec<MediaTrackerEventKind>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateTrackerRequest {
+    pub event_filters: Vec<MediaTrackerEventKind>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -91,15 +104,11 @@ fn connection_dto(
     addon: &dyn MediaTrackerAddon,
     tracker: Option<&UserMediaTracker>,
 ) -> MediaTrackerConnectionDto {
+    let caps = addon.capabilities();
     MediaTrackerConnectionDto {
         addon_id,
         name: name.to_string(),
-        auth_flow: auth_flow_name(
-            &addon
-                .capabilities()
-                .auth_flow,
-        )
-        .to_string(),
+        auth_flow: auth_flow_name(&caps.auth_flow).to_string(),
         status: tracker.map_or(MediaTrackerStatus::Disconnected, |t| t.status),
         last_success_at: tracker.and_then(|t| t.last_success_at),
         last_error_at: tracker.and_then(|t| t.last_error_at),
@@ -108,6 +117,17 @@ fn connection_dto(
                 .clone()
         }),
         last_error_kind: tracker.and_then(|t| t.last_error_kind),
+        event_filters: tracker.map_or_else(
+            || {
+                caps.default_event_filter
+                    .clone()
+            },
+            |t| {
+                t.event_filters
+                    .clone()
+            },
+        ),
+        supported_events: caps.supported_events,
     }
 }
 
@@ -262,7 +282,17 @@ pub async fn poll_tracker_device_auth(
     };
 
     let caps = addon.capabilities();
-    UserMediaTracker::new(user.id, addon_id, creds, caps.default_event_filter)
+    // Signing in again keeps what the user chose to send.
+    let filters = UserMediaTracker::get_for_user_and_addon(
+        &state
+            .ctx
+            .db,
+        user.id,
+        addon_id,
+    )
+    .await?
+    .map_or(caps.default_event_filter, |t| t.event_filters);
+    UserMediaTracker::new(user.id, addon_id, creds, filters)
         .upsert(
             &state
                 .ctx
@@ -301,6 +331,60 @@ pub async fn poll_tracker_device_auth(
             Some(&tracker),
         )),
     }))
+}
+
+/// Chooses what a connection is sent, e.g. `[]` to stop pushing while still
+/// importing. Only events the tracker supports are accepted.
+#[put("/remux/users/{user_id}/trackers/{addon_id}")]
+pub async fn update_tracker(
+    State(state): State<AppState>,
+    auth::TargetUser(user): auth::TargetUser,
+    Path((_, addon_id)): Path<(Uuid, Uuid)>,
+    Json(req): Json<UpdateTrackerRequest>,
+) -> Result<Json<MediaTrackerConnectionDto>> {
+    let (name, addon) = tracker_addon(&state, addon_id)?;
+    let caps = addon.capabilities();
+    if let Some(kind) = req
+        .event_filters
+        .iter()
+        .find(|k| !caps.supports(**k))
+    {
+        let detail = format!("{kind} is not supported by this tracker");
+        return Err(anyhow::anyhow!(detail.clone()).context_bad_request(&detail));
+    }
+    let tracker = UserMediaTracker::get_for_user_and_addon(
+        &state
+            .ctx
+            .db,
+        user.id,
+        addon_id,
+    )
+    .await?
+    .context_not_found("tracker is not connected")?;
+    let mut filters = Vec::new();
+    for kind in req.event_filters {
+        if !filters.contains(&kind) {
+            filters.push(kind);
+        }
+    }
+    UserMediaTracker::set_event_filters(
+        &state
+            .ctx
+            .db,
+        tracker.id,
+        &filters,
+    )
+    .await?;
+    let tracker = UserMediaTracker {
+        event_filters: filters,
+        ..tracker
+    };
+    Ok(Json(connection_dto(
+        addon_id,
+        &name,
+        addon.as_ref(),
+        Some(&tracker),
+    )))
 }
 
 /// Disconnects a tracker. The provider is asked to revoke the credentials,
@@ -447,6 +531,14 @@ mod tests {
                     .json_body(json!([]));
             });
         }
+        trakt_api.mock(|when, then| {
+            when.method(GET)
+                .path("/sync/last_activities");
+            then.status(200)
+                .json_body(
+                    json!({ "movies": { "watched_at": "2024-01-02T03:04:05.000Z" } }),
+                );
+        });
         let addon_id = trakt(ctx, &trakt_api).await;
         let uid = user_id(ctx).await;
         let (h, v) = auth(&token);
@@ -657,5 +749,97 @@ mod tests {
             .expect_failure()
             .await;
         resp.assert_status(StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn pushing_can_be_turned_off_per_connection_and_survives_a_sign_in() {
+        let (server, guard, token) = authenticated_server().await;
+        let ctx = &guard.0;
+        let trakt_api = MockServer::start();
+        trakt_api.mock(|when, then| {
+            when.method(POST)
+                .path("/oauth/device/token");
+            then.status(200)
+                .json_body(json!({
+                    "access_token": "at2", "refresh_token": "rt2",
+                    "expires_in": 7_776_000,
+                    "created_at": chrono::Utc::now().timestamp()
+                }));
+        });
+        let addon_id = trakt(ctx, &trakt_api).await;
+        let uid = user_id(ctx).await;
+        let (h, v) = auth(&token);
+        let caps = ctx
+            .addons
+            .media_tracker_for(addon_id)
+            .unwrap()
+            .capabilities();
+        UserMediaTracker::new(
+            uid,
+            addon_id,
+            Default::default(),
+            caps.default_event_filter
+                .clone(),
+        )
+        .upsert(&ctx.db)
+        .await
+        .unwrap();
+
+        let resp = server
+            .get(&format!("/remux/users/{uid}/trackers"))
+            .add_header(h.clone(), v.clone())
+            .await;
+        let list: Vec<MediaTrackerConnectionDto> = resp.json();
+        assert!(
+            list[0]
+                .event_filters
+                .contains(&MediaTrackerEventKind::PlaybackStart),
+            "a new connection pushes"
+        );
+
+        let resp = server
+            .put(&format!("/remux/users/{uid}/trackers/{addon_id}"))
+            .add_header(h.clone(), v.clone())
+            .json(&json!({ "eventFilters": ["rating"] }))
+            .expect_failure()
+            .await;
+        resp.assert_status_bad_request();
+
+        let resp = server
+            .put(&format!("/remux/users/{uid}/trackers/{addon_id}"))
+            .add_header(h.clone(), v.clone())
+            .json(&json!({ "eventFilters": [] }))
+            .await;
+        resp.assert_status_ok();
+        let dto: MediaTrackerConnectionDto = resp.json();
+        assert!(
+            dto.event_filters
+                .is_empty()
+        );
+
+        // Signing in again (say after the token was revoked) keeps it off.
+        server
+            .post(&format!(
+                "/remux/users/{uid}/trackers/{addon_id}/device/poll"
+            ))
+            .add_header(h, v)
+            .json(&json!({ "pollToken": "dev" }))
+            .await
+            .assert_status_ok();
+        let stored = UserMediaTracker::get_for_user_and_addon(&ctx.db, uid, addon_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            stored
+                .event_filters
+                .is_empty()
+        );
+        assert_eq!(
+            stored
+                .credentials
+                .get_str("access_token"),
+            Some("at2")
+        );
     }
 }

@@ -97,7 +97,8 @@ impl PlaybackContext {
 }
 
 /// Every client progress report, kept separate from PlaybackProgress because
-/// that signal intentionally represents pause transitions for integrations.
+/// that signal intentionally represents pause and resume transitions for
+/// integrations.
 #[derive(Debug, Clone)]
 pub struct PlaybackPosition {
     pub context: PlaybackContext,
@@ -175,6 +176,7 @@ pub struct RemoteCommandInfo {
 #[derive(Debug, Clone)]
 pub enum Event {
     PlaybackStarted(PlaybackContext),
+    /// A pause, or a resume of a paused playback, told apart by `is_paused`.
     PlaybackProgress(PlaybackContext),
     PlaybackPosition(PlaybackPosition),
     PlaybackStopped(PlaybackContext),
