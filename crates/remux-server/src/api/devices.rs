@@ -74,6 +74,7 @@ pub async fn delete_device(
                     Some(id),
                     Some(&dev.name),
                     None,
+                    None,
                 )
                 .await?;
             }
@@ -121,6 +122,7 @@ pub async fn delete_device(
                         u.username
                             .as_str()
                     }),
+                None,
                 None,
                 None,
                 None,

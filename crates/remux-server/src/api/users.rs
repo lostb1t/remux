@@ -1310,6 +1310,7 @@ pub async fn change_password(
                 .name,
         ),
         None,
+        None,
     )
     .await
     {

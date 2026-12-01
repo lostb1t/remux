@@ -1,6 +1,7 @@
 //! Playback starts and stops in the activity log, like Jellyfin's
-//! `PlaybackStartLogger` and `PlaybackStopLogger`: "alice is playing X on Y",
-//! with the client, play method and source in the details.
+//! `PlaybackStartLogger` and `PlaybackStopLogger`. The entry keeps the item it
+//! is about; its label ("alice is playing X on Y") is built when it is read.
+//! The client, play method and source go in the details.
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -60,18 +61,6 @@ async fn log_playback(
         (true, false) => "AudioPlayback",
         (true, true) => "AudioPlaybackStopped",
     };
-    let name = if stopped {
-        format!(
-            "{} has finished playing {item_name} on {}",
-            user.username, p.device_name
-        )
-    } else {
-        format!(
-            "{} is playing {item_name} on {}",
-            user.username, p.device_name
-        )
-    };
-
     let source = match p
         .media_source_id
         .as_deref()
@@ -89,18 +78,20 @@ async fn log_playback(
     };
     let details = playback_details(p, source.as_deref(), stopped);
 
-    db::ActivityLog::insert_playback(
+    db::ActivityLog::insert(
         &ctx.db,
-        &db::PlaybackActivity {
-            user_id: &user.id,
-            user_name: &user.username,
-            action,
-            name: &name,
-            item_id: &item.id,
-            device_id: &p.device_id,
-            device_name: &p.device_name,
-            details: Some(&details),
-        },
+        &user.id,
+        &user.username,
+        action,
+        None,
+        None,
+        Some(&p.device_id),
+        Some(&p.device_name),
+        Some(&details),
+        Some(db::ActivityItem {
+            id: &item.id,
+            name: &item_name,
+        }),
     )
     .await
 }
@@ -134,7 +125,10 @@ fn playback_details(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::integration_test::{new_test_server, seed_episode, seed_movie};
+    use crate::integration_test::{
+        auth_header_with_token, authenticated_server, new_test_server, seed_episode,
+        seed_movie,
+    };
     use remux_sdks::remux::PlayMethod;
 
     async fn playback(ctx: &AppContext, media_id: uuid::Uuid) -> PlaybackContext {
@@ -185,9 +179,15 @@ mod tests {
         let started = entry("VideoPlayback");
         assert_eq!(
             started
-                .name
+                .item_name
                 .as_deref(),
-            Some("test is playing Heat on Living Room TV")
+            Some("Heat")
+        );
+        assert_eq!(
+            started
+                .device_name
+                .as_deref(),
+            Some("Living Room TV")
         );
         assert_eq!(
             started
@@ -208,12 +208,7 @@ mod tests {
             Some("Client: Jellyfin Android TV\nPlay method: DirectPlay")
         );
         let stopped = entry("VideoPlaybackStopped");
-        assert_eq!(
-            stopped
-                .name
-                .as_deref(),
-            Some("test has finished playing Heat on Living Room TV")
-        );
+        assert_eq!(stopped.item_id, started.item_id);
         assert!(
             stopped
                 .details
@@ -242,9 +237,55 @@ mod tests {
         assert_eq!(
             rows.first()
                 .and_then(|r| r
-                    .name
+                    .item_name
                     .as_deref()),
-            Some("test is playing The Wire - The Target on Living Room TV")
+            Some("The Wire - The Target")
+        );
+    }
+
+    #[tokio::test]
+    async fn the_log_endpoint_renders_jellyfin_labels() {
+        let (server, guard, token) = authenticated_server().await;
+        let ctx = &guard.0;
+        let episode = seed_episode(ctx).await;
+        let sub = PlaybackActivitySubscriber { ctx: ctx.clone() };
+
+        let start = playback(ctx, episode.id).await;
+        sub.handle(Event::PlaybackStarted(start.clone()))
+            .await
+            .unwrap();
+        sub.handle(Event::PlaybackStopped(start))
+            .await
+            .unwrap();
+
+        let resp = server
+            .get("/system/activitylog/entries")
+            .add_query_param("searchTerm", "The Target")
+            .add_header(
+                http::header::AUTHORIZATION,
+                http::HeaderValue::from_str(&auth_header_with_token(&token)).unwrap(),
+            )
+            .await;
+        resp.assert_status_ok();
+        let body: serde_json::Value = resp.json();
+        let name = |type_: &str| {
+            body["Items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["Type"] == type_)
+                .map(|e| e["Name"].clone())
+        };
+        assert_eq!(
+            name("VideoPlayback"),
+            Some("test is playing The Wire - The Target on Living Room TV".into())
+        );
+        assert_eq!(
+            name("VideoPlaybackStopped"),
+            Some(
+                "test has finished playing The Wire - The Target on Living Room TV"
+                    .into()
+            )
         );
     }
 
