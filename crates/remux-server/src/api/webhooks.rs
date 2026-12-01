@@ -21,7 +21,7 @@ use uuid::Uuid;
 use crate::{
     AppContext, AppState, OptionExt,
     db::{self, Webhook, auth::AdminSession},
-    signals::{Event, EventType, PlaybackContext, Subscriber},
+    signals::{Event, EventType, PlaybackContext, Subscriber, TaskCompletedInfo},
 };
 use async_trait::async_trait;
 use axum_anyhow::ApiResult as Result;
@@ -233,7 +233,51 @@ fn validate_url(raw: &str) -> anyhow::Result<()> {
 }
 
 fn sample_context(event: WebhookEvent) -> Value {
+    if event == WebhookEvent::TaskCompleted {
+        let now = Utc::now().naive_utc();
+        let mut context = json!({ "NotificationType": event.to_string(), "ServerName": "Remux", "ServerUrl": "", "Timestamp": Local::now().to_rfc3339(), "UtcTimestamp": Utc::now().to_rfc3339() });
+        if let (Some(obj), Value::Object(task)) = (
+            context.as_object_mut(),
+            task_context(&TaskCompletedInfo {
+                task_key: "refresh_library".into(),
+                task_name: "Refresh Library".into(),
+                category: "Library".into(),
+                status: db::TaskResultStatus::Completed,
+                start_at: now - chrono::Duration::seconds(75),
+                end_at: now,
+                error: None,
+            }),
+        ) {
+            obj.extend(task);
+        }
+        return context;
+    }
     json!({ "NotificationType": event.to_string(), "ServerName": "Remux", "ServerUrl": "", "Name": "Example Item", "ItemType": "Movie", "ItemId": Uuid::nil(), "Username": "Example User", "NotificationUsername": "Example User", "UserId": Uuid::nil(), "Timestamp": Local::now().to_rfc3339(), "UtcTimestamp": Utc::now().to_rfc3339(), "PlaybackPositionTicks": 0, "PlaybackPosition": "00:00:00" })
+}
+
+/// Task fields for `TaskCompleted`, named after the Jellyfin webhook plugin's
+/// (`TaskId`, `TaskName`, `TaskStatus`, ...) plus the run's duration.
+fn task_context(task: &TaskCompletedInfo) -> Value {
+    let status = match task.status {
+        db::TaskResultStatus::Completed => "Completed",
+        db::TaskResultStatus::Failed => "Failed",
+        db::TaskResultStatus::Stopped => "Cancelled",
+    };
+    let duration = (task.end_at - task.start_at)
+        .num_seconds()
+        .max(0);
+    json!({
+        "TaskId": task.task_key,
+        "TaskKey": task.task_key,
+        "TaskName": task.task_name,
+        "TaskCategory": task.category,
+        "TaskStatus": status,
+        "TaskMessage": task.error,
+        "TaskStartTime": task.start_at.and_utc().to_rfc3339(),
+        "TaskEndTime": task.end_at.and_utc().to_rfc3339(),
+        "TaskDurationSeconds": duration,
+        "TaskDuration": format_ticks(duration * 10_000_000),
+    })
 }
 
 fn webhook_item_type(kind: &db::MediaKind) -> &'static str {
@@ -885,6 +929,7 @@ impl Subscriber for WebhookSubscriber {
             EventType::Rating,
             EventType::UserUpdated,
             EventType::UserDeleted,
+            EventType::TaskCompleted,
         ]
     }
     async fn handle(&self, event: Event) -> anyhow::Result<()> {
@@ -942,6 +987,9 @@ impl Subscriber for WebhookSubscriber {
             }
             Event::UserDeleted(i) => {
                 (WebhookEvent::UserDeleted, Some(i.user_id), None, json!({}))
+            }
+            Event::TaskCompleted(i) => {
+                (WebhookEvent::TaskCompleted, None, None, task_context(&i))
             }
             _ => return Ok(()),
         };
