@@ -1761,6 +1761,18 @@ static STREAM_FETCHES: LazyLock<
         .build()
 });
 
+/// Similar's genre weights: (item kind, genre id) → (items of that kind with
+/// the genre, items of that kind). Counting them took a scan of the genre's
+/// relations on every request; they change only when the library does, and a
+/// few minutes of lag only shifts the ranking slightly.
+static SIMILAR_GENRE_COUNTS: LazyLock<moka::sync::Cache<(String, Uuid), (i64, i64)>> =
+    LazyLock::new(|| {
+        moka::sync::Cache::builder()
+            .max_capacity(10_000)
+            .time_to_live(std::time::Duration::from_secs(5 * 60))
+            .build()
+    });
+
 #[derive(Debug, Clone, default2::Default, Serialize, Deserialize, sqlx::FromRow)]
 pub struct Media {
     // shared
@@ -4089,28 +4101,63 @@ impl Media {
 
         // How many items of this kind carry each shared genre, and how many
         // items of this kind there are, to weight each genre by its rarity.
-        let mut df_qb = sqlx::QueryBuilder::new(
-            "SELECT mr.right_media_id, COUNT(*) FROM media_relations mr \
-             JOIN media m ON m.id = mr.left_media_id AND m.kind = ",
-        );
-        df_qb.push_bind(&kind_str);
-        df_qb.push(" WHERE mr.right_media_id IN (");
-        let mut sep = df_qb.separated(", ");
-        for gid in &genre_ids {
-            sep.push_bind(*gid);
-        }
-        df_qb.push(") GROUP BY mr.right_media_id");
-        let df: HashMap<Uuid, i64> = df_qb
-            .build_query_as::<(Uuid, i64)>()
-            .fetch_all(db)
-            .await?
-            .into_iter()
+        // They only move when the library does, so they are cached briefly
+        // rather than counted again on every request.
+        let cached: Vec<(Uuid, (i64, i64))> = genre_ids
+            .iter()
+            .filter_map(|gid| {
+                SIMILAR_GENRE_COUNTS
+                    .get(&(kind_str.clone(), *gid))
+                    .map(|counts| (*gid, counts))
+            })
             .collect();
-        let kind_total: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM media WHERE kind = ?")
-                .bind(&kind_str)
-                .fetch_one(db)
-                .await?;
+        let (df, kind_total): (HashMap<Uuid, i64>, i64) = if cached.len()
+            == genre_ids.len()
+        {
+            let kind_total = cached
+                .iter()
+                .map(|(_, (_, total))| *total)
+                .max()
+                .unwrap_or(0);
+            (
+                cached
+                    .into_iter()
+                    .map(|(gid, (n, _))| (gid, n))
+                    .collect(),
+                kind_total,
+            )
+        } else {
+            let mut df_qb = sqlx::QueryBuilder::new(
+                "SELECT mr.right_media_id, COUNT(*) FROM media_relations mr \
+                 JOIN media m ON m.id = mr.left_media_id AND m.kind = ",
+            );
+            df_qb.push_bind(&kind_str);
+            df_qb.push(" WHERE mr.right_media_id IN (");
+            let mut sep = df_qb.separated(", ");
+            for gid in &genre_ids {
+                sep.push_bind(*gid);
+            }
+            df_qb.push(") GROUP BY mr.right_media_id");
+            let df: HashMap<Uuid, i64> = df_qb
+                .build_query_as::<(Uuid, i64)>()
+                .fetch_all(db)
+                .await?
+                .into_iter()
+                .collect();
+            let kind_total: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM media WHERE kind = ?")
+                    .bind(&kind_str)
+                    .fetch_one(db)
+                    .await?;
+            for gid in &genre_ids {
+                let n = df
+                    .get(gid)
+                    .copied()
+                    .unwrap_or(0);
+                SIMILAR_GENRE_COUNTS.insert((kind_str.clone(), *gid), (n, kind_total));
+            }
+            (df, kind_total)
+        };
         let weight = |gid: &Uuid| {
             let n = df
                 .get(gid)
@@ -15871,6 +15918,75 @@ mod genre_ids_filter_tests {
             .collect();
         assert_eq!(ids, kids, "the page holds only visible titles");
         assert_eq!(total, 3, "the total leaves out hidden titles");
+    }
+
+    /// The genre counts behind the weights are cached, so a second request
+    /// runs no counting queries and scores the same until they expire.
+    #[tokio::test]
+    async fn similar_by_genres_caches_genre_counts() {
+        let db = crate::db::connect("sqlite::memory:", 10_000)
+            .await
+            .unwrap();
+        crate::db::migrate(&db)
+            .await
+            .unwrap();
+        let mut genre = Media {
+            kind: MediaKind::Genre,
+            ..Default::default()
+        };
+        genre
+            .save(&db)
+            .await
+            .unwrap();
+        let save_movie = |i: i64| {
+            let db = db.clone();
+            async move {
+                let mut m = Media {
+                    kind: MediaKind::Movie,
+                    external_ids: ExternalIds {
+                        tmdb: Some(9_000_400 + i),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                m.save(&db)
+                    .await
+                    .unwrap();
+                m.id
+            }
+        };
+        let (source, other) = (save_movie(0).await, save_movie(1).await);
+        let links: Vec<MediaRelation> = [source, other]
+            .iter()
+            .map(|id| MediaRelation {
+                left_media_id: *id,
+                right_media_id: genre.id,
+                ..Default::default()
+            })
+            .collect();
+        MediaRelation::upsert(&db, &links)
+            .await
+            .unwrap();
+        let user = crate::db::User {
+            policy: Some(sqlx::types::Json(crate::api::UserPolicy::default())),
+            ..Default::default()
+        };
+
+        let (first, _) = Media::get_similar_by_genres(&db, &source, &user, 6, 0)
+            .await
+            .unwrap();
+        assert_eq!(first.len(), 1);
+        assert!((first[0].1 - (3.0f64 / 2.0).ln()).abs() < 1e-9);
+
+        // More movies would make the genre rarer, but the cached counts
+        // still apply.
+        for i in 2..6 {
+            save_movie(i).await;
+        }
+        let (second, _) = Media::get_similar_by_genres(&db, &source, &user, 6, 0)
+            .await
+            .unwrap();
+        assert_eq!(second, first);
     }
 
     /// Similar titles weight each shared genre by its rarity: sharing a genre
