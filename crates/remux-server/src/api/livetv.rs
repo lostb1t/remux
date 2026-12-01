@@ -135,7 +135,7 @@ pub async fn livetv_channels(
                     favorite: Some(favorite),
                     ..Default::default()
                 }),
-            ..channel_tag_policy(&user)
+            ..db::user_policy_filter(&user).unwrap_or_default()
         },
     )
     .await?;
@@ -154,30 +154,6 @@ pub async fn livetv_channels(
     }))
 }
 
-/// The part of `user`'s policy that applies to channels: the blocked and
-/// allowed tags, as `/Items` applies them. The rating limit is left out,
-/// channels have no rating, so it would hide every one of them.
-fn channel_tag_policy(user: &db::User) -> db::MediaFilter {
-    let policy = user
-        .policy
-        .as_ref();
-    db::MediaFilter {
-        blocked_tags: policy
-            .map(|p| {
-                p.blocked_tags
-                    .clone()
-            })
-            .filter(|v| !v.is_empty()),
-        allowed_tags: policy
-            .map(|p| {
-                p.allowed_tags
-                    .clone()
-            })
-            .filter(|v| !v.is_empty()),
-        ..Default::default()
-    }
-}
-
 // --------------------------------------------------------------------------
 // GET /livetv/channels/{channelId}
 // --------------------------------------------------------------------------
@@ -188,7 +164,7 @@ pub async fn livetv_channel(
     TargetUser(user): TargetUser,
     Path(channel_id): Path<Uuid>,
 ) -> Result<impl IntoResponse> {
-    let mut media = db::Media::get_by_id(
+    let media = db::Media::get_by_id(
         &state
             .ctx
             .db,
@@ -196,30 +172,18 @@ pub async fn livetv_channel(
     )
     .await?
     .context_not_found("channel not found")?;
-    // A channel the user's tags hide is not found, as on `/Items/{id}`.
-    let tags = channel_tag_policy(&user);
-    if tags
-        .blocked_tags
-        .is_some()
-        || tags
-            .allowed_tags
-            .is_some()
-    {
-        db::Media::get_by_filter(
+    // A channel the user's policy hides is not found, as on `/Items/{id}`.
+    let hidden = media
+        .is_hidden_by_policy(
             &state
                 .ctx
                 .db,
-            &db::MediaFilter {
-                id: Some(vec![channel_id]),
-                ..tags
-            },
+            &user,
         )
-        .await?
-        .records
-        .into_iter()
-        .next()
+        .await?;
+    let mut media = Some(media)
+        .filter(|_| !hidden)
         .context_not_found("channel not found")?;
-    }
     media
         .user_state(
             &state
@@ -1234,6 +1198,9 @@ fn channel_to_editor_dto(m: &db::Media) -> ChannelEditorDto {
 #[cfg(test)]
 mod tests {
     use http::header::HeaderValue;
+    use remux_sdks::remux::{
+        CollectionFilter, FilterGroup, FilterMatchMode, FilterRule, SetOp,
+    };
     use uuid::Uuid;
 
     use crate::{
@@ -1553,11 +1520,12 @@ mod tests {
         }
     }
 
-    /// The channel list and a single channel follow the user's blocked and
-    /// allowed tags, like `/Items`. A rating limit hides nothing: channels
-    /// have no rating.
+    /// The channel list, a single channel and `/Items/{id}` follow the user's
+    /// blocked and allowed tags and filter rules, like `/Items`, and a hidden
+    /// channel doesn't play. A rating limit hides no channel: channels are
+    /// unrated.
     #[tokio::test]
-    async fn channel_routes_apply_the_users_tag_policy() {
+    async fn channel_routes_apply_the_users_policy() {
         let (server, guard, token) = authenticated_server().await;
         let db = &guard
             .0
@@ -1608,16 +1576,25 @@ mod tests {
                 .into_iter()
                 .zip(opens)
             {
-                let request = get(format!("/livetv/channels/{id}"));
                 if visible {
-                    request
-                        .await
-                        .assert_status_ok();
+                    for path in
+                        [format!("/livetv/channels/{id}"), format!("/items/{id}")]
+                    {
+                        get(path)
+                            .await
+                            .assert_status_ok();
+                    }
                 } else {
-                    request
-                        .expect_failure()
-                        .await
-                        .assert_status(http::StatusCode::NOT_FOUND);
+                    for path in [
+                        format!("/livetv/channels/{id}"),
+                        format!("/items/{id}"),
+                        format!("/items/{id}/playbackinfo"),
+                    ] {
+                        get(path)
+                            .expect_failure()
+                            .await
+                            .assert_status(http::StatusCode::NOT_FOUND);
+                    }
                 }
             }
         };
@@ -1630,8 +1607,74 @@ mod tests {
         set_policy(|p| p.allowed_tags = vec!["kids".to_string()]).await;
         check(&["Kids"], [true, false, false]).await;
 
+        set_policy(|p| {
+            p.filter_rules = Some(CollectionFilter {
+                match_mode: FilterMatchMode::All,
+                groups: vec![FilterGroup {
+                    match_mode: FilterMatchMode::All,
+                    rules: vec![FilterRule::Tag {
+                        op: SetOp::IsNot,
+                        values: vec!["adult".to_string()],
+                    }],
+                }],
+            })
+        })
+        .await;
+        check(&["Kids", "Plain"], [true, false, true]).await;
+
         set_policy(|p| p.max_parental_rating = Some(12)).await;
         check(&["Kids", "Adult", "Plain"], [true, true, true]).await;
+    }
+
+    /// A rating limit leaves channels alone: they are unrated, so a
+    /// rating-limited user still lists, opens and plays them.
+    #[tokio::test]
+    async fn a_rating_limited_user_can_play_a_channel() {
+        let (server, guard, token) = authenticated_server().await;
+        let db = &guard
+            .0
+            .db;
+        let auth = auth_header_with_token(&token);
+        let mut channel = crate::integration_test::insert_test_source_of_kind(
+            &guard.0,
+            db::MediaKind::TvChannel,
+        )
+        .await;
+        channel.enabled = true;
+        channel
+            .save(db)
+            .await
+            .unwrap();
+        let mut user = db::User::get_by_username(db, "test")
+            .await
+            .unwrap()
+            .unwrap();
+        user.policy = Some(sqlx::types::Json(crate::api::UserPolicy {
+            max_parental_rating: Some(12),
+            ..Default::default()
+        }));
+        user.save(db)
+            .await
+            .unwrap();
+        let header = HeaderValue::from_str(&auth).unwrap();
+
+        let body: serde_json::Value = server
+            .get("/livetv/channels")
+            .add_header(http::header::AUTHORIZATION, header.clone())
+            .await
+            .json();
+        assert_eq!(body["TotalRecordCount"], 1);
+        server
+            .post(&format!("/items/{}/playbackinfo", channel.id))
+            .add_header(http::header::AUTHORIZATION, header.clone())
+            .json(&serde_json::json!({ "MaxStreamingBitrate": 1_000_000 }))
+            .await
+            .assert_status_ok();
+        server
+            .get(&format!("/items/{}", channel.id))
+            .add_header(http::header::AUTHORIZATION, header)
+            .await
+            .assert_status_ok();
     }
 
     /// The dashboard sends every field of the patch, `null` for the ones it

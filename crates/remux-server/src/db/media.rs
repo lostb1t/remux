@@ -9260,7 +9260,7 @@ pub fn push_release_date_filter(
 /// The policy part of a filter for `user`: rating, tag and filter-rule limits,
 /// plus the user id the rules are evaluated for. `None` when the policy doesn't
 /// restrict content (no policy, or one that only hides collections).
-fn user_policy_filter(user: &super::User) -> Option<MediaFilter> {
+pub(crate) fn user_policy_filter(user: &super::User) -> Option<MediaFilter> {
     let policy = user
         .policy
         .as_ref()
@@ -9296,10 +9296,11 @@ fn push_policy_conditions(
     qb: &mut sqlx::QueryBuilder<sqlx::Sqlite>,
     filter: &MediaFilter,
 ) {
+    // Channels are unrated by design: a rating limit leaves them alone.
     if let Some(max_rating) = filter.max_parental_rating {
-        qb.push(" AND COALESCE(certification_age, (SELECT p.certification_age FROM media p WHERE p.id = COALESCE(media.grandparent_id, media.parent_id))) <= ")
+        qb.push(" AND (media.kind = 'tv_channel' OR COALESCE(certification_age, (SELECT p.certification_age FROM media p WHERE p.id = COALESCE(media.grandparent_id, media.parent_id))) <= ")
             .push_bind(max_rating)
-            .push("");
+            .push(")");
     }
 
     if let Some(blocked) = &filter.blocked_tags {
