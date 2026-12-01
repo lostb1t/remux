@@ -4813,6 +4813,16 @@ impl Media {
             .map(|p| p.collection_kind == Some(CollectionKind::Manual))
             .unwrap_or(false);
 
+        let is_channel_query = filter
+            .kind
+            .as_ref()
+            .map(|k| {
+                !k.is_empty()
+                    && k.iter()
+                        .all(|k| matches!(k, MediaKind::TvChannel))
+            })
+            .unwrap_or(false);
+
         let is_smart_collection = filter
             .parent
             .as_ref()
@@ -4943,6 +4953,23 @@ impl Media {
                 _ => None,
             });
         let mut pop_joined = false;
+
+        // No SortBy on a plain media query: sort and page only the ids, then join
+        // the page back for the full rows. Sorting `SELECT *` rows kept every
+        // full row up to OFFSET + LIMIT in the sorter (hundreds of MB for a deep
+        // page of a large library). `page` is the outer loop of the CROSS JOIN,
+        // so rows come out in its order with one primary-key lookup each and no
+        // second sort. Must match the conditions of the fallback ORDER BY below.
+        let default_sort_page_by_id = filter
+            .sort_by
+            .is_empty()
+            && !use_recursive
+            && !is_manual_collection
+            && !filter.sort_by_channel_order
+            && !is_channel_query
+            && filter
+                .title_contains
+                .is_none();
 
         let mut count_qb;
         let mut records_qb;
@@ -5087,6 +5114,9 @@ impl Media {
                     records_qb = sqlx::QueryBuilder::new(
                         "WITH filtered AS (SELECT media.* FROM media WHERE 1=1",
                     );
+                } else if default_sort_page_by_id {
+                    // Closed after LIMIT/OFFSET, see `default_sort_page_by_id`.
+                    records_qb = sqlx::QueryBuilder::new(DEFAULT_SORT_PAGE_SELECT);
                 } else {
                     records_qb =
                         sqlx::QueryBuilder::new("SELECT * FROM media WHERE 1=1");
@@ -5741,16 +5771,6 @@ impl Media {
         }
 
         // Apply ORDER BY driven by the sort_by field, with per-kind fallbacks.
-        let is_channel_query = filter
-            .kind
-            .as_ref()
-            .map(|k| {
-                !k.is_empty()
-                    && k.iter()
-                        .all(|k| matches!(k, MediaKind::TvChannel))
-            })
-            .unwrap_or(false);
-
         if !filter
             .sort_by
             .is_empty()
@@ -6109,13 +6129,8 @@ impl Media {
                 ))
                 .push(format!(" THEN 0 ELSE 1 END, {title_sql} COLLATE NOCASE ASC"));
         } else {
-            // Universal fallback: sort by index numbers so episodes/seasons/tracks
-            // always come back in natural order when the client sends no SortBy.
-            // Indexed content (episodes, seasons, tracks) has idx set; non-indexed
-            // content (movies, series) gets COALESCE to 9999 and falls back to title.
-            records_qb.push(
-                format!(" ORDER BY COALESCE(parent_idx, 9999) ASC, COALESCE(idx, 9999) ASC, {title_sql} COLLATE NOCASE ASC"),
-            );
+            // Universal fallback when the client sends no SortBy.
+            records_qb.push(default_sort_order_by(&title_sql));
         }
 
         if let Some(limit) = &filter.limit {
@@ -6125,13 +6140,19 @@ impl Media {
         } else if filter
             .offset
             .is_some()
+            || default_sort_page_by_id
         {
+            // On the id page, a LIMIT (even -1) also stops SQLite from
+            // flattening the subquery into the join and dropping its ORDER BY.
             records_qb.push(" LIMIT -1");
         }
         if let Some(offset) = &filter.offset {
             records_qb
                 .push(" OFFSET ")
                 .push_bind(offset);
+        }
+        if default_sort_page_by_id {
+            records_qb.push(DEFAULT_SORT_PAGE_JOIN);
         }
 
         let (count, records_result) = tokio::join!(
@@ -9458,6 +9479,8 @@ pub fn stremio_meta_episode(
 /// The filter is expressed as OR branches rather than a CASE expression so that SQLite
 /// can use `idx_media_digital_released_at` for branch 1 and `idx_media_released_at`
 /// for branch 2, avoiding a full table scan.
+/// With `use_parent_fallback = false` the columns carry a unary `+` so the
+/// accompanying `kind IN (...)` filter drives the plan instead.
 pub fn push_release_date_filter(
     qb: &mut sqlx::QueryBuilder<sqlx::Sqlite>,
     alias: &str,
@@ -9486,23 +9509,49 @@ pub fn push_release_date_filter(
         .push_bind(threshold)
         .push("))");
     } else {
-        // Movies / series / seasons: no parent fallback. Each branch is indexable.
-        // Branch 1 → idx_media_digital_released_at
-        // Branch 2 → idx_media_released_at
+        // Movies / series / seasons: no parent fallback. Callers only take this
+        // branch with a `kind IN (...)` filter that excludes episodes, so the kind
+        // index is the selective one. The unary `+` keeps the date indexes out of
+        // the plan: a MULTI-INDEX OR over them walks every dated episode (most of
+        // the table) and probes each row only to drop it on kind.
         qb.push(format!(
-            " AND (({a}digital_released_at IS NOT NULL AND {a}digital_released_at <= "
+            " AND ((+{a}digital_released_at IS NOT NULL AND +{a}digital_released_at <= "
         ))
         .push_bind(threshold)
         .push(format!(
-            ") OR ({a}digital_released_at IS NULL \
-              AND {a}released_at IS NOT NULL \
-              AND {a}released_at <= "
+            ") OR (+{a}digital_released_at IS NULL \
+              AND +{a}released_at IS NOT NULL \
+              AND +{a}released_at <= "
         ))
         .push_bind(threshold)
         .push(format!(
-            " AND NOT ({a}kind = 'movie' AND {a}released_at > date('now', '-1 year'))))"
+            " AND NOT ({a}kind = 'movie' AND +{a}released_at > date('now', '-1 year'))))"
         ));
     }
+}
+
+/// Opens the id-only page query of a default-sort `get_by_filter`; the WHERE
+/// conditions, [`default_sort_order_by`], LIMIT/OFFSET and
+/// [`DEFAULT_SORT_PAGE_JOIN`] follow.
+const DEFAULT_SORT_PAGE_SELECT: &str =
+    "SELECT media.* FROM (SELECT id FROM media WHERE 1=1";
+
+/// Joins the sorted id page back to the full rows. `page` always has a LIMIT,
+/// so SQLite keeps it as an ordered subquery instead of flattening it, and
+/// CROSS JOIN makes it the outer loop: rows come out in the page's order,
+/// one primary-key lookup each, without a second sort.
+const DEFAULT_SORT_PAGE_JOIN: &str = ") AS page CROSS JOIN media ON media.id = page.id";
+
+/// ORDER BY used when the client sends no SortBy: index numbers first so
+/// episodes, seasons and tracks come back in natural order, then the title.
+/// Non-indexed content (movies, series) gets COALESCE to 9999 and falls back
+/// to the title. `id` breaks ties so the order is total and pages never
+/// overlap or skip rows.
+fn default_sort_order_by(title_sql: &str) -> String {
+    format!(
+        " ORDER BY COALESCE(parent_idx, 9999) ASC, COALESCE(idx, 9999) ASC, \
+         {title_sql} COLLATE NOCASE ASC, id ASC"
+    )
 }
 
 /// The policy part of a filter for `user`: rating, tag and filter-rule limits,
@@ -13358,6 +13407,215 @@ mod tests {
         assert!(
             !plan.contains("TEMP B-TREE"),
             "DateCreated sort must not sort the whole media table; plan: {plan}"
+        );
+    }
+
+    /// With no SortBy, get_by_filter still returns index numbers first, then
+    /// titles case-insensitively, with ties broken by id. Paging by id must
+    /// not change the order, and consecutive pages must neither overlap nor
+    /// skip rows.
+    #[tokio::test]
+    async fn default_sort_order_is_unchanged_and_pages_are_stable() {
+        let db = crate::db::connect("sqlite::memory:", 10_000)
+            .await
+            .unwrap();
+        crate::db::migrate(&db)
+            .await
+            .unwrap();
+        let past = chrono::NaiveDate::from_ymd_opt(2001, 1, 1)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap();
+        let future = chrono::Utc::now().naive_utc() + chrono::Duration::days(30);
+        // (kind, title, digital_released_at, released_at)
+        let rows = [
+            (MediaKind::Movie, "beta", Some(past), None),
+            (MediaKind::Series, "Same", None, Some(past)),
+            (MediaKind::Movie, "Alpha", Some(past), None),
+            (MediaKind::Movie, "Same", Some(past), Some(past)),
+            (MediaKind::Series, "alpha", None, Some(past)),
+            (MediaKind::Movie, "Same", Some(past), None),
+            (MediaKind::Series, "Gamma", Some(past), None),
+            (MediaKind::Movie, "Unreleased", Some(future), None),
+            (MediaKind::Series, "Undated", None, None),
+        ];
+        let mut ids_by_title: HashMap<String, Vec<Uuid>> = HashMap::new();
+        for (i, (kind, title, digital, released)) in rows
+            .into_iter()
+            .enumerate()
+        {
+            let mut m = media_row(kind, title, &format!("tt30{i:02}"));
+            m.digital_released_at = digital;
+            m.released_at = released;
+            m.save(&db)
+                .await
+                .unwrap();
+            ids_by_title
+                .entry(title.to_lowercase())
+                .or_default()
+                .push(m.id);
+        }
+        // A season with index numbers sorts first by the default order, but
+        // the kind filter keeps it out.
+        let mut season = media_row(MediaKind::Season, "Season 1", "tt3099");
+        season.idx = Some(1);
+        season.parent_idx = Some(1);
+        season.parent_id = Some(ids_by_title["gamma"][0]);
+        season.grandparent_id = Some(ids_by_title["gamma"][0]);
+        season.digital_released_at = Some(past);
+        season
+            .save(&db)
+            .await
+            .unwrap();
+
+        let query = |limit: Option<u32>, offset: Option<u32>| {
+            let db = db.clone();
+            async move {
+                Media::get_by_filter(
+                    &db,
+                    &MediaFilter {
+                        kind: Some(vec![MediaKind::Movie, MediaKind::Series]),
+                        digital_released_before: Some(chrono::Utc::now().naive_utc()),
+                        limit,
+                        offset,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap()
+                .records
+                .into_iter()
+                .map(|m| (m.title, m.id))
+                .collect::<Vec<_>>()
+            }
+        };
+
+        let all = query(None, None).await;
+        let titles: Vec<&str> = all
+            .iter()
+            .map(|(t, _)| t.as_str())
+            .collect();
+        let mut alpha = vec![
+            ("Alpha", ids_by_title["alpha"][0]),
+            ("alpha", ids_by_title["alpha"][1]),
+        ];
+        alpha.sort_by_key(|(_, id)| *id);
+        let mut expected_titles: Vec<&str> = alpha
+            .iter()
+            .map(|(t, _)| *t)
+            .collect();
+        expected_titles.extend(["beta", "Gamma", "Same", "Same", "Same"]);
+        assert_eq!(titles, expected_titles);
+        let mut same_ids = ids_by_title["same"].clone();
+        same_ids.sort();
+        let got_same: Vec<Uuid> = all[4..]
+            .iter()
+            .map(|(_, id)| *id)
+            .collect();
+        assert_eq!(got_same, same_ids, "ties must be broken by id");
+
+        let mut paged = Vec::new();
+        for offset in [0, 3, 6] {
+            paged.extend(query(Some(3), Some(offset)).await);
+        }
+        assert_eq!(paged, all, "pages must concatenate to the full order");
+    }
+
+    /// The default-sort page sorts ids only and joins the page back for the
+    /// full rows, with the kind index driving. With statistics shaped like a
+    /// large library (episodes dominate), the planner otherwise picks a
+    /// MULTI-INDEX OR over the release-date indexes, walks every dated
+    /// episode, and sorts whole `SELECT *` rows up to OFFSET + LIMIT.
+    #[tokio::test]
+    async fn default_sort_page_sorts_ids_not_full_rows() {
+        let db = crate::db::connect("sqlite::memory:", 10_000)
+            .await
+            .unwrap();
+        crate::db::migrate(&db)
+            .await
+            .unwrap();
+        sqlx::query("ANALYZE")
+            .execute(&db)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO sqlite_stat1(tbl, idx, stat) VALUES \
+             ('media', 'sqlite_autoindex_media_1', '3000000 1'), \
+             ('media', 'idx_media_id_kind_gp', '3000000 1 1 1'), \
+             ('media', 'idx_media_kind_released_at', '3000000 500000 80'), \
+             ('media', 'idx_media_kind_avail_sentinel', '3000000 500000 80'), \
+             ('media', 'idx_media_kind_enabled', '3000000 500000 500000'), \
+             ('media', 'idx_media_kind_grandparent', '3000000 500000 20'), \
+             ('media', 'idx_media_kind_lower_title', '3000000 500000 2'), \
+             ('media', 'idx_media_digital_released_at', '3000000 300'), \
+             ('media', 'idx_media_released_at', '3000000 300')",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        sqlx::query("ANALYZE sqlite_schema")
+            .execute(&db)
+            .await
+            .unwrap();
+
+        let mut qb = sqlx::QueryBuilder::new("EXPLAIN QUERY PLAN ");
+        qb.push(DEFAULT_SORT_PAGE_SELECT);
+        qb.push(" AND kind IN ('movie', 'series')");
+        push_release_date_filter(
+            &mut qb,
+            "media",
+            chrono::Utc::now().naive_utc(),
+            false,
+        );
+        qb.push(default_sort_order_by("title"));
+        qb.push(" LIMIT 5000 OFFSET 120000");
+        qb.push(DEFAULT_SORT_PAGE_JOIN);
+        // (id, parent, detail)
+        let rows: Vec<(i64, i64, String)> = qb
+            .build()
+            .fetch_all(&db)
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| (r.get(0), r.get(1), r.get(3)))
+            .collect();
+        let plan = rows
+            .iter()
+            .map(|(_, _, d)| d.as_str())
+            .collect::<Vec<_>>()
+            .join(" | ");
+        assert!(
+            !plan.contains("idx_media_digital_released_at")
+                && !plan.contains("MULTI-INDEX OR"),
+            "the release-date OR must not drive the plan; plan: {plan}"
+        );
+        assert!(
+            plan.contains("USING INDEX idx_media_kind"),
+            "the kind index must drive the page; plan: {plan}"
+        );
+        let page_node = rows
+            .iter()
+            .find(|(_, _, d)| d == "CO-ROUTINE page" || d == "MATERIALIZE page")
+            .map(|(id, _, _)| *id)
+            .unwrap_or_else(|| panic!("no id page subquery; plan: {plan}"));
+        for (_, parent, detail) in &rows {
+            if detail.contains("TEMP B-TREE") {
+                assert_eq!(
+                    *parent, page_node,
+                    "only the id page may be sorted, never full rows; plan: {plan}"
+                );
+            }
+        }
+        let outer_loop = rows
+            .iter()
+            .find(|(_, parent, d)| {
+                *parent == 0 && (d.starts_with("SCAN") || d.starts_with("SEARCH"))
+            })
+            .map(|(_, _, d)| d.as_str());
+        assert_eq!(
+            outer_loop,
+            Some("SCAN page"),
+            "the page must be the outer loop; plan: {plan}"
         );
     }
 
