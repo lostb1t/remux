@@ -1083,6 +1083,16 @@ pub trait SearchAddon: Send + Sync {
     ) -> std::collections::HashMap<Uuid, String> {
         std::collections::HashMap::new()
     }
+
+    /// Titles `person` is credited on, as remote stubs like `search` returns.
+    /// Only asked when the person's own page lists their titles.
+    async fn person_credits(
+        &self,
+        _person: &db::Media,
+        _ctx: &AppContext,
+    ) -> Result<Vec<db::Media>> {
+        Ok(vec![])
+    }
 }
 
 #[derive(Clone)]
@@ -3369,6 +3379,94 @@ impl AddonService {
                 .any(|m| m.id == *id)
         });
         Ok((merged, translated))
+    }
+
+    /// The titles `person` is credited on that aren't stored yet, as remote
+    /// stubs: opening one imports it, the same as a remote search result.
+    /// Asks the person addons the user may search with; nothing is fetched
+    /// for anyone who isn't opening a person page.
+    pub async fn person_credits(
+        &self,
+        person: &db::Media,
+        ctx: &AppContext,
+        user_id: Option<Uuid>,
+    ) -> Vec<db::Media> {
+        let override_ids = match user_id {
+            Some(uid) => addon::user_addon_override(&ctx.db, uid)
+                .await
+                .unwrap_or(None),
+            None => None,
+        };
+        let addons: Vec<AddonRuntime> = self
+            .inner
+            .load()
+            .iter()
+            .filter(|r| {
+                r.supports_type(&db::MediaKind::Person)
+                    && r.row
+                        .resources
+                        .contains(&ResourceType::Search)
+                    && r.search
+                        .is_some()
+                    && user_scoped(r, override_ids.as_deref())
+            })
+            .cloned()
+            .collect();
+        if addons.is_empty() {
+            return vec![];
+        }
+        let timeout = db::Settings::get_config_or_default(&ctx.db)
+            .await
+            .addon_fetch_timeout();
+        let per_addon = futures::future::join_all(
+            addons
+                .iter()
+                .filter_map(|r| {
+                    r.search
+                        .as_ref()
+                        .map(|s| (r, s))
+                })
+                .map(|(r, search)| async move {
+                    match tokio::time::timeout(timeout, search.person_credits(person, ctx))
+                        .await
+                    {
+                        Ok(Ok(credits)) => credits,
+                        Ok(Err(e)) => {
+                            warn!(addon = %r.row.name, error = %e, "person credits error");
+                            vec![]
+                        }
+                        Err(_) => {
+                            warn!(addon = %r.row.name, "person credits timed out");
+                            vec![]
+                        }
+                    }
+                }),
+        )
+        .await;
+        let mut credits: Vec<db::Media> = per_addon
+            .into_iter()
+            .flatten()
+            .collect();
+        db::Media::adopt_existing_rows(&ctx.db, &mut credits).await;
+        // A stored title is already listed from the library.
+        let ids: Vec<Uuid> = credits
+            .iter()
+            .map(|m| m.id)
+            .collect();
+        let stored: std::collections::HashSet<Uuid> =
+            db::Media::get_by_ids(&ctx.db, &ids)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|m| m.id)
+                .collect();
+        let mut seen = std::collections::HashSet::new();
+        credits.retain(|m| !stored.contains(&m.id) && seen.insert(m.id));
+        for m in &credits {
+            ctx.store
+                .save(m.id.to_string(), m.clone(), Duration::from_secs(3600));
+        }
+        credits
     }
 
     #[tracing::instrument(skip_all, fields(title = %media.title, kind = %media.kind))]

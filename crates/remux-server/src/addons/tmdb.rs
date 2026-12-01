@@ -198,6 +198,113 @@ impl SearchAddon for TmdbAddon {
                 HashMap::new()
             })
     }
+
+    async fn person_credits(
+        &self,
+        person: &db::Media,
+        ctx: &AppContext,
+    ) -> Result<Vec<db::Media>> {
+        let Some(person_id) = person
+            .external_ids
+            .tmdb
+        else {
+            return Ok(vec![]);
+        };
+        let config = crate::db::Settings::get_config(&ctx.db).await?;
+        let credits = tmdb_client(
+            config.get_tmdb_key(),
+            &ctx.config
+                .tmdb_base_url,
+        )?
+        .execute(
+            sdks::tmdb::PersonCombinedCreditsEndpoint { person_id }
+                .with_cache(Duration::from_secs(86400)),
+        )
+        .await?;
+        Ok(person_credit_stubs(&credits))
+    }
+}
+
+/// Talk and news shows: a guest spot there isn't part of a filmography.
+const NON_FILMOGRAPHY_TV_GENRES: [i64; 2] = [10767, 10763];
+
+/// At most this many titles per person, the most popular ones.
+const MAX_PERSON_CREDITS: usize = 200;
+
+/// A person's movies and shows, cast and crew, as stubs: one per title, the
+/// most popular ones, newest first.
+fn person_credit_stubs(credits: &sdks::tmdb::PersonCombinedCredits) -> Vec<db::Media> {
+    use sdks::tmdb::CreditMediaType;
+    let mut seen = BTreeSet::new();
+    let mut picked: Vec<&sdks::tmdb::PersonCredit> = credits
+        .cast
+        .iter()
+        .chain(
+            credits
+                .crew
+                .iter(),
+        )
+        .filter(|c| match c.media_type {
+            CreditMediaType::Movie => true,
+            CreditMediaType::Tv => !c
+                .genre_ids
+                .iter()
+                .any(|g| NON_FILMOGRAPHY_TV_GENRES.contains(g)),
+            CreditMediaType::Other => false,
+        })
+        .filter(|c| seen.insert((c.media_type == CreditMediaType::Tv, c.id)))
+        .collect();
+    picked.sort_by(|a, b| {
+        b.popularity
+            .unwrap_or(0.0)
+            .total_cmp(
+                &a.popularity
+                    .unwrap_or(0.0),
+            )
+    });
+    picked.truncate(MAX_PERSON_CREDITS);
+    let mut stubs: Vec<db::Media> = picked
+        .into_iter()
+        .filter_map(|c| match c.media_type {
+            CreditMediaType::Movie => {
+                Some(movie_result_to_stub(sdks::tmdb::MovieSearchResult {
+                    id: c.id,
+                    title: c
+                        .title
+                        .clone()?,
+                    original_title: None,
+                    original_language: None,
+                    release_date: c.release_date,
+                    poster_path: c
+                        .poster_path
+                        .clone(),
+                    popularity: c.popularity,
+                }))
+            }
+            CreditMediaType::Tv => {
+                Some(series_result_to_stub(sdks::tmdb::SeriesSearchResult {
+                    id: c.id,
+                    name: c
+                        .name
+                        .clone()?,
+                    original_name: None,
+                    original_language: None,
+                    first_air_date: c.first_air_date,
+                    poster_path: c
+                        .poster_path
+                        .clone(),
+                    popularity: c.popularity,
+                }))
+            }
+            CreditMediaType::Other => None,
+        })
+        .collect();
+    // Undated (announced) titles last.
+    stubs.sort_by(|a, b| {
+        b.released_at
+            .cmp(&a.released_at)
+    });
+    stubs
 }
 
 // ---------------------------------------------------------------------------
@@ -4287,5 +4394,91 @@ mod tests {
             )]
         );
         translated_season.assert_hits(1);
+    }
+
+    #[tokio::test]
+    async fn person_credits_list_unstored_titles_once_newest_first() {
+        let tmdb = httpmock::MockServer::start();
+        let credits = tmdb.mock(|when, then| {
+            when.path("/person/31/combined_credits");
+            then.status(200)
+                .json_body(serde_json::json!({
+                    "cast": [
+                        { "id": 13, "media_type": "movie", "title": "Forrest Gump", "release_date": "1994-06-23", "popularity": 50.0 },
+                        { "id": 129, "media_type": "movie", "title": "Spirited Away", "release_date": "2001-07-20", "popularity": 40.0 },
+                        { "id": 4, "media_type": "tv", "name": "Late Show", "first_air_date": "2015-09-08", "genre_ids": [10767, 35] },
+                        { "id": 4613, "media_type": "tv", "name": "Band of Brothers", "first_air_date": "2001-09-09", "genre_ids": [18], "popularity": 30.0 },
+                        { "id": 9, "media_type": "movie", "title": "Announced", "release_date": "", "popularity": 1.0 }
+                    ],
+                    "crew": [
+                        { "id": 13, "media_type": "movie", "title": "Forrest Gump", "release_date": "1994-06-23", "popularity": 50.0 }
+                    ]
+                }));
+        });
+        let guard = ctx_with_tmdb(&tmdb).await;
+        let ctx = &guard.0;
+        let stored = db::Media {
+            id: common::stable_media_uuid(&db::MediaKind::Movie, "tmdb:129"),
+            title: "Spirited Away".into(),
+            kind: db::MediaKind::Movie,
+            external_ids: db::ExternalIds {
+                tmdb: Some(129),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        db::Media::upsert(&ctx.db, &[stored])
+            .await
+            .unwrap();
+        let person = db::Media {
+            id: Uuid::new_v4(),
+            title: "Tom Hanks".into(),
+            kind: db::MediaKind::Person,
+            external_ids: db::ExternalIds {
+                tmdb: Some(31),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let titles = |credits: Vec<db::Media>| -> Vec<String> {
+            credits
+                .into_iter()
+                .map(|m| m.title)
+                .collect()
+        };
+        let first = ctx
+            .addons
+            .person_credits(&person, ctx, None)
+            .await;
+        let forrest = common::stable_media_uuid(&db::MediaKind::Movie, "tmdb:13");
+        assert!(
+            ctx.store
+                .get::<db::Media>(forrest.to_string())
+                .is_some(),
+            "a credit opens like a remote search result"
+        );
+        assert_eq!(
+            titles(first),
+            vec!["Band of Brothers", "Forrest Gump", "Announced"],
+            "stored titles and talk shows are left out"
+        );
+        let again = ctx
+            .addons
+            .person_credits(&person, ctx, None)
+            .await;
+        assert_eq!(again.len(), 3);
+        credits.assert_hits(1);
+
+        let unknown = db::Media {
+            external_ids: db::ExternalIds::default(),
+            ..person
+        };
+        assert!(
+            ctx.addons
+                .person_credits(&unknown, ctx, None)
+                .await
+                .is_empty()
+        );
     }
 }

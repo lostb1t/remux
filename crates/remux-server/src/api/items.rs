@@ -1109,6 +1109,43 @@ pub async fn get_items(
         }
     }
 
+    // A person's page: after their titles in the library, the rest of their
+    // filmography as remote items, the same as remote search results.
+    if let Some(person_id) = person_filmography_query(&q) {
+        let local_on_page = result
+            .records
+            .len();
+        let start = q
+            .start_index
+            .unwrap_or(0) as usize;
+        let limit = q
+            .limit
+            .map(|l| l as usize);
+        // Without a total, only a short page shows the library ran out.
+        let local_total = if want_total {
+            Some(result.total_count)
+        } else if limit.is_none_or(|l| local_on_page < l) {
+            Some(start + local_on_page)
+        } else {
+            None
+        };
+        if let Some(local_total) = local_total {
+            let remote =
+                remote_person_credits(&state, &session, &q, &server_config, person_id)
+                    .await;
+            result.total_count += remote.len();
+            result
+                .records
+                .extend(remote_credits_page(
+                    remote,
+                    start,
+                    limit,
+                    local_total,
+                    local_on_page,
+                ));
+        }
+    }
+
     // handle details request
     if let Some(ids) = &q.ids {
         if ids.len() == 1 && !q.strict_item_filters {
@@ -1139,6 +1176,143 @@ pub async fn get_items(
         q.fields
             .clone(),
     ))
+}
+
+/// The person whose titles `q` lists, when it is a plain filmography request
+/// (one person, no search, no other filter that remote titles can't answer).
+fn person_filmography_query(q: &api::GetItemsQuery) -> Option<Uuid> {
+    let unset = |v: &Option<Vec<String>>| {
+        v.as_ref()
+            .is_none_or(|v| v.is_empty())
+    };
+    let [person_id] = q
+        .person_ids
+        .as_deref()?
+    else {
+        return None;
+    };
+    let plain = q
+        .search_term
+        .is_none()
+        && q.parent_id
+            .is_none()
+        && q.ids
+            .is_none()
+        && q.series_id
+            .is_none()
+        && q.is_favorite
+            .is_none()
+        && q.is_watchlist
+            .is_none()
+        && q.has_trailer
+            .is_none()
+        && q.has_subtitles
+            .is_none()
+        && q.name_starts_with
+            .is_none()
+        && q.name_starts_with_or_greater
+            .is_none()
+        && q.name_less_than
+            .is_none()
+        && q.filters
+            .as_ref()
+            .is_none_or(|f| f.is_empty())
+        && q.years
+            .as_ref()
+            .is_none_or(|y| y.is_empty())
+        && unset(&q.person_types)
+        && unset(&q.genres)
+        && unset(&q.genre_ids)
+        && unset(&q.official_ratings)
+        && unset(&q.tags)
+        && unset(&q.studios)
+        && unset(&q.studio_ids)
+        && unset(&q.any_provider_id_equals);
+    if !plain {
+        return None;
+    }
+    person_id
+        .parse()
+        .ok()
+}
+
+/// The person's credited titles that aren't stored, of the kinds `q` asks
+/// for, when the user and server allow remote search for those kinds.
+async fn remote_person_credits(
+    state: &AppState,
+    session: &auth::AuthSession,
+    q: &api::GetItemsQuery,
+    cfg: &api::ServerConfiguration,
+    person_id: Uuid,
+) -> Vec<db::Media> {
+    let user_remote_enabled = session
+        .user
+        .policy
+        .as_ref()
+        .map_or(true, |p| p.enable_remote_search);
+    if !user_remote_enabled {
+        return vec![];
+    }
+    let wanted = |kind: &db::MediaKind| {
+        let t: api::MediaType = kind
+            .clone()
+            .into();
+        is_remote_enabled(cfg, kind)
+            && q.include_item_types
+                .as_ref()
+                .is_none_or(|i| i.is_empty() || i.contains(&t))
+            && !q
+                .exclude_item_types
+                .as_ref()
+                .is_some_and(|e| e.contains(&t))
+    };
+    if !wanted(&db::MediaKind::Movie) && !wanted(&db::MediaKind::Series) {
+        return vec![];
+    }
+    let Ok(Some(person)) = db::Media::get_by_id(
+        &state
+            .ctx
+            .db,
+        &person_id,
+    )
+    .await
+    else {
+        return vec![];
+    };
+    if person.kind != db::MediaKind::Person {
+        return vec![];
+    }
+    let mut credits = state
+        .ctx
+        .addons
+        .person_credits(
+            &person,
+            &state.ctx,
+            Some(
+                session
+                    .user
+                    .id,
+            ),
+        )
+        .await;
+    credits.retain(|m| wanted(&m.kind));
+    credits
+}
+
+/// The part of `remote` that falls on this page when it is listed after
+/// `local_total` library titles, `local_on_page` of them on this page.
+fn remote_credits_page<T>(
+    remote: Vec<T>,
+    start: usize,
+    limit: Option<usize>,
+    local_total: usize,
+    local_on_page: usize,
+) -> impl Iterator<Item = T> {
+    let room = limit.map_or(usize::MAX, |l| l.saturating_sub(local_on_page));
+    remote
+        .into_iter()
+        .skip(start.saturating_sub(local_total))
+        .take(room)
 }
 
 /// How long until something comes out, for the name of an upcoming item.
@@ -4678,6 +4852,68 @@ pub async fn media_segments(
 #[cfg(test)]
 mod tests {
     use crate::ids::{ItemId, StreamGroupId, UserId};
+
+    #[test]
+    fn person_filmography_query_is_one_person_without_other_filters() {
+        use super::person_filmography_query;
+        use crate::api;
+        let id = uuid::Uuid::new_v4();
+        let person = api::GetItemsQuery {
+            person_ids: Some(vec![id.to_string()]),
+            include_item_types: Some(vec![api::MediaType::Movie]),
+            ..Default::default()
+        };
+        assert_eq!(person_filmography_query(&person), Some(id));
+        for narrowed in [
+            api::GetItemsQuery {
+                is_favorite: Some(true),
+                ..person.clone()
+            },
+            api::GetItemsQuery {
+                genres: Some(vec!["Drama".into()]),
+                ..person.clone()
+            },
+            api::GetItemsQuery {
+                search_term: Some("x".into()),
+                ..person.clone()
+            },
+            api::GetItemsQuery {
+                person_ids: Some(vec![
+                    id.to_string(),
+                    uuid::Uuid::new_v4().to_string(),
+                ]),
+                ..person.clone()
+            },
+        ] {
+            assert_eq!(person_filmography_query(&narrowed), None);
+        }
+        assert_eq!(
+            person_filmography_query(&api::GetItemsQuery::default()),
+            None
+        );
+    }
+
+    #[test]
+    fn remote_credits_follow_the_library_titles_across_pages() {
+        use super::remote_credits_page;
+        let page = |start, local_total, local_on_page| -> Vec<u32> {
+            remote_credits_page(
+                vec![1, 2, 3, 4, 5],
+                start,
+                Some(3),
+                local_total,
+                local_on_page,
+            )
+            .collect()
+        };
+        // 4 library titles, 3 per page: page 1 is all library, page 2 is the
+        // last library title then remote ones, page 3 only remote ones.
+        assert!(page(0, 4, 3).is_empty());
+        assert_eq!(page(3, 4, 1), vec![1, 2]);
+        assert_eq!(page(6, 4, 0), vec![3, 4, 5]);
+        let all: Vec<u32> = remote_credits_page(vec![1, 2], 0, None, 4, 4).collect();
+        assert_eq!(all, vec![1, 2]);
+    }
 
     #[test]
     fn search_ranking_interleaves_kinds_and_prefers_exact_titles() {
