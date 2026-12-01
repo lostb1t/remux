@@ -561,6 +561,38 @@ pub(super) async fn load_ancestor_ext(
 }
 
 impl UserMediaState {
+    /// The rows `user_id` already has for `media_ids`, keyed by media id. A
+    /// cheap first look for bulk writers: it skips the identity match
+    /// [`Self::get_or_new`] does, so a missing entry is not proof of no state.
+    pub async fn get_many_by_media_ids(
+        db: &SqlitePool,
+        user_id: Uuid,
+        media_ids: &[Uuid],
+    ) -> Result<HashMap<Uuid, Self>> {
+        let mut out = HashMap::with_capacity(media_ids.len());
+        for chunk in media_ids.chunks(super::media::SQLITE_VAR_LIMIT - 1) {
+            let mut qb = sqlx::QueryBuilder::new(
+                "SELECT * FROM user_media_state WHERE user_id = ",
+            );
+            qb.push_bind(user_id);
+            qb.push(" AND media_id IN (");
+            let mut list = qb.separated(", ");
+            for id in chunk {
+                list.push_bind(*id);
+            }
+            qb.push(")");
+            let rows: Vec<Self> = qb
+                .build_query_as()
+                .fetch_all(db)
+                .await?;
+            out.extend(
+                rows.into_iter()
+                    .map(|row| (row.media_id, row)),
+            );
+        }
+        Ok(out)
+    }
+
     pub async fn get_by_user_and_media(
         db: &SqlitePool,
         user: &User,

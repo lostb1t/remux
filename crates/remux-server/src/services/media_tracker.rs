@@ -112,44 +112,68 @@ pub struct ImportSummary {
     pub unmatched: usize,
 }
 
-/// The local item a provider's row names: a movie by its ids, or an episode by
-/// its series' ids plus season and episode numbers. Providers send one row per
-/// episode, so `series` remembers each show's lookup, misses included.
-async fn find_local(
+/// The local item each provider row names, in order: a movie by its ids, or an
+/// episode by its series' ids plus season and episode numbers. Providers send
+/// one row per episode, so shows, movies and episodes are each resolved in a
+/// few queries for the whole list rather than one per row.
+async fn find_local_ids(
     ctx: &AppContext,
-    watch: &RemoteWatch,
-    series: &mut HashMap<String, Option<uuid::Uuid>>,
-) -> Result<Option<db::Media>> {
-    let id = match (watch.season, watch.episode) {
-        (Some(season), Some(episode)) => {
-            let key = serde_json::to_string(&watch.ids)?;
-            let series_id = match series.get(&key) {
-                Some(id) => *id,
-                None => {
-                    let id = db::Media::find_by_external_ids(
-                        &ctx.db,
-                        &db::MediaKind::Series,
-                        &watch.ids,
-                    )
-                    .await;
-                    series.insert(key, id);
-                    id
-                }
-            };
-            let Some(series_id) = series_id else {
-                return Ok(None);
-            };
-            db::Media::find_episode_id(&ctx.db, series_id, season, episode).await?
-        }
-        _ => {
-            db::Media::find_by_external_ids(&ctx.db, &db::MediaKind::Movie, &watch.ids)
-                .await
-        }
+    watches: &[&RemoteWatch],
+) -> Result<Vec<Option<uuid::Uuid>>> {
+    let numbers = |w: &RemoteWatch| {
+        w.season
+            .zip(w.episode)
     };
-    let Some(id) = id else {
-        return Ok(None);
+    let (episodes, movies): (Vec<_>, Vec<_>) = watches
+        .iter()
+        .partition(|w| numbers(w).is_some());
+    let ids_of = |rows: &[&&RemoteWatch]| -> Vec<db::ExternalIds> {
+        rows.iter()
+            .map(|w| {
+                w.ids
+                    .clone()
+            })
+            .collect()
     };
-    Ok(db::Media::get_by_id(&ctx.db, &id).await?)
+    let mut movie_ids = db::Media::find_many_by_external_ids(
+        &ctx.db,
+        &db::MediaKind::Movie,
+        &ids_of(&movies),
+    )
+    .await?
+    .into_iter();
+    let series_ids = db::Media::find_many_by_external_ids(
+        &ctx.db,
+        &db::MediaKind::Series,
+        &ids_of(&episodes),
+    )
+    .await?;
+    let mut matched: Vec<uuid::Uuid> = series_ids
+        .iter()
+        .flatten()
+        .copied()
+        .collect();
+    matched.sort_unstable();
+    matched.dedup();
+    let by_number = db::Media::episode_ids_by_number(&ctx.db, &matched).await?;
+    let mut series_ids = series_ids.into_iter();
+
+    Ok(watches
+        .iter()
+        .map(|w| match numbers(w) {
+            Some((season, episode)) => series_ids
+                .next()
+                .flatten()
+                .and_then(|series| {
+                    by_number
+                        .get(&(series, season, episode))
+                        .copied()
+                }),
+            None => movie_ids
+                .next()
+                .flatten(),
+        })
+        .collect())
 }
 
 /// Writes what a provider reported into `user`'s state without ever undoing
@@ -172,15 +196,54 @@ pub async fn apply_remote_watches(
     let release_threshold = db::Settings::get_config_or_default(&ctx.db)
         .await
         .release_date_threshold();
-    let mut series = HashMap::new();
     let (played, rest): (Vec<_>, Vec<_>) = watches
         .iter()
         .partition(|w| w.watched);
-    for watch in played
+    let watches: Vec<&RemoteWatch> = played
         .into_iter()
         .chain(rest)
+        .collect();
+    let ids = find_local_ids(ctx, &watches).await?;
+
+    // A re-run mostly finds everything already done: decide that from the
+    // states alone, and load an item only when it may need a write.
+    let mut wanted: Vec<uuid::Uuid> = ids
+        .iter()
+        .flatten()
+        .copied()
+        .collect();
+    wanted.sort_unstable();
+    wanted.dedup();
+    let known =
+        db::UserMediaState::get_many_by_media_ids(&ctx.db, user.id, &wanted).await?;
+
+    for (watch, id) in watches
+        .into_iter()
+        .zip(ids)
     {
-        let Some(media) = find_local(ctx, watch, &mut series).await? else {
+        let Some(id) = id else {
+            summary.unmatched += 1;
+            continue;
+        };
+        let restores = !watch.watched
+            && watch
+                .position_ticks
+                .is_some_and(|t| t > 0);
+        if !watch.watched && !restores {
+            continue;
+        }
+        // Only ever a reason to skip: a row read before this run's writes can
+        // be stale, so anything else is decided on the loaded state below.
+        if let Some(state) = known.get(&id) {
+            let is_played = state.play_count > 0
+                || state
+                    .played_at
+                    .is_some();
+            if is_played || (restores && state.playback_position > 0) {
+                continue;
+            }
+        }
+        let Some(media) = db::Media::get_by_id(&ctx.db, &id).await? else {
             summary.unmatched += 1;
             continue;
         };
@@ -834,6 +897,67 @@ mod tests {
                 .play_count,
             1
         );
+    }
+
+    #[tokio::test]
+    async fn a_rerun_of_an_unchanged_history_writes_nothing() {
+        let (_s, guard) = new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let movie = crate::integration_test::seed_movie(ctx).await;
+        crate::integration_test::seed_episode(ctx).await;
+        let user = test_user(ctx).await;
+        let watches = vec![
+            the_wire_episode(1),
+            paused_at(
+                movie
+                    .external_ids
+                    .clone(),
+                600,
+            ),
+            the_wire_episode(9),
+        ];
+        let first = apply_remote_watches(ctx, &user, &watches)
+            .await
+            .unwrap();
+        assert_eq!(
+            first,
+            ImportSummary {
+                marked_played: 1,
+                positions_restored: 1,
+                unmatched: 1,
+            }
+        );
+
+        // Every write to the tables an import touches lands in `writes`.
+        sqlx::raw_sql(
+            "CREATE TABLE writes (n INTEGER);
+             CREATE TRIGGER ums_i AFTER INSERT ON user_media_state BEGIN INSERT INTO writes VALUES (1); END;
+             CREATE TRIGGER ums_u AFTER UPDATE ON user_media_state BEGIN INSERT INTO writes VALUES (1); END;
+             CREATE TRIGGER ums_d AFTER DELETE ON user_media_state BEGIN INSERT INTO writes VALUES (1); END;
+             CREATE TRIGGER media_u AFTER UPDATE ON media BEGIN INSERT INTO writes VALUES (1); END;",
+        )
+        .execute(&ctx.db)
+        .await
+        .unwrap();
+        let again = apply_remote_watches(ctx, &user, &watches)
+            .await
+            .unwrap();
+        let writes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM writes")
+            .fetch_one(&ctx.db)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            again,
+            ImportSummary {
+                marked_played: 0,
+                positions_restored: 0,
+                unmatched: 1,
+            }
+        );
+        assert_eq!(writes, 0);
     }
 
     #[tokio::test]
