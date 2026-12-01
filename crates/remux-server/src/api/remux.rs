@@ -313,6 +313,24 @@ pub async fn remux_metrics_status(
     }))
 }
 
+/// Heap statistics from the allocator. Fields are omitted when jemalloc
+/// is not the active allocator.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct MetricsMemoryResponse {
+    #[serde(flatten)]
+    pub allocator: Option<crate::alloc_stats::AllocatorStats>,
+}
+
+#[get("/remux/metrics/memory")]
+pub async fn remux_metrics_memory(
+    _session: auth::AdminSession,
+) -> Result<impl IntoResponse> {
+    Ok(Json(MetricsMemoryResponse {
+        allocator: crate::alloc_stats::allocator_stats(),
+    }))
+}
+
 #[get("/remux/streams/{id}")]
 pub async fn remux_streams(
     State(state): State<AppState>,

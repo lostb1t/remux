@@ -138,6 +138,7 @@ log = "0.4"
 env_logger = "0.11"
 nutype = { version = "0.6", features = ["serde"] }
 tikv-jemallocator = { version = "0.7", optional = true }
+tikv-jemalloc-ctl = { version = "0.7", optional = true, features = ["stats"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 imageproc = { version = "0.26", default-features = false, features = ["text"] }
 ab_glyph = "0.2"
@@ -149,7 +150,7 @@ opentelemetry-otlp = { version = "0.32.0", default-features = false, features = 
 tracing-opentelemetry = "0.33.0"
 [features]
 default = ["jemalloc"]
-jemalloc = ["tikv-jemallocator"]
+jemalloc = ["tikv-jemallocator", "tikv-jemalloc-ctl"]
 desktop = ["include_dir"]
 
 [dev-dependencies]
