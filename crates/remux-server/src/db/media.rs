@@ -7059,9 +7059,8 @@ impl Media {
     /// The movies and series `RefreshLibrary` refreshes on this run.
     ///
     /// With `changed` (the TMDB ids TMDB reports as edited since the last
-    /// run), a title with a TMDB id is picked only when it was never
-    /// refreshed or is in that list; the guesses below about what might have
-    /// changed only apply to titles without a TMDB id.
+    /// run), the titles in that list are picked as well as the ones the age
+    /// rules below pick, each once.
     pub async fn get_refreshable(
         db: &SqlitePool,
         limit: u32,
@@ -7101,11 +7100,6 @@ impl Media {
         const MOVIE_RELEASE_WINDOW_DAYS: u32 = 30;
         let changed_binds = changed
             .map(|c| (c.movies_json(), c.series_json(), c.refreshed_before_sql()));
-        let guess_scope = if changed.is_some() {
-            "json_extract(external_ids, '$.tmdb') IS NULL AND"
-        } else {
-            ""
-        };
         let changed_clause = if changed.is_some() {
             TmdbChanges::SQL
         } else {
@@ -7117,7 +7111,7 @@ impl Media {
           AND (
             refreshed_at IS NULL
             {changed_clause}
-            OR ({guess_scope} ((
+            OR (
               kind = 'series' AND (status IS NULL OR status != 'ended')
               AND datetime(created_at) < datetime('now', '-1 hour')
               AND (
@@ -7152,7 +7146,7 @@ impl Media {
                   AND datetime(released_at) <= datetime('now', '+{MOVIE_RELEASE_WINDOW_DAYS} days')
                 )
               )
-            )))
+            )
           )"#
         );
         let where_clause = where_clause.as_str();
@@ -13170,7 +13164,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_refreshable_with_tmdb_changes_picks_only_changed_titles() {
+    async fn get_refreshable_with_tmdb_changes_adds_changed_titles_to_the_age_rules() {
         let (_server, guard) = crate::integration_test::new_test_server()
             .await
             .unwrap();
@@ -13185,7 +13179,8 @@ mod tests {
         for (kind, imdb, tmdb, refreshed, released) in [
             // A ten-year-old movie TMDB edited: picked, the age rules never would.
             (MediaKind::Movie, "tt9993001", Some(101), Some(1), 3650),
-            // Released 10 days ago but unchanged on TMDB: skipped.
+            // Released 10 days ago but unchanged on TMDB: the age rules
+            // still pick it.
             (MediaKind::Movie, "tt9993002", Some(102), Some(1), 10),
             // Never refreshed: always picked.
             (MediaKind::Movie, "tt9993003", Some(103), None, 3650),
@@ -13197,6 +13192,8 @@ mod tests {
             (MediaKind::Series, "tt9993006", Some(201), Some(1), 3650),
             // Edited, but refreshed after the change window ended: skipped.
             (MediaKind::Movie, "tt9993007", Some(104), Some(0), 3650),
+            // Released 10 days ago and edited: picked by both, listed once.
+            (MediaKind::Movie, "tt9993008", Some(105), Some(1), 10),
         ] {
             let ext = ExternalIds {
                 imdb: Some(NonEmptyString::try_new(imdb.to_string()).unwrap()),
@@ -13226,7 +13223,7 @@ mod tests {
             ids.push(id);
         }
         let changed = TmdbChanges {
-            movies: [101, 104, 999].into(),
+            movies: [101, 104, 105, 999].into(),
             series: [201].into(),
             refreshed_before: now - chrono::Duration::hours(1),
         };
@@ -13239,11 +13236,13 @@ mod tests {
             .iter()
             .map(|m| m.id)
             .collect();
-        let expected: HashSet<Uuid> = [ids[0], ids[2], ids[3], ids[5]].into();
+        let expected: HashSet<Uuid> =
+            [ids[0], ids[1], ids[2], ids[3], ids[5], ids[7]].into();
         assert_eq!(picked, expected);
-        assert_eq!(total, Some(4));
+        assert_eq!(batch.len(), expected.len());
+        assert_eq!(total, Some(6));
 
-        // Without the list, the age rules pick the recent movie instead.
+        // Without the list, only the age rules pick.
         let (batch, _) = Media::get_refreshable(db, 100, None, false, None)
             .await
             .unwrap();
@@ -13260,9 +13259,9 @@ mod tests {
             Media::changed_not_refreshed(db, &changed)
                 .await
                 .unwrap(),
-            (vec![101], vec![201])
+            (vec![101, 105], vec![201])
         );
-        for id in [ids[0], ids[5]] {
+        for id in [ids[0], ids[5], ids[7]] {
             sqlx::query("UPDATE media SET refreshed_at = ? WHERE id = ?")
                 .bind(now)
                 .bind(id)
