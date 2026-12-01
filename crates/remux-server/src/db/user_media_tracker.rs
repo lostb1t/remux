@@ -165,6 +165,17 @@ impl UserMediaTracker {
         .await?)
     }
 
+    /// Every working connection, across all users. A connection whose
+    /// credentials were rejected waits for its user to reconnect instead.
+    pub async fn list_connected(db: &SqlitePool) -> Result<Vec<Self>> {
+        Ok(sqlx::query_as::<_, Self>(&format!(
+            "SELECT {COLS} FROM user_media_trackers WHERE status = 'connected' \
+             ORDER BY created_at ASC"
+        ))
+        .fetch_all(db)
+        .await?)
+    }
+
     /// Every connection that wants `kind`, across all users. The dispatcher's
     /// fan-out query.
     pub async fn list_subscribed(

@@ -21,6 +21,7 @@ pub(crate) mod catalog_import_shared;
 mod clean_cache_directory;
 mod clean_transcode_folder;
 mod clear_cache;
+mod import_media_trackers;
 mod jellyfin_import;
 mod purge_iptv;
 mod purge_media;
@@ -37,6 +38,7 @@ pub use crate::common::ProgressReporter;
 use clean_cache_directory::CleanCacheDirectoryTask;
 use clean_transcode_folder::CleanTranscodeFolderTask;
 use clear_cache::ClearCacheTask;
+use import_media_trackers::ImportMediaTrackersTask;
 use jellyfin_import::JellyfinImportTask;
 use purge_iptv::PurgeIptvTask;
 use purge_media::PurgeMediaTask;
@@ -336,6 +338,9 @@ impl TaskService {
             .await?;
         service
             .register_task(Arc::new(PurgeMetricsTask))
+            .await?;
+        service
+            .register_task(Arc::new(ImportMediaTrackersTask))
             .await?;
         let triggers = db::TaskTrigger::get_all(
             &service
