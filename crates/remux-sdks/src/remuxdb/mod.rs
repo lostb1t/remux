@@ -139,7 +139,7 @@ impl MediaInfoPayload {
             }
         };
         debug!(url, "remuxdb: sending");
-        let mut req = reqwest::Client::new()
+        let mut req = crate::SHARED_HTTP_CLIENT
             .post(&url)
             .header("Content-Type", "application/json")
             .body(body);
@@ -856,6 +856,39 @@ mod tests {
             sources: vec![],
             tracks: vec![],
         }
+    }
+
+    #[tokio::test]
+    async fn submit_posts_json_with_bearer_token() {
+        let server = httpmock::MockServer::start();
+        let mock = server.mock(|when, then| {
+            when.method(httpmock::Method::POST)
+                .path("/api/mediainfo")
+                .header("authorization", "Bearer secret")
+                .header("content-type", "application/json")
+                .json_body_partial(r#"{"filename":"a.mkv"}"#);
+            then.status(200);
+        });
+        let payload = MediaInfoPayload {
+            client_id: None,
+            kind: "movie".into(),
+            filename: "a.mkv".into(),
+            torrent_info_hash: None,
+            torrent_file_idx: None,
+            nzb: None,
+            container: "mkv".into(),
+            size: 1,
+            duration: 1.0,
+            bitrate: None,
+            season: None,
+            episode: None,
+            external_ids: None,
+            tracks: vec![],
+        };
+        payload
+            .submit(server.base_url(), Some("secret".into()))
+            .await;
+        mock.assert();
     }
 
     #[test]
