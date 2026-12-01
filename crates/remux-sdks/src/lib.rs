@@ -532,6 +532,29 @@ impl<A: Auth + Clone> RestClient<A> {
         self
     }
 
+    /// The url `endpoint` is requested at, which is also its cache key.
+    pub fn url<EP: Endpoint>(&self, endpoint: &EP) -> url::Url {
+        let path = endpoint.path();
+        let mut url = self
+            .base
+            .join(path.trim_matches('/'))
+            .unwrap();
+        // query() returns already-percent-encoded key=value pairs from serde_urlencoded.
+        // Reassemble them into a raw query string and set it directly — feeding them
+        // into query_pairs_mut().extend_pairs() would double-encode the values
+        // (e.g. comma → %2C → %252C), breaking TMDB's append_to_response parameter.
+        let query = endpoint.query();
+        if !query.is_empty() {
+            let qs: String = query
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join("&");
+            url.set_query(Some(&qs));
+        }
+        url
+    }
+
     pub async fn execute<EP: Endpoint + Clone>(
         &self,
         endpoint: EP,
@@ -567,24 +590,7 @@ impl<A: Auth + Clone> RestClient<A> {
         endpoint: EP,
         on_response: impl FnOnce(u16, &str),
     ) -> Result<Arc<EP::Output>, ClientError> {
-        let path = endpoint.path();
-        let mut url = self
-            .base
-            .join(path.trim_matches('/'))
-            .unwrap();
-        // query() returns already-percent-encoded key=value pairs from serde_urlencoded.
-        // Reassemble them into a raw query string and set it directly — feeding them
-        // into query_pairs_mut().extend_pairs() would double-encode the values
-        // (e.g. comma → %2C → %252C), breaking TMDB's append_to_response parameter.
-        let query = endpoint.query();
-        if !query.is_empty() {
-            let qs: String = query
-                .iter()
-                .map(|(k, v)| format!("{k}={v}"))
-                .collect::<Vec<_>>()
-                .join("&");
-            url.set_query(Some(&qs));
-        }
+        let url = self.url(&endpoint);
 
         #[cfg(not(target_arch = "wasm32"))]
         let cache_key = endpoint

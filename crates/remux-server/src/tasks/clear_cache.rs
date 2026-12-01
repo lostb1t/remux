@@ -38,6 +38,7 @@ impl Task for ClearCacheTask {
         ctx.store
             .clear();
         crate::sdks::clear_http_cache();
+        crate::addons::tmdb::clear_seasons();
         progress.set(50.0);
         // Everything but a `.tmp` an extraction is still writing.
         let dirs = super::clean_cache_directory::disk_cache_dirs(

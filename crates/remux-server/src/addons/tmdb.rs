@@ -862,25 +862,22 @@ fn tmdb_client(
         .with_shared_rate_limit(common::tmdb_rate_limit()))
 }
 
+/// The TMDB client and the server configuration a tree call reads its
+/// metadata language from, in one settings lookup. Built per call like
+/// `fetch_tmdb_meta`'s, so a changed API key or base url applies at once.
 async fn tmdb_client_from_ctx(
     ctx: &AppContext,
-) -> Result<sdks::RestClient<sdks::BearerAuth>> {
-    // Cache the client after first build to avoid querying the DB for the
-    // API key on every call — critical when many concurrent refresh_meta
-    // or get_tree calls all need a TMDB client.
-    use std::sync::OnceLock;
-    static CLIENT: OnceLock<sdks::RestClient<sdks::BearerAuth>> = OnceLock::new();
-    if let Some(client) = CLIENT.get() {
-        return Ok(client.clone());
-    }
+) -> Result<(
+    sdks::RestClient<sdks::BearerAuth>,
+    crate::api::ServerConfiguration,
+)> {
     let config = crate::db::Settings::get_config(&ctx.db).await?;
     let client = tmdb_client(
         config.get_tmdb_key(),
         &ctx.config
             .tmdb_base_url,
     )?;
-    let _ = CLIENT.set(client.clone());
-    Ok(client)
+    Ok((client, config))
 }
 
 async fn tmdb_series_seasons(
@@ -893,11 +890,8 @@ async fn tmdb_series_seasons(
     else {
         return Ok(None);
     };
-    let client = tmdb_client_from_ctx(ctx).await?;
-    let preferred_language = crate::db::Settings::get_config(&ctx.db)
-        .await
-        .ok()
-        .and_then(|c| c.preferred_metadata_language);
+    let (client, config) = tmdb_client_from_ctx(ctx).await?;
+    let preferred_language = config.preferred_metadata_language;
     let tv = client
         .execute(
             sdks::tmdb::SeriesEndpoint::new(tmdb_id, preferred_language)
@@ -947,11 +941,8 @@ async fn tmdb_season_episodes(
     else {
         return Ok(None);
     };
-    let client = tmdb_client_from_ctx(ctx).await?;
-    let preferred_language = crate::db::Settings::get_config(&ctx.db)
-        .await
-        .ok()
-        .and_then(|c| c.preferred_metadata_language);
+    let (client, config) = tmdb_client_from_ctx(ctx).await?;
+    let preferred_language = config.preferred_metadata_language;
     let season_details = localized_season(
         &client,
         series_tmdb_id,
@@ -993,12 +984,71 @@ async fn tmdb_season_episodes(
     }
 }
 
+/// The most episodes [`SEASONS`] holds, summed over its seasons.
+const SEASONS_MAX_EPISODES: u64 = 20_000;
+
+/// Seasons being refreshed, by request url. A season's refresh, its episode
+/// listing and then each of its episodes read the same answer, one after the
+/// other and minutes apart in a long series. In the shared response cache that
+/// answer was often gone by the time the episodes asked: a full refresh walks
+/// the whole library once, and the cache's TinyLFU admission turns most such
+/// one-off entries away, so every episode fetched its season again in every
+/// language. Least recently used goes first here, never the season just
+/// fetched, and the cap is in episodes since that is what a season weighs.
+static SEASONS: std::sync::LazyLock<
+    moka::sync::Cache<String, Arc<sdks::tmdb::Season>>,
+> = std::sync::LazyLock::new(|| season_store(SEASONS_MAX_EPISODES));
+
+fn season_store(
+    max_episodes: u64,
+) -> moka::sync::Cache<String, Arc<sdks::tmdb::Season>> {
+    moka::sync::Cache::builder()
+        .max_capacity(max_episodes)
+        .weigher(|_, season: &Arc<sdks::tmdb::Season>| {
+            let episodes = season
+                .episodes
+                .as_ref()
+                .map_or(0, Vec::len);
+            u32::try_from(episodes + 1).unwrap_or(u32::MAX)
+        })
+        .eviction_policy(moka::policy::EvictionPolicy::lru())
+        .time_to_live(Duration::from_secs(360))
+        .build()
+}
+
+/// Drops every held season, as clearing the server's caches does.
+pub fn clear_seasons() {
+    SEASONS.invalidate_all();
+}
+
+/// `endpoint`'s season, from [`SEASONS`] while it holds it.
+async fn fetch_season(
+    client: &sdks::RestClient<sdks::BearerAuth>,
+    endpoint: sdks::tmdb::SeasonEndpoint,
+) -> Result<Arc<sdks::tmdb::Season>, sdks::ClientError> {
+    let key = client
+        .url(&endpoint)
+        .to_string();
+    if let Some(season) = SEASONS.get(&key) {
+        return Ok(season);
+    }
+    let season = client
+        .execute_arc(endpoint)
+        .await?;
+    SEASONS.insert(key, Arc::clone(&season));
+    Ok(season)
+}
+
 /// A season in the metadata language. TMDB answers an episode nobody
 /// translated with a made-up name ("Folge 26") and an empty overview, so an
 /// episode without an overview takes its name and overview from TMDB's
 /// default-language answer. That answer has the real name even when nobody
 /// wrote an overview yet, as for new episodes and specials. That is one more
 /// call, cached, and only for a season with such an episode.
+///
+/// The season's own external ids come with it (`append_to_response`), so the
+/// season's refresh, its episode listing and every episode share this one
+/// call.
 async fn localized_season(
     client: &sdks::RestClient<sdks::BearerAuth>,
     series_id: i64,
@@ -1006,14 +1056,14 @@ async fn localized_season(
     language: Option<String>,
 ) -> Result<Arc<sdks::tmdb::Season>> {
     let season = |language| {
-        client.execute_arc(
+        fetch_season(
+            client,
             sdks::tmdb::SeasonEndpoint {
                 series_id,
                 season_number,
                 language,
-                append_to_response: None,
-            }
-            .with_cache(Duration::from_secs(360)),
+                append_to_response: Some(vec!["external_ids".to_string()]),
+            },
         )
     };
     let has_language = language
@@ -2409,12 +2459,14 @@ async fn fetch_tmdb_season_meta(
             )
             .with_cache(Duration::from_secs(360)),
         ),
-        client.execute(
-            sdks::tmdb::SeasonExternalIdsEndpoint {
-                series_id: tmdb_id,
-                season_number: season_idx,
-            }
-            .with_cache(Duration::from_secs(360)),
+        // The season call its episodes read too, which carries the ids.
+        localized_season(
+            client,
+            tmdb_id,
+            season_idx,
+            config
+                .preferred_metadata_language
+                .clone(),
         ),
         futures::future::join_all(
             langs
@@ -2443,9 +2495,17 @@ async fn fetch_tmdb_season_meta(
         ..db::Media::from(season)
     };
     match season_ids {
-        Ok(ids) => patch
+        Ok(localized) => patch
             .external_ids
-            .merge(&tmdb_external_ids(season.id, Some(&ids)), true),
+            .merge(
+                &tmdb_external_ids(
+                    season.id,
+                    localized
+                        .external_ids
+                        .as_ref(),
+                ),
+                true,
+            ),
         Err(error) => {
             warn!(%error, series_id = tmdb_id, season = season_idx, "TMDB season external IDs unavailable")
         }
@@ -2851,7 +2911,7 @@ async fn attach_genre_translations(
 }
 
 /// A season in one active language: season and episode names/overviews.
-/// Cached like the default-language season, so every episode of a season
+/// Held like the default-language season, so every episode of a season
 /// shares one call per language.
 async fn season_in_language(
     client: &sdks::RestClient<sdks::BearerAuth>,
@@ -2859,17 +2919,16 @@ async fn season_in_language(
     season_number: i64,
     lang: &MetadataLanguage,
 ) -> Option<Arc<sdks::tmdb::Season>> {
-    client
-        .execute_arc(
-            sdks::tmdb::SeasonEndpoint {
-                series_id,
-                season_number,
-                language: Some(sdks::tmdb::language_param(lang)),
-                append_to_response: None,
-            }
-            .with_cache(Duration::from_secs(360)),
-        )
-        .await
+    fetch_season(
+        client,
+        sdks::tmdb::SeasonEndpoint {
+            series_id,
+            season_number,
+            language: Some(sdks::tmdb::language_param(lang)),
+            append_to_response: None,
+        },
+    )
+    .await
         .inspect_err(|error| {
             warn!(%error, series_id, season_number, %lang, "TMDB translated season unavailable")
         })
@@ -4901,5 +4960,241 @@ mod tests {
             two.relations
                 .is_none()
         );
+    }
+
+    /// Whether a request's query appends `part` to its answer.
+    fn appends(query: &Option<Vec<(String, String)>>, part: &str) -> bool {
+        query
+            .as_ref()
+            .is_some_and(|q| {
+                q.iter()
+                    .any(|(k, v)| {
+                        k == "append_to_response"
+                            && v.split(',')
+                                .any(|p| p.contains(part))
+                    })
+            })
+    }
+
+    fn season_of_ten(language: &str) -> serde_json::Value {
+        let episodes: Vec<_> = (1..=10)
+            .map(|n| {
+                serde_json::json!({
+                    "id": 7_100 + n,
+                    "name": format!("{language} episode {n}"),
+                    "overview": format!("{language} overview {n}"),
+                    "air_date": format!("2020-01-{n:02}"),
+                    "episode_number": n,
+                    "season_number": 1,
+                    "runtime": 42,
+                    "still_path": format!("/still{n}.jpg"),
+                    "crew": [{ "id": 90, "name": "Director", "job": "Director", "department": "Directing" }],
+                    "guest_stars": if n == 1 {
+                        serde_json::json!([{ "id": 91, "name": "Visitor", "character": "Paul", "order": 500 }])
+                    } else {
+                        serde_json::json!([])
+                    }
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "id": 7_001,
+            "name": format!("{language} season 1"),
+            "overview": format!("{language} season overview"),
+            "season_number": 1,
+            "air_date": "2020-01-01",
+            "episodes": episodes,
+        })
+    }
+
+    /// A full refresh of a series with one season of ten episodes, as Refresh
+    /// All Metadata runs it, counted per TMDB endpoint. Every episode's text,
+    /// still, date and guest stars are in the season answer, so the episodes
+    /// cost no call of their own.
+    #[tokio::test]
+    async fn a_full_series_refresh_asks_tmdb_per_season_not_per_episode() {
+        let tmdb = httpmock::MockServer::start();
+        let series_json = serde_json::json!({
+            "id": 7_000,
+            "name": "Show",
+            "overview": "A show.",
+            "status": "Ended",
+            "original_language": "en",
+            "seasons": [{ "id": 7_001, "name": "Season 1", "season_number": 1, "air_date": "2020-01-01" }],
+            // No IMDb id: Cinemeta, asked by it, is not mocked here.
+            "external_ids": { "tvdb_id": 7000 },
+        });
+        let series_detail = tmdb.mock(|when, then| {
+            when.path("/tv/7000")
+                .matches(|req| !appends(&req.query_params, "episode/"));
+            then.status(200)
+                .json_body(series_json.clone());
+        });
+        let episode_ids = tmdb.mock(|when, then| {
+            when.path("/tv/7000")
+                .matches(|req| appends(&req.query_params, "episode/"));
+            then.status(200)
+                .json_body(serde_json::json!({
+                    "id": 7_000,
+                    "name": "Show",
+                    "season/1/episode/1/external_ids": { "imdb_id": "tt7000001", "tvdb_id": 7001 },
+                }));
+        });
+        let season_en = tmdb.mock(|when, then| {
+            when.path("/tv/7000/season/1")
+                .query_param("language", "en")
+                .query_param("append_to_response", "external_ids");
+            let mut season = season_of_ten("en");
+            season["external_ids"] = serde_json::json!({ "tvdb_id": 70001 });
+            then.status(200)
+                .json_body(season);
+        });
+        let season_es = tmdb.mock(|when, then| {
+            when.path("/tv/7000/season/1")
+                .query_param("language", "es");
+            then.status(200)
+                .json_body(season_of_ten("es"));
+        });
+        let season_ids = tmdb.mock(|when, then| {
+            when.path("/tv/7000/season/1/external_ids");
+            then.status(200)
+                .json_body(serde_json::json!({ "id": 7_001, "tvdb_id": 70001 }));
+        });
+        let providers = tmdb.mock(|when, then| {
+            when.path("/tv/7000/watch/providers");
+            then.status(200)
+                .json_body(serde_json::json!({ "id": 7_000, "results": {} }));
+        });
+        let episode_calls = tmdb.mock(|when, then| {
+            when.path_matches(
+                regex::Regex::new(r"^/tv/7000/season/1/episode/").unwrap(),
+            );
+            then.status(404);
+        });
+        let guard = ctx_with_tmdb(&tmdb).await;
+        let ctx = &guard.0;
+        set_user_language(ctx, "es").await;
+        let series = db::Media {
+            id: common::stable_media_uuid(&db::MediaKind::Series, "tmdb:7000"),
+            title: "Show".into(),
+            kind: db::MediaKind::Series,
+            external_ids: db::ExternalIds {
+                tmdb: Some(7_000),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        db::Media::upsert(&ctx.db, &[series.clone()])
+            .await
+            .unwrap();
+
+        ctx.addons
+            .process_meta_batch(vec![series.clone()], ctx, true, None)
+            .await
+            .unwrap();
+
+        // Per season: the season with its ids, the season in each language
+        // users read, and the episodes' ids twenty at a time. Nothing per
+        // episode.
+        assert_eq!(
+            [
+                ("season", season_en.hits()),
+                ("season in es", season_es.hits()),
+                ("season ids", season_ids.hits()),
+                ("episode ids", episode_ids.hits()),
+                ("episode", episode_calls.hits()),
+            ],
+            [
+                ("season", 1),
+                ("season in es", 1),
+                ("season ids", 0),
+                ("episode ids", 1),
+                ("episode", 0),
+            ]
+        );
+        assert!(series_detail.hits() > 0);
+        assert!(providers.hits() > 0);
+        let season_tvdb: Option<i64> = sqlx::query_scalar(
+            "SELECT json_extract(external_ids, '$.tvdb') FROM media WHERE kind = 'season'",
+        )
+        .fetch_one(&ctx.db)
+        .await
+        .unwrap();
+        assert_eq!(season_tvdb, Some(70001));
+        let episodes: Vec<(Uuid, String, Option<String>)> = sqlx::query_as(
+            "SELECT id, title, description FROM media WHERE kind = 'episode' ORDER BY idx",
+        )
+        .fetch_all(&ctx.db)
+        .await
+        .unwrap();
+        assert_eq!(episodes.len(), 10);
+        assert_eq!(episodes[0].1, "en episode 1");
+        assert_eq!(
+            episodes[0]
+                .2
+                .as_deref(),
+            Some("en overview 1")
+        );
+        assert_eq!(
+            stored_translations(ctx, episodes[0].0).await,
+            vec![(
+                "es".to_string(),
+                Some("es episode 1".to_string()),
+                Some("es overview 1".to_string())
+            )]
+        );
+        let guests: Vec<(Option<String>,)> = sqlx::query_as(
+            "SELECT character FROM media_relations WHERE left_media_id = ? AND role = 'actor'",
+        )
+        .bind(episodes[0].0)
+        .fetch_all(&ctx.db)
+        .await
+        .unwrap();
+        assert_eq!(guests, vec![(Some("Paul".to_string()),)]);
+        let episode_tvdb: Option<i64> = sqlx::query_scalar(
+            "SELECT json_extract(external_ids, '$.tvdb') FROM media WHERE id = ?",
+        )
+        .bind(episodes[0].0)
+        .fetch_one(&ctx.db)
+        .await
+        .unwrap();
+        assert_eq!(episode_tvdb, Some(7001));
+    }
+
+    /// A full store still takes the season just fetched, however often the
+    /// seasons in it were read: the least recently used one makes room. The
+    /// shared response cache's TinyLFU admission turned it away instead.
+    #[test]
+    fn a_full_season_store_keeps_the_season_just_fetched() {
+        let season = |id: i64| {
+            Arc::new(sdks::tmdb::Season {
+                id,
+                episodes: Some(vec![sdks::tmdb::Episode::default()]),
+                ..Default::default()
+            })
+        };
+        let store = season_store(10);
+        for id in 0..5 {
+            store.insert(id.to_string(), season(id));
+            for _ in 0..20 {
+                assert!(
+                    store
+                        .get(&id.to_string())
+                        .is_some()
+                );
+            }
+        }
+        store.run_pending_tasks();
+
+        store.insert("new".to_string(), season(99));
+        store.run_pending_tasks();
+
+        assert_eq!(
+            store
+                .get("new")
+                .map(|s| s.id),
+            Some(99)
+        );
+        assert_eq!(store.entry_count(), 5);
     }
 }
