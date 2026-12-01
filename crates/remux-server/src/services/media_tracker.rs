@@ -18,7 +18,7 @@ use crate::{
         MediaTrackerEvent, MediaTrackerTarget, RemoteWatch,
     },
     db,
-    signals::{DeliveryMode, Event, EventType, Subscriber},
+    signals::{Event, EventType, Subscriber, backoff_seconds},
 };
 
 fn describe(media: &db::Media, series: Option<&db::Media>) -> MediaTrackerTarget {
@@ -425,63 +425,104 @@ impl Subscriber for MediaTrackerSubscriber {
         ]
     }
 
-    fn delivery_mode(&self) -> DeliveryMode {
-        DeliveryMode::Persistent {
-            max_retries: Some(12),
-        }
-    }
-
+    /// The retry unit is the connection, not the event, so the bus delivers
+    /// once and the retries happen here.
     async fn handle(&self, event: Event) -> anyhow::Result<()> {
-        let (user_id, media_id, tracker_event) = match event {
-            Event::PlaybackStarted(i) => (
-                i.user_id,
-                i.media_id,
-                MediaTrackerEvent::PlaybackStart {
-                    position_ticks: i.position_ticks,
-                },
-            ),
-            Event::PlaybackProgress(i) => (
-                i.user_id,
-                i.media_id,
-                MediaTrackerEvent::PlaybackProgress {
-                    position_ticks: i.position_ticks,
-                    is_paused: i.is_paused,
-                },
-            ),
-            Event::PlaybackStopped(i) => (
-                i.user_id,
-                i.media_id,
-                MediaTrackerEvent::PlaybackStop {
-                    position_ticks: i.position_ticks,
-                    played: i.played,
-                },
-            ),
-            Event::MarkPlayed(i) => {
-                (i.user_id, i.media_id, MediaTrackerEvent::MarkPlayed)
-            }
-            Event::MarkUnplayed(i) => {
-                (i.user_id, i.media_id, MediaTrackerEvent::MarkUnplayed)
-            }
-            Event::MarkFavorite(i) => {
-                (i.user_id, i.media_id, MediaTrackerEvent::MarkFavorite)
-            }
-            Event::UnmarkFavorite(i) => {
-                (i.user_id, i.media_id, MediaTrackerEvent::UnmarkFavorite)
-            }
-            Event::Rating(i) => (
-                i.user_id,
-                i.media_id,
-                MediaTrackerEvent::Rating { rating: i.rating },
-            ),
-            _ => return Ok(()),
+        let Some((user_id, media_id, tracker_event)) = tracker_event(event) else {
+            return Ok(());
         };
 
+        // A connection that took the event is never sent it again: only the
+        // ones that failed with a retryable error are tried on the next round.
+        let mut pending: Option<Vec<uuid::Uuid>> = None;
+        let mut attempt = 0u32;
+        loop {
+            match self
+                .deliver(user_id, media_id, &tracker_event, pending.as_deref())
+                .await
+            {
+                Ok(failed) if failed.is_empty() => return Ok(()),
+                Ok(failed) => pending = Some(failed),
+                Err(e) => warn!(user = %user_id, error = %e, "tracker delivery failed"),
+            }
+            attempt += 1;
+            if attempt >= MAX_DELIVERY_ATTEMPTS {
+                warn!(user = %user_id, attempt, "tracker delivery exhausted retries");
+                return Ok(());
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(backoff_seconds(
+                attempt,
+            )))
+            .await;
+        }
+    }
+}
+
+const MAX_DELIVERY_ATTEMPTS: u32 = 12;
+
+/// Who and what a bus event is about, as a tracker sees it.
+fn tracker_event(event: Event) -> Option<(uuid::Uuid, uuid::Uuid, MediaTrackerEvent)> {
+    Some(match event {
+        Event::PlaybackStarted(i) => (
+            i.user_id,
+            i.media_id,
+            MediaTrackerEvent::PlaybackStart {
+                position_ticks: i.position_ticks,
+            },
+        ),
+        Event::PlaybackProgress(i) => (
+            i.user_id,
+            i.media_id,
+            MediaTrackerEvent::PlaybackProgress {
+                position_ticks: i.position_ticks,
+                is_paused: i.is_paused,
+            },
+        ),
+        Event::PlaybackStopped(i) => (
+            i.user_id,
+            i.media_id,
+            MediaTrackerEvent::PlaybackStop {
+                position_ticks: i.position_ticks,
+                played: i.played,
+            },
+        ),
+        Event::MarkPlayed(i) => (i.user_id, i.media_id, MediaTrackerEvent::MarkPlayed),
+        Event::MarkUnplayed(i) => {
+            (i.user_id, i.media_id, MediaTrackerEvent::MarkUnplayed)
+        }
+        Event::MarkFavorite(i) => {
+            (i.user_id, i.media_id, MediaTrackerEvent::MarkFavorite)
+        }
+        Event::UnmarkFavorite(i) => {
+            (i.user_id, i.media_id, MediaTrackerEvent::UnmarkFavorite)
+        }
+        Event::Rating(i) => (
+            i.user_id,
+            i.media_id,
+            MediaTrackerEvent::Rating { rating: i.rating },
+        ),
+        _ => return None,
+    })
+}
+
+impl MediaTrackerSubscriber {
+    /// Sends the event once to each connected tracker that wants it, or only
+    /// to the connections in `only`, and returns the ones that failed with a
+    /// retryable error. Rows are read again each round, so a retry uses the
+    /// latest credentials and skips a connection removed in the meantime.
+    async fn deliver(
+        &self,
+        user_id: uuid::Uuid,
+        media_id: uuid::Uuid,
+        tracker_event: &MediaTrackerEvent,
+        only: Option<&[uuid::Uuid]>,
+    ) -> Result<Vec<uuid::Uuid>> {
         if !self
             .ctx
             .addons
             .has_media_tracker()
         {
-            return Ok(());
+            return Ok(Vec::new());
         }
 
         let kind = tracker_event.kind();
@@ -493,6 +534,7 @@ impl Subscriber for MediaTrackerSubscriber {
         )
         .await?
         .into_iter()
+        .filter(|t| only.is_none_or(|ids| ids.contains(&t.id)))
         .filter(|t| t.status == db::MediaTrackerStatus::Connected && t.wants(kind))
         .filter(|t| {
             self.ctx
@@ -506,7 +548,7 @@ impl Subscriber for MediaTrackerSubscriber {
         .collect();
 
         if wanted.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
 
         let Some(mut media) = db::Media::get_by_id(
@@ -517,11 +559,11 @@ impl Subscriber for MediaTrackerSubscriber {
         )
         .await?
         else {
-            return Ok(());
+            return Ok(Vec::new());
         };
 
         let Some(target) = resolve_target(&self.ctx, &mut media).await? else {
-            return Ok(());
+            return Ok(Vec::new());
         };
 
         let tctx = MediaTrackerCtx {
@@ -532,7 +574,7 @@ impl Subscriber for MediaTrackerSubscriber {
             ),
         };
 
-        let mut errors: Vec<anyhow::Error> = Vec::new();
+        let mut failed = Vec::new();
         for tracker in &wanted {
             if let Some(addon) = self
                 .ctx
@@ -540,7 +582,7 @@ impl Subscriber for MediaTrackerSubscriber {
                 .media_tracker_for(tracker.addon_id)
             {
                 match addon
-                    .on_event(&tracker_event, &target, &tracker.credentials, &tctx)
+                    .on_event(tracker_event, &target, &tracker.credentials, &tctx)
                     .await
                 {
                     Ok(()) => {
@@ -553,19 +595,15 @@ impl Subscriber for MediaTrackerSubscriber {
                         .await;
                     }
                     Err(e) => {
-                        errors.push(anyhow::anyhow!("{e}"));
+                        warn!(user = %user_id, addon = %tracker.addon_id, error = %e, "tracker delivery failed");
+                        if e.is_retryable() {
+                            failed.push(tracker.id);
+                        }
                     }
                 }
             }
         }
-
-        if let Some(e) = errors
-            .into_iter()
-            .next()
-        {
-            return Err(e);
-        }
-        Ok(())
+        Ok(failed)
     }
 }
 
@@ -791,6 +829,106 @@ mod tests {
 
         assert!(result.is_ok());
     }
+    /// Counts the events it is sent, failing each with a retryable error
+    /// when `down`.
+    struct FlakyTracker {
+        down: bool,
+        sent: std::sync::atomic::AtomicUsize,
+    }
+
+    impl AddonKind for FlakyTracker {
+        fn id(&self) -> &'static str {
+            "scripted"
+        }
+    }
+
+    #[async_trait]
+    impl MediaTrackerAddon for FlakyTracker {
+        fn capabilities(&self) -> MediaTrackerCapabilities {
+            MediaTrackerCapabilities {
+                supported_events: vec![MediaTrackerEventKind::MarkPlayed],
+                ..Default::default()
+            }
+        }
+
+        async fn on_event(
+            &self,
+            _event: &MediaTrackerEvent,
+            _target: &MediaTrackerTarget,
+            _creds: &MediaTrackerCredentials,
+            _ctx: &MediaTrackerCtx,
+        ) -> MediaTrackerResult<()> {
+            self.sent
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.down {
+                return Err(MediaTrackerError::retryable("provider is down"));
+            }
+            Ok(())
+        }
+    }
+
+    async fn connect_flaky(
+        ctx: &AppContext,
+        uid: Uuid,
+        name: &str,
+        down: bool,
+    ) -> (Uuid, Arc<FlakyTracker>) {
+        let tracker = Arc::new(FlakyTracker {
+            down,
+            sent: Default::default(),
+        });
+        let addon =
+            crate::integration_test::register_media_tracker(ctx, name, tracker.clone())
+                .await;
+        let row = UserMediaTracker::new(
+            uid,
+            addon.id,
+            Default::default(),
+            vec![MediaTrackerEventKind::MarkPlayed],
+        );
+        row.upsert(&ctx.db)
+            .await
+            .unwrap();
+        (row.id, tracker)
+    }
+
+    /// With two history trackers, a play mark one of them failed is retried
+    /// on that one only: the other already recorded the play.
+    #[tokio::test]
+    async fn a_retried_mark_goes_only_to_the_tracker_that_failed() {
+        let (_s, guard) = new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let uid = user_id(ctx).await;
+        let (_, up) = connect_flaky(ctx, uid, "up", false).await;
+        let (down_id, down) = connect_flaky(ctx, uid, "down", true).await;
+        let media = crate::integration_test::seed_movie(ctx).await;
+        let sub = MediaTrackerSubscriber { ctx: ctx.clone() };
+        let sent = |t: &FlakyTracker| {
+            t.sent
+                .load(std::sync::atomic::Ordering::SeqCst)
+        };
+
+        let failed = sub
+            .deliver(uid, media.id, &MediaTrackerEvent::MarkPlayed, None)
+            .await
+            .unwrap();
+        assert_eq!(failed, vec![down_id]);
+
+        let failed = sub
+            .deliver(uid, media.id, &MediaTrackerEvent::MarkPlayed, Some(&failed))
+            .await
+            .unwrap();
+        assert_eq!(failed, vec![down_id]);
+        assert_eq!(
+            sent(&up),
+            1,
+            "a tracker that took the mark is not sent it again"
+        );
+        assert_eq!(sent(&down), 2);
+    }
+
     fn remote(
         ids: db::ExternalIds,
         season: Option<i64>,

@@ -326,7 +326,7 @@ impl Signals {
     }
 }
 
-fn backoff_seconds(attempt: u32) -> u64 {
+pub(crate) fn backoff_seconds(attempt: u32) -> u64 {
     (30 * 2u64.pow(
         attempt
             .saturating_sub(1)
