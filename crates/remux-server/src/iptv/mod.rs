@@ -194,42 +194,19 @@ pub async fn stream_import_epg(
         let Some(targets) = channel_map.get(&prog.channel_id) else {
             continue;
         };
-        for &channel_id in targets {
-            let prog = prog.clone();
-            let prog_id = Uuid::new_v5(
-                &channel_id,
-                format!(
-                    "{}{}",
-                    prog.start
-                        .map(|d| d.to_string())
-                        .unwrap_or_default(),
-                    prog.title
-                )
-                .as_bytes(),
-            );
-            let mut media = db::Media {
-                id: prog_id,
-                title: prog.title,
-                kind: db::MediaKind::TvProgram,
-                parent_id: Some(channel_id),
-                description: prog
-                    .description
-                    .and_then(|d| db::NonEmptyString::try_new(d).ok()),
-                live_start: prog.start,
-                live_end: prog.end,
-                program_kind: prog.program_kind,
-                ..Default::default()
-            };
-            if let Some(poster_url) = prog.poster {
-                media.set_image(db::ImageKind::Primary, poster_url);
-            }
-            batch.push(media);
-            total += 1;
+        // Clone only for the extra targets; the last one takes the programme.
+        let Some((&last, rest)) = targets.split_last() else {
+            continue;
+        };
+        for &channel_id in rest {
+            batch.push(programme_media(channel_id, prog.clone()));
+        }
+        batch.push(programme_media(last, prog));
+        total += targets.len();
 
-            if batch.len() >= 500 {
-                db::Media::upsert(&ctx.db, &batch).await?;
-                batch.clear();
-            }
+        if batch.len() >= 500 {
+            db::Media::upsert(&ctx.db, &batch).await?;
+            batch.clear();
         }
     }
 
@@ -285,6 +262,38 @@ pub async fn stream_import_epg(
     }
 
     Ok(total)
+}
+
+/// Build the `tv_program` row for one guide programme on one channel.
+fn programme_media(channel_id: Uuid, prog: xmltv::EpgProgram) -> db::Media {
+    let prog_id = Uuid::new_v5(
+        &channel_id,
+        format!(
+            "{}{}",
+            prog.start
+                .map(|d| d.to_string())
+                .unwrap_or_default(),
+            prog.title
+        )
+        .as_bytes(),
+    );
+    let mut media = db::Media {
+        id: prog_id,
+        title: prog.title,
+        kind: db::MediaKind::TvProgram,
+        parent_id: Some(channel_id),
+        description: prog
+            .description
+            .and_then(|d| db::NonEmptyString::try_new(d).ok()),
+        live_start: prog.start,
+        live_end: prog.end,
+        program_kind: prog.program_kind,
+        ..Default::default()
+    };
+    if let Some(poster_url) = prog.poster {
+        media.set_image(db::ImageKind::Primary, poster_url);
+    }
+    media
 }
 
 /// Map a free-text category/group string to a `ProgramKind`.
@@ -567,5 +576,57 @@ mod tests {
 
         assert_eq!(count, 1);
         assert_eq!(programmes(ctx, named).await, vec!["Noticias"]);
+    }
+
+    #[tokio::test]
+    async fn one_guide_channel_feeds_every_matching_channel() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let (hd, sd) = (Uuid::new_v4(), Uuid::new_v4());
+        let rows: Vec<db::Media> = [(hd, "News HD"), (sd, "News SD")]
+            .into_iter()
+            .map(|(id, title)| db::Media {
+                id,
+                title: title.into(),
+                kind: db::MediaKind::TvChannel,
+                ..Default::default()
+            })
+            .collect();
+        db::Media::upsert(&ctx.db, &rows)
+            .await
+            .unwrap();
+        let provider = httpmock::MockServer::start();
+        provider.mock(|when, then| {
+            when.path("/guide.xml");
+            then.status(200)
+                .body(
+                    r#"<?xml version="1.0"?><tv>
+<programme start="20990101120000 +0000" stop="20990101130000 +0000" channel="News.us"><title>Morning</title></programme>
+<programme start="20990101130000 +0000" stop="20990101140000 +0000" channel="News.us"><title>Noon</title></programme>
+</tv>"#,
+                );
+        });
+        let channels = vec![
+            (hd, Some("News.us".to_string()), "News HD".to_string()),
+            (sd, Some("News.us".to_string()), "News SD".to_string()),
+        ];
+
+        let count = stream_import_epg(
+            &reqwest::Client::new(),
+            &provider.url("/guide.xml"),
+            &channels,
+            ctx,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(count, 4);
+        for channel in [hd, sd] {
+            let mut titles = programmes(ctx, channel).await;
+            titles.sort();
+            assert_eq!(titles, vec!["Morning", "Noon"]);
+        }
     }
 }
