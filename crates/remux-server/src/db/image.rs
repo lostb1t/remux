@@ -172,7 +172,8 @@ impl MediaImage {
         Ok(())
     }
 
-    /// Delete a single image type for a media item (index 0).
+    /// Delete a single image type for a media item (index 0), keeping an
+    /// admin's upload for a language.
     pub async fn delete_for_type(
         db: &SqlitePool,
         media_id: Uuid,
@@ -181,7 +182,8 @@ impl MediaImage {
         Self::delete_translated(db, media_id, kind).await?;
         sqlx::query(
             "DELETE FROM media_images \
-             WHERE media_id = ? AND image_type = ? AND image_index = 0",
+             WHERE media_id = ? AND image_type = ? AND image_index = 0 \
+               AND language IS NULL",
         )
         .bind(media_id)
         .bind(kind.to_string())
@@ -610,5 +612,70 @@ mod tests {
             .path
             .clone();
         assert_eq!(path, "/data/img/user.jpg");
+    }
+
+    #[tokio::test]
+    async fn delete_for_type_keeps_language_upload() {
+        let db = test_db().await;
+        let media_id = insert_stub_media(&db).await;
+        let pt: remux_sdks::remux::MetadataLanguage = "pt-br"
+            .parse()
+            .unwrap();
+        let fr: remux_sdks::remux::MetadataLanguage = "fr"
+            .parse()
+            .unwrap();
+
+        MediaImage::save(
+            &db,
+            media_id,
+            ImageKind::Primary,
+            "/data/img/user.jpg",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        MediaImage::save_translated(
+            &db,
+            media_id,
+            ImageKind::Primary,
+            &pt,
+            "/data/img/pt.jpg",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        MediaImage::upsert_translated(
+            &db,
+            &[(
+                media_id,
+                "fr",
+                ImageKind::Primary,
+                "https://tmdb.org/fr.jpg",
+            )],
+        )
+        .await
+        .unwrap();
+
+        MediaImage::delete_for_type(&db, media_id, ImageKind::Primary)
+            .await
+            .unwrap();
+
+        assert!(MediaImage::get_for_media(&db, &media_id)
+            .await
+            .unwrap()
+            .get(ImageKind::Primary)
+            .is_none());
+        let kept =
+            MediaImage::get_translated(&db, &[media_id], &pt, ImageKind::Primary)
+                .await
+                .unwrap();
+        assert_eq!(kept[&media_id].path, "/data/img/pt.jpg");
+        let dropped =
+            MediaImage::get_translated(&db, &[media_id], &fr, ImageKind::Primary)
+                .await
+                .unwrap();
+        assert!(dropped.is_empty());
     }
 }
