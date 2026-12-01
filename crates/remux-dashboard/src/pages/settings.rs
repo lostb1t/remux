@@ -1028,7 +1028,7 @@ pub fn StreamSortingSettingsCard(app_state: AppState) -> Element {
                     div { class: "field",
                         label { class: "field-label", r#for: "sort-media-sources", "Sort streams by device capability" }
                         div { class: "field-hint", "{description}" }
-                        if matches!(*sort_mode.read(), SortMediaSourcesMode::Best | SortMediaSourcesMode::Compatibility) {
+                        if matches!(*sort_mode.read(), SortMediaSourcesMode::Best | SortMediaSourcesMode::Compatibility | SortMediaSourcesMode::AddonOrder) {
                             div { class: "field-hint", "{DEVICE_SORTING_HINT}" }
                         }
                         select {
@@ -1062,6 +1062,7 @@ pub fn StreamSortingSettingsCard(app_state: AppState) -> Element {
                             option { value: "Best", selected: *sort_mode.read() == SortMediaSourcesMode::Best, "Best" }
                             option { value: "Compatibility", selected: *sort_mode.read() == SortMediaSourcesMode::Compatibility, "Compatibility" }
                             option { value: "Quality", selected: *sort_mode.read() == SortMediaSourcesMode::Quality, "Quality" }
+                            option { value: "AddonOrder", selected: *sort_mode.read() == SortMediaSourcesMode::AddonOrder, "Addon order" }
                         }
                     }
                     ToggleRow {

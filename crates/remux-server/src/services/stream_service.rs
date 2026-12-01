@@ -153,7 +153,8 @@ impl StreamService {
     /// `MediaSourceInfo` and whether on-demand subtitle extraction is
     /// feasible for it (only ever true for a local source) — the one place
     /// that per-source flag is applied, so every caller ranks the same way.
-    /// Stable, so `SortMediaSourcesMode::Disabled` keeps the input order.
+    /// Stable: sources the key ranks equal keep their input order, which
+    /// `SortMediaSourcesMode::AddonOrder` relies on.
     pub fn rank_sources<T>(
         items: &mut [T],
         ranking: crate::device_profile::SourceRankingContext<'_>,
@@ -2208,6 +2209,20 @@ mod tests {
             order(candidates.clone(), Some(ranking)).await,
             vec![high.id, low.id],
             "sorting enabled puts the ranking winner first"
+        );
+        let addon_order = SourceRankingContext {
+            mode: remux_sdks::remux::SortMediaSourcesMode::AddonOrder,
+            ..ranking
+        };
+        assert_eq!(
+            order(candidates.clone(), Some(addon_order)).await,
+            vec![low.id, high.id],
+            "addon order keeps sources that play alike in addon order"
+        );
+        assert_eq!(
+            order(vec![high.clone(), low.clone()], Some(addon_order)).await,
+            vec![high.id, low.id],
+            "addon order keeps sources that play alike in addon order"
         );
 
         let grouped: Vec<_> = candidates

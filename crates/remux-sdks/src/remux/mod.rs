@@ -691,6 +691,13 @@ pub enum SortMediaSourcesMode {
     Compatibility,
     /// Best quality always wins, regardless of whether it needs a transcode.
     Quality,
+    /// Only what decides whether a version plays well is compared: whether it
+    /// suits the device's resolution, whether it is ready to play (a confirmed
+    /// cache hit, or a direct stream with no service behind it), a plausible
+    /// bitrate, and playback cost as in `Best`. Ties keep the addons' order
+    /// (addon priority, then each addon's own order), so an addon that
+    /// already ranks its streams decides between the ones that play alike.
+    AddonOrder,
 }
 
 #[dto]
@@ -810,8 +817,9 @@ pub struct ServerConfiguration {
     /// (default — Direct Play and Direct Stream count equally, so quality
     /// picks the winner between them; a real transcode still ranks below
     /// both), `Compatibility` (never prefer any transcode-needing version,
-    /// and never prefer a remux over a true direct play), or `Quality` (best
-    /// quality always wins, regardless of transcode cost).
+    /// and never prefer a remux over a true direct play), `Quality` (best
+    /// quality always wins, regardless of transcode cost), or `AddonOrder`
+    /// (device fit, readiness and cost only; otherwise the addons' order).
     #[default(Some(SortMediaSourcesMode::Best))]
     pub sort_media_sources: Option<SortMediaSourcesMode>,
     /// Append the playback decision ("Direct Play" / "Direct Stream" /
@@ -9160,6 +9168,29 @@ mod tests {
         ] {
             let json = serde_json::to_string(&variant).unwrap();
             let back: EmbeddedSubtitleHandling = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, variant);
+        }
+    }
+
+    /// The dashboard's select uses the `Display` value and the server stores
+    /// the serde one; both must name the same variant.
+    #[test]
+    fn sort_media_sources_mode_round_trips() {
+        for (variant, expected) in [
+            (SortMediaSourcesMode::Disabled, "Disabled"),
+            (SortMediaSourcesMode::Best, "Best"),
+            (SortMediaSourcesMode::Compatibility, "Compatibility"),
+            (SortMediaSourcesMode::Quality, "Quality"),
+            (SortMediaSourcesMode::AddonOrder, "AddonOrder"),
+        ] {
+            assert_eq!(variant.to_string(), expected);
+            let parsed: SortMediaSourcesMode = expected
+                .parse()
+                .unwrap();
+            assert_eq!(parsed, variant);
+            let json = serde_json::to_string(&variant).unwrap();
+            assert_eq!(json, format!("\"{expected}\""));
+            let back: SortMediaSourcesMode = serde_json::from_str(&json).unwrap();
             assert_eq!(back, variant);
         }
     }
