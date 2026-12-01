@@ -226,14 +226,153 @@ async fn import_catalogs(
     Ok(cumulative)
 }
 
+/// Settings key holding when the last completed metadata pass started
+/// (RFC 3339). The next run asks TMDB what changed since then.
+const TMDB_CHANGES_SINCE_KEY: &str = "tmdb_changes_since";
+
+/// TMDB serves at most this many pages of any list.
+const TMDB_MAX_PAGES: u32 = 500;
+
+/// What TMDB reports as changed between `since` and `now`, or `None` when
+/// the guess-based pass should run instead: the range is longer than TMDB's
+/// changes window, there is no TMDB client, or reading the lists would take
+/// more than `budget` requests (the number of titles that pass would
+/// refresh, so the lists never cost more than they save).
+async fn fetch_tmdb_changes(
+    ctx: &AppContext,
+    since: chrono::DateTime<chrono::Utc>,
+    now: chrono::DateTime<chrono::Utc>,
+    budget: usize,
+) -> Result<Option<db::TmdbChanges>> {
+    use remux_sdks::tmdb::{CHANGES_MAX_DAYS, ChangesEndpoint, ChangesKind};
+
+    let start = since
+        .date_naive()
+        .min(now.date_naive());
+    let end = now.date_naive();
+    if (end - start).num_days() >= CHANGES_MAX_DAYS {
+        info!(%start, "last refresh is outside TMDB's changes window, refreshing by age");
+        return Ok(None);
+    }
+    let Some(client) = crate::common::tmdb_client(
+        &ctx.db,
+        &ctx.config
+            .tmdb_base_url,
+    )
+    .await
+    else {
+        return Ok(None);
+    };
+    let budget = budget.min(TMDB_MAX_PAGES as usize);
+    if budget == 0 {
+        return Ok(None);
+    }
+    let mut changes = db::TmdbChanges::default();
+    let mut requests = 0usize;
+    for kind in [ChangesKind::Movie, ChangesKind::Tv] {
+        let mut page = 1u32;
+        loop {
+            let resp = client
+                .execute(ChangesEndpoint {
+                    kind,
+                    start_date: Some(start),
+                    end_date: Some(end),
+                    page: Some(page),
+                })
+                .await?;
+            requests += 1;
+            if page == 1 && requests - 1 + resp.total_pages as usize > budget {
+                info!(
+                    pages = resp.total_pages,
+                    budget,
+                    "TMDB change list is longer than the refresh it would save, refreshing by age"
+                );
+                return Ok(None);
+            }
+            let ids = match kind {
+                ChangesKind::Movie => &mut changes.movies,
+                ChangesKind::Tv => &mut changes.series,
+            };
+            ids.extend(
+                resp.results
+                    .iter()
+                    .map(|c| c.id),
+            );
+            if page >= resp.total_pages {
+                break;
+            }
+            page += 1;
+        }
+    }
+    info!(
+        %start,
+        %end,
+        movies = changes.movies.len(),
+        series = changes.series.len(),
+        requests,
+        "read TMDB changes"
+    );
+    Ok(Some(changes))
+}
+
+/// The TMDB changes since the last completed metadata pass, or `None` to
+/// fall back to refreshing by age (see `fetch_tmdb_changes`).
+async fn load_tmdb_changes(
+    ctx: &AppContext,
+    now: chrono::DateTime<chrono::Utc>,
+    budget: usize,
+) -> Option<db::TmdbChanges> {
+    let since = db::Settings::get(&ctx.db, TMDB_CHANGES_SINCE_KEY)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|v| chrono::DateTime::parse_from_rfc3339(&v).ok())?
+        .with_timezone(&chrono::Utc);
+    match fetch_tmdb_changes(ctx, since, now, budget).await {
+        Ok(changes) => changes,
+        Err(e) => {
+            warn!(error = %e, "could not read TMDB changes, refreshing by age");
+            None
+        }
+    }
+}
+
+/// Records `started` as the point the next run reads TMDB changes from,
+/// unless a title TMDB reported as changed failed to refresh: keeping the
+/// old point retries it next time.
+async fn save_tmdb_changes_since(
+    ctx: &AppContext,
+    started: chrono::DateTime<chrono::Utc>,
+    changed: Option<&db::TmdbChanges>,
+) -> Result<()> {
+    if let Some(changed) = changed {
+        let failed = db::Media::count_changed_not_refreshed_since(
+            &ctx.db,
+            changed,
+            started.naive_utc(),
+        )
+        .await?;
+        if failed > 0 {
+            warn!(
+                failed,
+                "some changed titles failed to refresh, will retry them next run"
+            );
+            return Ok(());
+        }
+    }
+    db::Settings::set(&ctx.db, TMDB_CHANGES_SINCE_KEY, &started.to_rfc3339()).await
+}
+
 /// Runs the metadata refresh pass over `db::Media::get_refreshable`.
 /// `refreshable_estimate` is the count taken before the earlier phases ran; it
-/// is corrected against the real count here.
+/// is corrected against the real count here. Titles in `changed` are
+/// refreshed in full, since TMDB says their data is different now.
 async fn refresh_metadata(
     ctx: &AppContext,
     item_progress: &ItemProgress,
     meta_base: usize,
     refreshable_estimate: usize,
+    changed: Option<&db::TmdbChanges>,
 ) -> Result<()> {
     const CHUNK_SIZE: u32 = 100;
     let mut total: Option<u32> = None;
@@ -247,9 +386,14 @@ async fn refresh_metadata(
     info!("starting metadata refresh pass");
     let meta_start = std::time::Instant::now();
     loop {
-        let (batch, count) =
-            db::Media::get_refreshable(&ctx.db, CHUNK_SIZE, last_id, total.is_none())
-                .await?;
+        let (batch, count) = db::Media::get_refreshable(
+            &ctx.db,
+            CHUNK_SIZE,
+            last_id,
+            total.is_none(),
+            changed,
+        )
+        .await?;
 
         if let Some(c) = count {
             total = Some(c.max(1));
@@ -265,9 +409,16 @@ async fn refresh_metadata(
             .last()
             .map(|m| m.id);
         let batch_start = std::time::Instant::now();
-        ctx.addons
-            .process_meta_batch(batch, ctx, false, None)
-            .await?;
+        let (forced, rest): (Vec<_>, Vec<_>) = batch
+            .into_iter()
+            .partition(|m| changed.is_some_and(|c| c.contains(m)));
+        for (items, force) in [(forced, true), (rest, false)] {
+            if !items.is_empty() {
+                ctx.addons
+                    .process_meta_batch(items, ctx, force, None)
+                    .await?;
+            }
+        }
         processed += fetched;
         debug!(
             target: "remux_server::metadata_refresh",
@@ -347,8 +498,18 @@ impl Task for RefreshLibraryTask {
             .addons
             .estimate_index_items(&ctx)
             .await;
-        let (_, refreshable_count) =
-            db::Media::get_refreshable(&ctx.db, 0, None, true).await?;
+        let started = chrono::Utc::now();
+        let (_, by_age) =
+            db::Media::get_refreshable(&ctx.db, 0, None, true, None).await?;
+        let changed =
+            load_tmdb_changes(&ctx, started, by_age.unwrap_or(0) as usize).await;
+        let refreshable_count = if changed.is_some() {
+            db::Media::get_refreshable(&ctx.db, 0, None, true, changed.as_ref())
+                .await?
+                .1
+        } else {
+            by_age
+        };
         let refreshable_estimate = refreshable_count.unwrap_or(0) as usize;
         let grand_total =
             (index_estimate + plan.total_items + refreshable_estimate).max(1);
@@ -368,8 +529,10 @@ impl Task for RefreshLibraryTask {
             &item_progress,
             index_actual + imported,
             refreshable_estimate,
+            changed.as_ref(),
         )
         .await?;
+        save_tmdb_changes_since(&ctx, started, changed.as_ref()).await?;
 
         // Bust the generated poster cache for all collections so the grid
         // reflects any newly imported items on the next request.
@@ -478,6 +641,161 @@ impl Task for RefreshIndexesTask {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A server whose TMDB calls go to `mock`.
+    async fn ctx_with_tmdb(
+        mock: &httpmock::MockServer,
+    ) -> crate::integration_test::TestGuard {
+        crate::integration_test::new_test_server_with_config(crate::Config {
+            database_url: Some("sqlite::memory:".into()),
+            torrent_http_port: None,
+            disable_dht: true,
+            tmdb_base_url: mock.base_url(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .1
+    }
+
+    fn changes_page<'a>(
+        mock: &'a httpmock::MockServer,
+        path: &str,
+        page: u32,
+        total_pages: u32,
+        ids: &[i64],
+    ) -> httpmock::Mock<'a> {
+        let results: Vec<_> = ids
+            .iter()
+            .map(|id| serde_json::json!({"id": id, "adult": false}))
+            .collect();
+        let path = path.to_string();
+        let total_results = ids.len();
+        mock.mock(move |when, then| {
+            when.path(path)
+                .query_param("page", page.to_string());
+            then.status(200)
+                .json_body(serde_json::json!({
+                    "results": results,
+                    "page": page,
+                    "total_pages": total_pages,
+                    "total_results": total_results,
+                }));
+        })
+    }
+
+    #[tokio::test]
+    async fn tmdb_changes_read_every_page_of_both_lists() {
+        let tmdb = httpmock::MockServer::start_async().await;
+        let guard = ctx_with_tmdb(&tmdb).await;
+        let ctx = &guard.0;
+        let movies_1 = changes_page(&tmdb, "/movie/changes", 1, 2, &[1, 2]);
+        let movies_2 = changes_page(&tmdb, "/movie/changes", 2, 2, &[3]);
+        let tv = changes_page(&tmdb, "/tv/changes", 1, 1, &[10]);
+        let now = chrono::Utc::now();
+
+        let changes =
+            fetch_tmdb_changes(ctx, now - chrono::Duration::days(1), now, 100)
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(changes.movies, [1, 2, 3].into());
+        assert_eq!(changes.series, [10].into());
+        movies_1.assert();
+        movies_2.assert();
+        tv.assert();
+    }
+
+    #[tokio::test]
+    async fn tmdb_changes_fall_back_when_reading_them_costs_more() {
+        let tmdb = httpmock::MockServer::start_async().await;
+        let guard = ctx_with_tmdb(&tmdb).await;
+        let ctx = &guard.0;
+        let movies = changes_page(&tmdb, "/movie/changes", 1, 5, &[1]);
+        let tv = changes_page(&tmdb, "/tv/changes", 1, 1, &[10]);
+        let now = chrono::Utc::now();
+
+        // Five pages of movie changes cost more than refreshing three titles.
+        let changes = fetch_tmdb_changes(ctx, now - chrono::Duration::days(1), now, 3)
+            .await
+            .unwrap();
+        assert_eq!(changes, None);
+        assert_eq!(movies.hits(), 1);
+        assert_eq!(tv.hits(), 0);
+    }
+
+    #[tokio::test]
+    async fn tmdb_changes_fall_back_outside_the_changes_window() {
+        let tmdb = httpmock::MockServer::start_async().await;
+        let guard = ctx_with_tmdb(&tmdb).await;
+        let ctx = &guard.0;
+        let movies = changes_page(&tmdb, "/movie/changes", 1, 1, &[1]);
+        let now = chrono::Utc::now();
+
+        let changes =
+            fetch_tmdb_changes(ctx, now - chrono::Duration::days(14), now, 100)
+                .await
+                .unwrap();
+        assert_eq!(changes, None);
+        assert_eq!(movies.hits(), 0);
+    }
+
+    #[tokio::test]
+    async fn tmdb_changes_marker_waits_for_failed_refreshes() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let now = chrono::Utc::now();
+        assert!(
+            load_tmdb_changes(ctx, now, 100)
+                .await
+                .is_none()
+        );
+
+        let ext = db::ExternalIds {
+            imdb: Some(db::NonEmptyString::try_new("tt9994001".to_string()).unwrap()),
+            tmdb: Some(42),
+            ..Default::default()
+        };
+        db::Media {
+            id: Uuid::from(&db::MediaIdRaw {
+                kind: db::MediaKind::Movie,
+                external_ids: ext.clone(),
+                season: None,
+                episode: None,
+            }),
+            title: "changed".into(),
+            kind: db::MediaKind::Movie,
+            external_ids: ext,
+            refreshed_at: Some((now - chrono::Duration::days(1)).naive_utc()),
+            ..Default::default()
+        }
+        .save(&ctx.db)
+        .await
+        .unwrap();
+        let changed = db::TmdbChanges {
+            movies: [42].into(),
+            series: Default::default(),
+        };
+        let marker = || async {
+            db::Settings::get(&ctx.db, TMDB_CHANGES_SINCE_KEY)
+                .await
+                .unwrap()
+        };
+
+        // The changed movie was not refreshed on this run: keep no marker.
+        save_tmdb_changes_since(ctx, now, Some(&changed))
+            .await
+            .unwrap();
+        assert_eq!(marker().await, None);
+
+        // Refreshing by age, or with every changed title refreshed, saves it.
+        save_tmdb_changes_since(ctx, now, None)
+            .await
+            .unwrap();
+        assert_eq!(marker().await, Some(now.to_rfc3339()));
+    }
 
     #[test]
     fn scope_all_includes_every_addon() {
