@@ -4743,6 +4743,17 @@ pub enum CollectionPosterLayout {
 )]
 pub struct HexColor(String);
 
+/// A collection's Primary image from before it had an image config.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CollectionCover {
+    /// An uploaded or provider cover. Saving an image config keeps it as
+    /// the configurator's source image.
+    Uploaded,
+    /// A GIF, served as-is to keep its animation, so it gets no image config.
+    Gif,
+}
+
 /// Stored in `media.collection_image_config` (JSON).
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct CollectionImageConfig {
@@ -4768,6 +4779,8 @@ pub struct RemuxInfo {
     pub collection_default_sort: Option<Vec<ItemSortBy>>,
     pub collection_default_sort_order: Option<Vec<SortOrder>>,
     pub image_config: Option<CollectionImageConfig>,
+    /// Set when a collection without an image config already has a cover.
+    pub collection_cover: Option<CollectionCover>,
     /// Stored display order (`DisplayOrder` sort); `None` sorts last.
     pub sort_order: Option<i64>,
     /// Whether the requesting user has this item on their watchlist.

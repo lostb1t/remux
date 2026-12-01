@@ -4146,8 +4146,10 @@ pub async fn items_similar(
         )
         .await;
     // Reorder results to match score order.
-    let score_map: std::collections::HashMap<Uuid, i64> = scored_ids
+    let rank: std::collections::HashMap<Uuid, usize> = scored_ids
         .into_iter()
+        .enumerate()
+        .map(|(i, (id, _))| (id, i))
         .collect();
     let mut items: Vec<api::BaseItemDto> = result
         .records
@@ -4163,13 +4165,9 @@ pub async fn items_similar(
         })
         .collect();
     items.sort_by_key(|item| {
-        let id = item.id;
-        std::cmp::Reverse(
-            score_map
-                .get(&id)
-                .copied()
-                .unwrap_or(0),
-        )
+        rank.get(&item.id)
+            .copied()
+            .unwrap_or(usize::MAX)
     });
 
     Ok(Json(serde_json::json!({
@@ -4660,6 +4658,35 @@ pub async fn patch_item(
                 "latest_auto_unplayed and latest_sort_digital are not valid for group containers"
             ))
             .context_bad_request("Latest settings cannot be applied to group containers");
+        }
+    }
+
+    // A collection's first image config keeps the cover it already has as
+    // the configurator's source; the invalidation below drops that Primary.
+    if payload
+        .image_config
+        .is_some()
+    {
+        if let Some(item) = db::Media::get_by_id(
+            &state
+                .ctx
+                .db,
+            &id,
+        )
+        .await?
+        {
+            ImageService::adopt_existing_cover(
+                &state
+                    .ctx
+                    .config
+                    .data_dir,
+                &item,
+                &state
+                    .ctx
+                    .db,
+            )
+            .await
+            .context_internal("failed to keep the existing collection image")?;
         }
     }
 
