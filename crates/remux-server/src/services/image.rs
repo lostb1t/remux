@@ -368,18 +368,23 @@ impl ImageService {
         name: &str,
         db: &sqlx::SqlitePool,
     ) -> anyhow::Result<Vec<u8>> {
-        // Check for an existing generated file (either jpg or png).
-        for ext in ["jpg", "png"] {
-            let p = Self::image_path(data_dir, id, "primary", ext);
-            if p.exists() {
-                return Ok(tokio::fs::read(&p).await?);
+        // Check for an existing generated file (either jpg or png), also
+        // under the unmarked name older versions saved it as.
+        for stem in [GENERATED_PRIMARY, "primary"] {
+            for ext in ["jpg", "png"] {
+                let p = Self::image_path(data_dir, id, stem, ext);
+                if p.exists() {
+                    return Ok(tokio::fs::read(&p).await?);
+                }
             }
         }
 
         let bytes = Self::generate(id, name, db, None, None, None).await?;
         let ct = detect_content_type(&bytes);
         let ext = ext_for_content_type(ct);
-        let path = Self::image_path(data_dir, id, "primary", ext);
+        // The `.generated` name marks the row as ours, so `existing_cover`
+        // can tell it from an upload of the same size.
+        let path = Self::image_path(data_dir, id, GENERATED_PRIMARY, ext);
         Self::write_image_to_disk(&path, &bytes).await?;
         // INSERT OR IGNORE — don't replace if already exists (stable UUID for cache)
         sqlx::query(
@@ -518,6 +523,18 @@ impl ImageService {
         let ext = ext_for_content_type(detect_content_type(bytes));
         let path = Self::image_path(data_dir, id, &kind.to_string(), ext);
         Self::write_image_to_disk(&path, bytes).await?;
+        if kind == ImageKind::Primary {
+            // The upload replaces the generated cover's row; drop its file too.
+            for ext in ["jpg", "png"] {
+                let _ = tokio::fs::remove_file(Self::image_path(
+                    data_dir,
+                    id,
+                    GENERATED_PRIMARY,
+                    ext,
+                ))
+                .await;
+            }
+        }
         let (img_w, img_h) = image::load_from_memory(bytes)
             .map(|img| (img.width() as i64, img.height() as i64))
             .ok()
@@ -557,16 +574,18 @@ impl ImageService {
             }
         }
         // Sweep all known extensions for this kind — previous uploads of different
-        // formats leave orphan files behind, and the generated placeholder is always
-        // primary.jpg regardless of what the DB row points to.
-        for ext in ["jpg", "png", "gif", "webp"] {
-            let _ = tokio::fs::remove_file(Self::image_path(
-                data_dir,
-                id,
-                &kind.to_string(),
-                ext,
-            ))
-            .await;
+        // formats leave orphan files behind, and the generated placeholder is
+        // primary.generated.jpg (primary.jpg before) whatever the DB row says.
+        let kind_name = kind.to_string();
+        for stem in [kind_name.as_str(), GENERATED_PRIMARY] {
+            if stem == GENERATED_PRIMARY && kind != ImageKind::Primary {
+                continue;
+            }
+            for ext in ["jpg", "png", "gif", "webp"] {
+                let _ =
+                    tokio::fs::remove_file(Self::image_path(data_dir, id, stem, ext))
+                        .await;
+            }
         }
         db::MediaImage::delete_for_type(db, id, kind)
             .await
@@ -1799,11 +1818,22 @@ pub enum ExistingCover<'a> {
     Gif,
 }
 
+/// File stem `library_image` saves the generated fallback cover under.
+const GENERATED_PRIMARY: &str = "primary.generated";
+
+/// Whether `library_image` generated this Primary. Its file name says so; a
+/// row from before that mark is recognised by the fixed `OUT_W`x`OUT_H` size.
+fn is_generated_primary(image: &db::MediaImage) -> bool {
+    image
+        .path
+        .contains(".generated.")
+        || (image.width == Some(OUT_W as i64) && image.height == Some(OUT_H as i64))
+}
+
 /// Classify the Primary of a collection that has no image config yet. A
-/// cover `library_image` generated (always `OUT_W`x`OUT_H`) is not one: it
-/// is rebuilt from the config, and keeping it would draw the old title under
-/// the new overlay. A collection that already has a Backdrop uses that as
-/// its source instead.
+/// cover `library_image` generated is not one: it is rebuilt from the
+/// config, and keeping it would draw the old title under the new overlay. A
+/// collection that already has a Backdrop uses that as its source instead.
 pub fn existing_cover(media: &db::Media) -> Option<ExistingCover<'_>> {
     if !matches!(
         media.kind,
@@ -1824,9 +1854,7 @@ pub fn existing_cover(media: &db::Media) -> Option<ExistingCover<'_>> {
     {
         return Some(ExistingCover::Gif);
     }
-    let generated =
-        primary.width == Some(OUT_W as i64) && primary.height == Some(OUT_H as i64);
-    if generated
+    if is_generated_primary(primary)
         || media
             .images
             .get(ImageKind::Backdrop)
@@ -2190,5 +2218,50 @@ mod tests {
         .unwrap();
 
         assert_ne!(first_key, second_key);
+    }
+
+    fn collection_with_primary(path: &str, width: i64, height: i64) -> db::Media {
+        let mut media = db::Media {
+            kind: db::MediaKind::Collection,
+            ..Default::default()
+        };
+        media
+            .images
+            .primary
+            .push(db::MediaImage {
+                id: Uuid::new_v4(),
+                media_id: media.id,
+                image_type: "primary".into(),
+                image_index: 0,
+                path: path.into(),
+                width: Some(width),
+                height: Some(height),
+            });
+        media
+    }
+
+    /// The generated fallback is told by its file name, whatever its size.
+    #[test]
+    fn existing_cover_spots_a_generated_cover_by_its_name() {
+        let media = collection_with_primary("/data/c/primary.generated.jpg", 640, 360);
+        assert!(existing_cover(&media).is_none());
+    }
+
+    /// Rows saved before the mark fall back to the generated cover's size.
+    #[test]
+    fn existing_cover_takes_an_older_unmarked_cover_at_the_generated_size_as_generated()
+    {
+        let media =
+            collection_with_primary("/data/c/primary.jpg", OUT_W as i64, OUT_H as i64);
+        assert!(existing_cover(&media).is_none());
+    }
+
+    #[test]
+    fn existing_cover_offers_an_upload_as_the_source() {
+        let media = collection_with_primary("/data/c/primary.png", 640, 360);
+        assert!(matches!(
+            existing_cover(&media),
+            Some(ExistingCover::Source(image)) if image.path == "/data/c/primary.png"
+        ));
     }
 }

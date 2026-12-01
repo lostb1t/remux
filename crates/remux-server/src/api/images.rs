@@ -987,6 +987,50 @@ mod tests {
         );
     }
 
+    /// The fallback cover is saved under a marked name, so the configurator
+    /// knows it is generated; an upload drops it and is offered as the source.
+    #[tokio::test]
+    async fn the_generated_cover_is_marked_and_an_upload_replaces_it() {
+        let (server, guard, auth, _dir) = image_server().await;
+        let db = &guard
+            .0
+            .db;
+        let collection = collection(db).await;
+        server
+            .get(&format!("/items/{}/images/primary", collection.id))
+            .await
+            .assert_status_ok();
+        let generated = db::MediaImage::get_for_media(db, &collection.id)
+            .await
+            .unwrap()
+            .get(db::ImageKind::Primary)
+            .cloned()
+            .expect("the fallback cover is stored");
+        assert!(
+            generated
+                .path
+                .contains("primary.generated."),
+            "{}",
+            generated.path
+        );
+        assert_eq!(
+            collection_cover(&server, &auth, collection.id).await,
+            json!(null)
+        );
+
+        server
+            .post(&format!("/items/{}/images/primary", collection.id))
+            .add_header(AUTHORIZATION, HeaderValue::from_str(&auth).unwrap())
+            .text(base64::engine::general_purpose::STANDARD.encode(png(200, 300)))
+            .await
+            .assert_status_success();
+        assert!(!std::path::Path::new(&generated.path).exists());
+        assert_eq!(
+            collection_cover(&server, &auth, collection.id).await,
+            json!("uploaded")
+        );
+    }
+
     /// A fallback cover generated before the collection had a config is just
     /// regenerated: keeping it would draw the old title under the overlay.
     #[tokio::test]
