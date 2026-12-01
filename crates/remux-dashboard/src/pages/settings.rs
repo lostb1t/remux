@@ -8,9 +8,9 @@ use remux_sdks::remux::{
     CountryInfo, CultureDto, DefaultWebClient, EmbeddedSubtitleHandling,
     EncodingOptions, GetCountries, GetCultures, GetEncodingConfiguration,
     GetIntroConfiguration, GetSystemConfiguration, HardwareAccelerationType,
-    IntroOptions, IntroOrder, IntroTriggers, ServerConfiguration, SortMediaSourcesMode,
-    StartTask, UpdateEncodingConfiguration, UpdateIntroConfiguration,
-    UpdateSystemConfiguration,
+    IntroOptions, IntroOrder, IntroTriggers, MetadataLanguageHost, ServerConfiguration,
+    SortMediaSourcesMode, StartTask, UpdateEncodingConfiguration,
+    UpdateIntroConfiguration, UpdateSystemConfiguration,
 };
 
 #[component]
@@ -19,6 +19,7 @@ pub fn ServerSettingsCard(app_state: AppState) -> Element {
     let mut server_name = use_signal(String::new);
     let mut metadata_country = use_signal(|| "US".to_string());
     let mut metadata_language = use_signal(|| "en".to_string());
+    let mut metadata_language_hosts = use_signal(String::new);
     let mut default_web_client = use_signal(DefaultWebClient::default);
     let mut countries: Signal<Vec<CountryInfo>> = use_signal(Vec::new);
     let mut cultures: Signal<Vec<CultureDto>> = use_signal(Vec::new);
@@ -64,6 +65,11 @@ pub fn ServerSettingsCard(app_state: AppState) -> Element {
                             .clone()
                             .unwrap_or_else(|| "en".to_string()),
                     );
+                    metadata_language_hosts.set(MetadataLanguageHost::format_list(
+                        cfg.metadata_language_hosts
+                            .as_deref()
+                            .unwrap_or_default(),
+                    ));
                     default_web_client.set(
                         cfg.default_web_client
                             .unwrap_or_default(),
@@ -134,6 +140,14 @@ pub fn ServerSettingsCard(app_state: AppState) -> Element {
         let language = metadata_language
             .peek()
             .clone();
+        let language_hosts =
+            match MetadataLanguageHost::parse_list(&metadata_language_hosts.peek()) {
+                Ok(hosts) => hosts,
+                Err(e) => {
+                    error.set(Some(format!("Metadata Language by Address: {e}")));
+                    return;
+                }
+            };
         let web_client = *default_web_client.peek();
         let max = *catalog_max_items.peek();
         let concurrency = *meta_concurrency.peek();
@@ -156,6 +170,8 @@ pub fn ServerSettingsCard(app_state: AppState) -> Element {
         cfg.server_name = Some(name);
         cfg.metadata_country_code = Some(country);
         cfg.preferred_metadata_language = Some(language);
+        cfg.metadata_language_hosts =
+            (!language_hosts.is_empty()).then_some(language_hosts);
         cfg.default_web_client = Some(web_client);
         cfg.quick_connect_available = Some(qc_enabled);
         cfg.enable_next_up_in_continue_watching = Some(next_up_unified);
@@ -246,6 +262,23 @@ pub fn ServerSettingsCard(app_state: AppState) -> Element {
                                         "{culture.display_name} ({culture.two_letter_iso_language_name})"
                                     }
                                 }
+                            }
+                        }
+
+                        div { class: "field",
+                            label { class: "field-label", r#for: "s-language-hosts", "Metadata Language by Address" }
+                            input {
+                                id: "s-language-hosts",
+                                r#type: "text",
+                                class: "field-input",
+                                placeholder: "es.example.com=es, fr.example.com=fr",
+                                value: "{metadata_language_hosts}",
+                                oninput: move |e| metadata_language_hosts.set(e.value()),
+                            }
+                            p { class: "field-hint",
+                                "Some clients load posters without saying who is signed in, so they always get the server language. "
+                                "Map an address to a language and those requests get that language's poster, when a user reads in it. "
+                                "Add the server in each person's client under their language's address. Leave empty to turn this off."
                             }
                         }
 

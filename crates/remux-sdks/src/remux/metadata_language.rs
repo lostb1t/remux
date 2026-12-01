@@ -127,6 +127,93 @@ impl fmt::Display for MetadataLanguage {
     }
 }
 
+/// A metadata language for requests made to one address, for the requests
+/// that carry no user to read a language from, such as a client's bare
+/// `/Items/{id}/Images/Primary` poster request. A household can then add the
+/// server in each person's client under their language's address.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct MetadataLanguageHost {
+    /// A host name such as `es.example.com`. A scheme, port or path is
+    /// ignored, and so is case.
+    pub host: String,
+    pub language: MetadataLanguage,
+}
+
+impl MetadataLanguageHost {
+    /// The language of the first entry whose host is `host` (a request's
+    /// `Host`, which may carry a port).
+    pub fn find<'a>(entries: &'a [Self], host: &str) -> Option<&'a MetadataLanguage> {
+        let host = normalize_host(host);
+        if host.is_empty() {
+            return None;
+        }
+        entries
+            .iter()
+            .find(|e| normalize_host(&e.host) == host)
+            .map(|e| &e.language)
+    }
+}
+
+impl MetadataLanguageHost {
+    /// Parse the dashboard's `host=language, host=language` list. Blank
+    /// entries are skipped; a malformed entry is an error naming it.
+    pub fn parse_list(list: &str) -> Result<Vec<Self>, String> {
+        list.split([',', '\n'])
+            .map(str::trim)
+            .filter(|e| !e.is_empty())
+            .map(|entry| {
+                let (host, language) = entry
+                    .split_once('=')
+                    .ok_or_else(|| format!("{entry:?} is not host=language"))?;
+                let host = host.trim();
+                if normalize_host(host).is_empty() {
+                    return Err(format!("{entry:?} has no host"));
+                }
+                let language = language
+                    .parse()
+                    .map_err(|e: InvalidMetadataLanguage| e.to_string())?;
+                Ok(Self {
+                    host: host.to_string(),
+                    language,
+                })
+            })
+            .collect()
+    }
+
+    /// The inverse of [`Self::parse_list`].
+    pub fn format_list(entries: &[Self]) -> String {
+        entries
+            .iter()
+            .map(|e| format!("{}={}", e.host, e.language))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+/// `host` lowercased, without a scheme, path, port or trailing dot.
+fn normalize_host(host: &str) -> String {
+    let host = host.trim();
+    let host = host
+        .split_once("://")
+        .map_or(host, |(_, rest)| rest);
+    let host = host
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    let host = match host.strip_prefix('[') {
+        // An IPv6 literal: `[::1]:8096`.
+        Some(v6) => v6
+            .split_once(']')
+            .map_or(v6, |(addr, _)| addr),
+        None => host
+            .split_once(':')
+            .map_or(host, |(name, _)| name),
+    };
+    host.trim_end_matches('.')
+        .to_ascii_lowercase()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -134,6 +221,77 @@ mod tests {
     fn lang(s: &str) -> MetadataLanguage {
         s.parse()
             .unwrap()
+    }
+
+    fn host(host: &str, language: &str) -> MetadataLanguageHost {
+        MetadataLanguageHost {
+            host: host.to_string(),
+            language: lang(language),
+        }
+    }
+
+    #[test]
+    fn host_language_matches_the_request_host() {
+        let entries = [
+            host("es.example.com", "es"),
+            host("https://PT.example.com/", "pt-BR"),
+        ];
+        let find = |h: &str| {
+            MetadataLanguageHost::find(&entries, h).map(MetadataLanguage::as_str)
+        };
+        assert_eq!(find("es.example.com"), Some("es"));
+        assert_eq!(find("ES.Example.com:8096"), Some("es"));
+        assert_eq!(find("es.example.com."), Some("es"));
+        assert_eq!(find("pt.example.com"), Some("pt-br"));
+        assert_eq!(find("example.com"), None);
+        assert_eq!(find("www.es.example.com"), None);
+        assert_eq!(find(""), None);
+        assert_eq!(MetadataLanguageHost::find(&[], "es.example.com"), None);
+    }
+
+    #[test]
+    fn host_language_strips_ports_from_ipv6_and_ipv4_hosts() {
+        let entries = [host("[fd00::2]", "es"), host("192.168.1.20:8096", "fr")];
+        let find = |h: &str| {
+            MetadataLanguageHost::find(&entries, h).map(MetadataLanguage::as_str)
+        };
+        assert_eq!(find("[fd00::2]:8096"), Some("es"));
+        assert_eq!(find("192.168.1.20"), Some("fr"));
+        assert_eq!(find("192.168.1.21:8096"), None);
+    }
+
+    #[test]
+    fn host_language_list_round_trips() {
+        let parsed = MetadataLanguageHost::parse_list(
+            " es.example.com = es,, pt.example.com=pt-BR \n",
+        )
+        .unwrap();
+        assert_eq!(
+            parsed,
+            vec![
+                host("es.example.com", "es"),
+                host("pt.example.com", "pt-br")
+            ]
+        );
+        assert_eq!(
+            MetadataLanguageHost::format_list(&parsed),
+            "es.example.com=es, pt.example.com=pt-br"
+        );
+        assert_eq!(MetadataLanguageHost::parse_list("  "), Ok(vec![]));
+        for bad in ["es.example.com", "=es", "es.example.com=spanish"] {
+            assert!(MetadataLanguageHost::parse_list(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn host_language_rejects_an_invalid_language() {
+        let bad: Result<MetadataLanguageHost, _> =
+            serde_json::from_str(r#"{"Host":"es.example.com","Language":"spanish"}"#);
+        assert!(bad.is_err());
+        let ok: MetadataLanguageHost =
+            serde_json::from_str(r#"{"Host":"es.example.com","Language":"es"}"#)
+                .unwrap();
+        assert_eq!(ok, host("es.example.com", "es"));
     }
 
     #[test]

@@ -6139,6 +6139,113 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tagless_poster_request_gets_its_host_language() {
+        let images = httpmock::MockServer::start();
+        for (path, body) in [("/server.jpg", "server poster"), ("/es.jpg", "es poster")]
+        {
+            images.mock(|when, then| {
+                when.path(path);
+                then.status(200)
+                    .header("content-type", "image/jpeg")
+                    .body(body);
+            });
+        }
+        let (server, guard, _token) = authenticated_server().await;
+        let db = &guard
+            .0
+            .db;
+        add_reader(db, "es").await;
+        let movie =
+            insert_media(db, "Spirited Away", db::MediaKind::Movie, "tt0245429").await;
+        let server_image_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO media_images (id, media_id, image_type, image_index, path) \
+             VALUES (?, ?, 'primary', 0, ?)",
+        )
+        .bind(server_image_id)
+        .bind(movie.id)
+        .bind(images.url("/server.jpg"))
+        .execute(db)
+        .await
+        .unwrap();
+        db::MediaTranslation::upsert_provider(
+            db,
+            &[(
+                movie.id,
+                db::TranslatedText {
+                    language: "es"
+                        .parse()
+                        .unwrap(),
+                    title: None,
+                    description: None,
+                    primary_image: Some(images.url("/es.jpg")),
+                },
+            )],
+        )
+        .await
+        .unwrap();
+        async fn image(
+            server: &axum_test::TestServer,
+            item: Uuid,
+            host: &str,
+            tag: Option<&str>,
+        ) -> String {
+            let mut req = server
+                .get(&format!("/items/{item}/images/primary"))
+                .add_header(http::header::HOST, HeaderValue::from_str(host).unwrap());
+            if let Some(tag) = tag {
+                req = req.add_query_param("tag", tag);
+            }
+            req.await
+                .text()
+        }
+
+        // No mapping: today's behaviour.
+        assert_eq!(
+            image(&server, movie.id, "es.example.com", None).await,
+            "server poster"
+        );
+
+        let mut config = db::Settings::get_config_or_default(db).await;
+        config.metadata_language_hosts = Some(
+            serde_json::from_value(serde_json::json!([
+                { "Host": "es.example.com", "Language": "es" },
+                { "Host": "fr.example.com", "Language": "fr" },
+                { "Host": "en.example.com", "Language": "en" },
+            ]))
+            .unwrap(),
+        );
+        db::Settings::set_config(db, &config)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            image(&server, movie.id, "es.example.com:8096", None).await,
+            "es poster"
+        );
+        // Other hosts, a language without a poster and the server language
+        // keep the stored poster.
+        for host in ["example.com", "fr.example.com", "en.example.com"] {
+            assert_eq!(
+                image(&server, movie.id, host, None).await,
+                "server poster",
+                "{host}"
+            );
+        }
+        // A tag still decides: a reader on the server language keeps theirs.
+        assert_eq!(
+            image(
+                &server,
+                movie.id,
+                "es.example.com",
+                Some(&server_image_id.to_string())
+            )
+            .await,
+            "server poster"
+        );
+    }
+
+    #[tokio::test]
     async fn translated_admin_edits_text_in_their_language() {
         let (server, guard, token) = authenticated_server().await;
         let auth = auth_header_with_token(&token);
