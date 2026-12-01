@@ -14616,7 +14616,7 @@ mod tests {
 
         async fn seed(ctx: &crate::AppContext, ids: ExternalIds) -> Uuid {
             let mut m = Media {
-                id: Uuid::from(&MediaIdRaw {
+                id: Uuid::from(&crate::db::MediaIdRaw {
                     kind: MediaKind::Movie,
                     external_ids: ids.clone(),
                     season: None,
@@ -18630,6 +18630,152 @@ mod trailer_tests {
                 .unwrap()
                 .trailers,
             None
+        );
+    }
+}
+
+#[cfg(test)]
+mod collection_cover_tag_tests {
+    use super::*;
+
+    async fn cover_tag(db: &SqlitePool, id: Uuid) -> Option<String> {
+        let media = Media::get_by_id(db, &id)
+            .await
+            .unwrap()
+            .unwrap();
+        crate::api::models::db_media_to_item(
+            media,
+            false,
+            &crate::db::Translations::none(),
+        )
+        .image_tags
+        .and_then(|tags| tags.primary)
+    }
+
+    /// Back-date `updated_at`, so a touch within the same second still
+    /// gives a new tag.
+    async fn age(db: &SqlitePool, id: Uuid) {
+        sqlx::query("UPDATE media SET updated_at = '2020-01-01 00:00:00' WHERE id = ?")
+            .bind(id)
+            .execute(db)
+            .await
+            .unwrap();
+    }
+
+    fn catalog_member(collection: Uuid, member: Uuid, weight: i64) -> MediaRelation {
+        MediaRelation {
+            relation_id: Uuid::new_v5(&collection, member.as_bytes()),
+            left_media_id: collection,
+            right_media_id: member,
+            weight: Some(weight),
+            role: Some(RelationRole::Catalog),
+            character: None,
+        }
+    }
+
+    /// The generated cover's tag follows the members: adding, reordering
+    /// or removing one changes it, an upsert of the same members doesn't.
+    #[tokio::test]
+    async fn generated_cover_tag_follows_members() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+
+        let mut collection = Media {
+            id: Uuid::new_v4(),
+            title: "Catalog".to_string(),
+            kind: MediaKind::Collection,
+            ..Default::default()
+        };
+        collection
+            .save(db)
+            .await
+            .unwrap();
+        let mut members = Vec::new();
+        for (title, imdb) in [("One", "tt7101"), ("Two", "tt7102")] {
+            let external_ids = ExternalIds {
+                imdb: Some(NonEmptyString::try_new(imdb.to_string()).unwrap()),
+                ..Default::default()
+            };
+            let mut movie = Media {
+                id: Uuid::from(&crate::db::MediaIdRaw {
+                    kind: MediaKind::Movie,
+                    external_ids: external_ids.clone(),
+                    season: None,
+                    episode: None,
+                }),
+                title: title.to_string(),
+                kind: MediaKind::Movie,
+                external_ids,
+                ..Default::default()
+            };
+            movie
+                .save(db)
+                .await
+                .unwrap();
+            members.push(movie.id);
+        }
+
+        age(db, collection.id).await;
+        let empty = cover_tag(db, collection.id).await;
+        assert!(empty.is_some(), "a collection without an image has a tag");
+
+        MediaRelation::upsert(db, &[catalog_member(collection.id, members[0], 0)])
+            .await
+            .unwrap();
+        let one = cover_tag(db, collection.id).await;
+        assert_ne!(one, empty, "adding a member changes the tag");
+
+        age(db, collection.id).await;
+        let aged = cover_tag(db, collection.id).await;
+        MediaRelation::upsert(db, &[catalog_member(collection.id, members[0], 0)])
+            .await
+            .unwrap();
+        assert_eq!(
+            cover_tag(db, collection.id).await,
+            aged,
+            "the same members keep the tag"
+        );
+
+        MediaRelation::upsert(db, &[catalog_member(collection.id, members[0], 1)])
+            .await
+            .unwrap();
+        let reordered = cover_tag(db, collection.id).await;
+        assert_ne!(reordered, aged, "reordering a member changes the tag");
+
+        age(db, collection.id).await;
+        let aged = cover_tag(db, collection.id).await;
+        sqlx::query(
+            "DELETE FROM media_relations WHERE left_media_id = ? AND right_media_id = ?",
+        )
+        .bind(collection.id)
+        .bind(members[0])
+        .execute(db)
+        .await
+        .unwrap();
+        assert_ne!(
+            cover_tag(db, collection.id).await,
+            aged,
+            "removing a member changes the tag"
+        );
+
+        MediaRelation::add_collection_items(db, &collection.id, &[members[1]])
+            .await
+            .unwrap();
+        age(db, collection.id).await;
+        let aged = cover_tag(db, collection.id).await;
+        sqlx::query("DELETE FROM media WHERE id = ?")
+            .bind(members[1])
+            .execute(db)
+            .await
+            .unwrap();
+        assert_ne!(
+            cover_tag(db, collection.id).await,
+            aged,
+            "deleting a member's item changes the tag"
         );
     }
 }
