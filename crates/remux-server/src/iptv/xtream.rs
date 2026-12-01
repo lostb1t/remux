@@ -4,8 +4,8 @@ use anyhow::Result;
 use chrono::NaiveDateTime;
 use futures::TryStreamExt;
 use serde::{
-    Deserialize,
     de::{Deserializer as _, SeqAccess, Visitor},
+    Deserialize,
 };
 use tokio_util::io::{StreamReader, SyncIoBridge};
 use uuid::Uuid;
@@ -32,26 +32,28 @@ pub struct XtreamCategory {
     pub category_name: Option<String>,
 }
 
-/// A live category from `get_live_categories`: its display name and the
-/// programme kind its name maps to, if any.
+/// A category from `get_{live,vod,series}_categories`: its display name and
+/// the programme kind its name maps to, if any.
 #[derive(Debug, Clone)]
-pub struct LiveCategory {
+pub struct Category {
     pub name: String,
     pub kind: Option<ProgramKind>,
 }
 
-/// Fetch live categories and return a map of `category_id → LiveCategory`.
+/// Fetch categories for `action` (`get_live_categories`, `get_vod_categories`
+/// or `get_series_categories`) and return a map of `category_id → Category`.
 /// Returns an empty map on failure (non-fatal).
 pub async fn fetch_xtream_categories(
     client: &reqwest::Client,
     server: &str,
     username: &str,
     password: &str,
-) -> HashMap<String, LiveCategory> {
+    action: &str,
+) -> HashMap<String, Category> {
     let base = server.trim_end_matches('/');
     let url = format!(
-        "{}/player_api.php?username={}&password={}&action=get_live_categories",
-        base, username, password
+        "{}/player_api.php?username={}&password={}&action={}",
+        base, username, password, action
     );
     let Ok(resp) = client
         .get(&url)
@@ -69,7 +71,7 @@ pub async fn fetch_xtream_categories(
     categories_by_id(cats)
 }
 
-fn categories_by_id(cats: Vec<XtreamCategory>) -> HashMap<String, LiveCategory> {
+fn categories_by_id(cats: Vec<XtreamCategory>) -> HashMap<String, Category> {
     cats.into_iter()
         .filter_map(|c| {
             let id = json_value_to_string(
@@ -80,7 +82,7 @@ fn categories_by_id(cats: Vec<XtreamCategory>) -> HashMap<String, LiveCategory> 
                 .category_name
                 .filter(|n| !n.is_empty())?;
             let kind = super::parse_program_kind(&name);
-            Some((id, LiveCategory { name, kind }))
+            Some((id, Category { name, kind }))
         })
         .collect()
 }
@@ -95,7 +97,7 @@ pub async fn fetch_xtream_channels(
     server: &str,
     username: &str,
     password: &str,
-    categories: &HashMap<String, LiveCategory>,
+    categories: &HashMap<String, Category>,
 ) -> Result<Vec<M3uChannel>> {
     let base = server
         .trim_end_matches('/')
@@ -129,7 +131,7 @@ pub async fn fetch_xtream_channels(
             base: String,
             username: String,
             password: String,
-            categories: HashMap<String, LiveCategory>,
+            categories: HashMap<String, Category>,
         }
 
         impl<'de> Visitor<'de> for StreamCollector {
@@ -175,7 +177,7 @@ fn stream_to_channel(
     base: &str,
     username: &str,
     password: &str,
-    categories: &HashMap<String, LiveCategory>,
+    categories: &HashMap<String, Category>,
 ) -> Option<M3uChannel> {
     let name = s
         .name
@@ -202,15 +204,12 @@ fn stream_to_channel(
                 .and_then(super::parse_program_kind)
         });
 
-    let group = s
-        .category_name
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            category.map(|c| {
-                c.name
-                    .clone()
-            })
-        });
+    let group = category_group(
+        s.category_name,
+        s.category_id
+            .as_ref(),
+        categories,
+    );
 
     Some(M3uChannel {
         tvg_id: s
@@ -229,6 +228,24 @@ fn stream_to_channel(
         catchup_days: None,
         catchup_source: None,
     })
+}
+
+/// Group for an item: its own `category_name`, else the name of its
+/// `category_id` in the category list.
+fn category_group(
+    name: Option<String>,
+    id: Option<&serde_json::Value>,
+    categories: &HashMap<String, Category>,
+) -> Option<String> {
+    name.filter(|s| !s.is_empty())
+        .or_else(|| {
+            id.and_then(json_value_to_string)
+                .and_then(|id| categories.get(&id))
+                .map(|c| {
+                    c.name
+                        .clone()
+                })
+        })
 }
 
 fn stream_id_to_string(v: &serde_json::Value) -> Option<String> {
@@ -256,6 +273,7 @@ struct XtreamVodStream {
     pub name: Option<String>,
     pub stream_id: Option<serde_json::Value>,
     pub stream_icon: Option<String>,
+    pub category_id: Option<serde_json::Value>,
     pub category_name: Option<String>,
     pub plot: Option<String>,
     pub releasedate: Option<String>,
@@ -271,6 +289,7 @@ pub async fn fetch_vod_streams(
     password: &str,
     addon_id: Uuid,
     source_id: &str,
+    categories: &HashMap<String, Category>,
 ) -> Result<Vec<db::Media>> {
     let base = server
         .trim_end_matches('/')
@@ -282,6 +301,7 @@ pub async fn fetch_vod_streams(
     let username = username.to_owned();
     let password = password.to_owned();
     let source_id = source_id.to_owned();
+    let categories = categories.clone();
 
     let resp = client
         .get(&url)
@@ -304,6 +324,7 @@ pub async fn fetch_vod_streams(
             password: String,
             addon_id: Uuid,
             source_id: String,
+            categories: HashMap<String, Category>,
         }
 
         impl<'de> Visitor<'de> for VodCollector {
@@ -324,6 +345,7 @@ pub async fn fetch_vod_streams(
                         &self.password,
                         self.addon_id,
                         &self.source_id,
+                        &self.categories,
                     ) {
                         items.push(m);
                     }
@@ -338,6 +360,7 @@ pub async fn fetch_vod_streams(
             password,
             addon_id,
             source_id,
+            categories,
         })
         .map_err(anyhow::Error::from)
     })
@@ -351,6 +374,7 @@ fn vod_to_media(
     password: &str,
     addon_id: Uuid,
     source_id: &str,
+    categories: &HashMap<String, Category>,
 ) -> Option<db::Media> {
     let name = v
         .name
@@ -384,9 +408,12 @@ fn vod_to_media(
         rating_audience,
         external_ids: db::ExternalIds {
             iptv_source_id: Some(source_id.to_owned()),
-            iptv_group: v
-                .category_name
-                .filter(|s| !s.is_empty()),
+            iptv_group: category_group(
+                v.category_name,
+                v.category_id
+                    .as_ref(),
+                categories,
+            ),
             ..Default::default()
         },
         stream_info: Some(crate::stream::StreamInfo {
@@ -414,6 +441,7 @@ struct XtreamSeriesItem {
     pub name: Option<String>,
     pub series_id: Option<serde_json::Value>,
     pub cover: Option<String>,
+    pub category_id: Option<serde_json::Value>,
     pub category_name: Option<String>,
     pub plot: Option<String>,
     pub releasedate: Option<String>,
@@ -429,6 +457,7 @@ pub async fn fetch_series_list(
     password: &str,
     addon_id: Uuid,
     source_id: &str,
+    categories: &HashMap<String, Category>,
 ) -> Result<Vec<db::Media>> {
     let base = server
         .trim_end_matches('/')
@@ -438,6 +467,7 @@ pub async fn fetch_series_list(
         base, username, password
     );
     let source_id = source_id.to_owned();
+    let categories = categories.clone();
 
     let resp = client
         .get(&url)
@@ -457,6 +487,7 @@ pub async fn fetch_series_list(
         struct SeriesCollector {
             addon_id: Uuid,
             source_id: String,
+            categories: HashMap<String, Category>,
         }
 
         impl<'de> Visitor<'de> for SeriesCollector {
@@ -470,8 +501,12 @@ pub async fn fetch_series_list(
             ) -> Result<Vec<db::Media>, A::Error> {
                 let mut items = Vec::new();
                 while let Some(s) = seq.next_element::<XtreamSeriesItem>()? {
-                    if let Some(m) = series_to_media(s, self.addon_id, &self.source_id)
-                    {
+                    if let Some(m) = series_to_media(
+                        s,
+                        self.addon_id,
+                        &self.source_id,
+                        &self.categories,
+                    ) {
                         items.push(m);
                     }
                 }
@@ -482,6 +517,7 @@ pub async fn fetch_series_list(
         de.deserialize_seq(SeriesCollector {
             addon_id,
             source_id,
+            categories,
         })
         .map_err(anyhow::Error::from)
     })
@@ -492,6 +528,7 @@ fn series_to_media(
     s: XtreamSeriesItem,
     addon_id: Uuid,
     source_id: &str,
+    categories: &HashMap<String, Category>,
 ) -> Option<db::Media> {
     let name = s
         .name
@@ -519,9 +556,12 @@ fn series_to_media(
         rating_audience,
         external_ids: db::ExternalIds {
             iptv_source_id: Some(source_id.to_owned()),
-            iptv_group: s
-                .category_name
-                .filter(|s| !s.is_empty()),
+            iptv_group: category_group(
+                s.category_name,
+                s.category_id
+                    .as_ref(),
+                categories,
+            ),
             ..Default::default()
         },
         program_kind: Some(db::ProgramKind::Series),
@@ -585,7 +625,7 @@ fn parse_rating(v: &serde_json::Value) -> Option<f64> {
 mod tests {
     use super::*;
 
-    fn categories() -> HashMap<String, LiveCategory> {
+    fn categories() -> HashMap<String, Category> {
         categories_by_id(
             serde_json::from_str(
                 r#"[
@@ -651,6 +691,70 @@ mod tests {
                 .as_deref(),
             Some("Own group")
         );
+    }
+
+    #[test]
+    fn vod_without_category_name_takes_group_from_category_list() {
+        let vod = |json: &str| {
+            vod_to_media(
+                serde_json::from_str(json).unwrap(),
+                "http://host",
+                "user",
+                "pass",
+                Uuid::nil(),
+                "src",
+                &categories(),
+            )
+            .unwrap()
+            .external_ids
+            .iptv_group
+        };
+        assert_eq!(
+            vod(r#"{"name": "M", "stream_id": 1, "category_id": "7"}"#).as_deref(),
+            Some("Sports HD")
+        );
+        assert_eq!(
+            vod(r#"{"name": "M", "stream_id": 1, "category_id": 12}"#).as_deref(),
+            Some("Kids")
+        );
+        assert_eq!(
+            vod(r#"{"name": "M", "stream_id": 1, "category_id": "7", "category_name": "Own"}"#)
+                .as_deref(),
+            Some("Own")
+        );
+        assert_eq!(
+            vod(r#"{"name": "M", "stream_id": 1, "category_id": "99"}"#),
+            None
+        );
+    }
+
+    #[test]
+    fn series_without_category_name_takes_group_from_category_list() {
+        let series = |json: &str| {
+            series_to_media(
+                serde_json::from_str(json).unwrap(),
+                Uuid::nil(),
+                "src",
+                &categories(),
+            )
+            .unwrap()
+            .external_ids
+            .iptv_group
+        };
+        assert_eq!(
+            series(r#"{"name": "S", "series_id": 1, "category_id": "7"}"#).as_deref(),
+            Some("Sports HD")
+        );
+        assert_eq!(
+            series(r#"{"name": "S", "series_id": 1, "category_id": 12}"#).as_deref(),
+            Some("Kids")
+        );
+        assert_eq!(
+            series(r#"{"name": "S", "series_id": 1, "category_id": "7", "category_name": "Own"}"#)
+                .as_deref(),
+            Some("Own")
+        );
+        assert_eq!(series(r#"{"name": "S", "series_id": 1}"#), None);
     }
 
     #[test]
