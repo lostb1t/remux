@@ -44,6 +44,14 @@ pub struct UserFilter {
 }
 
 impl User {
+    /// The admin turned this account off (`Policy.IsDisabled`): it can't sign
+    /// in, and the tokens it already has stop working.
+    pub fn is_disabled(&self) -> bool {
+        self.policy
+            .as_ref()
+            .is_some_and(|p| p.is_disabled)
+    }
+
     pub async fn save(&mut self, db: &SqlitePool) -> Result<()> {
         sqlx::query(
             r#"
