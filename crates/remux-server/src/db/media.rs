@@ -8459,6 +8459,7 @@ impl From<sdks::stremio::Stream> for Media {
             torrent_file_idx: None,
             service_id: None,
             service_cached: source.cached_status(),
+            not_web_ready: false,
         });
 
         // Merge name + description: AIOStreams puts the provider/addon name in `name`

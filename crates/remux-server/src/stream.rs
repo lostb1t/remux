@@ -473,6 +473,14 @@ pub struct StreamInfo {
     /// Extracted into `db::Media.probe_data` on conversion; not persisted here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub probe_data: Option<crate::api::MediaSourceInfo>,
+    /// Stremio `behaviorHints.notWebReady`: the URL is not meant to be opened
+    /// directly by a client (it needs a proxy, headers, or a referer).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub not_web_ready: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// Sizes shown to three significant digits ("11.9 GB") are off by up to 1/200.
@@ -484,6 +492,26 @@ const LISTED_SIZE_ROUNDING_FLOOR: u64 = (1 << 30) / 200;
 impl StreamInfo {
     pub fn is_p2p(&self) -> bool {
         matches!(self.descriptor, StreamDescriptor::Torrent { .. })
+    }
+
+    /// The URL a client can open itself, or `None` when Stremio marked the
+    /// stream `notWebReady`: those URLs are for a proxy, not the client.
+    pub fn client_reachable_url(&self) -> Option<&str> {
+        if self.not_web_ready {
+            None
+        } else {
+            self.descriptor
+                .client_reachable_url()
+        }
+    }
+
+    pub fn passthrough_hls_url(&self) -> Option<&str> {
+        if self.not_web_ready {
+            None
+        } else {
+            self.descriptor
+                .passthrough_hls_url()
+        }
     }
 
     /// Redacted view for `remux.provider_info` in API responses. `descriptor`
@@ -1193,6 +1221,20 @@ mod tests {
             StreamDescriptor::rtsp("rtsp://cam/live.m3u8").passthrough_hls_url(),
             None
         );
+    }
+
+    /// `notWebReady` means the addon itself says the URL is not for a client:
+    /// it may need a proxy, headers or a referer. Such a stream must stay on
+    /// the relay even when its host is public and it names an `.m3u8`.
+    #[test]
+    fn a_not_web_ready_stream_is_not_client_reachable() {
+        let info = StreamInfo {
+            descriptor: StreamDescriptor::http("https://cdn.example.com/movie.m3u8"),
+            not_web_ready: true,
+            ..Default::default()
+        };
+        assert_eq!(info.client_reachable_url(), None);
+        assert_eq!(info.passthrough_hls_url(), None);
     }
 
     /// Dispatcharr's channel URLs name no `.m3u8`, and on a tailnet their host

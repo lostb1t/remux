@@ -1041,10 +1041,7 @@ impl StreamService {
                         && stream
                             .stream_info
                             .as_ref()
-                            .and_then(|si| {
-                                si.descriptor
-                                    .passthrough_hls_url()
-                            })
+                            .and_then(|si| si.passthrough_hls_url())
                             .is_some() =>
                 {
                     warn!(
