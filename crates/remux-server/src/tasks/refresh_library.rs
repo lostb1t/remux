@@ -785,6 +785,9 @@ mod tests {
             torrent_http_port: None,
             disable_dht: true,
             tmdb_base_url: mock.base_url(),
+            // The startup library refresh would run its own TMDB changes pass
+            // next to the test and use up the retries it checks.
+            disable_startup_tasks: true,
             ..Default::default()
         })
         .await
@@ -820,13 +823,14 @@ mod tests {
 
     #[tokio::test]
     async fn tmdb_changes_read_every_page_of_both_lists() {
+        let now = chrono::Utc::now();
         let tmdb = httpmock::MockServer::start_async().await;
         let guard = ctx_with_tmdb(&tmdb).await;
         let ctx = &guard.0;
         let movies_1 = changes_page(&tmdb, "/movie/changes", 1, 2, &[1, 2]);
         let movies_2 = changes_page(&tmdb, "/movie/changes", 2, 2, &[3]);
         let tv = changes_page(&tmdb, "/tv/changes", 1, 1, &[10]);
-        let day = yesterday();
+        let day = yesterday(now);
 
         let (movies, series) = fetch_tmdb_changes(ctx, day, day, 100)
             .await
@@ -841,12 +845,13 @@ mod tests {
 
     #[tokio::test]
     async fn tmdb_changes_fall_back_when_reading_them_costs_more() {
+        let now = chrono::Utc::now();
         let tmdb = httpmock::MockServer::start_async().await;
         let guard = ctx_with_tmdb(&tmdb).await;
         let ctx = &guard.0;
         let movies = changes_page(&tmdb, "/movie/changes", 1, 5, &[1]);
         let tv = changes_page(&tmdb, "/tv/changes", 1, 1, &[10]);
-        let day = yesterday();
+        let day = yesterday(now);
 
         // Five pages of movie changes cost more than refreshing three titles.
         let changes = fetch_tmdb_changes(ctx, day, day, 3)
@@ -859,11 +864,12 @@ mod tests {
 
     #[tokio::test]
     async fn tmdb_changes_fall_back_outside_the_changes_window() {
+        let now = chrono::Utc::now();
         let tmdb = httpmock::MockServer::start_async().await;
         let guard = ctx_with_tmdb(&tmdb).await;
         let ctx = &guard.0;
         let movies = changes_page(&tmdb, "/movie/changes", 1, 1, &[1]);
-        let day = yesterday();
+        let day = yesterday(now);
 
         let changes =
             fetch_tmdb_changes(ctx, day - chrono::Duration::days(14), day, 100)
@@ -873,8 +879,8 @@ mod tests {
         assert_eq!(movies.hits(), 0);
     }
 
-    fn yesterday() -> chrono::NaiveDate {
-        chrono::Utc::now().date_naive() - chrono::Duration::days(1)
+    fn yesterday(now: chrono::DateTime<chrono::Utc>) -> chrono::NaiveDate {
+        now.date_naive() - chrono::Duration::days(1)
     }
 
     /// Saves a movie with TMDB id `tmdb`, last refreshed `refreshed_days_ago`.
@@ -949,25 +955,26 @@ mod tests {
 
     #[tokio::test]
     async fn tmdb_changes_two_runs_on_the_same_day_read_each_day_once() {
+        let now = chrono::Utc::now();
         let tmdb = httpmock::MockServer::start_async().await;
         let guard = ctx_with_tmdb(&tmdb).await;
         let ctx = &guard.0;
         let movies = changes_page(&tmdb, "/movie/changes", 1, 1, &[42]);
         let tv = changes_page(&tmdb, "/tv/changes", 1, 1, &[]);
         let changed = save_movie(ctx, 42, 3).await;
-        set_through(ctx, yesterday() - chrono::Duration::days(1)).await;
+        set_through(ctx, yesterday(now) - chrono::Duration::days(1)).await;
 
-        let plan = plan_tmdb_changes(ctx, chrono::Utc::now(), 100).await;
+        let plan = plan_tmdb_changes(ctx, now, 100).await;
         assert_eq!(picked(ctx, &plan).await, [changed].into());
         mark_refreshed(ctx, changed).await;
         finish_tmdb_changes(ctx, &plan)
             .await
             .unwrap();
-        assert_eq!(through(ctx).await, Some(yesterday().to_string()));
+        assert_eq!(through(ctx).await, Some(yesterday(now).to_string()));
 
         // Later the same day: yesterday is done and today is not complete,
         // so no list is read and nothing TMDB listed is refreshed again.
-        let plan = plan_tmdb_changes(ctx, chrono::Utc::now(), 100).await;
+        let plan = plan_tmdb_changes(ctx, now, 100).await;
         assert!(
             picked(ctx, &plan)
                 .await
@@ -978,11 +985,12 @@ mod tests {
             .unwrap();
         assert_eq!(movies.hits(), 1);
         assert_eq!(tv.hits(), 1);
-        assert_eq!(through(ctx).await, Some(yesterday().to_string()));
+        assert_eq!(through(ctx).await, Some(yesterday(now).to_string()));
     }
 
     #[tokio::test]
     async fn tmdb_changes_restart_skips_titles_already_refreshed() {
+        let now = chrono::Utc::now();
         let tmdb = httpmock::MockServer::start_async().await;
         let guard = ctx_with_tmdb(&tmdb).await;
         let ctx = &guard.0;
@@ -990,21 +998,22 @@ mod tests {
         changes_page(&tmdb, "/tv/changes", 1, 1, &[]);
         let done = save_movie(ctx, 42, 3).await;
         let pending = save_movie(ctx, 43, 3).await;
-        set_through(ctx, yesterday() - chrono::Duration::days(1)).await;
+        set_through(ctx, yesterday(now) - chrono::Duration::days(1)).await;
 
         // The pass refreshes one title, then the server restarts before the
         // day is saved.
-        let plan = plan_tmdb_changes(ctx, chrono::Utc::now(), 100).await;
+        let plan = plan_tmdb_changes(ctx, now, 100).await;
         assert_eq!(picked(ctx, &plan).await, [done, pending].into());
         mark_refreshed(ctx, done).await;
 
         // The rerun reads the same day but only refreshes the other title.
-        let plan = plan_tmdb_changes(ctx, chrono::Utc::now(), 100).await;
+        let plan = plan_tmdb_changes(ctx, now, 100).await;
         assert_eq!(picked(ctx, &plan).await, [pending].into());
     }
 
     #[tokio::test]
     async fn tmdb_changes_failing_title_is_retried_then_dropped() {
+        let now = chrono::Utc::now();
         let tmdb = httpmock::MockServer::start_async().await;
         let guard = ctx_with_tmdb(&tmdb).await;
         let ctx = &guard.0;
@@ -1012,10 +1021,10 @@ mod tests {
         changes_page(&tmdb, "/tv/changes", 1, 1, &[]);
         // Its refresh never lands, as with a TMDB id that now returns 404.
         let failing = save_movie(ctx, 42, 3).await;
-        set_through(ctx, yesterday() - chrono::Duration::days(1)).await;
+        set_through(ctx, yesterday(now) - chrono::Duration::days(1)).await;
 
         for attempt in 1..=TMDB_CHANGES_MAX_ATTEMPTS {
-            let plan = plan_tmdb_changes(ctx, chrono::Utc::now(), 100).await;
+            let plan = plan_tmdb_changes(ctx, now, 100).await;
             assert_eq!(
                 picked(ctx, &plan).await,
                 [failing].into(),
@@ -1025,9 +1034,9 @@ mod tests {
                 .await
                 .unwrap();
             // The day is saved even though the title failed.
-            assert_eq!(through(ctx).await, Some(yesterday().to_string()));
+            assert_eq!(through(ctx).await, Some(yesterday(now).to_string()));
         }
-        let plan = plan_tmdb_changes(ctx, chrono::Utc::now(), 100).await;
+        let plan = plan_tmdb_changes(ctx, now, 100).await;
         assert!(
             picked(ctx, &plan)
                 .await
@@ -1039,15 +1048,16 @@ mod tests {
 
     #[tokio::test]
     async fn tmdb_changes_catch_up_after_downtime_reads_missed_days_once() {
+        let now = chrono::Utc::now();
         let tmdb = httpmock::MockServer::start_async().await;
         let guard = ctx_with_tmdb(&tmdb).await;
         let ctx = &guard.0;
-        let start = yesterday() - chrono::Duration::days(4);
+        let start = yesterday(now) - chrono::Duration::days(4);
         let window = |path: &'static str, ids: Vec<i64>| {
             tmdb.mock(move |when, then| {
                 when.path(path)
                     .query_param("start_date", start.to_string())
-                    .query_param("end_date", yesterday().to_string());
+                    .query_param("end_date", yesterday(now).to_string());
                 then.status(200)
                     .json_body(serde_json::json!({
                         "results": ids.iter().map(|id| serde_json::json!({"id": id})).collect::<Vec<_>>(),
@@ -1062,7 +1072,7 @@ mod tests {
         let changed = save_movie(ctx, 42, 10).await;
 
         // First run ever: refresh by age and start from today.
-        let plan = plan_tmdb_changes(ctx, chrono::Utc::now(), 100).await;
+        let plan = plan_tmdb_changes(ctx, now, 100).await;
         assert!(
             plan.changes
                 .is_none()
@@ -1070,28 +1080,28 @@ mod tests {
         finish_tmdb_changes(ctx, &plan)
             .await
             .unwrap();
-        assert_eq!(through(ctx).await, Some(yesterday().to_string()));
+        assert_eq!(through(ctx).await, Some(yesterday(now).to_string()));
 
         // Down for five days: the missed days are read in one range.
         set_through(ctx, start - chrono::Duration::days(1)).await;
-        let plan = plan_tmdb_changes(ctx, chrono::Utc::now(), 100).await;
+        let plan = plan_tmdb_changes(ctx, now, 100).await;
         assert_eq!(picked(ctx, &plan).await, [changed].into());
         mark_refreshed(ctx, changed).await;
         finish_tmdb_changes(ctx, &plan)
             .await
             .unwrap();
-        assert_eq!(through(ctx).await, Some(yesterday().to_string()));
+        assert_eq!(through(ctx).await, Some(yesterday(now).to_string()));
         assert_eq!(movies.hits(), 1);
         assert_eq!(tv.hits(), 1);
 
         // Down for longer than TMDB keeps changes: refresh by age.
-        set_through(ctx, yesterday() - chrono::Duration::days(20)).await;
-        let plan = plan_tmdb_changes(ctx, chrono::Utc::now(), 100).await;
+        set_through(ctx, yesterday(now) - chrono::Duration::days(20)).await;
+        let plan = plan_tmdb_changes(ctx, now, 100).await;
         assert!(
             plan.changes
                 .is_none()
         );
-        assert_eq!(plan.through, Some(yesterday()));
+        assert_eq!(plan.through, Some(yesterday(now)));
         assert_eq!(movies.hits(), 1);
     }
 
