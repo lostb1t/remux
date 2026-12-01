@@ -2087,9 +2087,12 @@ fn stream_headers(
             .as_ref()
     }) {
         for (name, value) in select(proxy) {
-            headers
-                .entry(name.clone())
-                .or_insert_with(|| value.clone());
+            if !headers
+                .keys()
+                .any(|existing| existing.eq_ignore_ascii_case(name))
+            {
+                headers.insert(name.clone(), value.clone());
+            }
         }
     }
     headers
@@ -2390,7 +2393,7 @@ mod tests {
             "behaviorHints": {
                 "proxyHeaders": {
                     "request": {
-                        "Referer": "https://proxy.example/",
+                        "referer": "https://proxy.example/",
                         "User-Agent": "Addon/1.0"
                     },
                     "response": {"Access-Control-Allow-Origin": "*"}
@@ -2399,7 +2402,8 @@ mod tests {
         }))
         .unwrap();
 
-        // The more specific top-level value wins; proxyHeaders fills the rest.
+        // The more specific top-level value wins, whatever the header name's case;
+        // proxyHeaders fills the rest.
         assert_eq!(
             stream_headers(
                 &stream.request_headers,
