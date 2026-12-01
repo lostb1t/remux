@@ -551,6 +551,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn imported_vod_movies_play_from_the_movie_path() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let provider = httpmock::MockServer::start();
+        for (action, body) in [
+            ("get_live_categories", json!([])),
+            ("get_live_streams", json!([])),
+            (
+                "get_vod_streams",
+                json!([{ "name": "Heat", "stream_id": 7, "container_extension": "mkv" }]),
+            ),
+        ] {
+            provider.mock(|when, then| {
+                when.path("/player_api.php")
+                    .query_param("action", action);
+                then.status(200)
+                    .json_body(body);
+            });
+        }
+        let cfg = json!({
+            "server_url": provider.base_url(),
+            "username": "user",
+            "password": "pass",
+            "sync_vod": true,
+        });
+        let urls: Vec<String> = IptvXstreamPreset
+            .from_cfg(Uuid::new_v4(), &cfg, &crate::Config::default())
+            .unwrap()
+            .catalog
+            .unwrap()
+            .catalog_stream(ctx, "all")
+            .await
+            .unwrap()
+            .unwrap()
+            .filter_map(|m| async move {
+                match m
+                    .stream_info?
+                    .descriptor
+                {
+                    crate::stream::StreamDescriptor::Http { url, .. } => Some(url),
+                    _ => None,
+                }
+            })
+            .collect()
+            .await;
+        assert_eq!(
+            urls,
+            [format!("{}/movie/user/pass/7.mkv", provider.base_url())]
+        );
+    }
+
+    #[tokio::test]
     async fn fetched_channels_follow_the_option() {
         let (_server, guard) = crate::integration_test::new_test_server()
             .await
