@@ -2504,9 +2504,10 @@ impl Media {
 
     /// On-demand subtitle extraction reads the whole file, so it only runs for
     /// sources whose OpenDAL addon has opted in.
-    pub async fn allows_subtitle_extraction(&self, db: &SqlitePool) -> bool {
-        let Some(addon_id) = self
-            .stream_info
+    /// The addon this stream row came from, whose settings (such as
+    /// subtitle extraction) apply to it.
+    pub fn source_addon_id(&self) -> Option<Uuid> {
+        self.stream_info
             .as_ref()
             .and_then(|si| {
                 si.addon_id
@@ -2515,7 +2516,10 @@ impl Media {
                             .addon_id()
                     })
             })
-        else {
+    }
+
+    pub async fn allows_subtitle_extraction(&self, db: &SqlitePool) -> bool {
+        let Some(addon_id) = self.source_addon_id() else {
             return false;
         };
         crate::addons::Addon::get(db, addon_id)
@@ -8450,7 +8454,7 @@ impl Media {
             .sources
             .is_none()
         {
-            let mut sources = Self::get_by_filter(
+            let sources = Self::get_by_filter(
                 db,
                 &MediaFilter {
                     kind: Some(vec![MediaKind::Stream]),
@@ -8460,105 +8464,162 @@ impl Media {
             )
             .await?
             .records;
-
-            sources.sort_by(|a, b| {
-                a.idx
-                    .cmp(&b.idx)
-            });
-
-            // Serve an addon's rows only when the addon is in scope and they
-            // come from its latest fetch; older ones may have expired URLs.
-            // That fetch is the one in `STREAM_FETCHES`, which also covers a
-            // fetch that returned nothing, or else (after a restart) the
-            // addon's newest rows. Rows without an addon follow the item's
-            // `streams_refreshed_at`. Hidden rows stay in the DB so an ongoing
-            // playback session can still reach them by direct ID.
-            let recorded = Self::stream_addons_refreshed(self.id);
-            let mut newest: HashMap<Uuid, NaiveDateTime> = HashMap::new();
-            for s in &sources {
-                if let Some(addon) = s
-                    .stream_info
-                    .as_ref()
-                    .and_then(|si| si.addon_id)
-                {
-                    let at = newest
-                        .entry(addon)
-                        .or_insert(s.updated_at);
-                    *at = (*at).max(s.updated_at);
-                }
-            }
-            let latest_fetch = |addon: &Uuid| {
-                recorded
-                    .get(addon)
-                    .or_else(|| newest.get(addon))
-                    .copied()
-            };
-            let scope = self
-                .stream_scope
-                .as_deref();
-            sources.retain(|s| {
-                match s
-                    .stream_info
-                    .as_ref()
-                    .and_then(|si| si.addon_id)
-                {
-                    Some(addon) => {
-                        scope.is_none_or(|ids| ids.contains(&addon))
-                            && latest_fetch(&addon).is_some_and(|r| s.updated_at >= r)
-                    }
-                    None => self
-                        .streams_refreshed_at
-                        .is_none_or(|r| s.updated_at >= r),
-                }
-            });
-            if let Some(ids) = scope {
-                // Addon rows in the user's addon priority, keeping the first
-                // copy of a stream two addons both returned, numbered in that
-                // order (each fetch numbers only its own rows).
-                let rank = |s: &Media| {
-                    s.stream_info
-                        .as_ref()
-                        .and_then(|si| si.addon_id)
-                        .map(|a| {
-                            ids.iter()
-                                .position(|id| *id == a)
-                        })
-                };
-                if sources
-                    .iter()
-                    .any(|s| rank(s).is_some())
-                {
-                    sources.sort_by_key(|s| {
-                        (
-                            rank(s)
-                                .flatten()
-                                .unwrap_or(usize::MAX),
-                            s.idx,
-                        )
-                    });
-                    let mut seen = HashSet::new();
-                    sources.retain(|s| {
-                        rank(s).is_none()
-                            || crate::addons::AddonService::stream_dedup_key(s)
-                                .is_none_or(|key| seen.insert(key))
-                    });
-                    for (idx, s) in sources
-                        .iter_mut()
-                        .filter(|s| rank(s).is_some())
-                        .enumerate()
-                    {
-                        s.idx = Some(idx as i64);
-                    }
-                }
-            }
-
-            self.sources = Some(sources);
+            self.set_stored_streams(sources);
         };
         Ok(self
             .sources
             .as_deref()
             .unwrap_or_default()
             .to_vec())
+    }
+
+    /// [`Self::streams`] for many items with one query: each item without
+    /// loaded sources gets the stored stream rows it would serve. Reads the
+    /// DB only, it never asks an addon (see `AddonService::refresh_streams`).
+    pub async fn preload_streams(
+        db: &sqlx::SqlitePool,
+        items: &mut [Media],
+    ) -> Result<()> {
+        let ids: Vec<Uuid> = items
+            .iter()
+            .filter(|m| {
+                m.sources
+                    .is_none()
+            })
+            .map(|m| m.id)
+            .collect();
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut by_parent: HashMap<Uuid, Vec<Media>> = HashMap::new();
+        for row in Self::get_by_filter(
+            db,
+            &MediaFilter {
+                kind: Some(vec![MediaKind::Stream]),
+                parent_ids: Some(ids),
+                ..Default::default()
+            },
+        )
+        .await?
+        .records
+        {
+            if let Some(parent) = row.parent_id {
+                by_parent
+                    .entry(parent)
+                    .or_default()
+                    .push(row);
+            }
+        }
+        for item in items
+            .iter_mut()
+            .filter(|m| {
+                m.sources
+                    .is_none()
+            })
+        {
+            let rows = by_parent
+                .remove(&item.id)
+                .unwrap_or_default();
+            item.set_stored_streams(rows);
+        }
+        Ok(())
+    }
+
+    /// Keeps the stream rows `sources` (all of this item's) that are served
+    /// and stores them as its sources.
+    fn set_stored_streams(&mut self, mut sources: Vec<Media>) {
+        sources.sort_by(|a, b| {
+            a.idx
+                .cmp(&b.idx)
+        });
+
+        // Serve an addon's rows only when the addon is in scope and they
+        // come from its latest fetch; older ones may have expired URLs.
+        // That fetch is the one in `STREAM_FETCHES`, which also covers a
+        // fetch that returned nothing, or else (after a restart) the
+        // addon's newest rows. Rows without an addon follow the item's
+        // `streams_refreshed_at`. Hidden rows stay in the DB so an ongoing
+        // playback session can still reach them by direct ID.
+        let recorded = Self::stream_addons_refreshed(self.id);
+        let mut newest: HashMap<Uuid, NaiveDateTime> = HashMap::new();
+        for s in &sources {
+            if let Some(addon) = s
+                .stream_info
+                .as_ref()
+                .and_then(|si| si.addon_id)
+            {
+                let at = newest
+                    .entry(addon)
+                    .or_insert(s.updated_at);
+                *at = (*at).max(s.updated_at);
+            }
+        }
+        let latest_fetch = |addon: &Uuid| {
+            recorded
+                .get(addon)
+                .or_else(|| newest.get(addon))
+                .copied()
+        };
+        let scope = self
+            .stream_scope
+            .as_deref();
+        sources.retain(|s| {
+            match s
+                .stream_info
+                .as_ref()
+                .and_then(|si| si.addon_id)
+            {
+                Some(addon) => {
+                    scope.is_none_or(|ids| ids.contains(&addon))
+                        && latest_fetch(&addon).is_some_and(|r| s.updated_at >= r)
+                }
+                None => self
+                    .streams_refreshed_at
+                    .is_none_or(|r| s.updated_at >= r),
+            }
+        });
+        if let Some(ids) = scope {
+            // Addon rows in the user's addon priority, keeping the first
+            // copy of a stream two addons both returned, numbered in that
+            // order (each fetch numbers only its own rows).
+            let rank = |s: &Media| {
+                s.stream_info
+                    .as_ref()
+                    .and_then(|si| si.addon_id)
+                    .map(|a| {
+                        ids.iter()
+                            .position(|id| *id == a)
+                    })
+            };
+            if sources
+                .iter()
+                .any(|s| rank(s).is_some())
+            {
+                sources.sort_by_key(|s| {
+                    (
+                        rank(s)
+                            .flatten()
+                            .unwrap_or(usize::MAX),
+                        s.idx,
+                    )
+                });
+                let mut seen = HashSet::new();
+                sources.retain(|s| {
+                    rank(s).is_none()
+                        || crate::addons::AddonService::stream_dedup_key(s)
+                            .is_none_or(|key| seen.insert(key))
+                });
+                for (idx, s) in sources
+                    .iter_mut()
+                    .filter(|s| rank(s).is_some())
+                    .enumerate()
+                {
+                    s.idx = Some(idx as i64);
+                }
+            }
+        }
+
+        self.sources = Some(sources);
     }
 
     pub async fn seasons(&mut self, db: &sqlx::SqlitePool) -> Result<Vec<Media>> {

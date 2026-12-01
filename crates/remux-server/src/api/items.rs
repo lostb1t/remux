@@ -48,8 +48,9 @@ const LISTED_EPISODE_STREAMS_MAX: usize = 30;
 /// With a start episode (`StartItemId`, the queue a client is about to
 /// play), the streams load for it and this many episodes after it only.
 const LISTED_EPISODE_STREAMS_AFTER_START: usize = 4;
-/// Episodes whose streams load at once.
-const LISTED_EPISODE_STREAMS_CONCURRENCY: usize = 4;
+/// Listed episodes whose streams are fetched again at once, in the
+/// background.
+const LISTED_EPISODE_STREAMS_CONCURRENCY: usize = 2;
 
 /// The listed episodes (position, id) worth loading streams for: the aired
 /// ones (an episode without an air date, or airing after `now`, has no
@@ -93,12 +94,283 @@ fn episodes_to_load_sources(
     episodes
 }
 
+/// The `MediaSources` (with `Path` and `Bitrate`) of the episodes `ids`, as
+/// `item_for_user` gives them, built from their stored streams only: one
+/// query for the episodes and one for all their stream rows, plus the
+/// settings and addon lookups once for the whole listing. Episodes with no
+/// stored stream are left out. The stale ones are refreshed in the
+/// background (`refresh_listed_streams`).
+///
+/// Unlike the item itself, this ranks without the user's remembered tracks
+/// and leaves out local subtitle files and the playback decision in the
+/// title: those cost queries or file lookups per episode, and PlaybackInfo
+/// resolves them when the episode plays.
+async fn listed_episode_sources(
+    state: &AppState,
+    session: &auth::AuthSession,
+    ids: &[Uuid],
+) -> anyhow::Result<std::collections::HashMap<Uuid, api::BaseItemDto>> {
+    let db = &state
+        .ctx
+        .db;
+    let user_id = session
+        .user
+        .id;
+    let mut episodes = db::Media::get_by_filter(
+        db,
+        &db::MediaFilter {
+            id: Some(ids.to_vec()),
+            kind: Some(vec![db::MediaKind::Episode]),
+            ..Default::default()
+        },
+    )
+    .await?
+    .records;
+    refresh_listed_streams(state, user_id, episodes.clone());
+
+    let scope = state
+        .ctx
+        .addons
+        .stream_scope(db, Some(user_id))
+        .await;
+    for episode in &mut episodes {
+        episode.stream_scope = Some(scope.clone());
+    }
+    db::Media::preload_streams(db, &mut episodes).await?;
+
+    let server_config = db::Settings::get_config_or_default(db).await;
+    let encoding_cfg = db::Settings::get_encoding_config(db)
+        .await
+        .unwrap_or_default();
+    let show_ungrouped = server_config
+        .stream_groups_show_ungrouped
+        .unwrap_or(true);
+    let sort_groups = server_config
+        .stream_groups_auto_sort
+        .unwrap_or(false);
+    let groups = db::StreamGroup::list_enabled(db)
+        .await
+        .unwrap_or_default();
+    let user_stream_filter = session
+        .user
+        .policy
+        .as_ref()
+        .and_then(|p| {
+            p.stream_filter
+                .as_ref()
+        })
+        .filter(|sf| {
+            !sf.rules
+                .is_empty()
+        });
+    let user_cfg = session
+        .user
+        .configuration
+        .as_ref()
+        .map(|c| {
+            c.0.clone()
+        })
+        .unwrap_or_default();
+    let device_profile = crate::jellyfin_client::merge_device_profile_subtitles(
+        &session.device,
+        session
+            .device
+            .parsed_device_profile(),
+    );
+    let ranking = source_ranking_context(
+        &server_config,
+        session,
+        device_profile.as_ref(),
+        encoding_cfg
+            .subtitle_mode
+            .unwrap_or_default(),
+    );
+    // The listed episodes are one show's, so they share its language.
+    let original_language = match episodes.first() {
+        Some(episode) => episode
+            .inherited_original_language(db)
+            .await
+            .log_err("failed to load inherited original language")
+            .ok()
+            .flatten(),
+        None => None,
+    };
+    let remembered_languages = remux_sdks::remux::RememberedLanguages::default();
+    let prefs = crate::services::DefaultStreamPrefs {
+        user_cfg: &user_cfg,
+        server_metadata_language: server_config
+            .preferred_metadata_language
+            .as_deref(),
+        original_language: original_language.as_deref(),
+        requested_audio: None,
+        requested_subtitle: None,
+        remembered_audio: None,
+        remembered_subtitle: None,
+        remembered_languages: &remembered_languages,
+    };
+    let extraction = StreamService::subtitle_extraction_by_id(
+        db,
+        episodes
+            .iter()
+            .flat_map(|e| {
+                e.sources
+                    .iter()
+                    .flatten()
+            }),
+    )
+    .await;
+
+    let mut out = std::collections::HashMap::new();
+    for mut episode in episodes {
+        let mut raw = episode
+            .sources
+            .take()
+            .unwrap_or_default();
+        if raw.is_empty() {
+            continue;
+        }
+        // The same steps as `item_for_user`: best first, grouped, filtered,
+        // then the groups ranked too.
+        StreamService::rank_media_sources_with_extraction(
+            &mut raw,
+            ranking,
+            prefs,
+            false,
+            &extraction,
+        );
+        let grouped = db::StreamGroup::group_sources(&groups, raw, show_ungrouped);
+        let mut sources = match user_stream_filter {
+            Some(sf) => db::apply_stream_filter(sf, grouped),
+            None => grouped,
+        };
+        for source in &sources {
+            if let Some(gid) = source.group_id {
+                StreamService::save_group_item(
+                    &state
+                        .ctx
+                        .store,
+                    UserId(user_id),
+                    StreamGroupId(gid),
+                    ItemId(episode.id),
+                );
+            }
+        }
+        StreamService::rank_media_sources_with_extraction(
+            &mut sources,
+            ranking,
+            prefs,
+            sort_groups,
+            &extraction,
+        );
+        let id = episode.id;
+        episode.sources = Some(sources.clone());
+        let mut item = api::db_media_to_item(episode, false, &db::Translations::none());
+        if let Some(infos) = item
+            .media_sources
+            .as_mut()
+        {
+            for (info, source) in infos
+                .iter_mut()
+                .zip(&sources)
+            {
+                crate::conversions::apply_filename_guess(info, source);
+                // Subtitles are advertised by PlaybackInfo, as for the item.
+                info.media_streams
+                    .retain(|s| s.type_ != api::MediaStreamType::Subtitle);
+                info.default_subtitle_stream_index = None;
+                info.resolve_default_streams_remembering(
+                    prefs.user_cfg,
+                    prefs.server_metadata_language,
+                    prefs.original_language,
+                    None,
+                    None,
+                    None,
+                    None,
+                    prefs.remembered_languages,
+                );
+                if encoding_cfg.enable_video_transcoding == Some(false) {
+                    info.supports_transcoding = false;
+                }
+            }
+        }
+        out.insert(id, item);
+    }
+    Ok(out)
+}
+
+/// Fetches the listed `episodes`' streams again from the addons whose fetch
+/// is past its TTL, in the background: `refresh_streams` returns at once for
+/// the fresh ones, and its per-item lock keeps a fetch from running twice.
+fn refresh_listed_streams(state: &AppState, user_id: Uuid, episodes: Vec<db::Media>) {
+    use futures::StreamExt;
+    let ctx = state
+        .ctx
+        .clone();
+    tokio::spawn(async move {
+        futures::stream::iter(episodes)
+            .for_each_concurrent(LISTED_EPISODE_STREAMS_CONCURRENCY, |mut media| {
+                let ctx = &ctx;
+                async move {
+                    // Already logged; the next request serves what it stored.
+                    let _ = ctx
+                        .addons
+                        .refresh_streams(&mut media, ctx, Some(user_id))
+                        .await
+                        .log_err("failed to refresh listed episode streams");
+                }
+            })
+            .await;
+    });
+}
+
+/// How `session`'s device ranks an item's sources (see
+/// `SourceRankingContext`).
+fn source_ranking_context<'a>(
+    server_config: &api::ServerConfiguration,
+    session: &auth::AuthSession,
+    device_profile: Option<&'a api::DeviceProfile>,
+    subtitle_mode: remux_sdks::remux::EmbeddedSubtitleHandling,
+) -> SourceRankingContext<'a> {
+    SourceRankingContext {
+        mode: server_config
+            .sort_media_sources
+            .unwrap_or_default(),
+        device_profile,
+        is_4k_capable: session
+            .device
+            .is_4k_capable
+            == Some(true),
+        subtitle_mode,
+        explicit_subtitle_index: None,
+        // MaxStaticBitrate is the most this device takes of a file as it is,
+        // which is what picking a version asks; the streaming cap is the
+        // transcode's.
+        max_bitrate: device_profile.and_then(|p| {
+            [
+                p.max_streaming_bitrate,
+                p.max_static_bitrate
+                    .filter(|b| *b > 0),
+            ]
+            .into_iter()
+            .flatten()
+            .min()
+        }),
+    }
+}
+
 impl ItemsQueryResult {
     /// Gives each listed episode the `MediaSources` its `/Items/{id}` has,
-    /// loading the episodes' streams in parallel. Many clients play from an
+    /// from the streams already stored for it. Many clients play from an
     /// episode listing without opening the episode first, so without this they
     /// never see the episode's versions. Only when `MediaSources` is asked for,
     /// and only for the episodes `episodes_to_load_sources` picks.
+    ///
+    /// The listing never waits on a stream addon: the episodes' stored streams
+    /// load in a few queries for all of them (`listed_episode_sources`), and
+    /// the ones past their TTL are fetched again in the background
+    /// (`refresh_listed_streams`), for the next listing and the episode's own
+    /// `/Items/{id}` and PlaybackInfo. An episode with nothing stored yet keeps
+    /// its plain sources.
     pub async fn with_episode_sources(
         mut self,
         state: &AppState,
@@ -118,35 +390,26 @@ impl ItemsQueryResult {
             return self;
         }
         let episodes = episodes_to_load_sources(&self.items, chrono::Utc::now(), start);
-
-        use futures::StreamExt;
-        let loaded: Vec<_> = futures::stream::iter(episodes)
-            .map(|(pos, id)| {
-                let state = state.clone();
-                let session = session.clone();
-                async move {
-                    let fields = [api::ItemFields::MediaSources];
-                    let detail =
-                        item_for_user(state, session, id, Some(&fields), None, false)
-                            .await;
-                    (pos, id, detail)
-                }
-            })
-            .buffer_unordered(LISTED_EPISODE_STREAMS_CONCURRENCY)
-            .collect()
-            .await;
-        for (pos, id, detail) in loaded {
-            match detail {
-                Ok(Some(detail)) => {
-                    let item = &mut self.items[pos];
-                    item.media_sources = detail.media_sources;
-                    item.path = detail.path;
-                    item.bitrate = detail.bitrate;
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    warn!(item = %id, error = ?e, "failed to load episode sources")
-                }
+        if episodes.is_empty() {
+            return self;
+        }
+        let ids: Vec<Uuid> = episodes
+            .iter()
+            .map(|(_, id)| *id)
+            .collect();
+        let mut loaded = match listed_episode_sources(state, session, &ids).await {
+            Ok(loaded) => loaded,
+            Err(e) => {
+                warn!(error = ?e, "failed to load listed episode sources");
+                return self;
+            }
+        };
+        for (pos, id) in episodes {
+            if let Some(detail) = loaded.remove(&id) {
+                let item = &mut self.items[pos];
+                item.media_sources = detail.media_sources;
+                item.path = detail.path;
+                item.bitrate = detail.bitrate;
             }
         }
         self
@@ -2553,7 +2816,7 @@ pub async fn item(
     fields: Option<&[api::ItemFields]>,
     resolve_sources: bool,
 ) -> Result<Option<api::BaseItemDto>> {
-    item_for_user(state, session, id, fields, None, resolve_sources, true).await
+    item_for_user(state, session, id, fields, None, resolve_sources).await
 }
 
 /// Query for the single-item routes (`/Items/{id}`, `/Users/{u}/Items/{id}`).
@@ -2613,7 +2876,6 @@ async fn item_for_user(
     fields: Option<&[api::ItemFields]>,
     target_user_id: Option<Uuid>,
     want_streams: bool,
-    warm_segments: bool,
 ) -> Result<Option<api::BaseItemDto>> {
     let server_config = db::Settings::get_config_or_default(
         &state
@@ -2794,33 +3056,12 @@ async fn item_for_user(
                 .device
                 .parsed_device_profile(),
         );
-    let ranking_ctx = SourceRankingContext {
-        mode: server_config
-            .sort_media_sources
-            .unwrap_or_default(),
-        device_profile: persisted_device_profile.as_ref(),
-        is_4k_capable: session
-            .device
-            .is_4k_capable
-            == Some(true),
+    let ranking_ctx = source_ranking_context(
+        &server_config,
+        &session,
+        persisted_device_profile.as_ref(),
         subtitle_mode,
-        explicit_subtitle_index: None,
-        // MaxStaticBitrate is the most this device takes of a file as it is,
-        // which is what picking a version asks; the streaming cap is the
-        // transcode's.
-        max_bitrate: persisted_device_profile
-            .as_ref()
-            .and_then(|p| {
-                [
-                    p.max_streaming_bitrate,
-                    p.max_static_bitrate
-                        .filter(|b| *b > 0),
-                ]
-                .into_iter()
-                .flatten()
-                .min()
-            }),
-    };
+    );
     let sort_groups = server_config
         .stream_groups_auto_sort
         .unwrap_or(false);
@@ -2830,9 +3071,7 @@ async fn item_for_user(
     // segment cache in the background so the PlaybackInfo call that follows a
     // few seconds later doesn't pay the cold-fetch cost.
     if needs_streams {
-        if warm_segments
-            && matches!(media.kind, db::MediaKind::Movie | db::MediaKind::Episode)
-        {
+        if matches!(media.kind, db::MediaKind::Movie | db::MediaKind::Episode) {
             warm_providers_cache(&state.ctx, &media);
         }
         // Already logged; the item is served with whatever sources it has.
@@ -3620,7 +3859,6 @@ pub async fn items_get(
                 .as_deref(),
             Some(target.id),
             !single.remux_skip_sources,
-            true,
         )
         .await?
         .context_not_found("item not found")?,

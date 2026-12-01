@@ -2733,43 +2733,7 @@ pub(crate) mod test {
         let db = &guard
             .0
             .db;
-        let (series, episodes) =
-            insert_series_with_episodes(db, "SourcesSeries", &["One", "Two"]).await;
-        for episode in &episodes {
-            // Aired, so it has streams to load.
-            sqlx::query("UPDATE media SET released_at = ? WHERE id = ?")
-                .bind(
-                    chrono::NaiveDate::from_ymd_opt(2020, 1, 1)
-                        .unwrap()
-                        .and_hms_opt(0, 0, 0)
-                        .unwrap(),
-                )
-                .bind(episode.id)
-                .execute(db)
-                .await
-                .unwrap();
-            let filename = format!("{}.1080p.WEB-DL.mkv", episode.title);
-            let mut stream = db::Media {
-                title: filename.clone(),
-                kind: db::MediaKind::Stream,
-                parent_id: Some(episode.id),
-                idx: Some(0),
-                stream_info: Some(crate::stream::StreamInfo {
-                    descriptor: crate::stream::StreamDescriptor::Local(
-                        filename
-                            .clone()
-                            .into(),
-                    ),
-                    filename: Some(filename),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            };
-            stream
-                .save(db)
-                .await
-                .unwrap();
-        }
+        let series = series_with_stored_streams(db, "SourcesSeries").await;
 
         let body: serde_json::Value = server
             .get(&format!(
@@ -2819,5 +2783,174 @@ pub(crate) mod test {
                 .get("MediaSources")
                 .is_none()
         );
+    }
+
+    /// A series with two aired episodes, each with one stored stream (a local
+    /// file, so no addon has to be asked for it).
+    async fn series_with_stored_streams(
+        db: &sqlx::SqlitePool,
+        title: &str,
+    ) -> db::Media {
+        let (series, episodes) =
+            insert_series_with_episodes(db, title, &["One", "Two"]).await;
+        for episode in &episodes {
+            // Aired, so it has streams to load.
+            sqlx::query("UPDATE media SET released_at = ? WHERE id = ?")
+                .bind(
+                    chrono::NaiveDate::from_ymd_opt(2020, 1, 1)
+                        .unwrap()
+                        .and_hms_opt(0, 0, 0)
+                        .unwrap(),
+                )
+                .bind(episode.id)
+                .execute(db)
+                .await
+                .unwrap();
+            let filename = format!("{}.1080p.WEB-DL.mkv", episode.title);
+            let mut stream = db::Media {
+                title: filename.clone(),
+                kind: db::MediaKind::Stream,
+                parent_id: Some(episode.id),
+                idx: Some(0),
+                stream_info: Some(crate::stream::StreamInfo {
+                    descriptor: crate::stream::StreamDescriptor::Local(
+                        filename
+                            .clone()
+                            .into(),
+                    ),
+                    filename: Some(filename),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            stream
+                .save(db)
+                .await
+                .unwrap();
+        }
+
+        series
+    }
+
+    /// Stream addon whose fetches wait until the test lets them go.
+    struct HeldStreams {
+        release: tokio::sync::Semaphore,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::addons::StreamAddon for HeldStreams {
+        fn supports(&self, _media: &db::Media) -> bool {
+            true
+        }
+        async fn get_streams(
+            &self,
+            _media: &db::Media,
+            _ctx: &crate::AppContext,
+            _id_prefixes: Option<&[String]>,
+        ) -> anyhow::Result<Vec<crate::stream::StreamInfo>> {
+            self.calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _held = self
+                .release
+                .acquire()
+                .await;
+            Ok(vec![])
+        }
+    }
+
+    // The listing serves the stored streams right away and fetches the stale
+    // ones in the background: a slow addon never holds the response.
+    #[tokio::test]
+    async fn episode_listing_does_not_wait_for_stream_addons() {
+        use crate::integration_test::{auth_header_with_token, authenticated_server};
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let (server, guard, token) = authenticated_server().await;
+        let auth = auth_header_with_token(&token);
+        let ctx = &guard.0;
+        let series = series_with_stored_streams(&ctx.db, "HeldSeries").await;
+        let now = chrono::Utc::now().naive_utc();
+        let row = crate::addons::Addon {
+            id: crate::common::get_uuid(),
+            name: "held".into(),
+            preset: crate::addons::AddonPresetRef {
+                kind: "scripted".into(),
+                config: serde_json::Value::Null.into(),
+            },
+            resources: vec![remux_sdks::stremio::ResourceType::Stream],
+            types: None,
+            enabled: true,
+            priority: 0,
+            created_at: now,
+            updated_at: now,
+            system: false,
+            is_default: true,
+            http_redirect_stream: false,
+            subtitle_extraction: false,
+            probe_on_scan: false,
+            service_filter: vec![],
+        };
+        row.insert(&ctx.db)
+            .await
+            .unwrap();
+        let held = std::sync::Arc::new(HeldStreams {
+            release: tokio::sync::Semaphore::new(0),
+            calls: Default::default(),
+        });
+        ctx.addons
+            .replace_runtimes_for_test(vec![crate::addons::AddonRuntime {
+                row,
+                caps: crate::addons::AddonCapabilities {
+                    stream: Some(held.clone()),
+                    ..Default::default()
+                },
+            }]);
+
+        let request = server
+            .get(&format!(
+                "/shows/{}/episodes?Fields=MediaSources",
+                series.id
+            ))
+            .add_header(
+                http::header::AUTHORIZATION,
+                http::HeaderValue::from_str(&auth).unwrap(),
+            );
+        let body: serde_json::Value =
+            tokio::time::timeout(std::time::Duration::from_secs(10), request)
+                .await
+                .expect("the listing waited for the stream addon")
+                .json();
+        let items = body["Items"]
+            .as_array()
+            .unwrap();
+        assert_eq!(items.len(), 2);
+        for item in items {
+            let sources = item["MediaSources"]
+                .as_array()
+                .unwrap();
+            assert_eq!(sources.len(), 1, "{sources:?}");
+            assert!(
+                sources[0]["Name"]
+                    .as_str()
+                    .is_some_and(|n| n.ends_with(".1080p.WEB-DL.mkv")),
+                "{sources:?}"
+            );
+        }
+
+        // The stale streams are being fetched meanwhile, off the request.
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while held
+                .calls
+                .load(SeqCst)
+                == 0
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("no background stream refresh");
+        held.release
+            .add_permits(64);
     }
 }

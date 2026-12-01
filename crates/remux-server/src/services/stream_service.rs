@@ -167,26 +167,47 @@ impl StreamService {
     }
 
     /// Whether on-demand subtitle extraction is feasible for each source,
-    /// keyed by source ID. Looked up concurrently.
-    pub async fn subtitle_extraction_by_id(
+    /// keyed by source ID. Each addon is looked up once, concurrently.
+    pub async fn subtitle_extraction_by_id<'a>(
         db: &sqlx::SqlitePool,
-        sources: &[db::Media],
+        sources: impl IntoIterator<Item = &'a db::Media>,
     ) -> std::collections::HashMap<Uuid, bool> {
-        futures::future::join_all(
-            sources
-                .iter()
-                .map(|source| async {
-                    (
-                        source.id,
-                        source
-                            .allows_subtitle_extraction(db)
-                            .await,
-                    )
+        let by_source: Vec<(Uuid, Option<Uuid>)> = sources
+            .into_iter()
+            .map(|source| (source.id, source.source_addon_id()))
+            .collect();
+        let addons: std::collections::HashSet<Uuid> = by_source
+            .iter()
+            .filter_map(|(_, addon)| *addon)
+            .collect();
+        let allowed: std::collections::HashMap<Uuid, bool> = futures::future::join_all(
+            addons
+                .into_iter()
+                .map(|addon| async move {
+                    let allowed = crate::addons::Addon::get(db, addon)
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_some_and(|a| a.subtitle_extraction);
+                    (addon, allowed)
                 }),
         )
         .await
         .into_iter()
-        .collect()
+        .collect();
+        by_source
+            .into_iter()
+            .map(|(source, addon)| {
+                let allowed = addon
+                    .and_then(|a| {
+                        allowed
+                            .get(&a)
+                            .copied()
+                    })
+                    .unwrap_or(false);
+                (source, allowed)
+            })
+            .collect()
     }
 
     /// Capability-ranks `sources` in place, best first, as PlaybackInfo and
@@ -221,7 +242,27 @@ impl StreamService {
         prefs: DefaultStreamPrefs<'_>,
         include_groups: bool,
     ) -> std::collections::HashMap<Uuid, bool> {
-        if ranking.mode == remux_sdks::remux::SortMediaSourcesMode::Disabled
+        if !Self::ranks(sources, ranking, include_groups) {
+            return Default::default();
+        }
+        let extraction = Self::subtitle_extraction_by_id(db, sources.iter()).await;
+        Self::rank_media_sources_with_extraction(
+            sources,
+            ranking,
+            prefs,
+            include_groups,
+            &extraction,
+        );
+        extraction
+    }
+
+    /// Whether [`Self::rank_media_sources_with_groups`] reorders `sources`.
+    fn ranks(
+        sources: &[db::Media],
+        ranking: SourceRankingContext<'_>,
+        include_groups: bool,
+    ) -> bool {
+        !(ranking.mode == remux_sdks::remux::SortMediaSourcesMode::Disabled
             || sources.len() < 2
             || (!include_groups
                 && sources
@@ -230,11 +271,22 @@ impl StreamService {
                         source
                             .group_id
                             .is_some()
-                    }))
-        {
-            return Default::default();
+                    })))
+    }
+
+    /// [`Self::rank_media_sources_with_groups`] with each source's subtitle
+    /// extraction (`subtitle_extraction_by_id`) already known, so ranking
+    /// the sources of many items needs no query per source.
+    pub fn rank_media_sources_with_extraction(
+        sources: &mut [db::Media],
+        ranking: SourceRankingContext<'_>,
+        prefs: DefaultStreamPrefs<'_>,
+        include_groups: bool,
+        extraction: &std::collections::HashMap<Uuid, bool>,
+    ) {
+        if !Self::ranks(sources, ranking, include_groups) {
+            return;
         }
-        let extraction = Self::subtitle_extraction_by_id(db, sources).await;
         Self::rank_sources(sources, ranking, |source| {
             let allow_subtitle_extraction = extraction
                 .get(&source.id)
@@ -263,7 +315,6 @@ impl StreamService {
             );
             (info, allow_subtitle_extraction)
         });
-        extraction
     }
 
     pub fn new(cfg: StreamServiceConfig) -> Self {

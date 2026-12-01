@@ -263,10 +263,19 @@ impl StreamGroup {
         sources: Vec<Media>,
         show_ungrouped: bool,
     ) -> Vec<Media> {
-        let enabled = match Self::list_enabled(db).await {
-            Ok(g) => g,
-            Err(_) => return sources,
-        };
+        match Self::list_enabled(db).await {
+            Ok(enabled) => Self::group_sources(&enabled, sources, show_ungrouped),
+            Err(_) => sources,
+        }
+    }
+
+    /// [`Self::filter_sources`] with the enabled groups already loaded, for
+    /// callers that group the sources of many items.
+    pub fn group_sources(
+        enabled: &[Self],
+        sources: Vec<Media>,
+        show_ungrouped: bool,
+    ) -> Vec<Media> {
         if enabled.is_empty() {
             return sources;
         }
@@ -274,7 +283,7 @@ impl StreamGroup {
         let mut result: Vec<Media> = vec![];
         let mut matched_ids: HashSet<Uuid> = HashSet::new();
 
-        for group in &enabled {
+        for group in enabled {
             let matching: Vec<&Media> = sources
                 .iter()
                 .filter(|s| {
