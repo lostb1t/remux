@@ -414,19 +414,22 @@ impl CatalogAddon for IptvAddon {
                 .as_deref()
                 .unwrap_or("");
 
-            let category_kinds =
-                iptv::fetch_xtream_categories(&client, &self.m3u_url, user, pass).await;
-            debug!(
-                categories = category_kinds.len(),
-                "fetched Xtream categories"
-            );
+            let categories = iptv::fetch_xtream_categories(
+                &client,
+                &self.m3u_url,
+                user,
+                pass,
+                "get_live_categories",
+            )
+            .await;
+            debug!(categories = categories.len(), "fetched Xtream categories");
 
             match iptv::fetch_xtream_channels(
                 &client,
                 &self.m3u_url,
                 user,
                 pass,
-                &category_kinds,
+                &categories,
             )
             .await
             {
@@ -465,6 +468,14 @@ impl CatalogAddon for IptvAddon {
 
             if self.sync_vod {
                 debug!("fetching Xtream VOD streams");
+                let categories = iptv::fetch_xtream_categories(
+                    &client,
+                    &self.m3u_url,
+                    user,
+                    pass,
+                    "get_vod_categories",
+                )
+                .await;
                 match iptv::fetch_vod_streams(
                     &client,
                     &self.m3u_url,
@@ -472,6 +483,7 @@ impl CatalogAddon for IptvAddon {
                     pass,
                     addon_id,
                     &source_id,
+                    &categories,
                 )
                 .await
                 {
@@ -482,6 +494,14 @@ impl CatalogAddon for IptvAddon {
 
             if self.sync_series {
                 debug!("fetching Xtream series");
+                let categories = iptv::fetch_xtream_categories(
+                    &client,
+                    &self.m3u_url,
+                    user,
+                    pass,
+                    "get_series_categories",
+                )
+                .await;
                 match iptv::fetch_series_list(
                     &client,
                     &self.m3u_url,
@@ -489,6 +509,7 @@ impl CatalogAddon for IptvAddon {
                     pass,
                     addon_id,
                     &source_id,
+                    &categories,
                 )
                 .await
                 {
