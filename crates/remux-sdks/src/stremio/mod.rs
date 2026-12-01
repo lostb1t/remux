@@ -1227,6 +1227,19 @@ pub struct BehaviorHints {
     pub not_web_ready: Option<bool>,
     pub video_size: Option<i64>,
     pub media_info: Option<crate::remuxdb::MediaInfo>,
+    /// Stremio's `proxyHeaders`: headers a proxy should send when fetching
+    /// this stream's URL, and headers to forward from its response.
+    pub proxy_headers: Option<ProxyHeaders>,
+}
+
+#[skip_serializing_none]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyHeaders {
+    #[serde(default)]
+    pub request: HashMap<String, String>,
+    #[serde(default)]
+    pub response: HashMap<String, String>,
 }
 
 /// AIOStreams extension: torrent sub-object within `streamData`.

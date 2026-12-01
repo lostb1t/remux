@@ -2072,6 +2072,29 @@ struct StremioStreamMetadata {
     seeders: Option<i64>,
 }
 
+/// Headers to send when fetching a stream's URL. AIOStreams puts them at the
+/// top level of the stream; Stremio's standard place is
+/// `behaviorHints.proxyHeaders`. The top-level value wins when both name the
+/// same header, because it is the more specific answer from the addon.
+fn stream_headers(
+    top_level: &HashMap<String, String>,
+    hints: Option<&sdks::stremio::BehaviorHints>,
+    select: impl Fn(&sdks::stremio::ProxyHeaders) -> &HashMap<String, String>,
+) -> HashMap<String, String> {
+    let mut headers = top_level.clone();
+    if let Some(proxy) = hints.and_then(|h| {
+        h.proxy_headers
+            .as_ref()
+    }) {
+        for (name, value) in select(proxy) {
+            headers
+                .entry(name.clone())
+                .or_insert_with(|| value.clone());
+        }
+    }
+    headers
+}
+
 fn stremio_stream_metadata(stream: &sdks::stremio::Stream) -> StremioStreamMetadata {
     let stream_data = stream
         .stream_data
@@ -2225,12 +2248,18 @@ async fn stremio_streams(
                     })?;
                 crate::stream::StreamDescriptor::Http {
                     url: rewrite_aio_url(&url, manifest_url),
-                    request_headers: s
-                        .request_headers
-                        .clone(),
-                    response_headers: s
-                        .response_headers
-                        .clone(),
+                    request_headers: stream_headers(
+                        &s.request_headers,
+                        s.behavior_hints
+                            .as_ref(),
+                        |proxy| &proxy.request,
+                    ),
+                    response_headers: stream_headers(
+                        &s.response_headers,
+                        s.behavior_hints
+                            .as_ref(),
+                        |proxy| &proxy.response,
+                    ),
                 }
             };
             let label = match (
@@ -2350,6 +2379,53 @@ async fn stremio_streams(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proxy_headers_fill_the_stream_descriptor_headers() {
+        use serde_json::json;
+
+        let stream: sdks::stremio::Stream = serde_json::from_value(json!({
+            "url": "https://cdn.example.com/movie.mkv",
+            "requestHeaders": {"Referer": "https://top.example/"},
+            "behaviorHints": {
+                "proxyHeaders": {
+                    "request": {
+                        "Referer": "https://proxy.example/",
+                        "User-Agent": "Addon/1.0"
+                    },
+                    "response": {"Access-Control-Allow-Origin": "*"}
+                }
+            }
+        }))
+        .unwrap();
+
+        // The more specific top-level value wins; proxyHeaders fills the rest.
+        assert_eq!(
+            stream_headers(
+                &stream.request_headers,
+                stream
+                    .behavior_hints
+                    .as_ref(),
+                |p| { &p.request }
+            ),
+            HashMap::from([
+                ("Referer".to_string(), "https://top.example/".to_string()),
+                ("User-Agent".to_string(), "Addon/1.0".to_string()),
+            ])
+        );
+        assert_eq!(
+            stream_headers(
+                &stream.response_headers,
+                stream
+                    .behavior_hints
+                    .as_ref(),
+                |p| &p.response
+            )
+            .get("Access-Control-Allow-Origin")
+            .map(String::as_str),
+            Some("*")
+        );
+    }
 
     #[tokio::test]
     async fn native_epg_prunes_only_after_both_days_succeed() {
