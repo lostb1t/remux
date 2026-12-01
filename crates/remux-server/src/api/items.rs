@@ -468,6 +468,53 @@ pub async fn get_items(
         None
     };
 
+    // Promoted media libraries are collection rows, but their BoxSets are
+    // independent collection records rather than children of the library.
+    // Shape the Collections-tab request into an ordinary BoxSet query here,
+    // rather than passing the library into the collection-browse code below.
+    let library_boxset_collection_media_kinds = parent
+        .as_ref()
+        .filter(|p| {
+            p.kind == db::MediaKind::Collection
+                && p.promoted
+                && !p.is_group_container()
+                && q.recursive
+                && q.include_item_types
+                    .as_ref()
+                    .is_some_and(|types| types.contains(&api::MediaType::BoxSet))
+        })
+        .and_then(|p| match p.collection_media_kind {
+            Some(db::CollectionMediaKind::Movie) => Some(vec![
+                db::CollectionMediaKind::Movie,
+                db::CollectionMediaKind::Mixed,
+            ]),
+            Some(db::CollectionMediaKind::Series) => Some(vec![
+                db::CollectionMediaKind::Series,
+                db::CollectionMediaKind::Mixed,
+            ]),
+            Some(db::CollectionMediaKind::Mixed) => Some(vec![
+                db::CollectionMediaKind::Movie,
+                db::CollectionMediaKind::Series,
+                db::CollectionMediaKind::Mixed,
+            ]),
+            // Music, Playlist and undeclared libraries can't hold BoxSets. Keep
+            // them on the BoxSet-query path with a kind filter that matches
+            // nothing, rather than letting them fall through to the
+            // collection-browse code below: that path treats the library as a
+            // collection and answers with the library's own members instead of
+            // BoxSets (and used to panic for manual libraries).
+            _ => Some(Vec::new()),
+        });
+    let library_boxset_query = library_boxset_collection_media_kinds.is_some();
+    let parent = if library_boxset_query {
+        q.promoted = Some(false);
+        q.parent_id = None;
+        q.include_item_types = Some(vec![api::MediaType::BoxSet]);
+        None
+    } else {
+        parent
+    };
+
     // Apply the collection's default sort override when the client sends no sort
     // preference or its built-in default sort (treated as "no preference").
     if let Some(ref p) = parent {
@@ -663,6 +710,7 @@ pub async fn get_items(
                     Some(&server_config),
                     None,
                     None,
+                    None,
                 )
                 .await
                 {
@@ -807,7 +855,7 @@ pub async fn get_items(
         }
 
         // collection browse
-        if parent.kind == db::MediaKind::Collection {
+        if parent.kind == db::MediaKind::Collection && !library_boxset_query {
             // Manual group container browse.
             if parent.is_group_container()
                 && parent.collection_kind == Some(db::CollectionKind::Manual)
@@ -828,6 +876,7 @@ pub async fn get_items(
                     true,
                     Some(&session.user),
                     Some(&server_config),
+                    None,
                     None,
                     None,
                 )
@@ -867,6 +916,7 @@ pub async fn get_items(
                     Some(&server_config),
                     smart_filter,
                     None,
+                    None,
                 )
                 .await?;
                 return Ok(ItemsQueryResultBuilder::with_items(
@@ -897,6 +947,7 @@ pub async fn get_items(
                     Some(&server_config),
                     None,
                     Some(&parent),
+                    None,
                 )
                 .await?;
                 return Ok(ItemsQueryResultBuilder::with_items(
@@ -1019,6 +1070,7 @@ pub async fn get_items(
                 Some(&server_config),
                 smart_filter,
                 Some(&parent),
+                None,
             )
             .await?;
 
@@ -1087,6 +1139,7 @@ pub async fn get_items(
         Some(&server_config),
         None,
         parent.as_ref(),
+        library_boxset_collection_media_kinds.as_deref(),
     )
     .await?;
 
@@ -1128,6 +1181,7 @@ pub async fn get_items(
                 Some(&server_config),
                 None,
                 parent.as_ref(),
+                library_boxset_collection_media_kinds.as_deref(),
             )
             .await?;
         }
@@ -6599,6 +6653,289 @@ mod tests {
             .expect_failure()
             .await
             .assert_status(http::StatusCode::NOT_FOUND);
+    }
+
+    async fn insert_library(
+        db: &sqlx::SqlitePool,
+        title: &str,
+        media_kind: Option<db::CollectionMediaKind>,
+        collection_kind: db::CollectionKind,
+    ) -> db::Media {
+        let now = Utc::now().naive_utc();
+        let mut library = db::Media {
+            title: title.to_string(),
+            kind: db::MediaKind::Collection,
+            collection_kind: Some(collection_kind),
+            collection_media_kind: media_kind,
+            promoted: true,
+            created_at: now,
+            updated_at: now,
+            ..Default::default()
+        };
+        library
+            .save(db)
+            .await
+            .unwrap();
+        library
+    }
+
+    #[tokio::test]
+    async fn items_boxsets_work_unscoped_and_scoped_to_library_ids() {
+        let (server, guard, token) = authenticated_server().await;
+        let auth = auth_header_with_token(&token);
+        let db = &guard
+            .0
+            .db;
+        let movie_library = insert_library(
+            db,
+            "Test BoxSet Browse Movies",
+            Some(db::CollectionMediaKind::Movie),
+            db::CollectionKind::Smart,
+        )
+        .await;
+        let series_library = insert_library(
+            db,
+            "Test BoxSet Browse Shows",
+            Some(db::CollectionMediaKind::Series),
+            db::CollectionKind::Smart,
+        )
+        .await;
+        let empty_library = insert_library(
+            db,
+            "Test BoxSet Browse Music",
+            Some(db::CollectionMediaKind::Music),
+            db::CollectionKind::Smart,
+        )
+        .await;
+
+        let movie =
+            insert_media(db, "Movie in library", db::MediaKind::Movie, "tt2000001")
+                .await;
+        let series =
+            insert_media(db, "Show in library", db::MediaKind::Series, "tt2000002")
+                .await;
+        let movie_boxset =
+            insert_smart_collection(db, "Movie BoxSet", db::CollectionMediaKind::Movie)
+                .await;
+        let series_boxset = insert_smart_collection(
+            db,
+            "Series BoxSet",
+            db::CollectionMediaKind::Series,
+        )
+        .await;
+        for (collection, member) in [(&movie_boxset, &movie), (&series_boxset, &series)]
+        {
+            db::MediaRelation::add_collection_items(db, &collection.id, &[member.id])
+                .await
+                .unwrap();
+        }
+
+        let query = |parent_id: Option<String>| {
+            let mut request = server
+                .get("/items")
+                .add_header(
+                    http::header::AUTHORIZATION,
+                    HeaderValue::from_str(&auth).unwrap(),
+                )
+                .add_query_param("Recursive", "true")
+                .add_query_param("IncludeItemTypes", "BoxSet")
+                .add_query_param("Fields", "ChildCount,RecursiveItemCount");
+            if let Some(id) = parent_id {
+                request = request.add_query_param("ParentId", id);
+            }
+            request
+        };
+
+        let unscoped: serde_json::Value = query(None)
+            .await
+            .json();
+        let unscoped_names: Vec<&str> = unscoped["Items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|item| item["Name"].as_str())
+            .collect();
+        assert!(unscoped_names.contains(&"Movie BoxSet"));
+        assert!(unscoped_names.contains(&"Series BoxSet"));
+
+        for (library_id, expected_name) in [
+            (
+                movie_library
+                    .id
+                    .to_string(),
+                "Movie BoxSet",
+            ),
+            (
+                series_library
+                    .id
+                    .to_string(),
+                "Series BoxSet",
+            ),
+        ] {
+            let scoped: serde_json::Value = query(Some(library_id))
+                .await
+                .json();
+            let scoped_names: Vec<&str> = scoped["Items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|item| item["Name"].as_str())
+                .collect();
+            assert_eq!(scoped_names, vec![expected_name]);
+        }
+
+        let empty: serde_json::Value = query(Some(
+            empty_library
+                .id
+                .to_string(),
+        ))
+        .await
+        .json();
+        assert_eq!(
+            empty["Items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+        assert_eq!(empty["TotalRecordCount"], 0);
+    }
+
+    #[tokio::test]
+    async fn items_boxsets_scoped_to_manual_library_do_not_panic() {
+        let (server, guard, token) = authenticated_server().await;
+        let auth = auth_header_with_token(&token);
+        let db = &guard
+            .0
+            .db;
+        let manual_library = insert_library(
+            db,
+            "Test Manual BoxSet Browse Movies",
+            Some(db::CollectionMediaKind::Movie),
+            db::CollectionKind::Manual,
+        )
+        .await;
+        let movie = insert_media(
+            db,
+            "Movie in manual library BoxSet",
+            db::MediaKind::Movie,
+            "tt2000003",
+        )
+        .await;
+        let movie_boxset = insert_smart_collection(
+            db,
+            "Manual Library Movie BoxSet",
+            db::CollectionMediaKind::Movie,
+        )
+        .await;
+        db::MediaRelation::add_collection_items(db, &movie_boxset.id, &[movie.id])
+            .await
+            .unwrap();
+
+        let response: serde_json::Value = server
+            .get("/items")
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth).unwrap(),
+            )
+            .add_query_param(
+                "ParentId",
+                manual_library
+                    .id
+                    .to_string(),
+            )
+            .add_query_param("Recursive", "true")
+            .add_query_param("IncludeItemTypes", "BoxSet")
+            .await
+            .json();
+        let names: Vec<&str> = response["Items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|item| item["Name"].as_str())
+            .collect();
+
+        assert_eq!(names, vec!["Manual Library Movie BoxSet"]);
+    }
+
+    // A promoted library whose declared kind can't hold BoxSets (music,
+    // playlists, or no declared kind at all) has an empty Collections tab. It
+    // must be answered by the BoxSet query matching nothing — falling through to
+    // the collection-browse code answers with the library's own members instead,
+    // and used to panic when the library was a manual collection.
+    #[tokio::test]
+    async fn items_boxsets_scoped_to_library_without_boxsets_is_empty() {
+        let (server, guard, token) = authenticated_server().await;
+        let auth = auth_header_with_token(&token);
+        let db = &guard
+            .0
+            .db;
+        let member_movie = insert_media(
+            db,
+            "Movie in a library member BoxSet",
+            db::MediaKind::Movie,
+            "tt2000005",
+        )
+        .await;
+        // Non-empty on purpose: an empty BoxSet is dropped by
+        // `exclude_childless`, which would hide the fall-through this test guards.
+        let boxset = insert_smart_collection(
+            db,
+            "BoxSet member of a non-boxset library",
+            db::CollectionMediaKind::Movie,
+        )
+        .await;
+        db::MediaRelation::add_collection_items(db, &boxset.id, &[member_movie.id])
+            .await
+            .unwrap();
+
+        for media_kind in [
+            Some(db::CollectionMediaKind::Music),
+            Some(db::CollectionMediaKind::Playlist),
+            None,
+        ] {
+            for collection_kind in
+                [db::CollectionKind::Smart, db::CollectionKind::Manual]
+            {
+                let library = insert_library(
+                    db,
+                    "Test BoxSet Browse Without BoxSets",
+                    media_kind.clone(),
+                    collection_kind.clone(),
+                )
+                .await;
+                db::MediaRelation::add_collection_items(db, &library.id, &[boxset.id])
+                    .await
+                    .unwrap();
+
+                let response: serde_json::Value = server
+                    .get("/items")
+                    .add_header(
+                        http::header::AUTHORIZATION,
+                        HeaderValue::from_str(&auth).unwrap(),
+                    )
+                    .add_query_param(
+                        "ParentId",
+                        library
+                            .id
+                            .to_string(),
+                    )
+                    .add_query_param("Recursive", "true")
+                    .add_query_param("IncludeItemTypes", "BoxSet")
+                    .await
+                    .json();
+
+                assert_eq!(
+                    response["Items"]
+                        .as_array()
+                        .unwrap()
+                        .len(),
+                    0,
+                    "{media_kind:?} {collection_kind:?} library must not expose BoxSets: {response}"
+                );
+                assert_eq!(response["TotalRecordCount"], 0);
+            }
+        }
     }
 
     // Requests movies from a series-only smart collection; must return nothing.
