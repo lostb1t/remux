@@ -62,6 +62,8 @@ impl AddonPreset for IptvM3uPreset {
                     kind: AddonOptionType::Url,
                 },
                 enable_new_channels_option(),
+                enable_new_channels_groups_option(),
+                enable_new_channels_skip_groups_option(),
             ],
         }
     }
@@ -81,9 +83,7 @@ impl AddonPreset for IptvM3uPreset {
             .as_str()
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        let enable_new_channels = cfg["enable_new_channels"]
-            .as_bool()
-            .unwrap_or(false);
+        let new_channels = NewChannels::from_cfg(cfg);
 
         let addon = Arc::new(IptvAddon {
             addon_id,
@@ -94,7 +94,7 @@ impl AddonPreset for IptvM3uPreset {
             is_xtream: false,
             sync_vod: false,
             sync_series: false,
-            enable_new_channels,
+            new_channels,
         });
         Ok(AddonCapabilities {
             kind: Some(addon.clone()),
@@ -187,6 +187,8 @@ impl AddonPreset for IptvXstreamPreset {
                     kind: AddonOptionType::Boolean,
                 },
                 enable_new_channels_option(),
+                enable_new_channels_groups_option(),
+                enable_new_channels_skip_groups_option(),
             ],
         }
     }
@@ -223,9 +225,7 @@ impl AddonPreset for IptvXstreamPreset {
         let sync_series = cfg["sync_series"]
             .as_bool()
             .unwrap_or(false);
-        let enable_new_channels = cfg["enable_new_channels"]
-            .as_bool()
-            .unwrap_or(false);
+        let new_channels = NewChannels::from_cfg(cfg);
 
         let addon = Arc::new(IptvAddon {
             addon_id,
@@ -236,7 +236,7 @@ impl AddonPreset for IptvXstreamPreset {
             is_xtream: true,
             sync_vod,
             sync_series,
-            enable_new_channels,
+            new_channels,
         });
         Ok(AddonCapabilities {
             kind: Some(addon.clone()),
@@ -270,6 +270,131 @@ fn enable_new_channels_option() -> AddonOption {
     }
 }
 
+fn enable_new_channels_groups_option() -> AddonOption {
+    AddonOption {
+        id: "enable_new_channels_groups".to_string(),
+        name: "Only enable new channels in these groups".to_string(),
+        description: Some(
+            "With Enable new channels on, only new channels whose group matches \
+             one of these are enabled. `*` matches any text, e.g. `Sports*`. \
+             Not case-sensitive. Leave empty for every group."
+                .to_string(),
+        ),
+        required: false,
+        default: None,
+        kind: AddonOptionType::StringList,
+    }
+}
+
+fn enable_new_channels_skip_groups_option() -> AddonOption {
+    AddonOption {
+        id: "enable_new_channels_skip_groups".to_string(),
+        name: "Never enable new channels in these groups".to_string(),
+        description: Some(
+            "With Enable new channels on, new channels whose group matches one \
+             of these stay disabled, e.g. `Adult*`. Not case-sensitive."
+                .to_string(),
+        ),
+        required: false,
+        default: None,
+        kind: AddonOptionType::StringList,
+    }
+}
+
+/// Which live channels are saved enabled the first time they are imported:
+/// the `enable_new_channels` switch, narrowed by optional group patterns.
+#[derive(Debug)]
+pub(crate) struct NewChannels {
+    enabled: bool,
+    groups: Vec<GroupPattern>,
+    skip_groups: Vec<GroupPattern>,
+}
+
+impl NewChannels {
+    fn from_cfg(cfg: &serde_json::Value) -> Self {
+        Self {
+            enabled: cfg["enable_new_channels"]
+                .as_bool()
+                .unwrap_or(false),
+            groups: GroupPattern::list(&cfg["enable_new_channels_groups"]),
+            skip_groups: GroupPattern::list(&cfg["enable_new_channels_skip_groups"]),
+        }
+    }
+
+    /// Without group patterns this is just the switch. A channel without a
+    /// group matches no pattern, so it is only enabled when the include list
+    /// is empty.
+    fn enables(&self, group: Option<&str>) -> bool {
+        let matches = |patterns: &[GroupPattern]| {
+            group.is_some_and(|g| {
+                patterns
+                    .iter()
+                    .any(|p| p.matches(g))
+            })
+        };
+        self.enabled
+            && (self
+                .groups
+                .is_empty()
+                || matches(&self.groups))
+            && !matches(&self.skip_groups)
+    }
+}
+
+/// A group name matched case-insensitively, where `*` stands for any text.
+/// Kept as the lowercased pieces between the `*`s.
+#[derive(Debug)]
+struct GroupPattern(Vec<String>);
+
+impl GroupPattern {
+    fn parse(pattern: &str) -> Option<Self> {
+        let pattern = pattern.trim();
+        (!pattern.is_empty()).then(|| {
+            Self(
+                pattern
+                    .to_lowercase()
+                    .split('*')
+                    .map(str::to_string)
+                    .collect(),
+            )
+        })
+    }
+
+    fn list(value: &serde_json::Value) -> Vec<Self> {
+        value
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str())
+            .filter_map(Self::parse)
+            .collect()
+    }
+
+    fn matches(&self, group: &str) -> bool {
+        let group = group
+            .trim()
+            .to_lowercase();
+        // `split` always yields at least one piece.
+        let (first, rest) = self
+            .0
+            .split_first()
+            .expect("pattern has a piece");
+        let Some(mut tail) = group.strip_prefix(first.as_str()) else {
+            return false;
+        };
+        let Some((last, middle)) = rest.split_last() else {
+            return tail.is_empty();
+        };
+        for piece in middle {
+            match tail.find(piece.as_str()) {
+                Some(i) => tail = &tail[i + piece.len()..],
+                None => return false,
+            }
+        }
+        tail.ends_with(last.as_str())
+    }
+}
+
 pub(crate) struct IptvAddon {
     pub(crate) addon_id: Uuid,
     /// M3U URL for M3U addons; Xtream server base URL for Xtream addons.
@@ -281,8 +406,8 @@ pub(crate) struct IptvAddon {
     pub(crate) is_xtream: bool,
     pub(crate) sync_vod: bool,
     pub(crate) sync_series: bool,
-    /// Save live channels as enabled the first time they are imported.
-    pub(crate) enable_new_channels: bool,
+    /// Which live channels are saved enabled the first time they are imported.
+    pub(crate) new_channels: NewChannels,
 }
 
 impl IptvAddon {
@@ -402,7 +527,13 @@ impl CatalogAddon for IptvAddon {
             .build()?;
         let source_id = self.source_id();
         let addon_id = self.addon_id;
-        let enabled = self.enable_new_channels;
+        let enabled = |ch: &iptv::M3uChannel| {
+            self.new_channels
+                .enables(
+                    ch.group
+                        .as_deref(),
+                )
+        };
 
         let mut items: Vec<db::Media> = if self.is_xtream {
             let user = self
@@ -432,7 +563,7 @@ impl CatalogAddon for IptvAddon {
             {
                 Ok(channels) => channels
                     .iter()
-                    .map(|ch| channel_to_media(ch, addon_id, &source_id, enabled))
+                    .map(|ch| channel_to_media(ch, addon_id, &source_id, enabled(ch)))
                     .collect(),
                 Err(e) => {
                     warn!(error = %e, "failed to fetch Xtream channels");
@@ -448,7 +579,7 @@ impl CatalogAddon for IptvAddon {
             let channels = iptv::parse_m3u_stream(resp).await?;
             channels
                 .iter()
-                .map(|ch| channel_to_media(ch, addon_id, &source_id, enabled))
+                .map(|ch| channel_to_media(ch, addon_id, &source_id, enabled(ch)))
                 .collect()
         };
 
@@ -713,5 +844,193 @@ mod tests {
         assert!(!enabled(3).await);
         assert!(!enabled(1).await);
         assert!(enabled(2).await);
+    }
+
+    #[test]
+    fn both_presets_offer_the_group_lists_empty_by_default() {
+        for meta in [IptvM3uPreset.metadata(), IptvXstreamPreset.metadata()] {
+            let ids: Vec<&str> = meta
+                .options
+                .iter()
+                .map(|o| {
+                    o.id.as_str()
+                })
+                .collect();
+            let switch = ids
+                .iter()
+                .position(|id| *id == "enable_new_channels")
+                .unwrap();
+            assert_eq!(
+                ids[switch + 1..switch + 3],
+                [
+                    "enable_new_channels_groups",
+                    "enable_new_channels_skip_groups"
+                ],
+                "{} should list the group options right after the switch",
+                meta.id
+            );
+            for option in &meta.options[switch + 1..switch + 3] {
+                assert!(matches!(option.kind, AddonOptionType::StringList));
+                assert_eq!(option.default, None);
+                assert!(!option.required);
+            }
+        }
+    }
+
+    #[test]
+    fn group_patterns_match_whole_names_with_wildcards() {
+        let matches = |pattern: &str, group: &str| {
+            GroupPattern::parse(pattern)
+                .unwrap()
+                .matches(group)
+        };
+        assert!(matches("News", "news"));
+        assert!(matches(" News ", "NEWS"));
+        assert!(!matches("News", "News HD"));
+        assert!(!matches("News", "World News"));
+        assert!(matches("Sports*", "Sports"));
+        assert!(matches("Sports*", "sports | HD"));
+        assert!(!matches("Sports*", "US Sports"));
+        assert!(matches("*Sports", "US Sports"));
+        assert!(matches("*sport*", "UK: Sports HD"));
+        assert!(matches("UK*HD", "UK: Sports HD"));
+        assert!(!matches("UK*HD", "UK: Sports"));
+        assert!(!matches("a*a", "a"));
+        assert!(matches("*", "anything"));
+        assert!(GroupPattern::parse("  ").is_none());
+    }
+
+    #[test]
+    fn group_lists_narrow_the_switch() {
+        let new_channels = |cfg: serde_json::Value| NewChannels::from_cfg(&cfg);
+        let groups = [Some("Sports HD"), Some("News"), Some("Adult XXX"), None];
+        let enabled = |n: NewChannels| {
+            groups
+                .iter()
+                .map(|g| n.enables(*g))
+                .collect::<Vec<_>>()
+        };
+
+        // No lists, or empty ones: just the switch, as before.
+        assert_eq!(
+            enabled(new_channels(json!({}))),
+            [false, false, false, false]
+        );
+        assert_eq!(
+            enabled(new_channels(json!({ "enable_new_channels": true }))),
+            [true, true, true, true]
+        );
+        assert_eq!(
+            enabled(new_channels(json!({
+                "enable_new_channels": true,
+                "enable_new_channels_groups": [""],
+                "enable_new_channels_skip_groups": [],
+            }))),
+            [true, true, true, true]
+        );
+        // The lists never enable anything with the switch off.
+        assert_eq!(
+            enabled(new_channels(json!({
+                "enable_new_channels": false,
+                "enable_new_channels_groups": ["Sports*"],
+            }))),
+            [false, false, false, false]
+        );
+        assert_eq!(
+            enabled(new_channels(json!({
+                "enable_new_channels": true,
+                "enable_new_channels_groups": ["Sports*", "news"],
+            }))),
+            [true, true, false, false]
+        );
+        assert_eq!(
+            enabled(new_channels(json!({
+                "enable_new_channels": true,
+                "enable_new_channels_skip_groups": ["Adult*"],
+            }))),
+            [true, true, false, true]
+        );
+        assert_eq!(
+            enabled(new_channels(json!({
+                "enable_new_channels": true,
+                "enable_new_channels_groups": ["*"],
+                "enable_new_channels_skip_groups": ["News"],
+            }))),
+            [true, false, true, false]
+        );
+    }
+
+    #[tokio::test]
+    async fn fetched_channels_follow_the_group_lists() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let provider = httpmock::MockServer::start();
+        provider.mock(|when, then| {
+            when.path("/list.m3u");
+            then.status(200)
+                .body(concat!(
+                    "#EXTM3U\n",
+                    "#EXTINF:-1 group-title=\"Sports HD\",Sports 1\nhttp://stream/1\n",
+                    "#EXTINF:-1 group-title=\"News\",News 1\nhttp://stream/2\n",
+                    "#EXTINF:-1 group-title=\"Adult\",Adult 1\nhttp://stream/3\n",
+                ));
+        });
+        let config = crate::Config::default();
+        let enabled = |extra: serde_json::Value| {
+            let mut cfg = json!({
+                "url": format!("{}/list.m3u", provider.base_url()),
+                "enable_new_channels": true,
+            });
+            cfg.as_object_mut()
+                .unwrap()
+                .extend(
+                    extra
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                );
+            let caps = IptvM3uPreset
+                .from_cfg(Uuid::new_v4(), &cfg, &config)
+                .unwrap();
+            async move {
+                caps.catalog
+                    .unwrap()
+                    .catalog_stream(ctx, "all")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .map(|m| (m.title, m.enabled))
+                    .collect::<Vec<_>>()
+                    .await
+            }
+        };
+        let row = |title: &str, on: bool| (title.to_string(), on);
+
+        assert_eq!(
+            enabled(json!({})).await,
+            [
+                row("Sports 1", true),
+                row("News 1", true),
+                row("Adult 1", true)
+            ]
+        );
+        assert_eq!(
+            enabled(json!({ "enable_new_channels_groups": ["sports*", "News"] })).await,
+            [
+                row("Sports 1", true),
+                row("News 1", true),
+                row("Adult 1", false)
+            ]
+        );
+        assert_eq!(
+            enabled(json!({ "enable_new_channels_skip_groups": ["Adult*"] })).await,
+            [
+                row("Sports 1", true),
+                row("News 1", true),
+                row("Adult 1", false)
+            ]
+        );
     }
 }
