@@ -3,7 +3,7 @@ use async_trait::async_trait;
 use std::sync::Arc;
 use tracing::{info, warn};
 
-use super::{ProgressReporter, Task, TaskCategory, TaskService};
+use super::{LibraryChange, ProgressReporter, Task, TaskCategory, TaskService};
 use crate::{AppContext, db, services::media_tracker};
 
 pub struct ImportMediaTrackersTask;
@@ -35,13 +35,13 @@ impl Task for ImportMediaTrackersTask {
         ctx: AppContext,
         _tasks: Arc<TaskService>,
         progress: ProgressReporter,
-    ) -> Result<()> {
+    ) -> Result<LibraryChange> {
         if !ctx
             .addons
             .has_media_tracker()
         {
             progress.set(100.0);
-            return Ok(());
+            return Ok(LibraryChange::Unchanged);
         }
         let trackers = db::UserMediaTracker::list_connected(&ctx.db).await?;
         let total = trackers.len();
@@ -76,7 +76,7 @@ impl Task for ImportMediaTrackersTask {
         }
         info!(total, failed, "tracker history import finished");
         progress.set(100.0);
-        Ok(())
+        Ok(LibraryChange::Changed)
     }
 }
 

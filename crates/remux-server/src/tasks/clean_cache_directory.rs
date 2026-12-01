@@ -7,7 +7,7 @@ use std::{
 };
 use tracing::{info, warn};
 
-use super::{ProgressReporter, Task, TaskCategory, TaskService};
+use super::{LibraryChange, ProgressReporter, Task, TaskCategory, TaskService};
 use crate::AppContext;
 
 /// Cached files older than this are deleted. Same age Jellyfin's "Clean
@@ -55,7 +55,7 @@ impl Task for CleanCacheDirectoryTask {
         ctx: AppContext,
         _tasks: Arc<TaskService>,
         progress: ProgressReporter,
-    ) -> Result<()> {
+    ) -> Result<LibraryChange> {
         let dirs = disk_cache_dirs(
             &ctx.config
                 .data_dir,
@@ -70,7 +70,7 @@ impl Task for CleanCacheDirectoryTask {
         .await?;
         info!(removed, bytes, "cleaned cache directory");
         progress.set(100.0);
-        Ok(())
+        Ok(LibraryChange::Unchanged)
     }
 }
 

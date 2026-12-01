@@ -5,9 +5,9 @@ use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 use super::{
-    ProgressReporter, Task, TaskCategory, TaskService,
+    LibraryChange, ProgressReporter, Task, TaskCategory, TaskService,
     catalog_import_shared::{
-        import_catalog_items, prune_orphaned_playlists,
+        CatalogImport, import_catalog_items, prune_orphaned_playlists,
         remove_stale_catalog_memberships,
     },
 };
@@ -136,14 +136,16 @@ async fn plan_catalogs(ctx: &AppContext, scope: CatalogScope) -> CatalogPlan {
 
 /// Imports every catalog in `plan`, then removes orphaned playlists and stale
 /// memberships within the plan's domain. Returns the real number of items
-/// imported, for the caller to use as the base offset of the next phase.
+/// imported, for the caller to use as the base offset of the next phase, and
+/// whether anything in the library changed.
 async fn import_catalogs(
     ctx: &AppContext,
     plan: &CatalogPlan,
     item_progress: &ItemProgress,
     catalog_base: usize,
-) -> Result<usize> {
+) -> Result<(usize, LibraryChange)> {
     let mut valid_collection_ids: HashSet<Uuid> = HashSet::new();
+    let mut change = LibraryChange::Unchanged;
 
     // `max` is each catalog's configured cap, not its real size — a
     // catalog that returns far fewer items (or nothing, on a skip/error)
@@ -188,7 +190,11 @@ async fn import_catalogs(
             }
         };
 
-        let (counts, new_counts) = import_catalog_items(
+        let CatalogImport {
+            counts,
+            new_counts,
+            change: catalog_change,
+        } = import_catalog_items(
             ctx,
             cat_info,
             full_id,
@@ -205,36 +211,38 @@ async fn import_catalogs(
             .sum();
         item_progress.adjust_total(real as i64 - *max as i64);
         cumulative += real;
+        change |= catalog_change;
 
         info!(catalog = %full_id, total = ?counts, new = ?new_counts, "catalog import complete");
     }
 
     // Must run before remove_stale_catalog_memberships below.
-    prune_orphaned_playlists(
+    change |= prune_orphaned_playlists(
         &ctx.db,
         &valid_collection_ids,
         &plan.domain_collection_ids,
     )
     .await;
-    remove_stale_catalog_memberships(
+    change |= remove_stale_catalog_memberships(
         &ctx.db,
         &valid_collection_ids,
         &plan.domain_collection_ids,
     )
     .await;
 
-    Ok(cumulative)
+    Ok((cumulative, change))
 }
 
 /// Runs the metadata refresh pass over `db::Media::get_refreshable`.
 /// `refreshable_estimate` is the count taken before the earlier phases ran; it
-/// is corrected against the real count here.
+/// is corrected against the real count here. Any refreshed item counts as a
+/// library change.
 async fn refresh_metadata(
     ctx: &AppContext,
     item_progress: &ItemProgress,
     meta_base: usize,
     refreshable_estimate: usize,
-) -> Result<()> {
+) -> Result<LibraryChange> {
     const CHUNK_SIZE: u32 = 100;
     let mut total: Option<u32> = None;
     let mut processed = 0u32;
@@ -291,7 +299,7 @@ async fn refresh_metadata(
         mp.set(100.0);
     }
     info!(elapsed = ?meta_start.elapsed(), processed, "metadata refresh pass complete");
-    Ok(())
+    Ok((processed > 0).into())
 }
 
 pub struct RefreshLibraryTask;
@@ -329,7 +337,7 @@ impl Task for RefreshLibraryTask {
         ctx: AppContext,
         _tasks: Arc<TaskService>,
         progress: ProgressReporter,
-    ) -> Result<()> {
+    ) -> Result<LibraryChange> {
         reload_addon_manifests(&ctx).await?;
         let plan = plan_catalogs(&ctx, CatalogScope::All).await;
 
@@ -354,16 +362,16 @@ impl Task for RefreshLibraryTask {
             (index_estimate + plan.total_items + refreshable_estimate).max(1);
         let item_progress = ItemProgress::new(progress, grand_total);
 
-        let index_actual = ctx
+        let (index_actual, index_change) = ctx
             .addons
             .refresh_indexes(&ctx, &item_progress, 0)
             .await?;
-        let imported =
+        let (imported, catalog_change) =
             import_catalogs(&ctx, &plan, &item_progress, index_actual).await?;
 
         // `imported`, not `plan.total_items`, holds the real post-correction
         // count now that each catalog's estimate has been reconciled.
-        refresh_metadata(
+        let meta_change = refresh_metadata(
             &ctx,
             &item_progress,
             index_actual + imported,
@@ -375,7 +383,7 @@ impl Task for RefreshLibraryTask {
         // reflects any newly imported items on the next request.
         invalidate_collection_images(&ctx).await;
 
-        Ok(())
+        Ok(index_change | catalog_change | meta_change)
     }
 }
 
@@ -412,7 +420,7 @@ impl Task for RefreshCatalogsTask {
         ctx: AppContext,
         _tasks: Arc<TaskService>,
         progress: ProgressReporter,
-    ) -> Result<()> {
+    ) -> Result<LibraryChange> {
         reload_addon_manifests(&ctx).await?;
         let plan = plan_catalogs(&ctx, CatalogScope::All).await;
         let item_progress = ItemProgress::new(
@@ -420,9 +428,9 @@ impl Task for RefreshCatalogsTask {
             plan.total_items
                 .max(1),
         );
-        import_catalogs(&ctx, &plan, &item_progress, 0).await?;
+        let (_, change) = import_catalogs(&ctx, &plan, &item_progress, 0).await?;
         invalidate_collection_images(&ctx).await;
-        Ok(())
+        Ok(change)
     }
 }
 
@@ -457,7 +465,7 @@ impl Task for RefreshIndexesTask {
         ctx: AppContext,
         _tasks: Arc<TaskService>,
         progress: ProgressReporter,
-    ) -> Result<()> {
+    ) -> Result<LibraryChange> {
         let plan = plan_catalogs(&ctx, CatalogScope::IndexedAddons).await;
         let index_estimate = ctx
             .addons
@@ -465,13 +473,14 @@ impl Task for RefreshIndexesTask {
             .await;
         let item_progress =
             ItemProgress::new(progress, (index_estimate + plan.total_items).max(1));
-        let index_actual = ctx
+        let (index_actual, index_change) = ctx
             .addons
             .refresh_indexes(&ctx, &item_progress, 0)
             .await?;
-        import_catalogs(&ctx, &plan, &item_progress, index_actual).await?;
+        let (_, catalog_change) =
+            import_catalogs(&ctx, &plan, &item_progress, index_actual).await?;
         invalidate_collection_images(&ctx).await;
-        Ok(())
+        Ok(index_change | catalog_change)
     }
 }
 

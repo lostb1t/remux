@@ -4,7 +4,7 @@ use chrono::NaiveDate;
 use std::{collections::HashMap, sync::Arc};
 use tracing::{debug, info, warn};
 
-use super::{ProgressReporter, Task, TaskCategory, TaskService};
+use super::{LibraryChange, ProgressReporter, Task, TaskCategory, TaskService};
 use crate::{AppContext, db};
 use remux_sdks::{
     ExponentialBackoff, JellyfinApiKeyAuth, RestClient,
@@ -41,7 +41,7 @@ impl Task for JellyfinImportTask {
         ctx: AppContext,
         _tasks: Arc<TaskService>,
         progress: ProgressReporter,
-    ) -> Result<()> {
+    ) -> Result<LibraryChange> {
         let config = db::Settings::get_config(&ctx.db).await?;
         let url = config
             .jellyfin_url
@@ -703,7 +703,7 @@ impl Task for JellyfinImportTask {
             users_created,
             states_imported, states_unresolved, "Jellyfin import complete"
         );
-        Ok(())
+        Ok(LibraryChange::Changed)
     }
 }
 

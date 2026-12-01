@@ -5,12 +5,20 @@ use std::collections::{HashMap, HashSet};
 use tracing::{Instrument, debug, debug_span, error, info, warn};
 use uuid::Uuid;
 
-use super::ProgressReporter;
+use super::{LibraryChange, ProgressReporter};
 use crate::{AppContext, addons::ResolvedCatalog, db};
 
+/// What `import_catalog_items` did with one catalog.
+pub struct CatalogImport {
+    /// `kind -> count` of the top-level items the catalog returned.
+    pub counts: HashMap<String, usize>,
+    /// `kind -> count` of those that were new to the library.
+    pub new_counts: HashMap<String, usize>,
+    /// Whether the import changed any item, membership or tag.
+    pub change: LibraryChange,
+}
+
 /// Consume `stream`, fetching metadata + full tree for new items and upserting everything.
-///
-/// Returns a map of `kind -> count` for top-level items imported.
 ///
 /// Timing: this span plus its `stream_pull`/`id_resolve`/`write_relations`
 /// child spans below (and `process_meta_batch`'s own span, for whatever
@@ -27,7 +35,7 @@ pub async fn import_catalog_items(
     max: usize,
     stream: crate::addons::CatalogStream,
     progress: &ProgressReporter,
-) -> Result<(HashMap<String, usize>, HashMap<String, usize>)> {
+) -> Result<CatalogImport> {
     let completeness = stream.completeness();
     // Stop pulling from the underlying paginated stream once we have enough items.
     // Without this, the stream fetches ALL pages until empty even when max=50.
@@ -44,6 +52,8 @@ pub async fn import_catalog_items(
         .chunks(250);
     let mut counts: HashMap<String, usize> = HashMap::new();
     let mut new_counts: HashMap<String, usize> = HashMap::new();
+    // New items are counted in `new_counts`; this covers the other writes.
+    let mut change = LibraryChange::Unchanged;
     let mut total = 0usize;
     let mut catalog_position = 0i64;
     let mut imported_ids: HashSet<Uuid> = HashSet::new();
@@ -319,6 +329,7 @@ pub async fn import_catalog_items(
             .cloned()
             .collect();
         if !existing_live_tv.is_empty() {
+            change = LibraryChange::Changed;
             if let Err(e) = db::Media::upsert(&ctx.db, &existing_live_tv).await {
                 warn!(catalog = media_id, error = %e, "failed to refresh existing live TV rows");
             }
@@ -331,6 +342,7 @@ pub async fn import_catalog_items(
             .cloned()
             .collect();
         if !existing_playlists.is_empty() {
+            change = LibraryChange::Changed;
             if let Err(e) = ctx
                 .addons
                 .process_meta_batch(existing_playlists, ctx, false, None)
@@ -402,14 +414,21 @@ pub async fn import_catalog_items(
                 qb.push(
                     ") AS v \
                      JOIN media ON media.id = v.column4 \
-                     ON CONFLICT (left_media_id, right_media_id, COALESCE(role, '')) DO UPDATE SET weight = excluded.weight",
+                     ON CONFLICT (left_media_id, right_media_id, COALESCE(role, '')) DO UPDATE SET weight = excluded.weight \
+                     WHERE media_relations.weight IS NOT excluded.weight",
                 );
-                if let Err(e) = qb
+                // Counts only new members and moved positions, not rows
+                // that already held this weight.
+                match qb
                     .build()
                     .execute(&ctx.db)
                     .await
                 {
-                    error!(catalog = media_id, error = %e, "failed to record catalog membership batch");
+                    Ok(done) => change |= (done.rows_affected() > 0).into(),
+                    Err(e) => {
+                        change = LibraryChange::Changed;
+                        error!(catalog = media_id, error = %e, "failed to record catalog membership batch");
+                    }
                 }
             }
 
@@ -440,12 +459,16 @@ pub async fn import_catalog_items(
                         b.push_bind(item_id)
                             .push_bind(*tag);
                     });
-                    if let Err(e) = qb
+                    match qb
                         .build()
                         .execute(&ctx.db)
                         .await
                     {
-                        warn!(catalog = media_id, error = %e, "failed to apply catalog tags batch");
+                        Ok(done) => change |= (done.rows_affected() > 0).into(),
+                        Err(e) => {
+                            change = LibraryChange::Changed;
+                            warn!(catalog = media_id, error = %e, "failed to apply catalog tags batch");
+                        }
                     }
                 }
             }
@@ -522,6 +545,7 @@ pub async fn import_catalog_items(
                     sep.push_bind(id);
                 }
                 qb.push(")");
+                change = LibraryChange::Changed;
                 if let Err(e) = qb
                     .build()
                     .execute(&ctx.db)
@@ -533,13 +557,24 @@ pub async fn import_catalog_items(
         }
     }
 
-    if catalog.collection
-        && let Err(e) = sync_catalog_collection(&ctx.db, catalog).await
-    {
-        warn!(catalog = media_id, error = %e, "failed to sync catalog collection");
+    if catalog.collection {
+        match sync_catalog_collection(&ctx.db, catalog).await {
+            Ok(synced) => change |= synced,
+            Err(e) => {
+                change = LibraryChange::Changed;
+                warn!(catalog = media_id, error = %e, "failed to sync catalog collection");
+            }
+        }
     }
 
-    Ok((counts, new_counts))
+    if !new_counts.is_empty() {
+        change = LibraryChange::Changed;
+    }
+    Ok(CatalogImport {
+        counts,
+        new_counts,
+        change,
+    })
 }
 
 /// Id of the manual collection that mirrors a catalog, derived from the
@@ -556,15 +591,16 @@ pub fn catalog_collection_id(catalog_collection_id: &Uuid) -> Uuid {
 pub async fn sync_catalog_collection(
     db: &sqlx::SqlitePool,
     catalog: &ResolvedCatalog,
-) -> Result<()> {
+) -> Result<LibraryChange> {
     let id = catalog_collection_id(&catalog.collection_id);
+    let mut change = LibraryChange::Unchanged;
     match db::Media::get_by_id(db, &id).await? {
         Some(existing) => {
             if existing.kind != db::MediaKind::Collection
                 || existing.collection_kind != Some(db::CollectionKind::Manual)
             {
                 debug!(collection = %id, "catalog collection is no longer manual, not syncing");
-                return Ok(());
+                return Ok(LibraryChange::Unchanged);
             }
         }
         None => {
@@ -587,6 +623,7 @@ pub async fn sync_catalog_collection(
                 .save(db)
                 .await?;
             info!(collection = %id, catalog = %catalog.catalog_id, "created catalog collection");
+            change = LibraryChange::Changed;
         }
     }
 
@@ -605,8 +642,9 @@ pub async fn sync_catalog_collection(
     if wanted != current {
         debug!(collection = %id, count = wanted.len(), "syncing catalog collection items");
         db::MediaRelation::replace_collection_items(db, &id, &wanted).await?;
+        change = LibraryChange::Changed;
     }
-    Ok(())
+    Ok(change)
 }
 
 /// Every collection that has catalog members. Served by the partial index
@@ -630,7 +668,7 @@ pub async fn remove_stale_catalog_memberships(
     db: &sqlx::SqlitePool,
     valid_collection_ids: &HashSet<Uuid>,
     domain_collection_ids: &HashSet<Uuid>,
-) {
+) -> LibraryChange {
     let existing: Vec<Uuid> = match sqlx::query_scalar(CATALOG_COLLECTIONS_SQL)
         .fetch_all(db)
         .await
@@ -638,7 +676,7 @@ pub async fn remove_stale_catalog_memberships(
         Ok(v) => v,
         Err(e) => {
             warn!(error = %e, "failed to fetch catalog memberships for cleanup");
-            return;
+            return LibraryChange::Unchanged;
         }
     };
 
@@ -650,7 +688,7 @@ pub async fn remove_stale_catalog_memberships(
         .collect();
 
     if stale.is_empty() {
-        return;
+        return LibraryChange::Unchanged;
     }
 
     info!(count = stale.len(), "removing stale catalog memberships");
@@ -665,6 +703,7 @@ pub async fn remove_stale_catalog_memberships(
             warn!(collection = %collection_id, error = %e, "failed to remove stale catalog membership");
         }
     }
+    LibraryChange::Changed
 }
 
 /// Delete `Playlist` media whose addon catalog left `valid_collection_ids`.
@@ -674,14 +713,14 @@ pub async fn prune_orphaned_playlists(
     db: &sqlx::SqlitePool,
     valid_collection_ids: &HashSet<Uuid>,
     domain_collection_ids: &HashSet<Uuid>,
-) {
+) -> LibraryChange {
     let stale: Vec<Uuid> = domain_collection_ids
         .iter()
         .filter(|id| !valid_collection_ids.contains(*id))
         .copied()
         .collect();
     if stale.is_empty() {
-        return;
+        return LibraryChange::Unchanged;
     }
 
     const STALE_CHUNK: usize = 500;
@@ -705,12 +744,12 @@ pub async fn prune_orphaned_playlists(
             Ok(v) => orphan_ids.extend(v),
             Err(e) => {
                 warn!(error = %e, "failed to find orphaned playlists for cleanup");
-                return;
+                return LibraryChange::Unchanged;
             }
         }
     }
     if orphan_ids.is_empty() {
-        return;
+        return LibraryChange::Unchanged;
     }
 
     info!(count = orphan_ids.len(), "pruning orphaned addon playlists");
@@ -725,6 +764,7 @@ pub async fn prune_orphaned_playlists(
             warn!(playlist = %id, error = %e, "failed to delete playlist media");
         }
     }
+    LibraryChange::Changed
 }
 
 pub async fn prune_stale_iptv_channels(db: &sqlx::SqlitePool, cutoff: NaiveDateTime) {
@@ -839,7 +879,9 @@ mod tests {
                 external_ids,
                 ..Default::default()
             };
-            let (counts, new_counts) = import_catalog_items(
+            let CatalogImport {
+                counts, new_counts, ..
+            } = import_catalog_items(
                 ctx,
                 &catalog,
                 &catalog.catalog_id,
@@ -883,7 +925,7 @@ mod tests {
             },
             ..Default::default()
         };
-        let (_, new_counts) = import_catalog_items(
+        let CatalogImport { new_counts, .. } = import_catalog_items(
             ctx,
             &catalog,
             &catalog.catalog_id,
@@ -896,6 +938,98 @@ mod tests {
         assert_eq!(new_counts.get(&db::MediaKind::Series.to_string()), Some(&1));
         let members: Vec<Uuid> = sqlx::query_scalar("SELECT right_media_id FROM media_relations WHERE left_media_id = ? AND role = 'catalog'").bind(collection_id).fetch_all(&ctx.db).await.unwrap();
         assert_eq!(members, vec![fresh_id]);
+    }
+
+    /// Re-importing a catalog that returns the same items in the same order
+    /// changes nothing; a new item, a dropped item or a new member does.
+    #[tokio::test]
+    async fn catalog_import_reports_whether_the_library_changed() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let addon_id = Uuid::new_v4();
+        let collection_id = Uuid::new_v5(&addon_id, b"test");
+        let catalog = ResolvedCatalog {
+            provider_catalog_id: "test".into(),
+            catalog_id: format!("addon:{addon_id}:test"),
+            collection_id,
+            name: "Test".into(),
+            media_kind: Some(db::MediaKind::Series),
+            collection_media_kind: None,
+            enabled: true,
+            max_items: None,
+            tags: vec![],
+            collection: false,
+        };
+        let imdb = db::NonEmptyString::try_new("tt446301".to_string()).unwrap();
+        let mut stored = db::Media {
+            id: crate::common::stable_media_uuid(&db::MediaKind::Series, imdb.as_str()),
+            kind: db::MediaKind::Series,
+            title: "Stored".into(),
+            external_ids: db::ExternalIds {
+                imdb: Some(imdb.clone()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        stored
+            .save(&ctx.db)
+            .await
+            .unwrap();
+        let known = || db::Media {
+            id: Uuid::new_v4(),
+            kind: db::MediaKind::Series,
+            title: "Catalog stub".into(),
+            external_ids: db::ExternalIds {
+                imdb: Some(imdb.clone()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let fresh = db::Media {
+            id: Uuid::new_v4(),
+            kind: db::MediaKind::Series,
+            title: "New series".into(),
+            external_ids: db::ExternalIds {
+                tmdb: Some(446302),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let progress = ProgressReporter::new(Default::default());
+        let import = |items: Vec<db::Media>| {
+            import_catalog_items(
+                ctx,
+                &catalog,
+                &catalog.catalog_id,
+                10,
+                crate::addons::CatalogStream::complete(futures::stream::iter(items)),
+                &progress,
+            )
+        };
+
+        let first = import(vec![known()])
+            .await
+            .unwrap();
+        assert_eq!(first.change, LibraryChange::Changed, "new member");
+        let again = import(vec![known()])
+            .await
+            .unwrap();
+        assert_eq!(again.change, LibraryChange::Unchanged, "same catalog");
+        let added = import(vec![known(), fresh])
+            .await
+            .unwrap();
+        assert!(
+            !added
+                .new_counts
+                .is_empty()
+        );
+        assert_eq!(added.change, LibraryChange::Changed, "new item");
+        let dropped = import(vec![known()])
+            .await
+            .unwrap();
+        assert_eq!(dropped.change, LibraryChange::Changed, "dropped member");
     }
 
     /// A catalog stream that stopped on an unexpected failure only holds part of

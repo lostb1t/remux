@@ -85,6 +85,48 @@ pub enum TaskStatus {
     Failed(String),
 }
 
+// --- Library change ---
+
+/// Whether a finished task changed anything clients show from the library.
+///
+/// The runner tells every connected client to refetch (`LibraryChanged`) only
+/// for `Changed`, so a task that cannot tell must return `Changed`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LibraryChange {
+    Changed,
+    Unchanged,
+}
+
+impl LibraryChange {
+    pub fn is_changed(self) -> bool {
+        self == Self::Changed
+    }
+}
+
+impl From<bool> for LibraryChange {
+    fn from(changed: bool) -> Self {
+        if changed {
+            Self::Changed
+        } else {
+            Self::Unchanged
+        }
+    }
+}
+
+impl std::ops::BitOr for LibraryChange {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self {
+        (self.is_changed() || rhs.is_changed()).into()
+    }
+}
+
+impl std::ops::BitOrAssign for LibraryChange {
+    fn bitor_assign(&mut self, rhs: Self) {
+        *self = *self | rhs;
+    }
+}
+
 // --- Task trait ---
 
 #[async_trait]
@@ -109,7 +151,7 @@ pub trait Task: Send + Sync + 'static {
         ctx: AppContext,
         tasks: Arc<TaskService>,
         progress: ProgressReporter,
-    ) -> Result<()>;
+    ) -> Result<LibraryChange>;
 }
 
 // --- TaskView (read-only snapshot for API consumers) ---
@@ -222,10 +264,12 @@ impl TaskHandler {
                 .ok();
 
             let (new_status, db_status) = match &result {
-                Ok(_) => {
-                    info!(task = %task.name(), elapsed = ?elapsed, "completed");
-                    ctx.signals
-                        .emit(crate::signals::Event::LibraryChanged);
+                Ok(change) => {
+                    info!(task = %task.name(), elapsed = ?elapsed, ?change, "completed");
+                    if change.is_changed() {
+                        ctx.signals
+                            .emit(crate::signals::Event::LibraryChanged);
+                    }
                     (TaskStatus::Idle, db::TaskResultStatus::Completed)
                 }
                 Err(e) => {
@@ -679,9 +723,81 @@ mod tests {
             _ctx: AppContext,
             _tasks: Arc<TaskService>,
             _progress: ProgressReporter,
-        ) -> Result<()> {
+        ) -> Result<LibraryChange> {
             Err(anyhow::anyhow!("disk full").context("could not write cache"))
         }
+    }
+
+    /// A task that reports a fixed `LibraryChange`.
+    struct FixedChangeTask(LibraryChange);
+
+    #[async_trait]
+    impl Task for FixedChangeTask {
+        fn key(&self) -> &str {
+            "fixedchangetask"
+        }
+        fn name(&self) -> &str {
+            "Fixed Change Task"
+        }
+        async fn run(
+            &self,
+            _ctx: AppContext,
+            _tasks: Arc<TaskService>,
+            _progress: ProgressReporter,
+        ) -> Result<LibraryChange> {
+            Ok(self.0)
+        }
+    }
+
+    /// Runs a task to completion and reports whether connected clients were
+    /// sent `LibraryChanged`.
+    async fn clients_told_library_changed(change: LibraryChange) -> bool {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = guard
+            .0
+            .clone();
+        let mut clients = ctx
+            .ws_tx
+            .subscribe();
+        let service = Arc::new(
+            TaskService::new(ctx.clone())
+                .await
+                .unwrap(),
+        );
+        let mut handler = TaskHandler::new(Arc::new(FixedChangeTask(change)));
+        handler.run(ctx, service);
+        handler
+            .handle
+            .take()
+            .unwrap()
+            .await
+            .unwrap();
+        // The websocket subscriber forwards the event on a spawned task.
+        let deadline =
+            tokio::time::Instant::now() + std::time::Duration::from_millis(500);
+        while let Ok(Ok(event)) =
+            tokio::time::timeout_at(deadline, clients.recv()).await
+        {
+            if matches!(event, crate::ws::WsEvent::LibraryChanged) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// A run that changed nothing (a rescan that found the same files) does
+    /// not make every client refetch its library views.
+    #[tokio::test]
+    async fn unchanged_task_run_sends_no_library_changed() {
+        assert!(!clients_told_library_changed(LibraryChange::Unchanged).await);
+    }
+
+    /// A run that added or removed something still tells clients.
+    #[tokio::test]
+    async fn changed_task_run_sends_library_changed() {
+        assert!(clients_told_library_changed(LibraryChange::Changed).await);
     }
 
     /// A finished task reaches a `TaskCompleted` webhook with its status,
