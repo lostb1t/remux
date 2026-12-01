@@ -105,6 +105,7 @@ pub async fn shows_episodes(
         ]);
         q.sort_order = Some(vec![api::SortOrder::Ascending]);
     }
+    let mut start_episode = None;
     if let Some(start_id) = q
         .start_item_id
         .take()
@@ -121,6 +122,7 @@ pub async fn shows_episodes(
             start_id,
         )
         .await;
+        start_episode = Some(start_id);
         if q.start_index
             .is_none()
         {
@@ -155,7 +157,7 @@ pub async fn shows_episodes(
                 .db,
         )
         .await
-        .with_episode_sources(&state, &session)
+        .with_episode_sources(&state, &session, start_episode)
         .await;
 
     Ok(Json(serde_json::json!({
@@ -2734,6 +2736,18 @@ pub(crate) mod test {
         let (series, episodes) =
             insert_series_with_episodes(db, "SourcesSeries", &["One", "Two"]).await;
         for episode in &episodes {
+            // Aired, so it has streams to load.
+            sqlx::query("UPDATE media SET released_at = ? WHERE id = ?")
+                .bind(
+                    chrono::NaiveDate::from_ymd_opt(2020, 1, 1)
+                        .unwrap()
+                        .and_hms_opt(0, 0, 0)
+                        .unwrap(),
+                )
+                .bind(episode.id)
+                .execute(db)
+                .await
+                .unwrap();
             let filename = format!("{}.1080p.WEB-DL.mkv", episode.title);
             let mut stream = db::Media {
                 title: filename.clone(),

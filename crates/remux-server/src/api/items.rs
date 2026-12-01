@@ -42,21 +42,68 @@ pub struct ItemsQueryResult {
     fields: Option<Vec<api::ItemFields>>,
 }
 
-/// Most episodes a listing loads streams for. A longer listing (every episode
-/// of a long-running show) keeps the plain sources.
-const LISTED_EPISODE_STREAMS_MAX: usize = 50;
+/// Most episodes a listing loads streams for, about one season. A longer
+/// listing (every episode of a long-running show) keeps the plain sources.
+const LISTED_EPISODE_STREAMS_MAX: usize = 30;
+/// With a start episode (`StartItemId`, the queue a client is about to
+/// play), the streams load for it and this many episodes after it only.
+const LISTED_EPISODE_STREAMS_AFTER_START: usize = 4;
 /// Episodes whose streams load at once.
 const LISTED_EPISODE_STREAMS_CONCURRENCY: usize = 4;
+
+/// The listed episodes (position, id) worth loading streams for: the aired
+/// ones (an episode without an air date, or airing after `now`, has no
+/// streams yet). With `start` in the list, only it and the
+/// `LISTED_EPISODE_STREAMS_AFTER_START` episodes after it; otherwise none when
+/// more than `LISTED_EPISODE_STREAMS_MAX` aired.
+fn episodes_to_load_sources(
+    items: &[api::BaseItemDto],
+    now: chrono::DateTime<chrono::Utc>,
+    start: Option<Uuid>,
+) -> Vec<(usize, Uuid)> {
+    let aired = |item: &api::BaseItemDto| {
+        item.type_ == api::MediaType::Episode
+            && item
+                .premiere_date
+                .is_some_and(|d| d <= now)
+    };
+    if let Some(from) = start.and_then(|start| {
+        items
+            .iter()
+            .position(|i| i.id == start)
+    }) {
+        return items
+            .iter()
+            .enumerate()
+            .skip(from)
+            .take(LISTED_EPISODE_STREAMS_AFTER_START + 1)
+            .filter(|(_, item)| aired(item))
+            .map(|(pos, item)| (pos, item.id))
+            .collect();
+    }
+    let episodes: Vec<(usize, Uuid)> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| aired(item))
+        .map(|(pos, item)| (pos, item.id))
+        .collect();
+    if episodes.len() > LISTED_EPISODE_STREAMS_MAX {
+        return Vec::new();
+    }
+    episodes
+}
 
 impl ItemsQueryResult {
     /// Gives each listed episode the `MediaSources` its `/Items/{id}` has,
     /// loading the episodes' streams in parallel. Many clients play from an
     /// episode listing without opening the episode first, so without this they
-    /// never see the episode's versions. Only when `MediaSources` is asked for.
+    /// never see the episode's versions. Only when `MediaSources` is asked for,
+    /// and only for the episodes `episodes_to_load_sources` picks.
     pub async fn with_episode_sources(
         mut self,
         state: &AppState,
         session: &auth::AuthSession,
+        start: Option<Uuid>,
     ) -> Self {
         let wants_sources = self
             .fields
@@ -70,16 +117,7 @@ impl ItemsQueryResult {
         {
             return self;
         }
-        let episodes: Vec<(usize, Uuid)> = self
-            .items
-            .iter()
-            .enumerate()
-            .filter(|(_, item)| item.type_ == api::MediaType::Episode)
-            .map(|(pos, item)| (pos, item.id))
-            .collect();
-        if episodes.len() > LISTED_EPISODE_STREAMS_MAX {
-            return self;
-        }
+        let episodes = episodes_to_load_sources(&self.items, chrono::Utc::now(), start);
 
         use futures::StreamExt;
         let loaded: Vec<_> = futures::stream::iter(episodes)
@@ -5376,6 +5414,64 @@ mod tests {
         assert_eq!(
             person_filmography_query(&api::GetItemsQuery::default()),
             None
+        );
+    }
+
+    #[test]
+    fn episode_sources_load_for_aired_episodes_near_the_start() {
+        use super::{
+            LISTED_EPISODE_STREAMS_AFTER_START, LISTED_EPISODE_STREAMS_MAX,
+            episodes_to_load_sources,
+        };
+        use crate::api;
+        let now = chrono::Utc::now();
+        let episode = |aired_days_ago: Option<i64>| api::BaseItemDto {
+            id: uuid::Uuid::new_v4(),
+            type_: api::MediaType::Episode,
+            premiere_date: aired_days_ago.map(|d| now - chrono::Duration::days(d)),
+            ..Default::default()
+        };
+        let positions = |picked: Vec<(usize, uuid::Uuid)>| {
+            picked
+                .into_iter()
+                .map(|(pos, _)| pos)
+                .collect::<Vec<_>>()
+        };
+
+        // Dateless and future episodes have no streams to load.
+        let season = [
+            episode(Some(10)),
+            episode(None),
+            episode(Some(-3)),
+            episode(Some(1)),
+        ];
+        assert_eq!(
+            positions(episodes_to_load_sources(&season, now, None)),
+            [0, 3]
+        );
+
+        // A listing longer than the cap loads nothing...
+        let show: Vec<_> = (0..=LISTED_EPISODE_STREAMS_MAX)
+            .map(|_| episode(Some(5)))
+            .collect();
+        assert!(episodes_to_load_sources(&show, now, None).is_empty());
+        // ...unless it starts at an episode: then only the queue after it,
+        // and an id that isn't listed changes nothing.
+        assert_eq!(
+            positions(episodes_to_load_sources(&show, now, Some(show[10].id))),
+            (10..=10 + LISTED_EPISODE_STREAMS_AFTER_START).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            positions(episodes_to_load_sources(&season, now, Some(season[2].id))),
+            [3]
+        );
+        assert_eq!(
+            positions(episodes_to_load_sources(
+                &season,
+                now,
+                Some(uuid::Uuid::new_v4())
+            )),
+            [0, 3]
         );
     }
 
