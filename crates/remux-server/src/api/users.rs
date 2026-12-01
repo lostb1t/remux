@@ -2254,8 +2254,9 @@ pub async fn upload_user_image(
 #[post("/users/{user_id}/images/{image_type}")]
 pub async fn upload_user_image_legacy(
     State(state): State<AppState>,
-    _session: auth::AuthSession,
-    Path((user_id, _image_type)): Path<(Uuid, String)>,
+    // Only that user or an admin, and only a user that exists.
+    auth::TargetUser(user): auth::TargetUser,
+    Path((_, _image_type)): Path<(Uuid, String)>,
     image: crate::api::image::JellyfinImage,
 ) -> Result<impl IntoResponse> {
     upload_avatar_for(
@@ -2263,7 +2264,7 @@ pub async fn upload_user_image_legacy(
             .ctx
             .config
             .data_dir,
-        &user_id,
+        &user.id,
         image,
     )
     .await
@@ -2274,8 +2275,9 @@ pub async fn upload_user_image_legacy(
 #[post("/users/{user_id}/images/{image_type}/{index}")]
 pub async fn upload_user_image_indexed(
     State(state): State<AppState>,
-    _session: auth::AuthSession,
-    Path((user_id, _image_type, _index)): Path<(Uuid, String, usize)>,
+    // Only that user or an admin, and only a user that exists.
+    auth::TargetUser(user): auth::TargetUser,
+    Path((_, _image_type, _index)): Path<(Uuid, String, usize)>,
     image: crate::api::image::JellyfinImage,
 ) -> Result<impl IntoResponse> {
     upload_avatar_for(
@@ -2283,7 +2285,7 @@ pub async fn upload_user_image_indexed(
             .ctx
             .config
             .data_dir,
-        &user_id,
+        &user.id,
         image,
     )
     .await
@@ -2315,15 +2317,16 @@ pub async fn delete_user_image(
 #[delete("/users/{user_id}/images/{image_type}")]
 pub async fn delete_user_image_legacy(
     State(state): State<AppState>,
-    _session: auth::AuthSession,
-    Path((user_id, _image_type)): Path<(Uuid, String)>,
+    // Only that user or an admin, and only a user that exists.
+    auth::TargetUser(user): auth::TargetUser,
+    Path((_, _image_type)): Path<(Uuid, String)>,
 ) -> Result<impl IntoResponse> {
     delete_avatar_for(
         &state
             .ctx
             .config
             .data_dir,
-        &user_id,
+        &user.id,
     )
     .await
     .context_internal("failed to delete avatar")?;
@@ -2333,15 +2336,16 @@ pub async fn delete_user_image_legacy(
 #[delete("/users/{user_id}/images/{image_type}/{index}")]
 pub async fn delete_user_image_indexed(
     State(state): State<AppState>,
-    _session: auth::AuthSession,
-    Path((user_id, _image_type, _index)): Path<(Uuid, String, usize)>,
+    // Only that user or an admin, and only a user that exists.
+    auth::TargetUser(user): auth::TargetUser,
+    Path((_, _image_type, _index)): Path<(Uuid, String, usize)>,
 ) -> Result<impl IntoResponse> {
     delete_avatar_for(
         &state
             .ctx
             .config
             .data_dir,
-        &user_id,
+        &user.id,
     )
     .await
     .context_internal("failed to delete avatar")?;
@@ -4711,6 +4715,93 @@ mod e2e_tests {
             .expect_failure()
             .await;
         assert_eq!(resp.status_code(), http::StatusCode::FORBIDDEN);
+    }
+
+    /// GHSA-hm68: a user's avatar can only be changed or removed by that
+    /// user or an admin, and only for a user that exists.
+    #[tokio::test]
+    async fn only_the_user_or_an_admin_changes_an_avatar() {
+        const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+        let (server, _ctx, token) = authenticated_server().await;
+        let header = |token: &str| {
+            HeaderValue::from_str(&auth_header_with_token(token)).unwrap()
+        };
+        let mut ids = vec![];
+        let mut tokens = vec![];
+        for name in ["alice", "bob"] {
+            let created = server
+                .post("/users/new")
+                .add_header(http::header::AUTHORIZATION, header(&token))
+                .json(&json!({ "Name": name, "Password": "pw" }))
+                .await;
+            ids.push(
+                created.json::<serde_json::Value>()["Id"]
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+            );
+            let login = server
+                .post("/users/authenticatebyname")
+                .add_header(
+                    http::header::AUTHORIZATION,
+                    HeaderValue::from_static(AUTH_HEADER),
+                )
+                .json(&json!({ "Username": name, "Pw": "pw" }))
+                .await;
+            tokens.push(
+                login.json::<serde_json::Value>()["AccessToken"]
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+            );
+        }
+        let (alice, bob) = (&tokens[0], &ids[1]);
+
+        for path in [
+            format!("/users/{bob}/images/primary"),
+            format!("/users/{bob}/images/primary/0"),
+        ] {
+            server
+                .post(&path)
+                .add_header(http::header::AUTHORIZATION, header(alice))
+                .text(PNG)
+                .expect_failure()
+                .await
+                .assert_status(http::StatusCode::FORBIDDEN);
+            server
+                .delete(&path)
+                .add_header(http::header::AUTHORIZATION, header(alice))
+                .expect_failure()
+                .await
+                .assert_status(http::StatusCode::FORBIDDEN);
+        }
+        server
+            .get(&format!("/users/{bob}/images/primary"))
+            .expect_failure()
+            .await
+            .assert_status(http::StatusCode::NOT_FOUND);
+
+        // Her own avatar, and an admin for anyone.
+        server
+            .post(&format!("/users/{}/images/primary", ids[0]))
+            .add_header(http::header::AUTHORIZATION, header(alice))
+            .text(PNG)
+            .await
+            .assert_status(http::StatusCode::NO_CONTENT);
+        server
+            .post(&format!("/users/{bob}/images/primary"))
+            .add_header(http::header::AUTHORIZATION, header(&token))
+            .text(PNG)
+            .await
+            .assert_status(http::StatusCode::NO_CONTENT);
+        // No file for a user that doesn't exist.
+        server
+            .post(&format!("/users/{}/images/primary", uuid::Uuid::new_v4()))
+            .add_header(http::header::AUTHORIZATION, header(&token))
+            .text(PNG)
+            .expect_failure()
+            .await
+            .assert_status(http::StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
