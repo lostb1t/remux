@@ -32,6 +32,7 @@ pub mod api;
 mod common;
 pub mod jellyfin_client;
 pub use common::stable_media_uuid;
+pub mod alloc_stats;
 pub mod db;
 #[cfg(feature = "desktop")]
 pub mod embedded_static;
@@ -698,8 +699,8 @@ pub struct Config {
     #[serde(default = "default_log_file_retention_days")]
     pub log_file_retention_days: u32,
     /// OTLP gRPC endpoint (e.g. `http://jaeger-collector:4317`) to export
-    /// tracing spans to. `None` (the default) disables tracing export
-    /// entirely — normal log output is unaffected either way.
+    /// tracing spans and metrics to. `None` (the default) disables OTLP
+    /// export entirely — normal log output is unaffected either way.
     pub otlp_endpoint: Option<String>,
     /// Anonymous analytics (`ANALYTICS_ENABLED`), sent once a day: server id, version,
     /// OS/arch and the number of movies, series and tracks. On by default.
@@ -1033,6 +1034,50 @@ where
     Some(tracing_opentelemetry::layer().with_tracer(tracer))
 }
 
+/// Builds the OTLP (gRPC) metrics pipeline on the same endpoint as the span
+/// exporter and registers its meter provider globally so it stays alive for
+/// the process lifetime.
+fn init_otel_metrics(endpoint: &str) {
+    use opentelemetry_otlp::WithExportConfig;
+
+    let exporter = match opentelemetry_otlp::MetricExporter::builder()
+        .with_tonic()
+        .with_endpoint(endpoint)
+        .build()
+    {
+        Ok(exporter) => exporter,
+        Err(e) => {
+            eprintln!("failed to build OTLP metric exporter for {endpoint}: {e}");
+            return;
+        }
+    };
+    opentelemetry::global::set_meter_provider(otel_meter_provider(exporter));
+}
+
+/// Meter provider that pushes to `exporter` on the default periodic
+/// interval, with the allocator gauges registered.
+pub(crate) fn otel_meter_provider<E>(
+    exporter: E,
+) -> opentelemetry_sdk::metrics::SdkMeterProvider
+where
+    E: opentelemetry_sdk::metrics::exporter::PushMetricExporter,
+{
+    use opentelemetry::metrics::MeterProvider as _;
+
+    let provider = opentelemetry_sdk::metrics::SdkMeterProvider::builder()
+        .with_reader(
+            opentelemetry_sdk::metrics::PeriodicReader::builder(exporter).build(),
+        )
+        .with_resource(
+            opentelemetry_sdk::Resource::builder()
+                .with_service_name("remux-server")
+                .build(),
+        )
+        .build();
+    alloc_stats::register_gauges(&provider.meter("remux-server"));
+    provider
+}
+
 /// Field formatter that is a distinct type per layer. Every `fmt` layer
 /// stores a span's formatted fields in the span's extensions keyed by the
 /// formatter type, so layers sharing one type share (and append to) a single
@@ -1087,10 +1132,10 @@ where
         .with_writer(writer)
 }
 
-/// `otlp_endpoint`: when set (e.g. `http://jaeger-collector:4317`), tracing spans are
-/// also exported via OTLP — see `Config::otlp_endpoint`. Gated by the same
-/// `RUST_LOG`/`EnvFilter` as normal log output, so raising the level to see
-/// more logs also sends more spans. File logging is best-effort: an unavailable
+/// `otlp_endpoint`: when set (e.g. `http://jaeger-collector:4317`), tracing spans
+/// and metrics are also exported via OTLP — see `Config::otlp_endpoint`. Spans
+/// are gated by the same `RUST_LOG`/`EnvFilter` as normal log output, so
+/// raising the level to see more logs also sends more spans. File logging is best-effort: an unavailable
 /// directory or rolling appender leaves stdout logging active.
 pub fn setup_logging(
     log_dir: Option<&std::path::Path>,
@@ -1145,6 +1190,9 @@ pub fn setup_logging(
         );
 
     let otel_layer = otlp_endpoint.and_then(build_otel_layer);
+    if let Some(endpoint) = otlp_endpoint {
+        init_otel_metrics(endpoint);
+    }
 
     tracing_subscriber::registry()
         .with(filter)
