@@ -74,6 +74,34 @@ fn non_empty(s: Option<&str>) -> Option<&str> {
 }
 
 impl MediaTranslation {
+    /// `media_id`'s titles in non-default languages that have no Primary
+    /// image of their own, for drawing on a generated collection cover.
+    pub async fn titles_without_primary(
+        db: &SqlitePool,
+        media_id: Uuid,
+    ) -> Result<Vec<(MetadataLanguage, String)>, sqlx::Error> {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT mt.language, mt.title FROM media_translations mt \
+             WHERE mt.media_id = ? AND mt.title <> '' \
+               AND NOT EXISTS (SELECT 1 FROM media_images mi \
+                 WHERE mi.media_id = mt.media_id AND mi.image_type = 'primary' \
+                   AND mi.language = mt.language) \
+             ORDER BY mt.language",
+        )
+        .bind(media_id)
+        .fetch_all(db)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(language, title)| {
+                language
+                    .parse()
+                    .ok()
+                    .map(|language| (language, title))
+            })
+            .collect())
+    }
+
     /// Translation per media id for `language`, taking each field from the
     /// full tag's row before its primary subtag's (`pt-br`, then `pt`). The
     /// result carries the most specific row's language and source.
@@ -272,13 +300,14 @@ impl MediaTranslation {
     /// Apply an item edit by an admin who reads `language`. A posted value
     /// equal to what the admin was shown is not an edit. A row left with no
     /// text is deleted, so provider text returns on the next refresh.
+    /// Returns whether the stored title changed.
     pub async fn save_edit(
         db: &SqlitePool,
         media: &Media,
         language: &MetadataLanguage,
         name: Option<&str>,
         overview: Option<&str>,
-    ) -> Result<(), sqlx::Error> {
+    ) -> Result<bool, sqlx::Error> {
         let rows = Self::rows_for_media_ids(db, &[media.id], language)
             .await?
             .remove(&media.id)
@@ -339,11 +368,10 @@ impl MediaTranslation {
             };
         let title = edited(name, shown_title, stored_title);
         let description = edited(overview, shown_description, stored_description);
+        let title_changed = title.as_deref() != stored_title;
 
-        if title.as_deref() == stored_title
-            && description.as_deref() == stored_description
-        {
-            return Ok(());
+        if !title_changed && description.as_deref() == stored_description {
+            return Ok(false);
         }
         if title.is_none() && description.is_none() {
             sqlx::query(
@@ -353,7 +381,7 @@ impl MediaTranslation {
             .bind(language.as_str())
             .execute(db)
             .await?;
-            return Ok(());
+            return Ok(title_changed);
         }
         Self::set_manual(
             db,
@@ -362,7 +390,8 @@ impl MediaTranslation {
             title.as_deref(),
             description.as_deref(),
         )
-        .await
+        .await?;
+        Ok(title_changed)
     }
 
     /// Server-language names for genre names shown to a reader of
@@ -416,8 +445,9 @@ impl MediaTranslation {
             .collect())
     }
 
-    /// Delete provider text and images for languages no user reads any
-    /// more, keeping each kept language's fallback tags. Manual rows and
+    /// Delete provider text and images, and generated collection covers, for
+    /// languages no user reads any more, keeping each kept language's
+    /// fallback tags. The covers' files are removed too. Manual rows and
     /// uploaded images are kept.
     pub async fn prune_provider_rows(
         db: &SqlitePool,
@@ -427,11 +457,7 @@ impl MediaTranslation {
             .iter()
             .flat_map(MetadataLanguage::fallbacks)
             .collect();
-        let mut deleted = 0;
-        for delete in [
-            "DELETE FROM media_translations WHERE source = 'provider'",
-            "DELETE FROM media_images WHERE language IS NOT NULL AND path LIKE 'http%'",
-        ] {
+        let query = |delete: &str| {
             let mut qb = sqlx::QueryBuilder::new(delete);
             if !tags.is_empty() {
                 qb.push(" AND language NOT IN (");
@@ -441,11 +467,29 @@ impl MediaTranslation {
                 }
                 qb.push(")");
             }
-            deleted += qb
+            qb
+        };
+        let mut deleted =
+            query("DELETE FROM media_translations WHERE source = 'provider'")
                 .build()
                 .execute(db)
                 .await?
                 .rows_affected();
+        let mut images = query(
+            "DELETE FROM media_images WHERE language IS NOT NULL \
+             AND (path LIKE 'http%' OR path LIKE '%.generated.%')",
+        );
+        images.push(" RETURNING path");
+        let paths: Vec<String> = images
+            .build_query_scalar()
+            .fetch_all(db)
+            .await?;
+        deleted += paths.len() as u64;
+        for path in paths
+            .iter()
+            .filter(|path| path.contains(".generated."))
+        {
+            let _ = tokio::fs::remove_file(path).await;
         }
         Ok(deleted)
     }
@@ -1490,6 +1534,63 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(found.contains_key(&m.id), present, "{tag}");
+        }
+    }
+
+    /// Pruning a language drops its generated collection covers, rows and
+    /// files, and keeps an admin's upload.
+    #[tokio::test]
+    async fn prune_removes_generated_covers_and_keeps_uploads() {
+        let db = test_db().await;
+        let m = insert_movie(&db, "Comedy").await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut files = Vec::new();
+        for (tag, name) in [
+            ("fr", "primary.fr.generated.jpg"),
+            ("de", "primary.de.jpg"),
+            ("es", "primary.es.generated.jpg"),
+        ] {
+            let path = dir
+                .path()
+                .join(name);
+            std::fs::write(&path, b"cover").unwrap();
+            MediaImage::save_translated(
+                &db,
+                m.id,
+                ImageKind::Primary,
+                &lang(tag),
+                path.to_str()
+                    .unwrap(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            files.push(path);
+        }
+        let removed = MediaTranslation::prune_provider_rows(
+            &db,
+            &[lang("es")]
+                .into_iter()
+                .collect(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(removed, 1, "only the French generated cover goes");
+        for ((tag, present), file) in [("fr", false), ("de", true), ("es", true)]
+            .into_iter()
+            .zip(&files)
+        {
+            let found = MediaImage::get_translated(
+                &db,
+                &[m.id],
+                &lang(tag),
+                ImageKind::Primary,
+            )
+            .await
+            .unwrap();
+            assert_eq!(found.contains_key(&m.id), present, "{tag}");
+            assert_eq!(file.exists(), present, "{tag}");
         }
     }
 

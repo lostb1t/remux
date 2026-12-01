@@ -4309,8 +4309,10 @@ pub async fn update_item(
         )
         .await;
 
+    // A generated collection cover shows the title in each language.
+    let mut retitled_cover = false;
     if let Some(language) = &editor_language {
-        db::MediaTranslation::save_edit(
+        retitled_cover = db::MediaTranslation::save_edit(
             &state
                 .ctx
                 .db,
@@ -4324,7 +4326,8 @@ pub async fn update_item(
                 .as_deref(),
         )
         .await
-        .context_bad_request("Failed to save translation")?;
+        .context_bad_request("Failed to save translation")?
+            && media.kind == db::MediaKind::Collection;
     } else {
         if let Some(name) = payload.name {
             media.title = name;
@@ -4365,6 +4368,21 @@ pub async fn update_item(
         )
         .await
         .context_bad_request("Failed to save item")?;
+    if retitled_cover && let Some(language) = &editor_language {
+        ImageService::retitle_language_cover(
+            &state
+                .ctx
+                .config
+                .data_dir,
+            &media,
+            language,
+            &state
+                .ctx
+                .db,
+        )
+        .await
+        .context_internal("Failed to regenerate collection image")?;
+    }
     if clear_description {
         db::Media::clear_description(
             &state
