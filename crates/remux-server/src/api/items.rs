@@ -1157,15 +1157,14 @@ pub async fn get_items(
                     .await;
             remote_titles = titles;
             result.total_count += remote.len();
+            let page: Vec<db::Media> =
+                remote_credits_page(remote, start, limit, local_total, local_on_page)
+                    .collect();
+            // Only the listed stubs can be opened from this page.
+            crate::addons::stash_remote_stubs(&state.ctx, &page);
             result
                 .records
-                .extend(remote_credits_page(
-                    remote,
-                    start,
-                    limit,
-                    local_total,
-                    local_on_page,
-                ));
+                .extend(page);
         }
     }
 
@@ -10114,6 +10113,108 @@ mod tests {
                 .map(|items| items.is_empty())
                 .unwrap_or(false)
         );
+    }
+
+    /// A person page lists the person's other titles from TMDB, and only the
+    /// ones on the returned page are held so they open: a page request no
+    /// longer holds the whole filmography.
+    #[tokio::test]
+    async fn person_page_holds_only_the_remote_credits_it_lists() {
+        let tmdb = httpmock::MockServer::start_async().await;
+        tmdb.mock(|when, then| {
+            when.path("/person/31/combined_credits");
+            then.status(200)
+                .json_body(serde_json::json!({
+                    "cast": [
+                        { "id": 13, "media_type": "movie", "title": "Forrest Gump", "release_date": "1994-06-23", "popularity": 50.0 },
+                        { "id": 129, "media_type": "movie", "title": "Spirited Away", "release_date": "2001-07-20", "popularity": 40.0 }
+                    ],
+                    "crew": []
+                }));
+        });
+        let (server, guard) =
+            crate::integration_test::new_test_server_with_config(crate::Config {
+                database_url: Some("sqlite::memory:".into()),
+                torrent_http_port: None,
+                torrent_peer_port: None,
+                disable_dht: true,
+                disable_startup_tasks: true,
+                tmdb_base_url: tmdb.base_url(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let token = server
+            .post("/users/authenticatebyname")
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_static(crate::integration_test::AUTH_HEADER),
+            )
+            .json(&serde_json::json!({ "Username": "test", "Pw": "test" }))
+            .await
+            .json::<serde_json::Value>()["AccessToken"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let auth = HeaderValue::from_str(&auth_header_with_token(&token)).unwrap();
+        let ctx = &guard.0;
+        let external_ids = db::ExternalIds {
+            tmdb: Some(31),
+            ..Default::default()
+        };
+        let mut person = db::Media {
+            id: Uuid::from(&db::MediaIdRaw {
+                kind: db::MediaKind::Person,
+                external_ids: external_ids.clone(),
+                season: None,
+                episode: None,
+            }),
+            title: "Tom Hanks".into(),
+            kind: db::MediaKind::Person,
+            external_ids,
+            ..Default::default()
+        };
+        person
+            .save(&ctx.db)
+            .await
+            .unwrap();
+        let held = |tmdb: &str| {
+            ctx.store
+                .get::<db::Media>(
+                    crate::common::stable_media_uuid(&db::MediaKind::Movie, tmdb)
+                        .to_string(),
+                )
+                .is_some()
+        };
+        let page = |start: u32| {
+            server
+                .get("/items")
+                .add_header(http::header::AUTHORIZATION, auth.clone())
+                .add_query_param(
+                    "PersonIds",
+                    person
+                        .id
+                        .to_string(),
+                )
+                .add_query_param("Recursive", "true")
+                .add_query_param("StartIndex", start.to_string())
+                .add_query_param("Limit", "1")
+        };
+
+        let first: serde_json::Value = page(0)
+            .await
+            .json();
+        assert_eq!(first["Items"][0]["Name"], "Spirited Away");
+        assert_eq!(first["TotalRecordCount"], 2);
+        assert!(held("tmdb:129"));
+        assert!(!held("tmdb:13"), "not on this page");
+
+        let second: serde_json::Value = page(1)
+            .await
+            .json();
+        assert_eq!(second["Items"][0]["Name"], "Forrest Gump");
+        assert_eq!(second["TotalRecordCount"], 2);
+        assert!(held("tmdb:13"));
     }
 
     /// Dropping POST /items/{id} part-way (the client disconnects or times

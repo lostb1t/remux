@@ -4534,13 +4534,6 @@ mod tests {
             .person_credits(&person, ctx, None, None)
             .await
             .0;
-        let forrest = common::stable_media_uuid(&db::MediaKind::Movie, "tmdb:13");
-        assert!(
-            ctx.store
-                .get::<db::Media>(forrest.to_string())
-                .is_some(),
-            "a credit opens like a remote search result"
-        );
         assert_eq!(
             titles(first),
             vec!["Band of Brothers", "Forrest Gump", "Announced"],

@@ -780,7 +780,7 @@ async fn merge_remote_results(
 }
 
 /// Holds remote stubs for an hour, so opening one imports it.
-fn stash_remote_stubs(ctx: &AppContext, stubs: &[db::Media]) {
+pub(crate) fn stash_remote_stubs(ctx: &AppContext, stubs: &[db::Media]) {
     for m in stubs {
         ctx.store
             .save(m.id.to_string(), m.clone(), Duration::from_secs(3600));
@@ -3411,7 +3411,8 @@ impl AddonService {
     }
 
     /// The titles `person` is credited on that aren't stored yet, as remote
-    /// stubs: opening one imports it, the same as a remote search result.
+    /// stubs. The caller stashes the ones it lists (`stash_remote_stubs`), so
+    /// opening one imports it, the same as a remote search result.
     /// Also returns their titles in `language` where they differ. Asks the
     /// person addons the user may search with; nothing is fetched for anyone
     /// who isn't opening a person page.
@@ -3485,7 +3486,6 @@ impl AddonService {
                 .map(|m| m.id)
                 .collect();
         credits.retain(|m| !stored.contains(&m.id));
-        stash_remote_stubs(ctx, &credits);
         translated.retain(|id, _| {
             credits
                 .iter()
