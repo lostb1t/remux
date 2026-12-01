@@ -4,8 +4,8 @@ use anyhow::Result;
 use chrono::NaiveDateTime;
 use futures::TryStreamExt;
 use serde::{
-    de::{Deserializer as _, SeqAccess, Visitor},
     Deserialize,
+    de::{Deserializer as _, SeqAccess, Visitor},
 };
 use tokio_util::io::{StreamReader, SyncIoBridge};
 use uuid::Uuid;
