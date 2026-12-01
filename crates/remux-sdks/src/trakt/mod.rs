@@ -501,6 +501,25 @@ pub fn trakt_client(
         .with_retry(crate::ExponentialBackoff::builder().build_with_max_retries(3)))
 }
 
+/// Client for the `/oauth` endpoints (device code, device token, refresh,
+/// revoke). Unlike [`trakt_client`] it never retries and never sleeps on a
+/// header-less 429:
+/// - a device-token poll answered with 429 ("slow down") must come back to
+///   the caller at once, which then waits for the next poll itself;
+/// - Trakt rotates the refresh token on every successful refresh, so a
+///   replayed refresh after a server-side success would be refused and sign
+///   the user out.
+pub fn trakt_oauth_client(
+    client_id: &str,
+    base_url: &str,
+) -> Result<RestClient<TraktAuth>, url::ParseError> {
+    Ok(RestClient::new(base_url)?
+        .with_default_retry_after(std::time::Duration::ZERO)
+        .with_auth(TraktAuth {
+            client_id: client_id.to_string(),
+        }))
+}
+
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
@@ -510,6 +529,56 @@ mod tests {
 
     fn client(server: &MockServer) -> RestClient<TraktAuth> {
         trakt_client("cid", &server.base_url()).unwrap()
+    }
+
+    fn oauth_client(server: &MockServer) -> RestClient<TraktAuth> {
+        trakt_oauth_client("cid", &server.base_url()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_slow_down_poll_returns_at_once_without_a_retry() {
+        let server = MockServer::start();
+        let mock = server.mock(|when, then| {
+            when.method(POST)
+                .path("/oauth/device/token");
+            then.status(429);
+        });
+
+        let started = std::time::Instant::now();
+        let err = oauth_client(&server)
+            .execute(DeviceTokenEndpoint {
+                device_code: "dev".into(),
+                client_id: "cid".into(),
+                client_secret: "secret".into(),
+            })
+            .await
+            .err()
+            .unwrap();
+
+        assert!(matches!(err, ClientError::RateLimited { .. }), "got {err}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        mock.assert_hits(1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_refresh_is_sent_only_once() {
+        let server = MockServer::start();
+        let mock = server.mock(|when, then| {
+            when.method(POST)
+                .path("/oauth/token");
+            then.status(503);
+        });
+
+        let result = oauth_client(&server)
+            .execute(RefreshTokenEndpoint {
+                refresh_token: "rt".into(),
+                client_id: "cid".into(),
+                client_secret: "secret".into(),
+            })
+            .await;
+
+        assert!(result.is_err());
+        mock.assert_hits(1);
     }
 
     #[tokio::test]
@@ -531,7 +600,7 @@ mod tests {
                 }));
         });
 
-        let code = client(&server)
+        let code = oauth_client(&server)
             .execute(DeviceCodeEndpoint {
                 client_id: "cid".into(),
             })
@@ -566,7 +635,7 @@ mod tests {
                 }));
         });
 
-        let token = client(&server)
+        let token = oauth_client(&server)
             .execute(DeviceTokenEndpoint {
                 device_code: "dev".into(),
                 client_id: "cid".into(),
@@ -592,7 +661,7 @@ mod tests {
             then.status(400);
         });
 
-        let err = client(&server)
+        let err = oauth_client(&server)
             .execute(DeviceTokenEndpoint {
                 device_code: "dev".into(),
                 client_id: "cid".into(),
@@ -653,7 +722,7 @@ mod tests {
                 }));
         });
 
-        let token = client(&server)
+        let token = oauth_client(&server)
             .execute(RefreshTokenEndpoint {
                 refresh_token: "rt".into(),
                 client_id: "cid".into(),
