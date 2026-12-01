@@ -558,6 +558,8 @@ pub async fn remove_playlist_items(
         &state
             .ctx
             .db,
+        &id,
+        db::RelationRole::Playlist,
         &q.entry_ids,
     )
     .await?;
@@ -759,6 +761,70 @@ mod tests {
             visible_playlist_ids(&db, other.id)
                 .await
                 .contains(&pl.id)
+        );
+    }
+
+    /// GHSA-hr7w: removing entries through one playlist never removes
+    /// another playlist's entries, even when their ids are sent.
+    #[tokio::test]
+    async fn removing_entries_stays_within_the_playlist() {
+        let db = test_db().await;
+        let alice = insert_user(&db).await;
+        let bob = insert_user(&db).await;
+        let mine = insert_playlist(&db, &alice, false).await;
+        let theirs = insert_playlist(&db, &bob, true).await;
+        let mut track = db::Media {
+            title: "Track".to_string(),
+            kind: db::MediaKind::Movie,
+            external_ids: db::ExternalIds {
+                tmdb: Some(9_000_901),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        track
+            .save(&db)
+            .await
+            .unwrap();
+        for playlist in [&mine, &theirs] {
+            db::MediaRelation::add_playlist_items(&db, &playlist.id, &[track.id])
+                .await
+                .unwrap();
+        }
+        let entries = async |playlist: &db::Media| {
+            db::MediaRelation::get_playlist_items(&db, &playlist.id)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|r| r.relation_id)
+                .collect::<Vec<_>>()
+        };
+        let bobs = entries(&theirs).await;
+
+        db::MediaRelation::delete_by_relation_ids(
+            &db,
+            &mine.id,
+            db::RelationRole::Playlist,
+            &bobs,
+        )
+        .await
+        .unwrap();
+        assert_eq!(entries(&theirs).await, bobs, "bob's entry is untouched");
+
+        let alices = entries(&mine).await;
+        db::MediaRelation::delete_by_relation_ids(
+            &db,
+            &mine.id,
+            db::RelationRole::Playlist,
+            &alices,
+        )
+        .await
+        .unwrap();
+        assert!(
+            entries(&mine)
+                .await
+                .is_empty(),
+            "her own entry is removed"
         );
     }
 }
