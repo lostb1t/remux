@@ -368,13 +368,27 @@ pub async fn users_authenticatebyname(
     auth_header: auth::JellyfinAuthHeader,
     Json(data): Json<api::AuthenticateUserByName>,
 ) -> Result<impl IntoResponse> {
+    let username = data
+        .username
+        .as_deref()
+        .unwrap_or("");
+    // As in Jellyfin, this sign-in logs out the device's sessions that
+    // existed when it started, and sign-ins that overlap it keep theirs.
+    let earlier_tokens = auth::Device::tokens_at_sign_in(
+        &state
+            .ctx
+            .db,
+        username,
+        auth_header
+            .device_id
+            .as_deref(),
+    )
+    .await?;
     let user = User::authenticate(
         &state
             .ctx
             .db,
-        data.username
-            .as_deref()
-            .unwrap_or(""),
+        username,
         data.pw
             .as_deref()
             .unwrap_or(""),
@@ -384,10 +398,11 @@ pub async fn users_authenticatebyname(
     require_enabled(&user)?;
     let device = auth::Device::new_from_header(auth_header, &user)?;
     device
-        .save(
+        .save_sign_in(
             &state
                 .ctx
                 .db,
+            &earlier_tokens,
         )
         .await?;
 
@@ -2402,6 +2417,184 @@ mod e2e_tests {
     };
     use http::header::HeaderValue;
     use serde_json::json;
+
+    const OTHER_DEVICE: &str = "MediaBrowser Client=\"Test\", Device=\"Other\", DeviceId=\"other-device\", Version=\"1.0.0\"";
+
+    async fn sign_in(
+        server: &axum_test::TestServer,
+        auth_header: &'static str,
+    ) -> String {
+        let resp = server
+            .post("/users/authenticatebyname")
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_static(auth_header),
+            )
+            .json(&json!({ "Username": "test", "Pw": "test" }))
+            .await;
+        resp.assert_status_ok();
+        resp.json::<serde_json::Value>()["AccessToken"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    async fn assert_token_works(server: &axum_test::TestServer, token: &str) {
+        server
+            .get("/users/me")
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth_header_with_token(token)).unwrap(),
+            )
+            .await
+            .assert_status_ok();
+    }
+
+    async fn assert_token_rejected(server: &axum_test::TestServer, token: &str) {
+        server
+            .get("/users/me")
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth_header_with_token(token)).unwrap(),
+            )
+            .expect_failure()
+            .await
+            .assert_status(StatusCode::UNAUTHORIZED);
+    }
+
+    /// Sequential sign-ins: each one replaces the device's earlier token, as
+    /// in Jellyfin and before.
+    #[tokio::test]
+    async fn sign_in_replaces_the_devices_earlier_token() {
+        let (server, _guard, a) = authenticated_server().await;
+        let b = sign_in(&server, AUTH_HEADER).await;
+        assert_token_rejected(&server, &a).await;
+        assert_token_works(&server, &b).await;
+    }
+
+    async fn logout(server: &axum_test::TestServer, token: &str) {
+        server
+            .post("/sessions/logout")
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth_header_with_token(token)).unwrap(),
+            )
+            .await
+            .assert_status(StatusCode::NO_CONTENT);
+    }
+
+    async fn parallel_sign_ins(
+        server: &axum_test::TestServer,
+        n: usize,
+    ) -> Vec<String> {
+        futures::future::join_all((0..n).map(|_| sign_in(server, AUTH_HEADER))).await
+    }
+
+    /// Several sign-ins from one device at once (a client starting several
+    /// components, or retrying) each get their own row and a token that
+    /// works, as in Jellyfin, while the token from before them is revoked.
+    /// The next sign-in ends them all.
+    #[tokio::test]
+    async fn overlapping_sign_ins_all_keep_working_tokens() {
+        let (server, guard, first) = authenticated_server().await;
+        let tokens = parallel_sign_ins(&server, 5).await;
+        for token in &tokens {
+            assert_token_works(&server, token).await;
+        }
+        assert_token_rejected(&server, &first).await;
+        let rows: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM devices WHERE id = 'test-device'")
+                .fetch_one(
+                    &guard
+                        .0
+                        .db,
+                )
+                .await
+                .unwrap();
+        assert_eq!(rows, 5);
+
+        let next = sign_in(&server, AUTH_HEADER).await;
+        for token in &tokens {
+            assert_token_rejected(&server, token).await;
+        }
+        assert_token_works(&server, &next).await;
+    }
+
+    /// Logging out ends that sign-in only, as in Jellyfin: the device's
+    /// overlapping sign-ins keep working.
+    #[tokio::test]
+    async fn logout_ends_only_its_own_sign_in() {
+        let (server, _guard, _first) = authenticated_server().await;
+        let tokens = parallel_sign_ins(&server, 2).await;
+        logout(&server, &tokens[0]).await;
+        assert_token_rejected(&server, &tokens[0]).await;
+        assert_token_works(&server, &tokens[1]).await;
+        logout(&server, &tokens[1]).await;
+        assert_token_rejected(&server, &tokens[1]).await;
+    }
+
+    /// Revoking a device ends all of its sign-ins and leaves other devices
+    /// alone.
+    #[tokio::test]
+    async fn revoking_a_device_ends_all_its_sign_ins() {
+        let (server, _guard, _first) = authenticated_server().await;
+        let tokens = parallel_sign_ins(&server, 3).await;
+        let admin = sign_in(&server, OTHER_DEVICE).await;
+        server
+            .delete("/devices")
+            .add_query_param("id", "test-device")
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth_header_with_token(&admin)).unwrap(),
+            )
+            .await
+            .assert_status_success();
+        for token in &tokens {
+            assert_token_rejected(&server, token).await;
+        }
+        assert_token_works(&server, &admin).await;
+    }
+
+    /// A device with several sign-ins is listed once, in the device list and
+    /// in the sessions.
+    #[tokio::test]
+    async fn device_with_several_sign_ins_is_listed_once() {
+        let (server, _guard, _first) = authenticated_server().await;
+        let tokens = parallel_sign_ins(&server, 3).await;
+        let auth = HeaderValue::from_str(&auth_header_with_token(&tokens[0])).unwrap();
+        let devices = server
+            .get("/devices")
+            .add_header(http::header::AUTHORIZATION, auth.clone())
+            .await
+            .json::<serde_json::Value>();
+        let listed = devices["Items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| d["Id"] == "test-device")
+            .count();
+        assert_eq!(listed, 1, "{devices}");
+        let sessions = server
+            .get("/sessions")
+            .add_header(http::header::AUTHORIZATION, auth)
+            .await
+            .json::<serde_json::Value>();
+        let listed = sessions
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|s| s["DeviceId"] == "test-device")
+            .count();
+        assert_eq!(listed, 1, "{sessions}");
+    }
+
+    #[tokio::test]
+    async fn sign_in_on_one_device_leaves_other_devices_alone() {
+        let (server, _guard, _a) = authenticated_server().await;
+        let other = sign_in(&server, OTHER_DEVICE).await;
+        sign_in(&server, AUTH_HEADER).await;
+        assert_token_works(&server, &other).await;
+    }
 
     #[tokio::test]
     async fn unified_resume_regression() {

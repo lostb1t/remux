@@ -11,6 +11,21 @@ use uuid::Uuid;
 
 use crate::{AppState, common::get_uuid, db};
 
+/// A device has a row per sign-in (see [`Device::save_sign_in`]). Device lists
+/// read from this CTE, `device_rows`, which keeps each device's most recently
+/// active row, so a device shows up once.
+const DEVICE_ROWS: &str = r#"
+    WITH device_rows AS (
+        SELECT * FROM devices d0
+        WHERE d0.rowid = (
+            SELECT d1.rowid FROM devices d1
+            WHERE d1.user_id = d0.user_id AND d1.id = d0.id
+            ORDER BY d1.last_activity_at DESC, d1.rowid DESC
+            LIMIT 1
+        )
+    )
+"#;
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, sqlx::FromRow)]
 #[serde(rename_all = "PascalCase")]
 pub struct Device {
@@ -70,16 +85,85 @@ impl Device {
         crate::jellyfin_client::from_device(self)
     }
 
+    /// Sign this device in with its access token: insert a row for it and
+    /// delete the device's other rows, so their tokens stop working.
     pub async fn save(&self, db: &SqlitePool) -> Result<()> {
+        self.save_replacing(db, None)
+            .await
+    }
+
+    /// The tokens this user's device holds now. A sign-in reads them when it
+    /// starts and passes them to [`Self::save_sign_in`].
+    pub async fn tokens_at_sign_in(
+        db: &SqlitePool,
+        username: &str,
+        device_id: Option<&str>,
+    ) -> Result<Vec<String>> {
+        let Some(device_id) = device_id else {
+            return Ok(Vec::new());
+        };
+        let tokens = sqlx::query_scalar(
+            r#"
+            SELECT d.access_token
+            FROM devices d
+            JOIN users u ON u.id = d.user_id
+            WHERE u.username = ?1 AND d.id = ?2
+            "#,
+        )
+        .bind(username)
+        .bind(device_id)
+        .fetch_all(db)
+        .await?;
+        Ok(tokens)
+    }
+
+    /// Insert a row for this sign-in and delete the device's rows whose tokens
+    /// are in `earlier_tokens` (from [`Self::tokens_at_sign_in`]).
+    ///
+    /// As in Jellyfin, each sign-in has its own row and logs out only the rows
+    /// that existed when it started, so sign-ins from one device that overlap
+    /// (a client starting several components at once, or retrying) all keep a
+    /// working token. The device's next sign-in ends them all.
+    pub async fn save_sign_in(
+        &self,
+        db: &SqlitePool,
+        earlier_tokens: &[String],
+    ) -> Result<()> {
+        self.save_replacing(db, Some(earlier_tokens))
+            .await
+    }
+
+    /// Insert this row, carrying over the device's per-device state, then
+    /// delete the device's other rows: those in `replace`, or all of them.
+    async fn save_replacing(
+        &self,
+        db: &SqlitePool,
+        replace: Option<&[String]>,
+    ) -> Result<()> {
+        let replace = replace
+            .map(serde_json::to_string)
+            .transpose()?;
+        let mut tx = db
+            .begin()
+            .await?;
         sqlx::query(
             r#"
             INSERT INTO devices
-                (user_id, access_token, id, name, app_name, app_version, created_at)
-            VALUES
-                (?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(id, user_id) DO UPDATE SET
-                name = excluded.name,
-                access_token = excluded.access_token,
+                (user_id, access_token, id, name, app_name, app_version, created_at,
+                 capabilities, device_profile, is_4k_capable, remote_ip)
+            SELECT ?1, ?2, ?3, ?4, ?5, ?6, COALESCE(prev.created_at, ?7),
+                prev.capabilities, prev.device_profile, prev.is_4k_capable,
+                prev.remote_ip
+            FROM (SELECT 1)
+            LEFT JOIN (
+                SELECT * FROM devices
+                WHERE user_id = ?1 AND id = ?3
+                ORDER BY last_activity_at DESC, rowid DESC
+                LIMIT 1
+            ) prev
+            WHERE true
+            ON CONFLICT(access_token) DO UPDATE SET
+                name        = excluded.name,
                 app_name    = excluded.app_name,
                 app_version = excluded.app_version
             "#,
@@ -91,8 +175,23 @@ impl Device {
         .bind(&self.app_name)
         .bind(&self.app_version)
         .bind(Utc::now())
-        .execute(db)
+        .execute(&mut *tx)
         .await?;
+        sqlx::query(
+            r#"
+            DELETE FROM devices
+            WHERE user_id = ?1 AND id = ?2 AND access_token != ?3
+                AND (?4 IS NULL OR access_token IN (SELECT value FROM json_each(?4)))
+            "#,
+        )
+        .bind(self.user_id)
+        .bind(&self.id)
+        .bind(&self.access_token)
+        .bind(replace)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit()
+            .await?;
 
         Ok(())
     }
@@ -144,7 +243,8 @@ impl Device {
 
     pub async fn get_by_id(db: &SqlitePool, device_id: &str) -> Result<Option<Self>> {
         sqlx::query_as::<_, Self>(
-            "SELECT * FROM devices WHERE lower(id) = lower(?1) LIMIT 1",
+            "SELECT * FROM devices WHERE lower(id) = lower(?1) \
+             ORDER BY last_activity_at DESC, rowid DESC LIMIT 1",
         )
         .bind(device_id)
         .fetch_optional(db)
@@ -163,34 +263,17 @@ impl Device {
                 - Duration::from_std(duration)
                     .map_err(|e| anyhow::anyhow!("invalid duration: {e}"))?;
 
-            sqlx::query_as::<_, Self>(
-                r#"
-
-            SELECT *
-
-            FROM devices
-
-            WHERE last_activity_at >= ?
-
-            ORDER BY name
-
-            "#,
-            )
+            sqlx::query_as::<_, Self>(&format!(
+                "{DEVICE_ROWS} SELECT * FROM device_rows \
+                 WHERE last_activity_at >= ? ORDER BY name"
+            ))
             .bind(since)
             .fetch_all(db)
             .await?
         } else {
-            sqlx::query_as::<_, Self>(
-                r#"
-
-            SELECT *
-
-            FROM devices
-
-            ORDER BY name
-
-            "#,
-            )
+            sqlx::query_as::<_, Self>(&format!(
+                "{DEVICE_ROWS} SELECT * FROM device_rows ORDER BY name"
+            ))
             .fetch_all(db)
             .await?
         };
@@ -208,16 +291,16 @@ impl Device {
         username_filter: Option<&str>,
     ) -> Result<(Vec<Self>, i64)> {
         let (total, items) = if let Some(pattern) = username_filter {
-            let total: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM devices d JOIN users u ON d.user_id = u.id WHERE lower(u.username) LIKE ?",
-            )
+            let total: i64 = sqlx::query_scalar(&format!(
+                "{DEVICE_ROWS} SELECT COUNT(*) FROM device_rows d JOIN users u ON d.user_id = u.id WHERE lower(u.username) LIKE ?"
+            ))
             .bind(pattern)
             .fetch_one(db)
             .await?;
 
-            let items = sqlx::query_as::<_, Self>(
-                "SELECT d.* FROM devices d JOIN users u ON d.user_id = u.id WHERE lower(u.username) LIKE ? ORDER BY d.name LIMIT ? OFFSET ?",
-            )
+            let items = sqlx::query_as::<_, Self>(&format!(
+                "{DEVICE_ROWS} SELECT d.* FROM device_rows d JOIN users u ON d.user_id = u.id WHERE lower(u.username) LIKE ? ORDER BY d.name LIMIT ? OFFSET ?"
+            ))
             .bind(pattern)
             .bind(limit)
             .bind(offset)
@@ -226,13 +309,15 @@ impl Device {
 
             (total, items)
         } else {
-            let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM devices")
-                .fetch_one(db)
-                .await?;
-
-            let items = sqlx::query_as::<_, Self>(
-                "SELECT * FROM devices ORDER BY name LIMIT ? OFFSET ?",
+            let total: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM (SELECT DISTINCT user_id, id FROM devices)",
             )
+            .fetch_one(db)
+            .await?;
+
+            let items = sqlx::query_as::<_, Self>(&format!(
+                "{DEVICE_ROWS} SELECT * FROM device_rows ORDER BY name LIMIT ? OFFSET ?"
+            ))
             .bind(limit)
             .bind(offset)
             .fetch_all(db)
@@ -244,6 +329,8 @@ impl Device {
         Ok((items, total))
     }
 
+    /// Log out one sign-in: delete the row of this token only, as in Jellyfin.
+    /// The device's other sign-ins keep working.
     pub async fn delete_by_access_token(db: &SqlitePool, token: &str) -> Result<bool> {
         let result = sqlx::query("DELETE FROM devices WHERE access_token = ?")
             .bind(token)
@@ -252,6 +339,7 @@ impl Device {
         Ok(result.rows_affected() > 0)
     }
 
+    /// Revoke a device: delete all of its rows.
     pub async fn delete_by_id(
         db: &SqlitePool,
         device_id: &str,
@@ -352,9 +440,9 @@ impl Device {
         device_id: &str,
         caps: &crate::api::ClientCapabilitiesDto,
     ) -> Result<()> {
-        // devices' primary key is (user_id, id) — a client-supplied device id
-        // is not unique across users, so filtering by id alone can update
-        // another user's device row entirely.
+        // A device is (user_id, id): a client-supplied device id is not unique
+        // across users, so filtering by id alone can update another user's
+        // device. This updates all of the device's rows (one per sign-in).
         sqlx::query(
             "UPDATE devices SET capabilities = ? WHERE user_id = ? AND lower(id) = lower(?)",
         )
@@ -383,8 +471,8 @@ impl Device {
         device_id: &str,
         profile: &remux_sdks::remux::DeviceProfile,
     ) -> Result<()> {
-        // Same reasoning as save_capabilities: devices' primary key is
-        // (user_id, id), so a device id alone can match another user's row.
+        // Same reasoning as save_capabilities: a device is (user_id, id), so a
+        // device id alone can match another user's device.
         sqlx::query(
             "UPDATE devices SET device_profile = ? WHERE user_id = ? AND lower(id) = lower(?)",
         )
@@ -432,14 +520,9 @@ impl Device {
 
     /// Get devices by user ID
     pub async fn get_by_user_id(db: &SqlitePool, user_id: &Uuid) -> Result<Vec<Self>> {
-        let devices = sqlx::query_as::<_, Self>(
-            r#"
-            SELECT *
-            FROM devices
-            WHERE user_id = ?1
-            ORDER BY name
-            "#,
-        )
+        let devices = sqlx::query_as::<_, Self>(&format!(
+            "{DEVICE_ROWS} SELECT * FROM device_rows WHERE user_id = ?1 ORDER BY name"
+        ))
         .bind(user_id)
         .fetch_all(db)
         .await?;
@@ -949,6 +1032,113 @@ mod tests {
         .save(db)
         .await
         .unwrap();
+    }
+
+    async fn token_works(db: &SqlitePool, token: &str) -> bool {
+        Device::get_by_access_token(db, token)
+            .await
+            .unwrap()
+            .is_some()
+    }
+
+    fn sign_in_device(user_id: Uuid, token: &str) -> Device {
+        Device {
+            id: "dev".to_string(),
+            access_token: token
+                .to_string()
+                .into(),
+            user_id,
+            name: "Test Device".to_string(),
+            app_name: "Test".to_string(),
+            app_version: "1.0".to_string(),
+            ..Default::default()
+        }
+    }
+
+    /// As in Jellyfin, a sign-in deletes the device's rows that existed when
+    /// it started, not those of sign-ins that overlap it.
+    #[tokio::test]
+    async fn overlapping_sign_ins_keep_each_others_rows() {
+        let db = test_db().await;
+        let user_id = Uuid::new_v4();
+        sign_in_device(user_id, "old")
+            .save(&db)
+            .await
+            .unwrap();
+        // A and B start together, so both see only "old".
+        let earlier = vec!["old".to_string()];
+        sign_in_device(user_id, "a")
+            .save_sign_in(&db, &earlier)
+            .await
+            .unwrap();
+        sign_in_device(user_id, "b")
+            .save_sign_in(&db, &earlier)
+            .await
+            .unwrap();
+        assert!(!token_works(&db, "old").await);
+        assert!(token_works(&db, "a").await);
+        assert!(token_works(&db, "b").await);
+        assert_eq!(
+            Device::get_by_user_id(&db, &user_id)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // C starts after both and ends them.
+        sign_in_device(user_id, "c")
+            .save(&db)
+            .await
+            .unwrap();
+        assert!(!token_works(&db, "a").await);
+        assert!(!token_works(&db, "b").await);
+        assert!(token_works(&db, "c").await);
+    }
+
+    /// Per-device state is kept across sign-ins and set on all of the
+    /// device's rows.
+    #[tokio::test]
+    async fn per_device_state_survives_a_new_sign_in() {
+        let db = test_db().await;
+        let user_id = Uuid::new_v4();
+        sign_in_device(user_id, "a")
+            .save(&db)
+            .await
+            .unwrap();
+        Device::set_4k_support(
+            &db,
+            user_id,
+            "dev",
+            crate::api::FourKSupport::Unsupported,
+        )
+        .await
+        .unwrap();
+        sign_in_device(user_id, "b")
+            .save_sign_in(&db, &[])
+            .await
+            .unwrap();
+        let b = Device::get_by_access_token(&db, "b")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(b.is_4k_capable, Some(false));
+
+        Device::set_4k_support(
+            &db,
+            user_id,
+            "dev",
+            crate::api::FourKSupport::Supported,
+        )
+        .await
+        .unwrap();
+        for token in ["a", "b"] {
+            let device = Device::get_by_access_token(&db, token)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(device.is_4k_capable, Some(true));
+        }
     }
 
     /// An API key authenticates without a row in `devices`, so its session gets
