@@ -8,7 +8,7 @@ use super::{
     ProgressReporter, Task, TaskCategory, TaskService,
     catalog_import_shared::{
         import_catalog_items, prune_orphaned_playlists,
-        remove_stale_catalog_memberships,
+        remove_stale_catalog_memberships, sync_catalog_collection,
     },
 };
 use crate::{AppContext, common::ItemProgress, db, services::image::ImageService};
@@ -199,6 +199,12 @@ async fn import_catalogs(
         .await?;
 
         catalog_item_progress.set(100.0);
+
+        if cat_info.collection
+            && let Err(e) = sync_catalog_collection(&ctx.db, cat_info).await
+        {
+            warn!(catalog = %full_id, error = %e, "failed to sync catalog collection");
+        }
 
         let real: usize = counts
             .values()

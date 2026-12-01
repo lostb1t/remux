@@ -641,6 +641,7 @@ mod tests {
             enabled: true,
             max_items: None,
             tags: vec![],
+            collection: false,
         };
         db::Media {
             id: collection_id,

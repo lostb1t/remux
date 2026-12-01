@@ -477,6 +477,10 @@ pub struct AddonCatalogDto {
     pub tags: Vec<String>,
     /// Deterministic UUID of the catalog collection item for this catalog.
     pub collection_id: Option<Uuid>,
+    /// Whether a manual collection mirroring this catalog (items and order)
+    /// is kept in sync on every library refresh.
+    #[serde(default)]
+    pub collection: bool,
 }
 
 /// Per-catalog settings update — one entry in `POST /addons/{id}/catalogs`.
@@ -490,6 +494,9 @@ pub struct UpdateAddonCatalogRequest {
     pub max_items: Option<i64>,
     /// Tags to assign to all media in this catalog.
     pub tags: Option<Vec<String>>,
+    /// Keep a manual collection in sync with this catalog. `None` keeps the
+    /// current setting.
+    pub collection: Option<bool>,
 }
 
 fn deserialize_optional<'de, D, T>(d: D) -> Result<Option<T>, D::Error>

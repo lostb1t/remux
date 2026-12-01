@@ -536,6 +536,73 @@ pub async fn import_catalog_items(
     Ok((counts, new_counts))
 }
 
+/// Id of the manual collection that mirrors a catalog, derived from the
+/// catalog's own membership id so it stays the same across refreshes.
+pub fn catalog_collection_id(catalog_collection_id: &Uuid) -> Uuid {
+    Uuid::new_v5(catalog_collection_id, b"manual-collection")
+}
+
+/// Keep the manual collection for `catalog` in sync with its catalog
+/// membership: create it on first run (named after the catalog), then make its
+/// items match the catalog's members in catalog order. An admin's own title,
+/// image and settings are left alone. A collection the admin turned into a
+/// smart collection is no longer touched.
+pub async fn sync_catalog_collection(
+    db: &sqlx::SqlitePool,
+    catalog: &ResolvedCatalog,
+) -> Result<()> {
+    let id = catalog_collection_id(&catalog.collection_id);
+    match db::Media::get_by_id(db, &id).await? {
+        Some(existing) => {
+            if existing.kind != db::MediaKind::Collection
+                || existing.collection_kind != Some(db::CollectionKind::Manual)
+            {
+                debug!(collection = %id, "catalog collection is no longer manual, not syncing");
+                return Ok(());
+            }
+        }
+        None => {
+            let now = chrono::Utc::now().naive_utc();
+            let mut collection = db::Media {
+                id,
+                kind: db::MediaKind::Collection,
+                title: catalog
+                    .name
+                    .clone(),
+                collection_kind: Some(db::CollectionKind::Manual),
+                collection_media_kind: catalog
+                    .collection_media_kind
+                    .clone(),
+                created_at: now,
+                updated_at: now,
+                ..Default::default()
+            };
+            collection
+                .save(db)
+                .await?;
+            info!(collection = %id, catalog = %catalog.catalog_id, "created catalog collection");
+        }
+    }
+
+    let wanted: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT right_media_id FROM media_relations \
+         WHERE left_media_id = ? AND role = 'catalog' ORDER BY weight ASC",
+    )
+    .bind(catalog.collection_id)
+    .fetch_all(db)
+    .await?;
+    let current: Vec<Uuid> = db::MediaRelation::get_collection_items(db, &id)
+        .await?
+        .into_iter()
+        .map(|r| r.right_media_id)
+        .collect();
+    if wanted != current {
+        debug!(collection = %id, count = wanted.len(), "syncing catalog collection items");
+        db::MediaRelation::replace_collection_items(db, &id, &wanted).await?;
+    }
+    Ok(())
+}
+
 /// Every collection that has catalog members. Served by the partial index
 /// `idx_media_relations_catalog`, so it reads the catalog rows only.
 const CATALOG_COLLECTIONS_SQL: &str =
@@ -702,6 +769,7 @@ mod tests {
             enabled: true,
             max_items: None,
             tags: vec![],
+            collection: false,
         };
         let mut collection = db::Media {
             id: collection_id,
@@ -845,6 +913,7 @@ mod tests {
             enabled: true,
             max_items: None,
             tags: vec![],
+            collection: false,
         };
         db::Media {
             id: collection_id,
@@ -955,6 +1024,7 @@ mod tests {
             enabled: true,
             max_items: None,
             tags: vec![],
+            collection: false,
         };
         let mut collection = db::Media {
             id: collection_id,
@@ -1113,5 +1183,188 @@ mod tests {
                 "catalog lookup must not walk every relation (stats: {stats}); plan: {plan}"
             );
         }
+    }
+
+    async fn set_catalog_members(
+        db: &sqlx::SqlitePool,
+        catalog_id: Uuid,
+        members: &[Uuid],
+    ) {
+        sqlx::query(
+            "DELETE FROM media_relations WHERE left_media_id = ? AND role = 'catalog'",
+        )
+        .bind(catalog_id)
+        .execute(db)
+        .await
+        .unwrap();
+        for (weight, member) in members
+            .iter()
+            .enumerate()
+        {
+            sqlx::query(
+                "INSERT INTO media_relations (relation_id, left_media_id, right_media_id, role, weight) \
+                 VALUES (?, ?, ?, 'catalog', ?)",
+            )
+            .bind(Uuid::new_v5(&catalog_id, member.as_bytes()))
+            .bind(catalog_id)
+            .bind(member)
+            .bind(weight as i64)
+            .execute(db)
+            .await
+            .unwrap();
+        }
+    }
+
+    async fn collection_members(db: &sqlx::SqlitePool, id: &Uuid) -> Vec<Uuid> {
+        db::MediaRelation::get_collection_items(db, id)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.right_media_id)
+            .collect()
+    }
+
+    /// A catalog marked as a collection gets a manual collection with the
+    /// catalog's items in catalog order, and later refreshes follow the
+    /// catalog's new order and members without touching the admin's title.
+    #[tokio::test]
+    async fn catalog_collection_follows_catalog_items_and_order() {
+        let db = crate::db::connect("sqlite::memory:", 10_000)
+            .await
+            .unwrap();
+        crate::db::migrate(&db)
+            .await
+            .unwrap();
+        let addon_id = Uuid::new_v4();
+        let catalog = ResolvedCatalog {
+            provider_catalog_id: "top".into(),
+            catalog_id: format!("addon:{addon_id}:top"),
+            collection_id: Uuid::new_v5(&addon_id, b"top"),
+            name: "Top 500".into(),
+            media_kind: Some(db::MediaKind::Movie),
+            collection_media_kind: Some(db::CollectionMediaKind::Movie),
+            enabled: true,
+            max_items: None,
+            tags: vec![],
+            collection: true,
+        };
+        let mut movies = Vec::new();
+        for (n, title) in ["First", "Second", "Third", "Fourth"]
+            .into_iter()
+            .enumerate()
+        {
+            let mut movie = db::Media {
+                kind: db::MediaKind::Movie,
+                title: title.into(),
+                external_ids: db::ExternalIds {
+                    imdb: db::NonEmptyString::try_new(format!("tt925000{n}")).ok(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            movie
+                .save(&db)
+                .await
+                .unwrap();
+            movies.push(movie.id);
+        }
+        let [a, b, c, d] = movies[..] else {
+            unreachable!()
+        };
+
+        set_catalog_members(&db, catalog.collection_id, &[c, a, b]).await;
+        sync_catalog_collection(&db, &catalog)
+            .await
+            .unwrap();
+        let id = catalog_collection_id(&catalog.collection_id);
+        let mut collection = db::Media::get_by_id(&db, &id)
+            .await
+            .unwrap()
+            .expect("catalog collection is created");
+        assert_eq!(collection.title, "Top 500");
+        assert_eq!(collection.kind, db::MediaKind::Collection);
+        assert_eq!(collection.collection_kind, Some(db::CollectionKind::Manual));
+        assert_eq!(collection_members(&db, &id).await, vec![c, a, b]);
+
+        collection.title = "Renamed by admin".into();
+        collection
+            .save(&db)
+            .await
+            .unwrap();
+        set_catalog_members(&db, catalog.collection_id, &[a, d, c]).await;
+        sync_catalog_collection(&db, &catalog)
+            .await
+            .unwrap();
+        assert_eq!(collection_members(&db, &id).await, vec![a, d, c]);
+        let collection = db::Media::get_by_id(&db, &id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(collection.title, "Renamed by admin");
+    }
+
+    /// A catalog collection the admin turned into a smart collection is left alone.
+    #[tokio::test]
+    async fn catalog_collection_leaves_a_smart_collection_alone() {
+        let db = crate::db::connect("sqlite::memory:", 10_000)
+            .await
+            .unwrap();
+        crate::db::migrate(&db)
+            .await
+            .unwrap();
+        let addon_id = Uuid::new_v4();
+        let catalog = ResolvedCatalog {
+            provider_catalog_id: "top".into(),
+            catalog_id: format!("addon:{addon_id}:top"),
+            collection_id: Uuid::new_v5(&addon_id, b"top"),
+            name: "Top".into(),
+            media_kind: Some(db::MediaKind::Movie),
+            collection_media_kind: Some(db::CollectionMediaKind::Movie),
+            enabled: true,
+            max_items: None,
+            tags: vec![],
+            collection: true,
+        };
+        let mut movie = db::Media {
+            kind: db::MediaKind::Movie,
+            title: "Movie".into(),
+            external_ids: db::ExternalIds {
+                imdb: db::NonEmptyString::try_new("tt9250100".to_string()).ok(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        movie
+            .save(&db)
+            .await
+            .unwrap();
+        let id = catalog_collection_id(&catalog.collection_id);
+        let mut smart = db::Media {
+            id,
+            kind: db::MediaKind::Collection,
+            title: "Top".into(),
+            collection_kind: Some(db::CollectionKind::Smart),
+            ..Default::default()
+        };
+        smart
+            .save(&db)
+            .await
+            .unwrap();
+        set_catalog_members(&db, catalog.collection_id, &[movie.id]).await;
+        sync_catalog_collection(&db, &catalog)
+            .await
+            .unwrap();
+        assert!(
+            collection_members(&db, &id)
+                .await
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn catalog_state_without_collection_flag_defaults_to_off() {
+        let state: crate::addons::CatalogState =
+            serde_json::from_str(r#"{"enabled":true,"max_items":null}"#).unwrap();
+        assert!(!state.collection);
     }
 }

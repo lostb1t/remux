@@ -100,6 +100,8 @@ pub struct ResolvedCatalog {
     pub enabled: bool,
     pub max_items: Option<i64>,
     pub tags: Vec<String>,
+    /// Keep a manual collection in sync with this catalog.
+    pub collection: bool,
 }
 
 /// Whether a catalog stream ran to a genuine end. A source flips it to
@@ -1272,6 +1274,7 @@ impl AddonRuntime {
                                 .clone()
                         })
                         .unwrap_or_default(),
+                    collection: state.is_some_and(|s| s.collection),
                     provider_catalog_id: info.provider_catalog_id,
                     name: info.name,
                     media_kind: info.media_kind,
