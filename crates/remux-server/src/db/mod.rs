@@ -52,6 +52,9 @@ pub async fn connect_with_mmap_size(
 ) -> Result<SqlitePool> {
     let opts = SqliteConnectOptions::from_str(url)?
         .journal_mode(SqliteJournalMode::Wal)
+        // Once a checkpoint resets the WAL, truncate the file back to 64 MiB
+        // instead of keeping a write burst's high-water mark on disk forever.
+        .pragma("journal_size_limit", "67108864")
         .synchronous(SqliteSynchronous::Normal)
         .pragma("wal_autocheckpoint", "1000")
         // Reads go through the mmap, so a small per-connection page cache is
@@ -646,6 +649,29 @@ mod tests {
             "the scan found the SQL kind literals ({checked})"
         );
         assert!(bad.is_empty(), "unknown kinds in SQL: {bad:#?}");
+    }
+
+    #[tokio::test]
+    async fn pool_connections_limit_the_wal_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!(
+            "sqlite://{}?mode=rwc",
+            dir.path()
+                .join("db.sqlite")
+                .display()
+        );
+        let db = super::connect(&url, 10_000)
+            .await
+            .unwrap();
+        let mut conn = db
+            .acquire()
+            .await
+            .unwrap();
+        let limit: i64 = sqlx::query_scalar("PRAGMA journal_size_limit")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        assert_eq!(limit, 64 << 20);
     }
 
     /// X shares an imdb id with Y, and Y a tmdb id with Z, so the dedupe maps
