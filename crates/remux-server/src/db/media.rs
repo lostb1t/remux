@@ -5311,14 +5311,7 @@ impl Media {
 
             // GetItemsQuery.tags: item must have ANY of these tags
             if let Some(tags) = &filter.tags {
-                if !tags.is_empty() {
-                    qb.push(" AND EXISTS (SELECT 1 FROM media_tags mt WHERE mt.media_id = media.id AND mt.tag IN (");
-                    let mut sep = qb.separated(", ");
-                    for t in tags {
-                        sep.push_bind(t);
-                    }
-                    qb.push("))");
-                }
+                push_has_any_tag(qb, tags, false);
             }
 
             if let Some(enabled) = &filter.enabled {
@@ -9303,25 +9296,11 @@ fn push_policy_conditions(
     }
 
     if let Some(blocked) = &filter.blocked_tags {
-        if !blocked.is_empty() {
-            qb.push(" AND NOT EXISTS (SELECT 1 FROM media_tags mt WHERE mt.media_id = media.id AND mt.tag IN (");
-            let mut sep = qb.separated(", ");
-            for t in blocked {
-                sep.push_bind(t.clone());
-            }
-            qb.push("))");
-        }
+        push_has_any_tag(qb, blocked, true);
     }
 
     if let Some(allowed) = &filter.allowed_tags {
-        if !allowed.is_empty() {
-            qb.push(" AND EXISTS (SELECT 1 FROM media_tags mt WHERE mt.media_id = media.id AND mt.tag IN (");
-            let mut sep = qb.separated(", ");
-            for t in allowed {
-                sep.push_bind(t.clone());
-            }
-            qb.push("))");
-        }
+        push_has_any_tag(qb, allowed, false);
     }
 
     if let Some(ref f) = filter.policy_filter {
@@ -9713,6 +9692,38 @@ fn push_related_to_any<'a>(
     qb.push("))");
 }
 
+/// SQL for a channel's IPTV group, which counts as one of its tags (the API
+/// returns it in `Tags`). NULL for everything else, so a match on it is wrapped
+/// in `IFNULL(.., 0)` to keep a negated match from turning NULL.
+const CHANNEL_GROUP_TAG_SQL: &str = "CASE WHEN media.kind = 'tv_channel' THEN NULLIF(json_extract(media.external_ids, '$.iptv_group'), '') END";
+
+/// Keep only media that has any of `tags` (or none of them when `negate`).
+/// Matching is case-insensitive like `media_tags.tag`, and a channel's IPTV
+/// group counts as a tag.
+fn push_has_any_tag(
+    qb: &mut sqlx::QueryBuilder<'_, sqlx::Sqlite>,
+    tags: &[String],
+    negate: bool,
+) {
+    if tags.is_empty() {
+        return;
+    }
+    qb.push(if negate { " AND NOT (" } else { " AND (" });
+    qb.push("EXISTS (SELECT 1 FROM media_tags mt WHERE mt.media_id = media.id AND mt.tag IN (");
+    let mut sep = qb.separated(", ");
+    for t in tags {
+        sep.push_bind(t.clone());
+    }
+    qb.push(")) OR IFNULL(")
+        .push(CHANNEL_GROUP_TAG_SQL)
+        .push(" COLLATE NOCASE IN (");
+    let mut sep = qb.separated(", ");
+    for t in tags {
+        sep.push_bind(t.clone());
+    }
+    qb.push("), 0))");
+}
+
 /// played=true — non-correlated IN. Two branches unioned:
 ///   1. Direct: episodes/movies/series marked played themselves.
 ///   2. Rollup: series whose episodes have play_count > 0.
@@ -9757,7 +9768,7 @@ fn push_played_filter<'a>(
 ///
 /// # SQL strategy per field
 /// - `year` / `rating_*` / `certification` — direct column comparison
-/// - `tag` — `media.id IN (SELECT media_id FROM media_tags WHERE ...)`
+/// - `tag` — `media.id IN (SELECT media_id FROM media_tags WHERE ...)`, or a channel's IPTV group
 /// - `genre` / `studio` / `country` / `person` — `media.id IN (SELECT left_media_id FROM media_relations JOIN media WHERE ...)`
 /// - `catalog` / `collection_member` — `media.id IN (SELECT right_media_id FROM media_relations WHERE ...)`
 /// - `has_trailer` — json_array_length check
@@ -10215,13 +10226,13 @@ fn filter_rule_to_sql(
                         .map(|s| s.as_str())
                         .unwrap_or(""));
                     format!(
-                        "media.id IN (SELECT mt.media_id FROM media_tags mt WHERE lower(mt.tag) = lower('{v}'))"
+                        "(media.id IN (SELECT mt.media_id FROM media_tags mt WHERE lower(mt.tag) = lower('{v}')) OR IFNULL(lower({CHANNEL_GROUP_TAG_SQL}) = lower('{v}'), 0))"
                     )
                 }
                 SetOp::In | SetOp::NotIn => {
                     let list = in_list(values)?;
                     format!(
-                        "media.id IN (SELECT mt.media_id FROM media_tags mt WHERE lower(mt.tag) IN ({list}))"
+                        "(media.id IN (SELECT mt.media_id FROM media_tags mt WHERE lower(mt.tag) IN ({list})) OR IFNULL(lower({CHANNEL_GROUP_TAG_SQL}) IN ({list}), 0))"
                     )
                 }
             };

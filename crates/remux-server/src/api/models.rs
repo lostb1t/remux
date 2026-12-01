@@ -1253,7 +1253,9 @@ fn db_media_to_item_inner(
         item.lock_data = Some(false);
         item.is_place_holder = Some(false);
         // Expose the IPTV group (M3U group-title / Xtream category) as a
-        // tag, so clients can group and filter channels by it.
+        // tag, so clients can group and filter channels by it. The tag
+        // filters and the parental tag policy match it in SQL the same way
+        // (`push_has_any_tag` in db/media.rs).
         if let Some(group) = media
             .external_ids
             .iptv_group
@@ -1261,7 +1263,8 @@ fn db_media_to_item_inner(
             .filter(|g| !g.is_empty())
             && !item
                 .tags
-                .contains(group)
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case(group))
         {
             item.tags
                 .push(group.clone());
@@ -1506,6 +1509,7 @@ mod channel_tag_tests {
     fn the_group_is_added_once_next_to_existing_tags() {
         assert_eq!(tags(channel(Some("News"), &["HD"])), vec!["HD", "News"]);
         assert_eq!(tags(channel(Some("News"), &["News"])), vec!["News"]);
+        assert_eq!(tags(channel(Some("News"), &["news"])), vec!["news"]);
     }
 
     #[test]
