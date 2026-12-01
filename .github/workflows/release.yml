@@ -15,35 +15,22 @@ jobs:
     name: Test
     uses: ./.github/workflows/test.yml
 
+  # Hotfix release for the 0.42.x line. semantic-release can't publish a
+  # 0.42.x patch while main's latest release is 0.42.0, so the version is
+  # fixed here and the tag is created with the GitHub release.
   preview:
-    name: Preview release version
+    name: Release version
     needs: test
     runs-on: ubuntu-latest
     outputs:
-      new_release_published: ${{ steps.release.outputs.new_release_published }}
-      new_release_version: ${{ steps.release.outputs.new_release_version }}
+      new_release_published: "true"
+      new_release_version: "0.42.1"
     steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Semantic Release (dry run)
-        id: release
-        uses: cycjimmy/semantic-release-action@v4
-        with:
-          dry_run: true
-          extra_plugins: |
-            semantic-release-cargo
-            @semantic-release/changelog
-            @semantic-release/git
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          CARGO_REGISTRY_TOKEN: "not-publishing-to-crates-io"
+      - run: echo "Releasing 0.42.1 from ${{ github.ref_name }} at ${{ github.sha }}"
 
   build:
     name: Build
     needs: preview
-    if: needs.preview.outputs.new_release_published == 'true'
     uses: ./.github/workflows/build.yml
     with:
       version: ${{ needs.preview.outputs.new_release_version }}
@@ -53,42 +40,9 @@ jobs:
         -t ghcr.io/lostb1t/remux:latest
     secrets: inherit
 
-  semantic-release:
-    name: Semantic Release
-    needs: [preview, build]
-    if: needs.preview.outputs.new_release_published == 'true'
-    runs-on: ubuntu-latest
-    outputs:
-      new_release_version: ${{ steps.release.outputs.new_release_version }}
-      new_release_git_tag: ${{ steps.release.outputs.new_release_git_tag }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          # The branch the release was started on: main, or a maintenance
-          # branch such as 0.42.x for a patch release.
-          ref: ${{ github.ref_name }}
-          token: ${{ secrets.GH_TOKEN }}
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Semantic Release
-        id: release
-        uses: cycjimmy/semantic-release-action@v4
-        with:
-          extra_plugins: |
-            semantic-release-cargo
-            @semantic-release/changelog
-            @semantic-release/git
-        env:
-          GITHUB_TOKEN: ${{ secrets.GH_TOKEN }}
-          CARGO_REGISTRY_TOKEN: "not-publishing-to-crates-io"
-
   publish-release:
     name: Publish release
-    needs: [preview, semantic-release]
-    if: needs.preview.outputs.new_release_published == 'true'
+    needs: [preview, build]
     runs-on: ubuntu-latest
     steps:
       - name: Download server binary (linux-amd64)
@@ -139,12 +93,6 @@ jobs:
           pattern: remux-desktop-*
           merge-multiple: true
 
-      - name: Checkout source
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.semantic-release.outputs.new_release_git_tag }}
-          path: source
-
       - name: Prepare release assets
         run: |
           VERSION="${{ needs.preview.outputs.new_release_version }}"
@@ -158,23 +106,31 @@ jobs:
           tar -czf "remux-${VERSION}-jellyfin-web.tar.gz" -C artifacts/jellyfin-web .
           tar -czf "remux-${VERSION}-remux-web.tar.gz" -C artifacts/remux-web .
 
-      - name: Extract changelog for this release
+      - name: Write release notes
         run: |
-          VERSION="${{ needs.preview.outputs.new_release_version }}"
-          awk "/^#+ \[?${VERSION}\]?/{found=1; next} found && /^#+ \[/{exit} found{print}" \
-            source/CHANGELOG.md > release-notes.md
-          if [ ! -s release-notes.md ]; then
-            echo "Release ${VERSION}" > release-notes.md
-          fi
+          cat > release-notes.md <<'NOTES'
+          ## Security fixes
+
+          Remux 0.42.1 is 0.42.0 with the following security fixes. Upgrading is recommended for every server.
+
+          * **images:** never fetch a URL passed as the image tag ([GHSA-99xr-2pgf-5hp6](https://github.com/lostb1t/remux/security/advisories/GHSA-99xr-2pgf-5hp6))
+          * **users:** only let a user or an admin change that user's avatar ([GHSA-hm68-gmrm-vj3f](https://github.com/lostb1t/remux/security/advisories/GHSA-hm68-gmrm-vj3f))
+          * **users:** only let a user or an admin use that user's display preferences ([GHSA-9p6g-8rmx-244f](https://github.com/lostb1t/remux/security/advisories/GHSA-9p6g-8rmx-244f))
+          * **playlists:** only remove entries of the playlist being edited ([GHSA-hr7w-cpcg-6jr5](https://github.com/lostb1t/remux/security/advisories/GHSA-hr7w-cpcg-6jr5))
+          * **auth:** keep private playlists, account updates and play sessions to their own user ([GHSA-xxxr-48pv-9cgm](https://github.com/lostb1t/remux/security/advisories/GHSA-xxxr-48pv-9cgm))
+          * **auth:** refuse sign-in and tokens of a disabled account ([GHSA-3hq2-j55p-77pr](https://github.com/lostb1t/remux/security/advisories/GHSA-3hq2-j55p-77pr))
+          NOTES
+          sed -i 's/^          //' release-notes.md
 
       - name: Create release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           VERSION="${{ needs.preview.outputs.new_release_version }}"
-          TAG="${{ needs.semantic-release.outputs.new_release_git_tag }}"
+          TAG="v${VERSION}"
           gh release create "${TAG}" \
             --repo "${{ github.repository }}" \
+            --target "${{ github.sha }}" \
             --title "${TAG}" \
             --notes-file release-notes.md \
             "remux-${VERSION}-linux-amd64" \
