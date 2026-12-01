@@ -5,7 +5,7 @@ use axum::{
     response::IntoResponse,
 };
 use axum_extra::extract::Query;
-use remux_macros::{delete, get, post};
+use remux_macros::{delete, get, post, query};
 use serde::Deserialize;
 use tracing::warn;
 use uuid::Uuid;
@@ -703,9 +703,10 @@ async fn upload_item_image_inner(
 /// Remux extension: the metadata language an uploaded or deleted image is
 /// for. Without it, or in the server language, the change is to the image
 /// every reader sees.
-#[derive(Debug, Deserialize)]
+#[query]
+#[derive(Debug)]
 pub struct ImageLanguageQuery {
-    language: Option<sdks::remux::MetadataLanguage>,
+    remux_metadata_language: Option<sdks::remux::MetadataLanguage>,
 }
 
 /// The non-default language `q` targets. Only Primary images are stored per
@@ -716,7 +717,7 @@ async fn image_language(
     kind: ImageKind,
     q: ImageLanguageQuery,
 ) -> Result<Option<sdks::remux::MetadataLanguage>> {
-    let Some(requested) = q.language else {
+    let Some(requested) = q.remux_metadata_language else {
         return Ok(None);
     };
     let language = session
@@ -1507,8 +1508,8 @@ mod tests {
         }
     }
 
-    /// `?language=` uploads and deletes a Primary image for that language's
-    /// readers, without touching the one everyone else sees.
+    /// `?RemuxMetadataLanguage=` uploads and deletes a Primary image for that
+    /// language's readers, without touching the one everyone else sees.
     #[tokio::test]
     async fn admin_sets_a_poster_per_language() {
         let (server, guard, admin_token) = authenticated_server().await;
@@ -1556,7 +1557,10 @@ mod tests {
         let auth = HeaderValue::from_str(&admin).unwrap();
 
         server
-            .post(&format!("/items/{}/images/primary?language=es", movie.id))
+            .post(&format!(
+                "/items/{}/images/primary?RemuxMetadataLanguage=es",
+                movie.id
+            ))
             .add_header(AUTHORIZATION, auth.clone())
             .text("aGVsbG8=")
             .await
@@ -1587,7 +1591,10 @@ mod tests {
         );
 
         server
-            .post(&format!("/items/{}/images/backdrop?language=es", movie.id))
+            .post(&format!(
+                "/items/{}/images/backdrop?RemuxMetadataLanguage=es",
+                movie.id
+            ))
             .add_header(AUTHORIZATION, auth.clone())
             .text("aGVsbG8=")
             .expect_failure()
@@ -1595,7 +1602,10 @@ mod tests {
             .assert_status(StatusCode::BAD_REQUEST);
 
         server
-            .delete(&format!("/items/{}/images/primary?language=es", movie.id))
+            .delete(&format!(
+                "/items/{}/images/primary?RemuxMetadataLanguage=es",
+                movie.id
+            ))
             .add_header(AUTHORIZATION, auth.clone())
             .await
             .assert_status(StatusCode::NO_CONTENT);

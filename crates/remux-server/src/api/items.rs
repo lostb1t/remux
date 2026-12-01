@@ -4276,9 +4276,10 @@ pub struct UpdateItemRequest {
 
 /// Remux extension: the metadata language an item edit's Name and Overview
 /// are saved in, instead of the admin's own.
-#[derive(Debug, Deserialize)]
+#[query]
+#[derive(Debug)]
 pub struct EditLanguageQuery {
-    language: Option<remux_sdks::remux::MetadataLanguage>,
+    remux_metadata_language: Option<remux_sdks::remux::MetadataLanguage>,
 }
 
 #[post("/items/{id}")]
@@ -4304,7 +4305,7 @@ pub async fn update_item(
             &state
                 .ctx
                 .db,
-            edit.language,
+            edit.remux_metadata_language,
         )
         .await;
 
@@ -10624,8 +10625,8 @@ mod tests {
         assert_eq!(description().await, None);
     }
 
-    /// `?language=` saves Name and Overview for that language's readers and
-    /// leaves the server-language row alone.
+    /// `?RemuxMetadataLanguage=` saves Name and Overview for that language's
+    /// readers and leaves the server-language row alone.
     #[tokio::test]
     async fn update_item_saves_name_in_the_requested_language() {
         let (server, guard, token) = authenticated_server().await;
@@ -10645,7 +10646,7 @@ mod tests {
                 .json(&serde_json::json!({ "Name": "Titulo", "Overview": "Trama." }))
         };
 
-        update("?language=es")
+        update("?RemuxMetadataLanguage=es")
             .await
             .assert_status(http::StatusCode::NO_CONTENT);
         let stored = db::Media::get_by_id(db, &movie.id)
@@ -10677,7 +10678,7 @@ mod tests {
         );
         assert_eq!(es.source, db::TranslationSource::Manual);
 
-        update("?language=english")
+        update("?RemuxMetadataLanguage=english")
             .expect_failure()
             .await
             .assert_status(http::StatusCode::BAD_REQUEST);
