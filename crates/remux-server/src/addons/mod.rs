@@ -1410,12 +1410,22 @@ impl AddonRuntime {
     }
 }
 
-/// How long one addon's streams for an item are reused before it is asked again.
+/// How long one addon's streams for an item are reused before it is asked
+/// again for playback (PlaybackInfo and stream resolution).
 pub(crate) const STREAMS_TTL_SECS: i64 = 60;
 
+/// How long item detail reuses one addon's streams. Detail only lists the
+/// versions, and the PlaybackInfo that starts a play still asks again past
+/// [`STREAMS_TTL_SECS`], so what plays is never older than that.
+pub(crate) const DETAIL_STREAMS_TTL_SECS: i64 = 15 * 60;
+
 /// The addons among `addons` with no streams fetched for `media_id`, or
-/// fetched more than [`STREAMS_TTL_SECS`] ago.
-fn stale_stream_addons(media_id: Uuid, addons: &[Uuid]) -> Vec<Uuid> {
+/// fetched `max_age_secs` or more ago.
+fn stale_stream_addons(
+    media_id: Uuid,
+    addons: &[Uuid],
+    max_age_secs: i64,
+) -> Vec<Uuid> {
     let fresh = db::Media::stream_addons_refreshed(media_id);
     let now = chrono::Utc::now().naive_utc();
     addons
@@ -1424,7 +1434,7 @@ fn stale_stream_addons(media_id: Uuid, addons: &[Uuid]) -> Vec<Uuid> {
         .filter(|id| {
             !fresh
                 .get(id)
-                .is_some_and(|r| (now - *r).num_seconds() < STREAMS_TTL_SECS)
+                .is_some_and(|r| (now - *r).num_seconds() < max_age_secs)
         })
         .collect()
 }
@@ -4004,12 +4014,25 @@ impl AddonService {
     /// addons' rows. Freshness is kept per (item, addon) in memory
     /// (`db::Media::record_stream_fetches`), so users whose addon sets
     /// overlap share the fetches of the addons they have in common.
-    #[tracing::instrument(skip_all, fields(title = %media.title, kind = %media.kind))]
     pub async fn refresh_streams(
         &self,
         media: &mut db::Media,
         ctx: &AppContext,
         user_id: Option<Uuid>,
+    ) -> Result<()> {
+        self.refresh_streams_within(media, ctx, user_id, STREAMS_TTL_SECS)
+            .await
+    }
+
+    /// [`Self::refresh_streams`], reusing an addon's streams for up to
+    /// `max_age_secs` instead of [`STREAMS_TTL_SECS`].
+    #[tracing::instrument(skip_all, fields(title = %media.title, kind = %media.kind))]
+    pub async fn refresh_streams_within(
+        &self,
+        media: &mut db::Media,
+        ctx: &AppContext,
+        user_id: Option<Uuid>,
+        max_age_secs: i64,
     ) -> Result<()> {
         static STREAM_LOCKS: KeyedLock<Uuid> = KeyedLock::new();
 
@@ -4039,7 +4062,7 @@ impl AddonService {
             .collect();
 
         // Fast path: every addon in scope fetched recently — skip the lock.
-        if stale_stream_addons(media.id, &candidates).is_empty() {
+        if stale_stream_addons(media.id, &candidates, max_age_secs).is_empty() {
             return Ok(());
         }
 
@@ -4050,7 +4073,7 @@ impl AddonService {
 
         // Re-check after acquiring lock — another task may have just fetched
         // some of these addons.
-        let stale = stale_stream_addons(media.id, &candidates);
+        let stale = stale_stream_addons(media.id, &candidates, max_age_secs);
         if stale.is_empty() {
             return Ok(());
         }
@@ -7054,6 +7077,76 @@ mod tests {
             chrono::Utc::now().naive_utc()
                 - chrono::Duration::seconds(STREAMS_TTL_SECS + 1),
         );
+    }
+
+    /// Item detail reuses an addon's streams for the detail TTL, so opening a
+    /// title again doesn't ask the addons every minute; the PlaybackInfo that
+    /// starts a play still asks again once the 60 s playback TTL has passed.
+    #[tokio::test]
+    async fn detail_reuses_streams_that_playback_refreshes() {
+        let (server, guard, token) =
+            crate::integration_test::authenticated_server().await;
+        let ctx = &guard.0;
+        // A local server that has no file, so the PlaybackInfo probe fails
+        // fast without leaving the machine.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let url: &'static str = format!(
+            "http://{}/coco.mkv",
+            listener
+                .local_addr()
+                .unwrap()
+        )
+        .leak();
+        tokio::spawn(async move {
+            axum::serve(listener, axum::Router::new())
+                .await
+                .unwrap();
+        });
+        let (ids, stubs, movie) = stream_fixture(ctx, &[url]).await;
+        let auth = http::HeaderValue::from_str(
+            &crate::integration_test::auth_header_with_token(&token),
+        )
+        .unwrap();
+        let detail = || {
+            server
+                .get(&format!("/items/{movie}"))
+                .add_header(http::header::AUTHORIZATION, auth.clone())
+        };
+
+        detail()
+            .await
+            .assert_status_ok();
+        assert_eq!(stubs[0].calls(), 1, "first detail fetches");
+
+        // Past the playback TTL, inside the detail TTL.
+        expire_addon(movie, ids[0]);
+        detail()
+            .await
+            .assert_status_ok();
+        assert_eq!(stubs[0].calls(), 1, "detail within its TTL asks no addon");
+
+        // The stub's file can't be probed, so PlaybackInfo answers with an
+        // error after fetching; only the fetch matters here.
+        server
+            .post(&format!("/items/{movie}/playbackinfo"))
+            .add_header(http::header::AUTHORIZATION, auth.clone())
+            .json(&serde_json::json!({}))
+            .expect_failure()
+            .await;
+        assert_eq!(stubs[0].calls(), 2, "PlaybackInfo after 60 s asks again");
+
+        db::Media::record_stream_fetches(
+            movie,
+            &[ids[0]],
+            chrono::Utc::now().naive_utc()
+                - chrono::Duration::seconds(DETAIL_STREAMS_TTL_SECS + 1),
+        );
+        detail()
+            .await
+            .assert_status_ok();
+        assert_eq!(stubs[0].calls(), 3, "detail past its TTL asks again");
     }
 
     // Regression: stream rows hang off the item, so the 60 s TTL used to hand

@@ -2474,10 +2474,12 @@ async fn item_for_user(
             warm_providers_cache(&state.ctx, &media);
         }
         // Already logged; the item is served with whatever sources it has.
+        // Detail reuses streams for longer than playback: the PlaybackInfo
+        // that starts a play refreshes them past the playback TTL anyway.
         let _ = state
             .ctx
             .addons
-            .refresh_streams(
+            .refresh_streams_within(
                 &mut media,
                 &state.ctx,
                 Some(
@@ -2485,6 +2487,7 @@ async fn item_for_user(
                         .user
                         .id,
                 ),
+                crate::addons::DETAIL_STREAMS_TTL_SECS,
             )
             .await
             .log_err("failed to refresh sources");
