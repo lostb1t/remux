@@ -46,6 +46,8 @@ pub enum WebhookEvent {
     UserDataSaved,
     UserUpdated,
     UserDeleted,
+    /// A task (scheduled, startup or run by hand) finished, with or without an error.
+    TaskCompleted,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]

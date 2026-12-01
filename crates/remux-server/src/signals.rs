@@ -173,6 +173,18 @@ pub struct RemoteCommandInfo {
     pub data: serde_json::Value,
 }
 
+/// A task finished running. Not sent for a task that was stopped.
+#[derive(Debug, Clone)]
+pub struct TaskCompletedInfo {
+    pub task_key: String,
+    pub task_name: String,
+    pub category: String,
+    pub status: crate::db::TaskResultStatus,
+    pub start_at: chrono::NaiveDateTime,
+    pub end_at: chrono::NaiveDateTime,
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub enum Event {
     PlaybackStarted(PlaybackContext),
@@ -193,6 +205,7 @@ pub enum Event {
     RemotePlay(RemotePlayInfo),
     RemotePlaystate(RemotePlaystateInfo),
     RemoteCommand(RemoteCommandInfo),
+    TaskCompleted(TaskCompletedInfo),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -214,6 +227,7 @@ pub enum EventType {
     RemotePlay,
     RemotePlaystate,
     RemoteCommand,
+    TaskCompleted,
 }
 
 impl Event {
@@ -236,6 +250,7 @@ impl Event {
             Event::RemotePlay(_) => EventType::RemotePlay,
             Event::RemotePlaystate(_) => EventType::RemotePlaystate,
             Event::RemoteCommand(_) => EventType::RemoteCommand,
+            Event::TaskCompleted(_) => EventType::TaskCompleted,
         }
     }
 }
