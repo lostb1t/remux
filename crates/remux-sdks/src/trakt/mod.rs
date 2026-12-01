@@ -490,6 +490,143 @@ impl Endpoint for PlaybackEndpoint {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Pushing the user's activity
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrobbleAction {
+    Start,
+    Pause,
+    Stop,
+}
+
+impl ScrobbleAction {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Start => "start",
+            Self::Pause => "pause",
+            Self::Stop => "stop",
+        }
+    }
+}
+
+/// `POST /scrobble/{start,pause,stop}`. `item` is a `movie` or a `show` plus
+/// `episode` object, as Trakt documents it; `progress` is 0-100. A stop at 80%
+/// or more is recorded as a play, anything less as a paused playback. Trakt
+/// answers 409 when the same item was scrobbled moments ago.
+#[derive(Clone)]
+pub struct ScrobbleEndpoint {
+    pub access_token: String,
+    pub action: ScrobbleAction,
+    pub item: serde_json::Value,
+    pub progress: f64,
+}
+
+impl Endpoint for ScrobbleEndpoint {
+    type Output = serde_json::Value;
+
+    fn path(&self) -> String {
+        format!(
+            "scrobble/{}",
+            self.action
+                .as_str()
+        )
+    }
+
+    fn method(&self) -> Method {
+        Method::POST
+    }
+
+    fn headers(&self) -> HeaderMap {
+        bearer(&self.access_token)
+    }
+
+    fn body(&self) -> Body {
+        let mut body = self
+            .item
+            .clone();
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("progress".into(), serde_json::json!(self.progress));
+        }
+        Body::Json(body)
+    }
+}
+
+/// `POST /sync/history` to add plays, or `/sync/history/remove` to remove
+/// them. `items` holds `movies`, `shows`, `seasons` and `episodes` arrays.
+#[derive(Clone)]
+pub struct SyncHistoryEndpoint {
+    pub access_token: String,
+    pub remove: bool,
+    pub items: serde_json::Value,
+}
+
+impl Endpoint for SyncHistoryEndpoint {
+    type Output = serde_json::Value;
+
+    fn path(&self) -> String {
+        if self.remove {
+            "sync/history/remove".to_string()
+        } else {
+            "sync/history".to_string()
+        }
+    }
+
+    fn method(&self) -> Method {
+        Method::POST
+    }
+
+    fn headers(&self) -> HeaderMap {
+        bearer(&self.access_token)
+    }
+
+    fn body(&self) -> Body {
+        Body::Json(
+            self.items
+                .clone(),
+        )
+    }
+}
+
+/// When the user's plays and paused playbacks last changed, per item type.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ActivityTimes {
+    #[serde(default)]
+    pub watched_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub paused_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct LastActivities {
+    #[serde(default)]
+    pub all: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub movies: ActivityTimes,
+    #[serde(default)]
+    pub episodes: ActivityTimes,
+}
+
+/// `GET /sync/last_activities`: one cheap call that says whether anything
+/// changed since a previous read.
+#[derive(Clone)]
+pub struct LastActivitiesEndpoint {
+    pub access_token: String,
+}
+
+impl Endpoint for LastActivitiesEndpoint {
+    type Output = LastActivities;
+
+    fn path(&self) -> String {
+        "sync/last_activities".to_string()
+    }
+
+    fn headers(&self) -> HeaderMap {
+        bearer(&self.access_token)
+    }
+}
+
 pub fn trakt_client(
     client_id: &str,
     base_url: &str,
@@ -917,6 +1054,111 @@ mod tests {
                 .unwrap()
                 .number,
             3
+        );
+    }
+
+    #[tokio::test]
+    async fn a_scrobble_posts_the_item_with_its_progress_and_token() {
+        let server = MockServer::start();
+        let mock = server.mock(|when, then| {
+            when.method(POST)
+                .path("/scrobble/pause")
+                .header("authorization", "Bearer at")
+                .json_body(json!({
+                    "movie": { "ids": { "tmdb": 949 } },
+                    "progress": 42.5
+                }));
+            then.status(201)
+                .json_body(json!({ "id": 1, "action": "pause", "progress": 42.5 }));
+        });
+
+        client(&server)
+            .execute(ScrobbleEndpoint {
+                access_token: "at".into(),
+                action: ScrobbleAction::Pause,
+                item: json!({ "movie": { "ids": { "tmdb": 949 } } }),
+                progress: 42.5,
+            })
+            .await
+            .unwrap();
+
+        mock.assert();
+    }
+
+    #[tokio::test]
+    async fn history_adds_and_removes_go_to_their_own_paths() {
+        let server = MockServer::start();
+        let items = json!({ "movies": [{ "ids": { "imdb": "tt0113277" } }] });
+        let add = server.mock(|when, then| {
+            when.method(POST)
+                .path("/sync/history")
+                .json_body(items.clone());
+            then.status(201)
+                .json_body(json!({ "added": { "movies": 1 } }));
+        });
+        let remove = server.mock(|when, then| {
+            when.method(POST)
+                .path("/sync/history/remove")
+                .json_body(items.clone());
+            then.status(200)
+                .json_body(json!({ "deleted": { "movies": 1 } }));
+        });
+
+        for remove in [false, true] {
+            client(&server)
+                .execute(SyncHistoryEndpoint {
+                    access_token: "at".into(),
+                    remove,
+                    items: items.clone(),
+                })
+                .await
+                .unwrap();
+        }
+
+        add.assert();
+        remove.assert();
+    }
+
+    #[tokio::test]
+    async fn last_activities_read_play_and_pause_times_per_kind() {
+        let server = MockServer::start();
+        let mock = server.mock(|when, then| {
+            when.method(GET)
+                .path("/sync/last_activities")
+                .header("authorization", "Bearer at");
+            then.status(200)
+                .json_body(json!({
+                    "all": "2024-03-01T00:00:00.000Z",
+                    "movies": {
+                        "watched_at": "2024-02-01T00:00:00.000Z",
+                        "paused_at": "2024-02-02T00:00:00.000Z",
+                        "rated_at": "2024-03-01T00:00:00.000Z"
+                    },
+                    "episodes": { "watched_at": "2024-01-01T00:00:00.000Z" },
+                    "shows": { "rated_at": "2024-01-01T00:00:00.000Z" }
+                }));
+        });
+
+        let activity = client(&server)
+            .execute(LastActivitiesEndpoint {
+                access_token: "at".into(),
+            })
+            .await
+            .unwrap();
+
+        mock.assert();
+        assert_eq!(
+            activity
+                .movies
+                .paused_at
+                .map(|t| t.to_rfc3339()),
+            Some("2024-02-02T00:00:00+00:00".to_string())
+        );
+        assert!(
+            activity
+                .episodes
+                .paused_at
+                .is_none()
         );
     }
 }

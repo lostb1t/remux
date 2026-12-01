@@ -83,12 +83,17 @@ pub struct UserMediaTracker {
     pub last_error_at: Option<NaiveDateTime>,
     pub last_error: Option<String>,
     pub last_error_kind: Option<MediaTrackerErrorKind>,
+    /// The provider's activity marker as of the last full import.
+    pub activity_marker: Option<String>,
+    /// When the history was last read in full.
+    pub imported_at: Option<NaiveDateTime>,
     pub created_at: NaiveDateTime,
     pub updated_at: NaiveDateTime,
 }
 
 const COLS: &str = "id, addon_id, user_id, status, credentials, event_filters, \
-     last_success_at, last_error_at, last_error, last_error_kind, created_at, updated_at";
+     last_success_at, last_error_at, last_error, last_error_kind, activity_marker, \
+     imported_at, created_at, updated_at";
 
 impl UserMediaTracker {
     pub fn new(
@@ -109,6 +114,8 @@ impl UserMediaTracker {
             last_error_at: None,
             last_error: None,
             last_error_kind: None,
+            activity_marker: None,
+            imported_at: None,
             created_at: now,
             updated_at: now,
         }
@@ -204,6 +211,7 @@ impl UserMediaTracker {
                  status = excluded.status, \
                  credentials = excluded.credentials, \
                  event_filters = excluded.event_filters, \
+                 activity_marker = NULL, imported_at = NULL, \
                  updated_at = excluded.updated_at",
         )
         .bind(self.id)
@@ -257,6 +265,25 @@ impl UserMediaTracker {
         .bind(id)
         .bind(sqlx::types::Json(credentials))
         .bind(Utc::now().naive_utc())
+        .execute(db)
+        .await?;
+        Ok(())
+    }
+
+    /// Record a finished full import and the marker read before it.
+    pub async fn set_imported(
+        db: &SqlitePool,
+        id: Uuid,
+        activity_marker: Option<&str>,
+        at: NaiveDateTime,
+    ) -> Result<()> {
+        sqlx::query(
+            "UPDATE user_media_trackers SET activity_marker = ?2, imported_at = ?3 \
+             WHERE id = ?1",
+        )
+        .bind(id)
+        .bind(activity_marker)
+        .bind(at)
         .execute(db)
         .await?;
         Ok(())

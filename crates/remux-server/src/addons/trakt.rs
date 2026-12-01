@@ -1,6 +1,6 @@
-//! Trakt as a media tracker: device-code sign-in, then an import of the user's
-//! watched history and paused playbacks. Pushing activity back is a later step,
-//! so no events are declared and the dispatcher never calls `on_event`.
+//! Trakt as a media tracker: device-code sign-in, an import of the user's
+//! watched history and paused playbacks, and pushing playback and played
+//! state back as scrobbles and history changes.
 
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
@@ -10,7 +10,11 @@ use remux_sdks::{
     trakt::{self, TraktAuth},
 };
 use serde::{Deserialize, Serialize};
-use std::{sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use uuid::Uuid;
 
 use super::{
@@ -18,8 +22,8 @@ use super::{
     media_tracker::{
         AuthFlow, DeviceAuthPoll, DeviceAuthStart, MediaTrackerAddon,
         MediaTrackerCapabilities, MediaTrackerCredentials, MediaTrackerCtx,
-        MediaTrackerError, MediaTrackerEvent, MediaTrackerResult, MediaTrackerTarget,
-        RemoteWatch, SyncDirection,
+        MediaTrackerError, MediaTrackerEvent, MediaTrackerEventKind,
+        MediaTrackerResult, MediaTrackerTarget, RemoteWatch, SyncDirection,
     },
 };
 use crate::db;
@@ -27,6 +31,16 @@ use crate::db;
 const TICKS_PER_SECOND: i64 = 10_000_000;
 /// Refresh this long before expiry, so a token never lapses mid-import.
 const REFRESH_MARGIN_SECS: i64 = 60 * 60;
+/// What Trakt pushes: playback as scrobbles, played state as history.
+const PUSHED_EVENTS: [MediaTrackerEventKind; 5] = [
+    MediaTrackerEventKind::PlaybackStart,
+    MediaTrackerEventKind::PlaybackProgress,
+    MediaTrackerEventKind::PlaybackStop,
+    MediaTrackerEventKind::MarkPlayed,
+    MediaTrackerEventKind::MarkUnplayed,
+];
+/// Trakt records a stop at or above this percentage as a play.
+const SCROBBLE_WATCHED_PERCENT: f64 = 80.0;
 
 pub struct TraktPreset;
 
@@ -148,6 +162,9 @@ pub struct TraktAddon {
     client: RestClient<TraktAuth>,
     /// `/oauth` calls: sent once, never parked (see `trakt_oauth_client`).
     oauth: RestClient<TraktAuth>,
+    /// Items each token is scrobbling, and whether they are paused. Clients
+    /// report progress every few seconds; only a pause or a resume is sent.
+    paused: Mutex<HashMap<String, bool>>,
 }
 
 impl TraktAddon {
@@ -167,7 +184,191 @@ impl TraktAddon {
             client_secret,
             client,
             oauth,
+            paused: Mutex::default(),
         })
+    }
+
+    /// Records the item's new pause state, and says whether it changed.
+    fn set_paused(&self, key: &str, paused: bool) -> bool {
+        let mut map = self
+            .paused
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.insert(key.to_string(), paused) != Some(paused)
+    }
+
+    fn forget(&self, key: &str) {
+        self.paused
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(key);
+    }
+
+    async fn scrobble(
+        &self,
+        access_token: String,
+        action: trakt::ScrobbleAction,
+        item: serde_json::Value,
+        progress: f64,
+    ) -> MediaTrackerResult<()> {
+        match self
+            .client
+            .execute(trakt::ScrobbleEndpoint {
+                access_token,
+                action,
+                item,
+                progress,
+            })
+            .await
+        {
+            // Trakt already has this scrobble, e.g. a retried request.
+            Err(ClientError::Http { status: 409, .. }) => Ok(()),
+            other => other
+                .map(|_| ())
+                .map_err(map_err),
+        }
+    }
+
+    async fn history(
+        &self,
+        access_token: String,
+        remove: bool,
+        items: serde_json::Value,
+    ) -> MediaTrackerResult<()> {
+        self.client
+            .execute(trakt::SyncHistoryEndpoint {
+                access_token,
+                remove,
+                items,
+            })
+            .await
+            .map_err(map_err)?;
+        Ok(())
+    }
+}
+
+/// The ids Trakt can look an item up by. Trakt matches on any one of them.
+fn trakt_ids(ids: &db::ExternalIds) -> serde_json::Value {
+    let mut out = serde_json::Map::new();
+    if let Some(imdb) = &ids.imdb {
+        out.insert("imdb".into(), serde_json::json!(imdb.to_string()));
+    }
+    if let Some(tmdb) = ids.tmdb {
+        out.insert("tmdb".into(), serde_json::json!(tmdb));
+    }
+    if let Some(tvdb) = ids.tvdb {
+        out.insert("tvdb".into(), serde_json::json!(tvdb));
+    }
+    serde_json::Value::Object(out)
+}
+
+fn has_trakt_ids(ids: &db::ExternalIds) -> bool {
+    ids.imdb
+        .is_some()
+        || ids
+            .tmdb
+            .is_some()
+        || ids
+            .tvdb
+            .is_some()
+}
+
+/// An episode keyed on its show plus season and episode numbers, which Trakt
+/// resolves more reliably than episode ids.
+fn show_episode(
+    target: &MediaTrackerTarget,
+) -> Option<(&MediaTrackerTarget, i64, i64)> {
+    let series = target
+        .series
+        .as_deref()
+        .filter(|s| has_trakt_ids(&s.ids))?;
+    Some((series, target.season?, target.episode?))
+}
+
+fn unmatchable() -> MediaTrackerError {
+    MediaTrackerError::permanent("item has no id Trakt can match")
+}
+
+/// The `movie`, or `show` plus `episode`, object a scrobble names.
+fn scrobble_item(target: &MediaTrackerTarget) -> MediaTrackerResult<serde_json::Value> {
+    match target.kind {
+        db::MediaKind::Movie if has_trakt_ids(&target.ids) => {
+            Ok(serde_json::json!({ "movie": { "ids": trakt_ids(&target.ids) } }))
+        }
+        db::MediaKind::Episode => {
+            if let Some((series, season, number)) = show_episode(target) {
+                Ok(serde_json::json!({
+                    "show": { "ids": trakt_ids(&series.ids) },
+                    "episode": { "season": season, "number": number },
+                }))
+            } else if has_trakt_ids(&target.ids) {
+                Ok(serde_json::json!({ "episode": { "ids": trakt_ids(&target.ids) } }))
+            } else {
+                Err(unmatchable())
+            }
+        }
+        _ => Err(MediaTrackerError::permanent(
+            "Trakt scrobbles only movies and episodes",
+        )),
+    }
+}
+
+/// The `/sync/history` body naming one item. A show or season marks every
+/// episode in it.
+fn history_items(target: &MediaTrackerTarget) -> MediaTrackerResult<serde_json::Value> {
+    let ids = || trakt_ids(&target.ids);
+    match target.kind {
+        db::MediaKind::Movie if has_trakt_ids(&target.ids) => {
+            Ok(serde_json::json!({ "movies": [{ "ids": ids() }] }))
+        }
+        db::MediaKind::Series if has_trakt_ids(&target.ids) => {
+            Ok(serde_json::json!({ "shows": [{ "ids": ids() }] }))
+        }
+        db::MediaKind::Season if has_trakt_ids(&target.ids) => {
+            Ok(serde_json::json!({ "seasons": [{ "ids": ids() }] }))
+        }
+        db::MediaKind::Episode => {
+            if let Some((series, season, number)) = show_episode(target) {
+                Ok(serde_json::json!({ "shows": [{
+                    "ids": trakt_ids(&series.ids),
+                    "seasons": [{ "number": season, "episodes": [{ "number": number }] }],
+                }] }))
+            } else if has_trakt_ids(&target.ids) {
+                Ok(serde_json::json!({ "episodes": [{ "ids": ids() }] }))
+            } else {
+                Err(unmatchable())
+            }
+        }
+        db::MediaKind::Movie | db::MediaKind::Series | db::MediaKind::Season => {
+            Err(unmatchable())
+        }
+        _ => Err(MediaTrackerError::permanent(
+            "Trakt tracks only movies and shows",
+        )),
+    }
+}
+
+/// How far into the item a position is, 0-100. Unknown without a runtime.
+fn progress_percent(position_ticks: i64, target: &MediaTrackerTarget) -> f64 {
+    match target
+        .runtime_secs
+        .filter(|r| *r > 0)
+    {
+        Some(runtime) => (position_ticks as f64 / TICKS_PER_SECOND as f64 * 100.0
+            / runtime as f64)
+            .clamp(0.0, 100.0),
+        None => 0.0,
+    }
+}
+
+/// The progress a stop reports, so Trakt records a play exactly when Remux
+/// counted one: a finish always reads as watched and an abandon never does,
+/// whatever Remux's own threshold is.
+fn stop_progress(percent: f64, played: bool) -> f64 {
+    if played {
+        percent.max(100.0)
+    } else {
+        percent.min(SCROBBLE_WATCHED_PERCENT - 1.0)
     }
 }
 
@@ -297,7 +498,9 @@ impl MediaTrackerAddon for TraktAddon {
             auth_flow: AuthFlow::OAuthDeviceCode,
             history_import: true,
             progress_import: true,
-            watch_state_sync: SyncDirection::Pull,
+            watch_state_sync: SyncDirection::Both,
+            supported_events: PUSHED_EVENTS.to_vec(),
+            default_event_filter: PUSHED_EVENTS.to_vec(),
             ..Default::default()
         }
     }
@@ -434,14 +637,114 @@ impl MediaTrackerAddon for TraktAddon {
         Ok(())
     }
 
+    /// Playback becomes scrobbles, played state becomes history. Imported
+    /// plays never get here: an import writes state without emitting events.
     async fn on_event(
         &self,
-        _event: &MediaTrackerEvent,
-        _target: &MediaTrackerTarget,
-        _creds: &MediaTrackerCredentials,
+        event: &MediaTrackerEvent,
+        target: &MediaTrackerTarget,
+        creds: &MediaTrackerCredentials,
         _ctx: &MediaTrackerCtx,
     ) -> MediaTrackerResult<()> {
-        Err(MediaTrackerError::unsupported("scrobbling"))
+        use trakt::ScrobbleAction::{Pause, Start, Stop};
+        let access_token = TraktCredentials::parse(creds)?.access_token;
+        match event {
+            MediaTrackerEvent::PlaybackStart { position_ticks } => {
+                let item = scrobble_item(target)?;
+                self.set_paused(&format!("{access_token}{item}"), false);
+                self.scrobble(
+                    access_token,
+                    Start,
+                    item,
+                    progress_percent(*position_ticks, target),
+                )
+                .await
+            }
+            MediaTrackerEvent::PlaybackProgress {
+                position_ticks,
+                is_paused,
+            } => {
+                let item = scrobble_item(target)?;
+                if !self.set_paused(&format!("{access_token}{item}"), *is_paused) {
+                    return Ok(());
+                }
+                let action = if *is_paused { Pause } else { Start };
+                self.scrobble(
+                    access_token,
+                    action,
+                    item,
+                    progress_percent(*position_ticks, target),
+                )
+                .await
+            }
+            MediaTrackerEvent::PlaybackStop {
+                position_ticks,
+                played,
+            } => {
+                let item = scrobble_item(target)?;
+                self.forget(&format!("{access_token}{item}"));
+                let progress =
+                    stop_progress(progress_percent(*position_ticks, target), *played);
+                self.scrobble(access_token, Stop, item, progress)
+                    .await
+            }
+            MediaTrackerEvent::MarkPlayed => {
+                self.history(access_token, false, history_items(target)?)
+                    .await
+            }
+            MediaTrackerEvent::MarkUnplayed => {
+                self.history(access_token, true, history_items(target)?)
+                    .await
+            }
+            other => Err(MediaTrackerError::unsupported(
+                &other
+                    .kind()
+                    .to_string(),
+            )),
+        }
+    }
+
+    /// Only the play and pause times of movies and episodes: the parts of
+    /// `last_activities` that `import_history` reads.
+    async fn activity_marker(
+        &self,
+        creds: &MediaTrackerCredentials,
+        _ctx: &MediaTrackerCtx,
+    ) -> MediaTrackerResult<Option<String>> {
+        let activity = self
+            .client
+            .execute(trakt::LastActivitiesEndpoint {
+                access_token: TraktCredentials::parse(creds)?.access_token,
+            })
+            .await
+            .map_err(map_err)?;
+        let stamp = |t: Option<chrono::DateTime<chrono::Utc>>| {
+            t.map(|t| t.to_rfc3339())
+                .unwrap_or_default()
+        };
+        Ok(Some(format!(
+            "{}|{}|{}|{}",
+            stamp(
+                activity
+                    .movies
+                    .watched_at
+            ),
+            stamp(
+                activity
+                    .movies
+                    .paused_at
+            ),
+            stamp(
+                activity
+                    .episodes
+                    .watched_at
+            ),
+            stamp(
+                activity
+                    .episodes
+                    .paused_at
+            ),
+        )))
     }
 
     /// Played movies and episodes, then paused playbacks. Played items come
@@ -573,11 +876,11 @@ mod tests {
         let caps = tracker.capabilities();
         assert_eq!(caps.auth_flow, AuthFlow::OAuthDeviceCode);
         assert!(caps.history_import && caps.progress_import);
-        // Nothing is pushed yet, so the dispatcher must never pick it.
-        assert!(
-            caps.supported_events
-                .is_empty()
-        );
+        assert_eq!(caps.watch_state_sync, SyncDirection::Both);
+        // Push is on for a new connection.
+        assert_eq!(caps.default_event_filter, caps.supported_events);
+        assert!(caps.supports(MediaTrackerEventKind::PlaybackStop));
+        assert!(!caps.supports(MediaTrackerEventKind::Rating));
     }
 
     #[tokio::test]
@@ -872,5 +1175,276 @@ mod tests {
         assert!(!paused.watched);
         assert_eq!(paused.episode, Some(3));
         assert_eq!(paused.position_ticks, Some(20 * 60 * TICKS_PER_SECOND));
+    }
+
+    fn movie(runtime_secs: Option<i64>) -> MediaTrackerTarget {
+        MediaTrackerTarget {
+            kind: db::MediaKind::Movie,
+            title: "Heat".into(),
+            year: Some(1995),
+            ids: db::ExternalIds {
+                tmdb: Some(949),
+                ..Default::default()
+            },
+            series: None,
+            season: None,
+            episode: None,
+            runtime_secs,
+        }
+    }
+
+    fn episode() -> MediaTrackerTarget {
+        MediaTrackerTarget {
+            kind: db::MediaKind::Episode,
+            title: "Pilot".into(),
+            year: None,
+            ids: db::ExternalIds::default(),
+            series: Some(Box::new(MediaTrackerTarget {
+                kind: db::MediaKind::Series,
+                title: "Breaking Bad".into(),
+                ids: db::ExternalIds {
+                    tvdb: Some(81189),
+                    ..Default::default()
+                },
+                ..movie(None)
+            })),
+            season: Some(1),
+            episode: Some(3),
+            runtime_secs: Some(3000),
+        }
+    }
+
+    const MINUTE: i64 = 60 * TICKS_PER_SECOND;
+
+    #[tokio::test]
+    async fn playback_scrobbles_start_pause_resume_and_stop_once_each() {
+        let server = MockServer::start();
+        let item = json!({ "movie": { "ids": { "tmdb": 949 } } });
+        let scrobble = |action: &str, progress: f64| {
+            let mut body = item.clone();
+            body["progress"] = json!(progress);
+            server.mock(|when, then| {
+                when.method(POST)
+                    .path(format!("/scrobble/{action}"))
+                    .header("authorization", "Bearer at")
+                    .json_body(body);
+                then.status(201)
+                    .json_body(json!({}));
+            })
+        };
+        let start = scrobble("start", 0.0);
+        let pause = scrobble("pause", 25.0);
+        let resume = scrobble("start", 50.0);
+        let stop = scrobble("stop", 100.0);
+        let trakt = addon(&server);
+        let target = movie(Some(100 * 60));
+        let creds = creds(far_future());
+        let send = |event: MediaTrackerEvent| {
+            let trakt = &trakt;
+            let target = &target;
+            let creds = &creds;
+            async move {
+                trakt
+                    .on_event(&event, target, creds, &ctx())
+                    .await
+                    .unwrap()
+            }
+        };
+
+        send(MediaTrackerEvent::PlaybackStart { position_ticks: 0 }).await;
+        // Plain progress reports send nothing.
+        send(MediaTrackerEvent::PlaybackProgress {
+            position_ticks: 10 * MINUTE,
+            is_paused: false,
+        })
+        .await;
+        for _ in 0..2 {
+            send(MediaTrackerEvent::PlaybackProgress {
+                position_ticks: 25 * MINUTE,
+                is_paused: true,
+            })
+            .await;
+        }
+        send(MediaTrackerEvent::PlaybackProgress {
+            position_ticks: 50 * MINUTE,
+            is_paused: false,
+        })
+        .await;
+        // Remux counted it played below Trakt's own 80%: Trakt still gets a play.
+        send(MediaTrackerEvent::PlaybackStop {
+            position_ticks: 75 * MINUTE,
+            played: true,
+        })
+        .await;
+
+        start.assert_hits(1);
+        pause.assert_hits(1);
+        resume.assert_hits(1);
+        stop.assert_hits(1);
+    }
+
+    #[test]
+    fn a_stop_reads_as_watched_exactly_when_remux_counted_a_play() {
+        assert_eq!(stop_progress(75.0, true), 100.0);
+        assert!(stop_progress(95.0, false) < SCROBBLE_WATCHED_PERCENT);
+        assert_eq!(stop_progress(30.0, false), 30.0);
+        assert_eq!(progress_percent(30 * MINUTE, &movie(None)), 0.0);
+        assert_eq!(progress_percent(30 * MINUTE, &movie(Some(60 * 60))), 50.0);
+    }
+
+    #[tokio::test]
+    async fn an_episode_scrobbles_by_its_show_and_a_repeat_is_not_an_error() {
+        let server = MockServer::start();
+        let mock = server.mock(|when, then| {
+            when.method(POST)
+                .path("/scrobble/start")
+                .json_body(json!({
+                    "show": { "ids": { "tvdb": 81189 } },
+                    "episode": { "season": 1, "number": 3 },
+                    "progress": 10.0
+                }));
+            then.status(409)
+                .json_body(json!({ "watched_at": "2024-01-01T00:00:00.000Z" }));
+        });
+
+        addon(&server)
+            .on_event(
+                &MediaTrackerEvent::PlaybackStart {
+                    position_ticks: 5 * MINUTE,
+                },
+                &episode(),
+                &creds(far_future()),
+                &ctx(),
+            )
+            .await
+            .unwrap();
+
+        mock.assert();
+    }
+
+    #[tokio::test]
+    async fn marking_played_and_unplayed_adds_and_removes_history() {
+        let server = MockServer::start();
+        let add = server.mock(|when, then| {
+            when.method(POST)
+                .path("/sync/history")
+                .json_body(json!({ "shows": [{
+                    "ids": { "tvdb": 81189 },
+                    "seasons": [{ "number": 1, "episodes": [{ "number": 3 }] }]
+                }] }));
+            then.status(201)
+                .json_body(json!({}));
+        });
+        let remove = server.mock(|when, then| {
+            when.method(POST)
+                .path("/sync/history/remove")
+                .json_body(json!({ "movies": [{ "ids": { "tmdb": 949 } }] }));
+            then.status(200)
+                .json_body(json!({}));
+        });
+        let trakt = addon(&server);
+        let creds = creds(far_future());
+
+        trakt
+            .on_event(&MediaTrackerEvent::MarkPlayed, &episode(), &creds, &ctx())
+            .await
+            .unwrap();
+        trakt
+            .on_event(
+                &MediaTrackerEvent::MarkUnplayed,
+                &movie(None),
+                &creds,
+                &ctx(),
+            )
+            .await
+            .unwrap();
+
+        add.assert();
+        remove.assert();
+    }
+
+    #[tokio::test]
+    async fn an_item_without_trakt_ids_is_refused_without_a_call() {
+        let server = MockServer::start();
+        let any = server.mock(|when, then| {
+            when.any_request();
+            then.status(201);
+        });
+        let target = MediaTrackerTarget {
+            ids: db::ExternalIds::default(),
+            ..movie(None)
+        };
+
+        let err = addon(&server)
+            .on_event(
+                &MediaTrackerEvent::MarkPlayed,
+                &target,
+                &creds(far_future()),
+                &ctx(),
+            )
+            .await
+            .unwrap_err();
+
+        assert!(!err.is_retryable());
+        any.assert_hits(0);
+    }
+
+    #[tokio::test]
+    async fn the_activity_marker_moves_only_with_plays_and_pauses() {
+        let server = MockServer::start();
+        let mut mock = server.mock(|when, then| {
+            when.method(GET)
+                .path("/sync/last_activities");
+            then.status(200)
+                .json_body(json!({
+                    "all": "2024-03-01T00:00:00.000Z",
+                    "movies": { "watched_at": "2024-02-01T00:00:00.000Z", "rated_at": "2024-03-01T00:00:00.000Z" },
+                    "episodes": { "paused_at": "2024-02-02T00:00:00.000Z" }
+                }));
+        });
+        let trakt = addon(&server);
+        let creds = creds(far_future());
+        let first = trakt
+            .activity_marker(&creds, &ctx())
+            .await
+            .unwrap()
+            .unwrap();
+        mock.delete();
+
+        // A new rating moves `all` but changes nothing an import reads.
+        mock = server.mock(|when, then| {
+            when.method(GET)
+                .path("/sync/last_activities");
+            then.status(200)
+                .json_body(json!({
+                    "all": "2024-04-01T00:00:00.000Z",
+                    "movies": { "watched_at": "2024-02-01T00:00:00.000Z", "rated_at": "2024-04-01T00:00:00.000Z" },
+                    "episodes": { "paused_at": "2024-02-02T00:00:00.000Z" }
+                }));
+        });
+        let rated = trakt
+            .activity_marker(&creds, &ctx())
+            .await
+            .unwrap()
+            .unwrap();
+        mock.delete();
+
+        server.mock(|when, then| {
+            when.method(GET)
+                .path("/sync/last_activities");
+            then.status(200)
+                .json_body(json!({
+                    "movies": { "watched_at": "2024-02-01T00:00:00.000Z" },
+                    "episodes": { "paused_at": "2024-04-02T00:00:00.000Z" }
+                }));
+        });
+        let paused = trakt
+            .activity_marker(&creds, &ctx())
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(first, rated);
+        assert_ne!(first, paused);
     }
 }
