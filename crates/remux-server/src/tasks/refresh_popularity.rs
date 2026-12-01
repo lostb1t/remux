@@ -6,7 +6,7 @@ use remux_sdks::remuxdb::{MediaMetrics, MetricsLookup};
 use std::{future::Future, sync::Arc, time::Duration};
 use tracing::{info, warn};
 
-use super::{ProgressReporter, Task, TaskCategory, TaskService};
+use super::{LibraryChange, ProgressReporter, Task, TaskCategory, TaskService};
 use crate::{AppContext, db};
 
 pub struct RefreshPopularityTask;
@@ -135,13 +135,13 @@ impl Task for RefreshPopularityTask {
         ctx: AppContext,
         _tasks: Arc<TaskService>,
         progress: ProgressReporter,
-    ) -> Result<()> {
+    ) -> Result<LibraryChange> {
         let Some(base_url) = ctx
             .config
             .remuxdb_url
             .as_deref()
         else {
-            return Ok(());
+            return Ok(LibraryChange::Unchanged);
         };
         let ids =
             db::Media::popularity_sync_ids(&ctx.db, Utc::now().naive_utc()).await?;
@@ -212,7 +212,7 @@ impl Task for RefreshPopularityTask {
         }
         info!("RemuxDB metrics sync complete");
         progress.set(100.0);
-        Ok(())
+        Ok(LibraryChange::Changed)
     }
 }
 

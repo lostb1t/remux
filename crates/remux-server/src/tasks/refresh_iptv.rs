@@ -6,9 +6,9 @@ use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 use super::{
-    ProgressReporter, Task, TaskCategory, TaskService,
+    LibraryChange, ProgressReporter, Task, TaskCategory, TaskService,
     catalog_import_shared::{
-        import_catalog_items, prune_stale_iptv_channels,
+        CatalogImport, import_catalog_items, prune_stale_iptv_channels,
         remove_stale_catalog_memberships,
     },
 };
@@ -44,7 +44,7 @@ impl Task for RefreshIptvTask {
         ctx: AppContext,
         _tasks: Arc<TaskService>,
         progress: ProgressReporter,
-    ) -> Result<()> {
+    ) -> Result<LibraryChange> {
         let iptv_runtimes = ctx
             .addons
             .catalogs_for_kinds(&ctx, &[db::MediaKind::TvChannel])
@@ -136,7 +136,9 @@ impl Task for RefreshIptvTask {
                 };
 
                 let completeness = stream.completeness();
-                let (counts, new_counts) = import_catalog_items(
+                let CatalogImport {
+                    counts, new_counts, ..
+                } = import_catalog_items(
                     &ctx,
                     cat_info,
                     full_id,
@@ -260,7 +262,7 @@ impl Task for RefreshIptvTask {
         }
 
         progress.set(100.0);
-        Ok(())
+        Ok(LibraryChange::Changed)
     }
 }
 

@@ -6,7 +6,7 @@ use std::{
 };
 use tracing::info;
 
-use super::{ProgressReporter, Task, TaskCategory, TaskService};
+use super::{LibraryChange, ProgressReporter, Task, TaskCategory, TaskService};
 use crate::AppContext;
 
 pub struct ClearCacheTask;
@@ -34,7 +34,7 @@ impl Task for ClearCacheTask {
         ctx: AppContext,
         _tasks: Arc<TaskService>,
         progress: ProgressReporter,
-    ) -> Result<()> {
+    ) -> Result<LibraryChange> {
         ctx.store
             .clear();
         crate::sdks::clear_http_cache();
@@ -59,6 +59,6 @@ impl Task for ClearCacheTask {
         .await?;
         info!(removed, bytes, "cleared disk caches");
         progress.set(100.0);
-        Ok(())
+        Ok(LibraryChange::Changed)
     }
 }

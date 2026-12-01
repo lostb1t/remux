@@ -2,7 +2,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use std::sync::Arc;
 
-use super::{ProgressReporter, Task, TaskCategory, TaskService};
+use super::{LibraryChange, ProgressReporter, Task, TaskCategory, TaskService};
 use crate::AppContext;
 
 pub struct PurgeMoviesTask;
@@ -33,7 +33,8 @@ impl Task for PurgeMoviesTask {
         ctx: AppContext,
         _tasks: Arc<TaskService>,
         _progress: ProgressReporter,
-    ) -> Result<()> {
-        super::purge_shared::purge_by_kinds(&ctx, &["movie"]).await
+    ) -> Result<LibraryChange> {
+        super::purge_shared::purge_by_kinds(&ctx, &["movie"]).await?;
+        Ok(LibraryChange::Changed)
     }
 }

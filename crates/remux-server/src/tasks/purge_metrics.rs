@@ -3,7 +3,7 @@ use async_trait::async_trait;
 use std::sync::Arc;
 use tracing::info;
 
-use super::{ProgressReporter, Task, TaskCategory, TaskService};
+use super::{LibraryChange, ProgressReporter, Task, TaskCategory, TaskService};
 use crate::AppContext;
 
 pub struct PurgeMetricsTask;
@@ -38,13 +38,13 @@ impl Task for PurgeMetricsTask {
         ctx: AppContext,
         _tasks: Arc<TaskService>,
         progress: ProgressReporter,
-    ) -> Result<()> {
+    ) -> Result<LibraryChange> {
         sqlx::query("DELETE FROM media_metrics")
             .execute(&ctx.db)
             .await?;
 
         info!("media metrics purged");
         progress.set(100.0);
-        Ok(())
+        Ok(LibraryChange::Changed)
     }
 }

@@ -982,12 +982,14 @@ pub trait AddonKind: Send + Sync {
 
 #[async_trait]
 pub trait IndexAddon: Send + Sync {
+    /// Rescans the addon's files. Reports `Changed` when a file was added or
+    /// removed.
     async fn refresh_index(
         &self,
         ctx: &AppContext,
         addon: &Addon,
         progress: ProgressReporter,
-    ) -> Result<()>;
+    ) -> Result<crate::tasks::LibraryChange>;
     async fn purge_index(&self, ctx: &AppContext, addon: &Addon) -> Result<()>;
 
     /// Best-available estimate of how many items this addon's index holds —
@@ -2189,14 +2191,16 @@ impl AddonService {
     /// splitting the range evenly — an addon that's disabled or has nothing to
     /// do no longer eats an equal share of the bar regardless of its actual
     /// size. Returns the real total item count indexed, for the caller to use
-    /// as the base offset for the next phase.
+    /// as the base offset for the next phase, and whether any index changed (a
+    /// failed scan counts as changed, since it may have written part of one).
     pub async fn refresh_indexes(
         &self,
         ctx: &AppContext,
         item_progress: &ItemProgress,
         base: usize,
-    ) -> Result<usize> {
+    ) -> Result<(usize, crate::tasks::LibraryChange)> {
         let addons = self.indexable_addons();
+        let mut change = crate::tasks::LibraryChange::Unchanged;
         info!(addons = addons.len(), "starting index refresh");
         let start = std::time::Instant::now();
         let mut offset = base;
@@ -2209,11 +2213,15 @@ impl AddonService {
                 .await
                 .unwrap_or(Self::INDEX_ESTIMATE_FALLBACK);
             let sub = item_progress.child(offset, estimate);
-            if let Err(e) = index
+            match index
                 .refresh_index(ctx, &runtime.row, sub.clone())
                 .await
             {
-                warn!(addon = %runtime.row.name, error = %e, "refresh_index failed");
+                Ok(addon_change) => change |= addon_change,
+                Err(e) => {
+                    change = crate::tasks::LibraryChange::Changed;
+                    warn!(addon = %runtime.row.name, error = %e, "refresh_index failed");
+                }
             }
             // Always finish this addon's own slice, whether it succeeded or
             // failed — otherwise a failure can leave the bar sitting at this
@@ -2226,8 +2234,8 @@ impl AddonService {
             item_progress.adjust_total(actual as i64 - estimate as i64);
             offset += actual;
         }
-        info!(addons = addons.len(), elapsed = ?start.elapsed(), items = offset - base, "index refresh complete");
-        Ok(offset - base)
+        info!(addons = addons.len(), elapsed = ?start.elapsed(), items = offset - base, ?change, "index refresh complete");
+        Ok((offset - base, change))
     }
 
     pub fn get_catalog(&self, id: Uuid) -> Option<Arc<dyn CatalogAddon>> {

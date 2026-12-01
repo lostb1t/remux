@@ -6,7 +6,7 @@ use std::sync::{
 };
 use tracing::{info, trace};
 
-use super::{ProgressReporter, Task, TaskCategory, TaskService};
+use super::{LibraryChange, ProgressReporter, Task, TaskCategory, TaskService};
 use crate::{AppContext, db};
 
 pub struct RefreshAllMetaTask;
@@ -34,7 +34,7 @@ impl Task for RefreshAllMetaTask {
         ctx: AppContext,
         _tasks: Arc<TaskService>,
         progress: ProgressReporter,
-    ) -> Result<()> {
+    ) -> Result<LibraryChange> {
         const CHUNK_SIZE: u32 = 100;
 
         let task_started = std::time::Instant::now();
@@ -162,7 +162,7 @@ impl Task for RefreshAllMetaTask {
         if pruned > 0 {
             info!(pruned, "removed translations in languages no user reads");
         }
-        Ok(())
+        Ok(LibraryChange::Changed)
     }
 }
 

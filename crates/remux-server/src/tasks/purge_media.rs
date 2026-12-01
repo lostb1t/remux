@@ -2,7 +2,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use std::sync::Arc;
 
-use super::{ProgressReporter, Task, TaskCategory, TaskService};
+use super::{LibraryChange, ProgressReporter, Task, TaskCategory, TaskService};
 use crate::AppContext;
 
 pub struct PurgeMediaTask;
@@ -35,7 +35,7 @@ impl Task for PurgeMediaTask {
         ctx: AppContext,
         _tasks: Arc<TaskService>,
         _progress: ProgressReporter,
-    ) -> Result<()> {
+    ) -> Result<LibraryChange> {
         // PASSIVE: checkpoints what it can without blocking readers or acquiring
         // an exclusive lock. TRUNCATE would hold exclusive for the full WAL flush
         // (potentially minutes after a large refresh), locking all connections.
@@ -179,6 +179,6 @@ impl Task for PurgeMediaTask {
             .purge_indexes(&ctx)
             .await?;
 
-        Ok(())
+        Ok(LibraryChange::Changed)
     }
 }

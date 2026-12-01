@@ -19,6 +19,7 @@ use super::{
 };
 use crate::{
     AppContext, addons::Addon, common, db, sdks, services::MediaResolveService,
+    tasks::LibraryChange,
 };
 
 // ---------------------------------------------------------------------------
@@ -632,16 +633,16 @@ impl IndexAddon for OpendalAddon {
         ctx: &AppContext,
         addon: &Addon,
         progress: ProgressReporter,
-    ) -> Result<()> {
+    ) -> Result<LibraryChange> {
         let tmdb = common::tmdb_client(
             &ctx.db,
             &ctx.config
                 .tmdb_base_url,
         )
         .await;
-        scan_addon(ctx, &tmdb, addon).await?;
+        let change = scan_addon(ctx, &tmdb, addon).await?;
         progress.set(100.0);
-        Ok(())
+        Ok(change)
     }
 
     /// Row count from this addon's last completed scan. `None` when nothing
@@ -1368,7 +1369,8 @@ async fn scan_addon(
     ctx: &AppContext,
     tmdb: &Option<sdks::RestClient<sdks::BearerAuth>>,
     addon: &Addon,
-) -> Result<()> {
+) -> Result<LibraryChange> {
+    let before = index_row_count(ctx, addon.id).await?;
     let cfg = addon
         .preset
         .config
@@ -2162,14 +2164,33 @@ async fn scan_addon(
     let deleted = prune_stale_paths(ctx, addon.id, &seen_ids).await?;
     run_probe_jobs(ctx, addon, probe_jobs).await;
 
+    // Rows are only ever pruned or added (an upsert keeps the count), so
+    // with nothing pruned an unchanged count means no file was added.
+    let change = LibraryChange::from(
+        deleted > 0 || index_row_count(ctx, addon.id).await? != before,
+    );
+
     info!(
         addon = %addon.name,
         upserted,
         deleted,
+        ?change,
         "opendal: scan complete"
     );
 
-    Ok(())
+    Ok(change)
+}
+
+/// Row count of an addon's index. Every scan rewrites every row it sees, so
+/// this is what tells a scan that found new files from one that found the
+/// same files again.
+async fn index_row_count(ctx: &AppContext, addon_id: Uuid) -> Result<i64> {
+    Ok(
+        sqlx::query_scalar("SELECT COUNT(*) FROM opendal_files WHERE addon_id = ?")
+            .bind(addon_id)
+            .fetch_one(&ctx.db)
+            .await?,
+    )
 }
 
 /// Identifies the exact file content a probe was taken from. For `.strm` files
@@ -3246,6 +3267,76 @@ mod tests {
             .unwrap();
             std::fs::write(&full, content).unwrap();
         }
+    }
+
+    /// A rescan that finds the same files reports no change, so the task
+    /// running it doesn't make clients refetch; an added or removed file does.
+    #[tokio::test]
+    async fn rescan_reports_whether_the_index_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir
+            .path()
+            .join("[imdbid-tt0133093] The Matrix (1999).mkv");
+        std::fs::write(&first, b"fake").unwrap();
+
+        let (_, guard) = new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let (addon, db_addon) = make_local_addon(ctx, dir.path(), "movie").await;
+        let scan = || addon.refresh_index(ctx, &db_addon, noop_progress());
+
+        assert_eq!(
+            scan()
+                .await
+                .unwrap(),
+            LibraryChange::Changed,
+            "first scan"
+        );
+        assert_eq!(
+            scan()
+                .await
+                .unwrap(),
+            LibraryChange::Unchanged,
+            "same files"
+        );
+
+        std::fs::write(
+            dir.path()
+                .join("[imdbid-tt0816692] Interstellar (2014).mkv"),
+            b"fake",
+        )
+        .unwrap();
+        assert_eq!(
+            scan()
+                .await
+                .unwrap(),
+            LibraryChange::Changed,
+            "added file"
+        );
+        assert_eq!(
+            scan()
+                .await
+                .unwrap(),
+            LibraryChange::Unchanged,
+            "same files"
+        );
+
+        std::fs::remove_file(&first).unwrap();
+        assert_eq!(
+            scan()
+                .await
+                .unwrap(),
+            LibraryChange::Changed,
+            "removed file"
+        );
+        assert_eq!(
+            scan()
+                .await
+                .unwrap(),
+            LibraryChange::Unchanged,
+            "same files"
+        );
     }
 
     // -----------------------------------------------------------------------
