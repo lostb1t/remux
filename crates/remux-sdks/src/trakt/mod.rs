@@ -524,7 +524,10 @@ pub fn trakt_oauth_client(
 mod tests {
     use super::*;
     use crate::ClientError;
-    use httpmock::{Method::GET, Method::POST, MockServer};
+    use httpmock::{
+        Method::{GET, POST},
+        MockServer,
+    };
     use serde_json::json;
 
     fn client(server: &MockServer) -> RestClient<TraktAuth> {

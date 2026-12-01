@@ -1,6 +1,10 @@
-//! Describing the item a delivery names, and the subscriber that scrobbles it.
+//! Describing the item a delivery names, the subscriber that scrobbles it, and
+//! importing a provider's history into a user's state.
 
-use std::sync::Arc;
+use std::{
+    collections::HashMap,
+    sync::{Arc, OnceLock},
+};
 
 use anyhow::{Error, Result};
 use async_trait::async_trait;
@@ -9,7 +13,10 @@ use tracing::warn;
 
 use crate::{
     AppContext,
-    addons::media_tracker::{MediaTrackerCtx, MediaTrackerEvent, MediaTrackerTarget},
+    addons::media_tracker::{
+        MediaTrackerAddon, MediaTrackerCredentials, MediaTrackerCtx, MediaTrackerError,
+        MediaTrackerEvent, MediaTrackerTarget, RemoteWatch,
+    },
     db,
     signals::{DeliveryMode, Event, EventType, Subscriber},
 };
@@ -94,6 +101,305 @@ pub async fn resolve_target(
         );
     }
     Ok(Some(target))
+}
+
+/// What one import changed. Counts only writes, so a re-run reports zeros.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ImportSummary {
+    pub marked_played: usize,
+    pub positions_restored: usize,
+    /// No local item carries the ids the provider sent.
+    pub unmatched: usize,
+}
+
+/// The local item each provider row names, in order: a movie by its ids, or an
+/// episode by its series' ids plus season and episode numbers. Providers send
+/// one row per episode, so shows, movies and episodes are each resolved in a
+/// few queries for the whole list rather than one per row.
+async fn find_local_ids(
+    ctx: &AppContext,
+    watches: &[&RemoteWatch],
+) -> Result<Vec<Option<uuid::Uuid>>> {
+    let numbers = |w: &RemoteWatch| {
+        w.season
+            .zip(w.episode)
+    };
+    let (episodes, movies): (Vec<_>, Vec<_>) = watches
+        .iter()
+        .partition(|w| numbers(w).is_some());
+    let ids_of = |rows: &[&&RemoteWatch]| -> Vec<db::ExternalIds> {
+        rows.iter()
+            .map(|w| {
+                w.ids
+                    .clone()
+            })
+            .collect()
+    };
+    let mut movie_ids = db::Media::find_many_by_external_ids(
+        &ctx.db,
+        &db::MediaKind::Movie,
+        &ids_of(&movies),
+    )
+    .await?
+    .into_iter();
+    let series_ids = db::Media::find_many_by_external_ids(
+        &ctx.db,
+        &db::MediaKind::Series,
+        &ids_of(&episodes),
+    )
+    .await?;
+    let mut matched: Vec<uuid::Uuid> = series_ids
+        .iter()
+        .flatten()
+        .copied()
+        .collect();
+    matched.sort_unstable();
+    matched.dedup();
+    let by_number = db::Media::episode_ids_by_number(&ctx.db, &matched).await?;
+    let mut series_ids = series_ids.into_iter();
+
+    Ok(watches
+        .iter()
+        .map(|w| match numbers(w) {
+            Some((season, episode)) => series_ids
+                .next()
+                .flatten()
+                .and_then(|series| {
+                    by_number
+                        .get(&(series, season, episode))
+                        .copied()
+                }),
+            None => movie_ids
+                .next()
+                .flatten(),
+        })
+        .collect())
+}
+
+/// Writes what a provider reported into `user`'s state without ever undoing
+/// local state: a played item stays played, and a local resume point wins over
+/// the remote one, since it came from a real play here. Running it twice
+/// changes nothing the second time.
+///
+/// Played rows go through [`db::Media::mark_played_at`], so a finished season
+/// or series ends up played exactly as if it had been marked here. They are
+/// applied before positions, so a paused rewatch of something already played
+/// does not turn it back into "in progress". No signals are emitted: these
+/// changes came from the tracker and must not be sent back.
+pub async fn apply_remote_watches(
+    ctx: &AppContext,
+    user: &db::User,
+    watches: &[RemoteWatch],
+) -> Result<ImportSummary> {
+    let mut summary = ImportSummary::default();
+    let now = chrono::Utc::now().naive_utc();
+    let release_threshold = db::Settings::get_config_or_default(&ctx.db)
+        .await
+        .release_date_threshold();
+    let (played, rest): (Vec<_>, Vec<_>) = watches
+        .iter()
+        .partition(|w| w.watched);
+    let watches: Vec<&RemoteWatch> = played
+        .into_iter()
+        .chain(rest)
+        .collect();
+    let ids = find_local_ids(ctx, &watches).await?;
+
+    // A re-run mostly finds everything already done: decide that from the
+    // states alone, and load an item only when it may need a write.
+    let mut wanted: Vec<uuid::Uuid> = ids
+        .iter()
+        .flatten()
+        .copied()
+        .collect();
+    wanted.sort_unstable();
+    wanted.dedup();
+    let known =
+        db::UserMediaState::get_many_by_media_ids(&ctx.db, user.id, &wanted).await?;
+
+    for (watch, id) in watches
+        .into_iter()
+        .zip(ids)
+    {
+        let Some(id) = id else {
+            summary.unmatched += 1;
+            continue;
+        };
+        let restores = !watch.watched
+            && watch
+                .position_ticks
+                .is_some_and(|t| t > 0);
+        if !watch.watched && !restores {
+            continue;
+        }
+        // Only ever a reason to skip: a row read before this run's writes can
+        // be stale, so anything else is decided on the loaded state below.
+        if let Some(state) = known.get(&id) {
+            let is_played = state.play_count > 0
+                || state
+                    .played_at
+                    .is_some();
+            if is_played || (restores && state.playback_position > 0) {
+                continue;
+            }
+        }
+        let Some(media) = db::Media::get_by_id(&ctx.db, &id).await? else {
+            summary.unmatched += 1;
+            continue;
+        };
+        let mut state = db::UserMediaState::get_or_new(&ctx.db, user, &media).await?;
+        let is_played = state.play_count > 0
+            || state
+                .played_at
+                .is_some();
+        if watch.watched {
+            if is_played {
+                continue;
+            }
+            let at = watch
+                .watched_at
+                .unwrap_or(now);
+            let mut state = media
+                .mark_played_at(&ctx.db, user, true, release_threshold, at)
+                .await?;
+            if state
+                .last_played_at
+                .is_none()
+            {
+                state.last_played_at = Some(at);
+                state
+                    .save(&ctx.db)
+                    .await?;
+            }
+            summary.marked_played += 1;
+        } else if let Some(ticks) = watch
+            .position_ticks
+            .filter(|t| *t > 0)
+        {
+            if is_played || state.playback_position > 0 {
+                continue;
+            }
+            state.playback_position = ticks / 10_000_000;
+            state.last_played_at = state
+                .last_played_at
+                .or(watch.watched_at);
+            state
+                .save(&ctx.db)
+                .await?;
+            summary.positions_restored += 1;
+        }
+    }
+    Ok(summary)
+}
+
+/// One lock per connection, so only one refresh of its token runs at a time.
+static REFRESH_LOCKS: OnceLock<
+    std::sync::Mutex<HashMap<uuid::Uuid, Arc<tokio::sync::Mutex<()>>>>,
+> = OnceLock::new();
+
+fn refresh_lock(tracker_id: uuid::Uuid) -> Arc<tokio::sync::Mutex<()>> {
+    REFRESH_LOCKS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap()
+        .entry(tracker_id)
+        .or_default()
+        .clone()
+}
+
+/// The connection's current credentials, refreshed first when the provider
+/// says they need it, and `None` when the connection is gone.
+///
+/// Providers that rotate refresh tokens refuse a second refresh with the old
+/// one, so two callers holding the same stale snapshot (a scheduled import
+/// next to the one started at sign-in) must not both refresh. Refreshes run
+/// one at a time per connection, and each re-reads the row first, so the
+/// second caller sees the pair the first stored. A new pair is stored by
+/// row id, never re-inserting a connection the user removed meanwhile.
+pub async fn fresh_credentials(
+    ctx: &AppContext,
+    addon: &dyn MediaTrackerAddon,
+    tracker_id: uuid::Uuid,
+    tctx: &MediaTrackerCtx,
+) -> std::result::Result<Option<MediaTrackerCredentials>, MediaTrackerError> {
+    let lock = refresh_lock(tracker_id);
+    let _guard = lock
+        .lock()
+        .await;
+    let Some(current) = db::UserMediaTracker::get(&ctx.db, tracker_id)
+        .await
+        .map_err(|e| MediaTrackerError::retryable(e.to_string()))?
+    else {
+        return Ok(None);
+    };
+    let creds = addon
+        .refresh(&current.credentials, tctx)
+        .await?;
+    if creds.expose()
+        != current
+            .credentials
+            .expose()
+    {
+        db::UserMediaTracker::set_credentials(&ctx.db, tracker_id, &creds)
+            .await
+            .map_err(|e| MediaTrackerError::retryable(e.to_string()))?;
+    }
+    Ok(Some(creds))
+}
+
+/// Pulls one connection's history and progress into its user's state. A
+/// refreshed token is stored before anything else, so a failure later in the
+/// import cannot lose it. Failures are recorded on the connection the same way
+/// a failed delivery is. A connection removed before the import starts is
+/// left alone.
+pub async fn import_history(
+    ctx: &AppContext,
+    tracker: &db::UserMediaTracker,
+) -> Result<ImportSummary> {
+    let addon = ctx
+        .addons
+        .media_tracker_for(tracker.addon_id)
+        .ok_or_else(|| anyhow::anyhow!("media tracker addon is not enabled"))?;
+    if !addon
+        .capabilities()
+        .history_import
+    {
+        return Ok(ImportSummary::default());
+    }
+    let user = db::User::get_by_id(&ctx.db, &tracker.user_id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("user {} not found", tracker.user_id))?;
+    let tctx = MediaTrackerCtx {
+        config: Arc::new(
+            ctx.config
+                .clone(),
+        ),
+    };
+
+    let pulled = async {
+        let Some(creds) =
+            fresh_credentials(ctx, addon.as_ref(), tracker.id, &tctx).await?
+        else {
+            return Ok(None);
+        };
+        addon
+            .import_history(&creds, &tctx)
+            .await
+            .map(Some)
+    }
+    .await;
+    let watches = match pulled {
+        Ok(Some(w)) => w,
+        Ok(None) => return Ok(ImportSummary::default()),
+        Err(e) => {
+            db::UserMediaTracker::mark_failure(&ctx.db, tracker.id, &e).await?;
+            return Err(anyhow::anyhow!("{e}"));
+        }
+    };
+
+    let summary = apply_remote_watches(ctx, &user, &watches).await?;
+    db::UserMediaTracker::mark_success(&ctx.db, tracker.id).await?;
+    Ok(summary)
 }
 
 pub struct MediaTrackerSubscriber {
@@ -484,5 +790,582 @@ mod tests {
             .await;
 
         assert!(result.is_ok());
+    }
+    fn remote(
+        ids: db::ExternalIds,
+        season: Option<i64>,
+        episode: Option<i64>,
+    ) -> RemoteWatch {
+        RemoteWatch {
+            ids,
+            season,
+            episode,
+            watched: true,
+            position_ticks: None,
+            watched_at: chrono::NaiveDate::from_ymd_opt(2024, 1, 2)
+                .and_then(|d| d.and_hms_opt(3, 4, 5)),
+            favorite: None,
+            rating: None,
+        }
+    }
+
+    fn paused_at(ids: db::ExternalIds, seconds: i64) -> RemoteWatch {
+        RemoteWatch {
+            watched: false,
+            position_ticks: Some(seconds * 10_000_000),
+            ..remote(ids, None, None)
+        }
+    }
+
+    async fn test_user(ctx: &AppContext) -> db::User {
+        db::User::get_by_username(&ctx.db, "test")
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    async fn state_of(ctx: &AppContext, media: &db::Media) -> db::UserMediaState {
+        db::UserMediaState::get_or_new(&ctx.db, &test_user(ctx).await, media)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn imported_watches_mark_movies_and_episodes_played_once() {
+        let (_s, guard) = new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let movie = crate::integration_test::seed_movie(ctx).await;
+        let episode = crate::integration_test::seed_episode(ctx).await;
+        let user = test_user(ctx).await;
+        let watches = vec![
+            remote(
+                movie
+                    .external_ids
+                    .clone(),
+                None,
+                None,
+            ),
+            // Episodes are keyed on the series' ids, here only its tvdb id.
+            remote(
+                db::ExternalIds {
+                    tvdb: Some(79126),
+                    ..Default::default()
+                },
+                Some(1),
+                Some(1),
+            ),
+            remote(
+                db::ExternalIds {
+                    tmdb: Some(1),
+                    ..Default::default()
+                },
+                None,
+                None,
+            ),
+        ];
+
+        let first = apply_remote_watches(ctx, &user, &watches)
+            .await
+            .unwrap();
+        assert_eq!(
+            first,
+            ImportSummary {
+                marked_played: 2,
+                positions_restored: 0,
+                unmatched: 1,
+            }
+        );
+        let movie_state = state_of(ctx, &movie).await;
+        assert_eq!(movie_state.play_count, 1);
+        assert_eq!(movie_state.played_at, watches[0].watched_at);
+        assert_eq!(
+            state_of(ctx, &episode)
+                .await
+                .play_count,
+            1
+        );
+
+        let again = apply_remote_watches(ctx, &user, &watches)
+            .await
+            .unwrap();
+        assert_eq!(again.marked_played + again.positions_restored, 0);
+        assert_eq!(
+            state_of(ctx, &movie)
+                .await
+                .play_count,
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rerun_of_an_unchanged_history_writes_nothing() {
+        let (_s, guard) = new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let movie = crate::integration_test::seed_movie(ctx).await;
+        crate::integration_test::seed_episode(ctx).await;
+        let user = test_user(ctx).await;
+        let watches = vec![
+            the_wire_episode(1),
+            paused_at(
+                movie
+                    .external_ids
+                    .clone(),
+                600,
+            ),
+            the_wire_episode(9),
+        ];
+        let first = apply_remote_watches(ctx, &user, &watches)
+            .await
+            .unwrap();
+        assert_eq!(
+            first,
+            ImportSummary {
+                marked_played: 1,
+                positions_restored: 1,
+                unmatched: 1,
+            }
+        );
+
+        // Every write to the tables an import touches lands in `writes`.
+        sqlx::raw_sql(
+            "CREATE TABLE writes (n INTEGER);
+             CREATE TRIGGER ums_i AFTER INSERT ON user_media_state BEGIN INSERT INTO writes VALUES (1); END;
+             CREATE TRIGGER ums_u AFTER UPDATE ON user_media_state BEGIN INSERT INTO writes VALUES (1); END;
+             CREATE TRIGGER ums_d AFTER DELETE ON user_media_state BEGIN INSERT INTO writes VALUES (1); END;
+             CREATE TRIGGER media_u AFTER UPDATE ON media BEGIN INSERT INTO writes VALUES (1); END;",
+        )
+        .execute(&ctx.db)
+        .await
+        .unwrap();
+        let again = apply_remote_watches(ctx, &user, &watches)
+            .await
+            .unwrap();
+        let writes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM writes")
+            .fetch_one(&ctx.db)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            again,
+            ImportSummary {
+                marked_played: 0,
+                positions_restored: 0,
+                unmatched: 1,
+            }
+        );
+        assert_eq!(writes, 0);
+    }
+
+    #[tokio::test]
+    async fn an_imported_position_never_overrides_local_state() {
+        let (_s, guard) = new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let movie = crate::integration_test::seed_movie(ctx).await;
+        let user = test_user(ctx).await;
+        let ids = movie
+            .external_ids
+            .clone();
+
+        let summary = apply_remote_watches(ctx, &user, &[paused_at(ids.clone(), 600)])
+            .await
+            .unwrap();
+        assert_eq!(summary.positions_restored, 1);
+        assert_eq!(
+            state_of(ctx, &movie)
+                .await
+                .playback_position,
+            600
+        );
+
+        // A position already here came from a real local play.
+        let summary = apply_remote_watches(ctx, &user, &[paused_at(ids.clone(), 900)])
+            .await
+            .unwrap();
+        assert_eq!(summary.positions_restored, 0);
+        assert_eq!(
+            state_of(ctx, &movie)
+                .await
+                .playback_position,
+            600
+        );
+    }
+
+    /// A paused rewatch arrives alongside the played row; the item must end up
+    /// played, not in progress, whatever order the provider sent them in.
+    #[tokio::test]
+    async fn a_paused_rewatch_does_not_unplay_an_item() {
+        let (_s, guard) = new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let movie = crate::integration_test::seed_movie(ctx).await;
+        let user = test_user(ctx).await;
+        let ids = movie
+            .external_ids
+            .clone();
+
+        let summary = apply_remote_watches(
+            ctx,
+            &user,
+            &[paused_at(ids.clone(), 600), remote(ids, None, None)],
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(summary.marked_played, 1);
+        assert_eq!(summary.positions_restored, 0);
+        let state = state_of(ctx, &movie).await;
+        assert_eq!(state.play_count, 1);
+        assert_eq!(state.playback_position, 0);
+    }
+
+    /// Hands back one watch for Heat and swaps the token on refresh.
+    struct ImportingTracker;
+
+    impl AddonKind for ImportingTracker {
+        fn id(&self) -> &'static str {
+            "scripted"
+        }
+    }
+
+    #[async_trait]
+    impl MediaTrackerAddon for ImportingTracker {
+        fn capabilities(&self) -> MediaTrackerCapabilities {
+            MediaTrackerCapabilities {
+                history_import: true,
+                ..Default::default()
+            }
+        }
+
+        async fn on_event(
+            &self,
+            _event: &MediaTrackerEvent,
+            _target: &MediaTrackerTarget,
+            _creds: &MediaTrackerCredentials,
+            _ctx: &MediaTrackerCtx,
+        ) -> MediaTrackerResult<()> {
+            Ok(())
+        }
+
+        async fn refresh(
+            &self,
+            _creds: &MediaTrackerCredentials,
+            _ctx: &MediaTrackerCtx,
+        ) -> MediaTrackerResult<MediaTrackerCredentials> {
+            Ok(remux_utils::Secret::new(
+                serde_json::json!({ "token": "new" }),
+            ))
+        }
+
+        async fn import_history(
+            &self,
+            creds: &MediaTrackerCredentials,
+            _ctx: &MediaTrackerCtx,
+        ) -> MediaTrackerResult<Vec<RemoteWatch>> {
+            if creds.get_str("token") != Some("new") {
+                return Err(crate::addons::media_tracker::MediaTrackerError::reauth(
+                    "imported with the old token",
+                ));
+            }
+            Ok(vec![remote(
+                db::ExternalIds {
+                    tmdb: Some(949),
+                    ..Default::default()
+                },
+                None,
+                None,
+            )])
+        }
+    }
+
+    #[tokio::test]
+    async fn import_history_stores_a_refreshed_token_and_applies_the_watches() {
+        let (_s, guard) = new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let movie = crate::integration_test::seed_movie(ctx).await;
+        let addon = crate::integration_test::register_media_tracker(
+            ctx,
+            "importer",
+            Arc::new(ImportingTracker),
+        )
+        .await;
+        let mut tracker = UserMediaTracker::new(
+            user_id(ctx).await,
+            addon.id,
+            remux_utils::Secret::new(serde_json::json!({ "token": "old" })),
+            vec![],
+        );
+        tracker.status = MediaTrackerStatus::Connected;
+        tracker
+            .upsert(&ctx.db)
+            .await
+            .unwrap();
+
+        let summary = import_history(ctx, &tracker)
+            .await
+            .unwrap();
+
+        assert_eq!(summary.marked_played, 1);
+        assert_eq!(
+            state_of(ctx, &movie)
+                .await
+                .play_count,
+            1
+        );
+        let stored = UserMediaTracker::get(&ctx.db, tracker.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            stored
+                .credentials
+                .get_str("token"),
+            Some("new")
+        );
+        assert!(
+            stored
+                .last_success_at
+                .is_some()
+        );
+    }
+
+    fn the_wire_episode(episode: i64) -> RemoteWatch {
+        remote(
+            db::ExternalIds {
+                tvdb: Some(79126),
+                ..Default::default()
+            },
+            Some(1),
+            Some(episode),
+        )
+    }
+
+    #[tokio::test]
+    async fn an_imported_finished_season_marks_the_season_and_series_played() {
+        let (_s, guard) = new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let episode = crate::integration_test::seed_episode(ctx).await;
+        let user = test_user(ctx).await;
+
+        apply_remote_watches(ctx, &user, &[the_wire_episode(1)])
+            .await
+            .unwrap();
+
+        let at = chrono::NaiveDate::from_ymd_opt(2024, 1, 2)
+            .and_then(|d| d.and_hms_opt(3, 4, 5));
+        let episode_state = state_of(ctx, &episode).await;
+        assert_eq!(episode_state.played_at, at);
+        assert_eq!(episode_state.last_played_at, at);
+        for parent in [episode.parent_id, episode.grandparent_id] {
+            let parent = db::Media::get_by_id(&ctx.db, &parent.unwrap())
+                .await
+                .unwrap()
+                .unwrap();
+            let state = state_of(ctx, &parent).await;
+            assert_eq!(state.play_count, 1, "{:?} not played", parent.kind);
+            assert_eq!(state.played_at, at);
+        }
+    }
+
+    #[tokio::test]
+    async fn each_show_is_looked_up_once_and_a_missing_one_stays_unmatched() {
+        let (_s, guard) = new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        crate::integration_test::seed_episode(ctx).await;
+        let user = test_user(ctx).await;
+        let missing = |episode| {
+            remote(
+                db::ExternalIds {
+                    tvdb: Some(1),
+                    ..Default::default()
+                },
+                Some(1),
+                Some(episode),
+            )
+        };
+
+        let summary = apply_remote_watches(
+            ctx,
+            &user,
+            &[
+                missing(1),
+                the_wire_episode(1),
+                missing(2),
+                the_wire_episode(2),
+            ],
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            summary,
+            ImportSummary {
+                marked_played: 1,
+                positions_restored: 0,
+                unmatched: 3,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn an_import_never_brings_back_a_removed_connection() {
+        let (_s, guard) = new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let addon = crate::integration_test::register_media_tracker(
+            ctx,
+            "importer",
+            Arc::new(ImportingTracker),
+        )
+        .await;
+        let tracker = UserMediaTracker::new(
+            user_id(ctx).await,
+            addon.id,
+            remux_utils::Secret::new(serde_json::json!({ "token": "old" })),
+            vec![],
+        );
+        tracker
+            .upsert(&ctx.db)
+            .await
+            .unwrap();
+        UserMediaTracker::delete(&ctx.db, tracker.id)
+            .await
+            .unwrap();
+
+        let summary = import_history(ctx, &tracker)
+            .await
+            .unwrap();
+
+        assert_eq!(summary, ImportSummary::default());
+        assert!(
+            UserMediaTracker::get(&ctx.db, tracker.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// Rotates its refresh token like Trakt: the first refresh of "old" wins,
+    /// any later one with "old" is refused.
+    #[derive(Default)]
+    struct RotatingTracker {
+        refreshes: std::sync::atomic::AtomicUsize,
+    }
+
+    impl AddonKind for RotatingTracker {
+        fn id(&self) -> &'static str {
+            "scripted"
+        }
+    }
+
+    #[async_trait]
+    impl MediaTrackerAddon for RotatingTracker {
+        fn capabilities(&self) -> MediaTrackerCapabilities {
+            MediaTrackerCapabilities {
+                history_import: true,
+                ..Default::default()
+            }
+        }
+
+        async fn on_event(
+            &self,
+            _event: &MediaTrackerEvent,
+            _target: &MediaTrackerTarget,
+            _creds: &MediaTrackerCredentials,
+            _ctx: &MediaTrackerCtx,
+        ) -> MediaTrackerResult<()> {
+            Ok(())
+        }
+
+        async fn refresh(
+            &self,
+            creds: &MediaTrackerCredentials,
+            _ctx: &MediaTrackerCtx,
+        ) -> MediaTrackerResult<MediaTrackerCredentials> {
+            if creds.get_str("token") != Some("old") {
+                return Ok(creds.clone());
+            }
+            let seen = self
+                .refreshes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            // Leave room for a second caller to race in.
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            if seen > 0 {
+                return Err(MediaTrackerError::reauth("refresh token already used"));
+            }
+            Ok(remux_utils::Secret::new(
+                serde_json::json!({ "token": "new" }),
+            ))
+        }
+
+        async fn import_history(
+            &self,
+            _creds: &MediaTrackerCredentials,
+            _ctx: &MediaTrackerCtx,
+        ) -> MediaTrackerResult<Vec<RemoteWatch>> {
+            Ok(vec![])
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_imports_refresh_a_rotating_token_once() {
+        let (_s, guard) = new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let tracker_addon = Arc::new(RotatingTracker::default());
+        let addon = crate::integration_test::register_media_tracker(
+            ctx,
+            "rotating",
+            tracker_addon.clone(),
+        )
+        .await;
+        let tracker = UserMediaTracker::new(
+            user_id(ctx).await,
+            addon.id,
+            remux_utils::Secret::new(serde_json::json!({ "token": "old" })),
+            vec![],
+        );
+        tracker
+            .upsert(&ctx.db)
+            .await
+            .unwrap();
+
+        // Both start from the same stale snapshot holding "old".
+        let (a, b) =
+            tokio::join!(import_history(ctx, &tracker), import_history(ctx, &tracker));
+
+        a.unwrap();
+        b.unwrap();
+        assert_eq!(
+            tracker_addon
+                .refreshes
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        let stored = UserMediaTracker::get(&ctx.db, tracker.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.status, MediaTrackerStatus::Connected);
+        assert_eq!(
+            stored
+                .credentials
+                .get_str("token"),
+            Some("new")
+        );
     }
 }

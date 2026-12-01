@@ -3756,6 +3756,142 @@ impl Media {
             .collect()
     }
 
+    /// The episode at `season`/`episode` of `series_id`, by number alone.
+    /// Importers use it once they have matched the series by its ids.
+    pub async fn find_episode_id(
+        db: &SqlitePool,
+        series_id: Uuid,
+        season: i64,
+        episode: i64,
+    ) -> Result<Option<Uuid>> {
+        Ok(sqlx::query_scalar(
+            "SELECT id FROM media WHERE kind = 'episode' AND grandparent_id = ? \
+             AND parent_idx = ? AND idx = ? LIMIT 1",
+        )
+        .bind(series_id)
+        .bind(season)
+        .bind(episode)
+        .fetch_optional(db)
+        .await?)
+    }
+
+    /// [`Self::find_episode_id`] for every episode of `series_ids` at once,
+    /// keyed by `(series, season, episode)`.
+    pub async fn episode_ids_by_number(
+        db: &SqlitePool,
+        series_ids: &[Uuid],
+    ) -> Result<HashMap<(Uuid, i64, i64), Uuid>> {
+        let mut out = HashMap::new();
+        for chunk in series_ids.chunks(SQLITE_VAR_LIMIT) {
+            let mut qb = sqlx::QueryBuilder::new(
+                "SELECT id, grandparent_id, parent_idx, idx FROM media \
+                 WHERE kind = 'episode' AND parent_idx IS NOT NULL AND idx IS NOT NULL \
+                 AND grandparent_id IN (",
+            );
+            let mut list = qb.separated(", ");
+            for id in chunk {
+                list.push_bind(*id);
+            }
+            qb.push(")");
+            let rows: Vec<(Uuid, Uuid, i64, i64)> = qb
+                .build_query_as()
+                .fetch_all(db)
+                .await?;
+            for (id, series, season, episode) in rows {
+                out.entry((series, season, episode))
+                    .or_insert(id);
+            }
+        }
+        Ok(out)
+    }
+
+    /// [`Self::find_by_external_ids`] for many items of one `kind`: entry `i`
+    /// is what it returns for `exts[i]`. Each distinct id is matched once, in
+    /// a few queries in total; only an item whose ids point at more than one
+    /// row falls back to the single lookup, which settles the tie.
+    pub async fn find_many_by_external_ids(
+        db: &SqlitePool,
+        kind: &MediaKind,
+        exts: &[ExternalIds],
+    ) -> Result<Vec<Option<Uuid>>> {
+        let mut wanted: Vec<(&'static str, IdValue)> = Vec::new();
+        let mut index: HashMap<(&'static str, IdValue), usize> = HashMap::new();
+        let fields: Vec<Vec<usize>> = exts
+            .iter()
+            .map(|ext| {
+                Self::external_id_fields(kind, ext)
+                    .into_iter()
+                    .map(|field| {
+                        *index
+                            .entry(field.clone())
+                            .or_insert_with(|| {
+                                wanted.push(field);
+                                wanted.len() - 1
+                            })
+                    })
+                    .collect()
+            })
+            .collect();
+
+        // One `SELECT` per id, tagged with its index, so each id's matches are
+        // exactly what the single lookup's `OR` of the same tests finds. Kept
+        // under SQLite's compound-select limit (500) and variable limit.
+        let mut matches: Vec<Vec<Uuid>> = vec![Vec::new(); wanted.len()];
+        for (n, chunk) in wanted
+            .chunks(400)
+            .enumerate()
+        {
+            let mut qb = sqlx::QueryBuilder::new("");
+            for (i, (path, value)) in chunk
+                .iter()
+                .enumerate()
+            {
+                if i > 0 {
+                    qb.push(" UNION ALL ");
+                }
+                qb.push(format!("SELECT {} AS f, id FROM media WHERE ", n * 400 + i));
+                Self::push_external_id_where(&mut qb, kind, &[(*path, value.clone())]);
+            }
+            let rows: Vec<(i64, Uuid)> = qb
+                .build_query_as()
+                .fetch_all(db)
+                .await?;
+            for (f, id) in rows {
+                matches[f as usize].push(id);
+            }
+        }
+
+        let mut ambiguous: HashMap<&[usize], Option<Uuid>> = HashMap::new();
+        let mut out = Vec::with_capacity(exts.len());
+        for (ext, fields) in exts
+            .iter()
+            .zip(&fields)
+        {
+            let mut rows: Vec<Uuid> = Vec::new();
+            for id in fields
+                .iter()
+                .flat_map(|f| &matches[*f])
+            {
+                if !rows.contains(id) {
+                    rows.push(*id);
+                }
+            }
+            out.push(match rows.len() {
+                0 => None,
+                1 => Some(rows[0]),
+                _ => match ambiguous.get(fields.as_slice()) {
+                    Some(id) => *id,
+                    None => {
+                        let id = Self::find_by_external_ids(db, kind, ext).await;
+                        ambiguous.insert(fields.as_slice(), id);
+                        id
+                    }
+                },
+            });
+        }
+        Ok(out)
+    }
+
     pub async fn find_by_external_ids(
         db: &SqlitePool,
         kind: &MediaKind,
@@ -7684,7 +7820,26 @@ impl Media {
         recursive: bool,
         release_threshold: Option<chrono::NaiveDateTime>,
     ) -> Result<super::UserMediaState> {
-        let now = Utc::now().naive_utc();
+        self.mark_played_at(
+            db,
+            user,
+            recursive,
+            release_threshold,
+            Utc::now().naive_utc(),
+        )
+        .await
+    }
+
+    /// [`Self::mark_played`] with the time it was played, for state that comes
+    /// from elsewhere (an import) rather than from a play happening now.
+    pub async fn mark_played_at(
+        &self,
+        db: &SqlitePool,
+        user: &super::User,
+        recursive: bool,
+        release_threshold: Option<chrono::NaiveDateTime>,
+        now: chrono::NaiveDateTime,
+    ) -> Result<super::UserMediaState> {
         let state = self
             .apply_played(db, user, now)
             .await?;
@@ -10741,6 +10896,81 @@ pub(crate) fn build_genre_relations_from_names(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn find_episode_id_matches_by_series_season_and_episode_number() {
+        let (_s, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let episode = crate::integration_test::seed_episode(ctx).await;
+        let series = episode
+            .grandparent_id
+            .unwrap();
+
+        let found = super::Media::find_episode_id(&ctx.db, series, 1, 1)
+            .await
+            .unwrap();
+        let other = super::Media::find_episode_id(&ctx.db, series, 1, 2)
+            .await
+            .unwrap();
+
+        assert_eq!(found, Some(episode.id));
+        assert_eq!(other, None);
+    }
+
+    #[tokio::test]
+    async fn batched_lookups_match_the_single_ones_in_order() {
+        let (_s, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let movie = crate::integration_test::seed_movie(ctx).await;
+        let episode = crate::integration_test::seed_episode(ctx).await;
+        let series = episode
+            .grandparent_id
+            .unwrap();
+        let unknown = super::ExternalIds {
+            tmdb: Some(1),
+            ..Default::default()
+        };
+        let exts = [
+            movie
+                .external_ids
+                .clone(),
+            unknown,
+            movie
+                .external_ids
+                .clone(),
+        ];
+
+        let found = super::Media::find_many_by_external_ids(
+            &ctx.db,
+            &super::MediaKind::Movie,
+            &exts,
+        )
+        .await
+        .unwrap();
+        let mut single = Vec::new();
+        for ext in &exts {
+            single.push(
+                super::Media::find_by_external_ids(
+                    &ctx.db,
+                    &super::MediaKind::Movie,
+                    ext,
+                )
+                .await,
+            );
+        }
+        let episodes = super::Media::episode_ids_by_number(&ctx.db, &[series])
+            .await
+            .unwrap();
+
+        assert_eq!(found, vec![Some(movie.id), None, Some(movie.id)]);
+        assert_eq!(found, single);
+        assert_eq!(episodes.get(&(series, 1, 1)), Some(&episode.id));
+        assert_eq!(episodes.get(&(series, 1, 2)), None);
+    }
+
     async fn query_plan(db: &sqlx::SqlitePool, sql: &str) -> String {
         use sqlx::Row;
         sqlx::query(&format!("EXPLAIN QUERY PLAN {sql}"))
