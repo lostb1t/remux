@@ -10316,13 +10316,13 @@ fn filter_rule_to_sql(
                         .map(|s| s.as_str())
                         .unwrap_or(""));
                     format!(
-                        "media.id IN (SELECT mt.media_id FROM media_tags mt WHERE lower(mt.tag) = lower('{v}'))"
+                        "media.id IN (SELECT mt.media_id FROM media_tags mt WHERE mt.tag COLLATE NOCASE = lower('{v}'))"
                     )
                 }
                 SetOp::In | SetOp::NotIn => {
                     let list = in_list(values)?;
                     format!(
-                        "media.id IN (SELECT mt.media_id FROM media_tags mt WHERE lower(mt.tag) IN ({list}))"
+                        "media.id IN (SELECT mt.media_id FROM media_tags mt WHERE mt.tag COLLATE NOCASE IN ({list}))"
                     )
                 }
             };
@@ -16973,6 +16973,93 @@ mod played_filter_plan_tests {
         );
         let plan = plan_with_sampled_stats(&sql, None).await;
         assert_rollup_starts_from_play_state(&plan);
+    }
+
+    fn tag_rule(op: remux_sdks::remux::SetOp, values: &[&str]) -> String {
+        let (sql, _) = filter_rule_to_sql(
+            &remux_sdks::remux::FilterRule::Tag {
+                op,
+                values: values
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect(),
+            },
+            None,
+            false,
+        )
+        .unwrap();
+        sql
+    }
+
+    /// The `Tag` rule must look tags up through `idx_media_tags_tag`
+    /// (`tag COLLATE NOCASE`) instead of scanning every row of `media_tags`
+    /// with `lower(tag)`.
+    #[tokio::test]
+    async fn tag_rule_uses_the_nocase_tag_index() {
+        use remux_sdks::remux::SetOp;
+        for (op, values) in [
+            (SetOp::Is, vec!["Sci-Fi"]),
+            (SetOp::In, vec!["Sci-Fi", "Drama"]),
+        ] {
+            let sql = format!(
+                "EXPLAIN QUERY PLAN SELECT id FROM media WHERE {}",
+                tag_rule(op, &values)
+            );
+            let plan = plan_with_sampled_stats(&sql, None).await;
+            assert!(
+                plan.contains("idx_media_tags_tag"),
+                "the tag lookup must use the NOCASE tag index; plan: {plan}"
+            );
+            assert!(
+                !plan.contains("SCAN mt"),
+                "the tag lookup must not scan media_tags; plan: {plan}"
+            );
+        }
+    }
+
+    /// Matching stays case-insensitive whatever the case of the stored tag
+    /// and of the rule value.
+    #[tokio::test]
+    async fn tag_rule_matches_tags_case_insensitively() {
+        use remux_sdks::remux::SetOp;
+        let db = crate::db::connect("sqlite::memory:", 10_000)
+            .await
+            .unwrap();
+        crate::db::migrate(&db)
+            .await
+            .unwrap();
+        let mut m = Media {
+            kind: MediaKind::Movie,
+            external_ids: ExternalIds {
+                tmdb: Some(9_000_301),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        m.save(&db)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO media_tags (media_id, tag) VALUES (?, ?)")
+            .bind(m.id)
+            .bind("Sci-Fi Night")
+            .execute(&db)
+            .await
+            .unwrap();
+        for (op, value, expected) in [
+            (SetOp::Is, "sci-fi night", 1),
+            (SetOp::Is, "SCI-FI NIGHT", 1),
+            (SetOp::Is, "sci-fi", 0),
+            (SetOp::In, "SCI-fi Night", 1),
+            (SetOp::In, "other", 0),
+        ] {
+            let label = format!("{op:?} {value}");
+            let sql = format!("SELECT id FROM media WHERE {}", tag_rule(op, &[value]));
+            let rows = sqlx::query(&sql)
+                .fetch_all(&db)
+                .await
+                .unwrap();
+            assert_eq!(rows.len(), expected, "{label}");
+        }
     }
 }
 
