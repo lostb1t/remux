@@ -891,21 +891,15 @@ async fn tmdb_series_seasons(
         return Ok(None);
     };
     let (client, config) = tmdb_client_from_ctx(ctx).await?;
-    let preferred_language = config.preferred_metadata_language;
-    let tv = client
-        .execute(
-            sdks::tmdb::SeriesEndpoint::new(tmdb_id, preferred_language)
-                .with_cache(Duration::from_secs(360)),
-        )
-        .await?;
+    let seasons =
+        series_seasons(&client, tmdb_id, config.preferred_metadata_language).await?;
     // Fetched once here, before the seasons below list their episodes
     // concurrently and would each miss the cache at the same time.
     cinemeta_episodes(series, ctx).await;
 
     let series_key = series.series_canonical_key();
 
-    let seasons: Vec<db::Media> = tv
-        .seasons
+    let seasons: Vec<db::Media> = seasons
         .iter()
         .map(|s| {
             let mut stub = db::Media::from(s);
@@ -984,39 +978,55 @@ async fn tmdb_season_episodes(
     }
 }
 
-/// The most episodes [`SEASONS`] holds, summed over its seasons.
+/// The most [`SEASONS`] holds, in episodes for a season and in seasons for a
+/// series' season list.
 const SEASONS_MAX_EPISODES: u64 = 20_000;
 
-/// Seasons being refreshed, by request url. A season's refresh, its episode
-/// listing and then each of its episodes read the same answer, one after the
-/// other and minutes apart in a long series. In the shared response cache that
-/// answer was often gone by the time the episodes asked: a full refresh walks
-/// the whole library once, and the cache's TinyLFU admission turns most such
-/// one-off entries away, so every episode fetched its season again in every
-/// language. Least recently used goes first here, never the season just
-/// fetched, and the cap is in episodes since that is what a season weighs.
-static SEASONS: std::sync::LazyLock<
-    moka::sync::Cache<String, Arc<sdks::tmdb::Season>>,
-> = std::sync::LazyLock::new(|| season_store(SEASONS_MAX_EPISODES));
+/// An answer [`SEASONS`] holds, by the request url it stands in for.
+#[derive(Clone)]
+enum Held {
+    /// A season with its episodes.
+    Season(Arc<sdks::tmdb::Season>),
+    /// A series' season list, from its detail call.
+    SeriesSeasons(Arc<Vec<sdks::tmdb::Season>>),
+}
 
-fn season_store(
-    max_episodes: u64,
-) -> moka::sync::Cache<String, Arc<sdks::tmdb::Season>> {
-    moka::sync::Cache::builder()
-        .max_capacity(max_episodes)
-        .weigher(|_, season: &Arc<sdks::tmdb::Season>| {
-            let episodes = season
+impl Held {
+    fn weight(&self) -> usize {
+        match self {
+            Self::Season(season) => season
                 .episodes
                 .as_ref()
-                .map_or(0, Vec::len);
-            u32::try_from(episodes + 1).unwrap_or(u32::MAX)
-        })
+                .map_or(0, Vec::len),
+            Self::SeriesSeasons(seasons) => seasons.len(),
+        }
+    }
+}
+
+/// Seasons being refreshed, by request url. A series refresh, its tree and
+/// each season's refresh read the series' season list; a season's refresh,
+/// its episode listing and then each of its episodes read the same season
+/// answer, one after the other and minutes apart in a long series. In the
+/// shared response cache those answers were often gone by the time the next
+/// reader asked: a full refresh walks the whole library once, and the cache's
+/// TinyLFU admission turns most such one-off entries away, so every episode
+/// fetched its season again in every language. Least recently used goes first
+/// here, never the answer just fetched, and the cap is in episodes since that
+/// is what a season weighs.
+static SEASONS: std::sync::LazyLock<moka::sync::Cache<String, Held>> =
+    std::sync::LazyLock::new(|| season_store(SEASONS_MAX_EPISODES));
+
+fn season_store(max_episodes: u64) -> moka::sync::Cache<String, Held> {
+    moka::sync::Cache::builder()
+        .max_capacity(max_episodes)
+        .weigher(|_, held: &Held| u32::try_from(held.weight() + 1).unwrap_or(u32::MAX))
         .eviction_policy(moka::policy::EvictionPolicy::lru())
         .time_to_live(Duration::from_secs(360))
         .build()
 }
 
-/// Drops every held season, as clearing the server's caches does.
+/// Drops every held season and season list, as clearing the server's caches
+/// does.
 pub fn clear_seasons() {
     SEASONS.invalidate_all();
 }
@@ -1029,14 +1039,59 @@ async fn fetch_season(
     let key = client
         .url(&endpoint)
         .to_string();
-    if let Some(season) = SEASONS.get(&key) {
+    if let Some(Held::Season(season)) = SEASONS.get(&key) {
         return Ok(season);
     }
     let season = client
         .execute_arc(endpoint)
         .await?;
-    SEASONS.insert(key, Arc::clone(&season));
+    SEASONS.insert(key, Held::Season(Arc::clone(&season)));
     Ok(season)
+}
+
+/// Where [`SEASONS`] holds a series' season list: the url of the plain detail
+/// call it stands in for.
+fn series_seasons_key(
+    client: &sdks::RestClient<sdks::BearerAuth>,
+    tmdb_id: i64,
+    language: Option<String>,
+) -> String {
+    client
+        .url(&sdks::tmdb::SeriesEndpoint::new(tmdb_id, language))
+        .to_string()
+}
+
+/// Holds the season list of a full series detail answer, so the series tree
+/// and the season refreshes that follow need no detail call of their own.
+fn remember_series_seasons(
+    client: &sdks::RestClient<sdks::BearerAuth>,
+    tmdb_id: i64,
+    language: Option<String>,
+    seasons: &[sdks::tmdb::Season],
+) {
+    SEASONS.insert(
+        series_seasons_key(client, tmdb_id, language),
+        Held::SeriesSeasons(Arc::new(seasons.to_vec())),
+    );
+}
+
+/// The series' season list: the one its last detail call answered while
+/// [`SEASONS`] holds it, otherwise from TMDB's plain details.
+async fn series_seasons(
+    client: &sdks::RestClient<sdks::BearerAuth>,
+    tmdb_id: i64,
+    language: Option<String>,
+) -> Result<Arc<Vec<sdks::tmdb::Season>>, sdks::ClientError> {
+    let key = series_seasons_key(client, tmdb_id, language.clone());
+    if let Some(Held::SeriesSeasons(seasons)) = SEASONS.get(&key) {
+        return Ok(seasons);
+    }
+    let tv = client
+        .execute(sdks::tmdb::SeriesEndpoint::new(tmdb_id, language))
+        .await?;
+    let seasons = Arc::new(tv.seasons);
+    SEASONS.insert(key, Held::SeriesSeasons(Arc::clone(&seasons)));
+    Ok(seasons)
 }
 
 /// A season in the metadata language. TMDB answers an episode nobody
@@ -2037,6 +2092,16 @@ async fn fetch_tmdb_meta(
                 let tv_details = client
                     .execute(endpoint.with_cache(Duration::from_secs(360)))
                     .await?;
+                // The series tree and the season refreshes that follow read
+                // the season list from this answer, not from another call.
+                remember_series_seasons(
+                    &client,
+                    tmdb_id,
+                    config
+                        .preferred_metadata_language
+                        .clone(),
+                    &tv_details.seasons,
+                );
                 let tmdb_ext = tv_details
                     .external_ids
                     .as_ref();
@@ -2449,15 +2514,13 @@ async fn fetch_tmdb_season_meta(
     };
     let langs = translation_languages(ctx, config).await;
     // Independent requests run concurrently, so one season costs one round trip.
-    let (tv_details, season_ids, in_languages) = futures::join!(
-        client.execute(
-            sdks::tmdb::SeriesEndpoint::new(
-                tmdb_id,
-                config
-                    .preferred_metadata_language
-                    .clone(),
-            )
-            .with_cache(Duration::from_secs(360)),
+    let (seasons, season_ids, in_languages) = futures::join!(
+        series_seasons(
+            client,
+            tmdb_id,
+            config
+                .preferred_metadata_language
+                .clone(),
         ),
         // The season call its episodes read too, which carries the ids.
         localized_season(
@@ -2479,9 +2542,8 @@ async fn fetch_tmdb_season_meta(
                 })
         ),
     );
-    let tv_details = tv_details?;
-    let season_data = tv_details
-        .seasons
+    let seasons = seasons?;
+    let season_data = seasons
         .iter()
         .find(|s| s.season_number == season_idx);
     let Some(season) = season_data else {
@@ -5183,7 +5245,7 @@ mod tests {
         };
         let store = season_store(10);
         for id in 0..5 {
-            store.insert(id.to_string(), season(id));
+            store.insert(id.to_string(), Held::Season(season(id)));
             for _ in 0..20 {
                 assert!(
                     store
@@ -5194,15 +5256,168 @@ mod tests {
         }
         store.run_pending_tasks();
 
-        store.insert("new".to_string(), season(99));
+        store.insert("new".to_string(), Held::Season(season(99)));
         store.run_pending_tasks();
 
         assert_eq!(
             store
                 .get("new")
-                .map(|s| s.id),
+                .and_then(|held| match held {
+                    Held::Season(season) => Some(season.id),
+                    Held::SeriesSeasons(_) => None,
+                }),
             Some(99)
         );
         assert_eq!(store.entry_count(), 5);
+    }
+
+    /// A full series refresh asks TMDB for the series' details once. The
+    /// series tree and the season refresh take the season list from that
+    /// answer instead of asking for the plain details again, and the series,
+    /// its season and its episodes are stored as before.
+    #[tokio::test]
+    async fn a_full_series_refresh_asks_tmdb_for_the_series_details_once() {
+        fn appended(req: &httpmock::prelude::HttpMockRequest) -> String {
+            req.query_params
+                .iter()
+                .flatten()
+                .find(|(k, _)| k == "append_to_response")
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default()
+        }
+        let tmdb = httpmock::MockServer::start();
+        let series_json = serde_json::json!({
+            "id": 7_100,
+            "name": "Show",
+            "overview": "A show.",
+            "status": "Ended",
+            "first_air_date": "2020-01-01",
+            "original_language": "en",
+            "seasons": [{
+                "id": 7_101,
+                "name": "Season 1",
+                "season_number": 1,
+                "air_date": "2020-01-01",
+                "overview": "The first season."
+            }],
+            // No IMDb id: Cinemeta, asked by it, is not mocked here.
+            "external_ids": { "tvdb_id": 7100 },
+        });
+        let full_details = tmdb.mock(|when, then| {
+            when.path("/tv/7100")
+                .matches(|req| appended(req).contains("aggregate_credits"));
+            then.status(200)
+                .json_body(series_json.clone());
+        });
+        let plain_details = tmdb.mock(|when, then| {
+            when.path("/tv/7100")
+                .matches(|req| {
+                    let appended = appended(req);
+                    appended.contains("content_ratings")
+                        && !appended.contains("aggregate_credits")
+                });
+            then.status(200)
+                .json_body(series_json.clone());
+        });
+        tmdb.mock(|when, then| {
+            when.path("/tv/7100")
+                .matches(|req| {
+                    let appended = appended(req);
+                    appended == "external_ids" || appended.contains("episode/")
+                });
+            then.status(200)
+                .json_body(serde_json::json!({ "id": 7_100, "name": "Show" }));
+        });
+        tmdb.mock(|when, then| {
+            when.path("/tv/7100/season/1");
+            // The season's ids come with it.
+            let mut season = season_json(&[
+                (1, "Episode 1", "The first episode."),
+                (2, "Episode 2", "The second episode."),
+            ]);
+            season["external_ids"] = serde_json::json!({ "tvdb_id": 71001 });
+            then.status(200)
+                .json_body(season);
+        });
+        tmdb.mock(|when, then| {
+            when.path("/tv/7100/watch/providers");
+            then.status(200)
+                .json_body(serde_json::json!({ "id": 7_100, "results": {} }));
+        });
+        let guard = ctx_with_tmdb(&tmdb).await;
+        let ctx = &guard.0;
+        let series = db::Media {
+            id: common::stable_media_uuid(&db::MediaKind::Series, "tmdb:7100"),
+            title: "Show".into(),
+            kind: db::MediaKind::Series,
+            external_ids: db::ExternalIds {
+                tmdb: Some(7_100),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        db::Media::upsert(&ctx.db, &[series.clone()])
+            .await
+            .unwrap();
+
+        ctx.addons
+            .process_meta_batch(vec![series.clone()], ctx, true, None)
+            .await
+            .unwrap();
+
+        type Stored = (String, Option<String>, Option<String>, Option<i64>);
+        let stored = |kind: &'static str| {
+            sqlx::query_as::<_, Stored>(
+                "SELECT title, description, date(released_at), \
+                 json_extract(external_ids, '$.tvdb') FROM media WHERE kind = ? ORDER BY idx",
+            )
+            .bind(kind)
+            .fetch_all(&ctx.db)
+        };
+        assert_eq!(
+            stored("series")
+                .await
+                .unwrap(),
+            vec![(
+                "Show".to_string(),
+                Some("A show.".to_string()),
+                Some("2020-01-01".to_string()),
+                Some(7100)
+            )]
+        );
+        assert_eq!(
+            stored("season")
+                .await
+                .unwrap(),
+            vec![(
+                "Season 1".to_string(),
+                Some("The first season.".to_string()),
+                Some("2020-01-01".to_string()),
+                Some(71001)
+            )]
+        );
+        let episodes = stored("episode")
+            .await
+            .unwrap();
+        assert_eq!(
+            episodes
+                .iter()
+                .map(|(title, description, ..)| (
+                    title.as_str(),
+                    description.as_deref()
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                ("Episode 1", Some("The first episode.")),
+                ("Episode 2", Some("The second episode."))
+            ]
+        );
+        assert_eq!(
+            [
+                ("full details", full_details.hits()),
+                ("plain details", plain_details.hits()),
+            ],
+            [("full details", 1), ("plain details", 0)]
+        );
     }
 }
