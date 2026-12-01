@@ -1201,6 +1201,36 @@ impl TmdbChanges {
             .to_string()
     }
 
+    /// Drops the ids no movie or series in the library has. TMDB's lists
+    /// cover all of TMDB, so this keeps the ids every refresh query binds to
+    /// the few the library can match. Each lookup uses the TMDB id index.
+    pub async fn retain_in_library(&mut self, db: &SqlitePool) -> Result<()> {
+        let (movies_json, series_json) = (self.movies_json(), self.series_json());
+        for (kind, json, ids) in [
+            (MediaKind::Movie, movies_json, &mut self.movies),
+            (MediaKind::Series, series_json, &mut self.series),
+        ] {
+            if ids.is_empty() {
+                continue;
+            }
+            let found: Vec<(i64,)> = sqlx::query_as(
+                "SELECT json_extract(external_ids, '$.tmdb') FROM media \
+                 WHERE json_extract(external_ids, '$.tmdb') IS NOT NULL \
+                 AND json_extract(external_ids, '$.tmdb') IN (SELECT value FROM json_each(?)) \
+                 AND kind = ?",
+            )
+            .bind(json)
+            .bind(kind)
+            .fetch_all(db)
+            .await?;
+            *ids = found
+                .into_iter()
+                .map(|(id,)| id)
+                .collect();
+        }
+        Ok(())
+    }
+
     /// Whether TMDB reported `media` as changed.
     pub fn contains(&self, media: &Media) -> bool {
         let Some(id) = media

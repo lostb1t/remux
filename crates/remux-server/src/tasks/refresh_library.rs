@@ -242,6 +242,9 @@ const TMDB_CHANGES_MAX_ATTEMPTS: u32 = 3;
 /// TMDB serves at most this many pages of any list.
 const TMDB_MAX_PAGES: u32 = 500;
 
+/// TMDB change-list pages read at once.
+const TMDB_CHANGES_CONCURRENCY: usize = 4;
+
 /// Changed titles whose refresh failed, by TMDB id, with how many runs
 /// tried them.
 #[derive(
@@ -283,6 +286,7 @@ async fn fetch_tmdb_changes(
         std::collections::BTreeSet<i64>,
     )>,
 > {
+    use futures::{StreamExt, TryStreamExt};
     use remux_sdks::tmdb::{CHANGES_MAX_DAYS, ChangesEndpoint, ChangesKind};
 
     if (end - start).num_days() >= CHANGES_MAX_DAYS {
@@ -304,39 +308,43 @@ async fn fetch_tmdb_changes(
     }
     let (mut movies, mut series) = (Default::default(), Default::default());
     let mut requests = 0usize;
+    let fetch = |kind, page| {
+        client.execute(ChangesEndpoint {
+            kind,
+            start_date: Some(start),
+            end_date: Some(end),
+            page: Some(page),
+        })
+    };
     for kind in [ChangesKind::Movie, ChangesKind::Tv] {
-        let mut page = 1u32;
-        loop {
-            let resp = client
-                .execute(ChangesEndpoint {
-                    kind,
-                    start_date: Some(start),
-                    end_date: Some(end),
-                    page: Some(page),
-                })
-                .await?;
-            requests += 1;
-            if page == 1 && requests - 1 + resp.total_pages as usize > budget {
-                info!(
-                    pages = resp.total_pages,
-                    budget,
-                    "TMDB change list is longer than the refresh it would save, refreshing by age"
-                );
-                return Ok(None);
-            }
-            let ids: &mut std::collections::BTreeSet<i64> = match kind {
-                ChangesKind::Movie => &mut movies,
-                ChangesKind::Tv => &mut series,
-            };
+        let first = fetch(kind, 1).await?;
+        requests += 1;
+        if requests - 1 + first.total_pages as usize > budget {
+            info!(
+                pages = first.total_pages,
+                budget,
+                "TMDB change list is longer than the refresh it would save, refreshing by age"
+            );
+            return Ok(None);
+        }
+        // The page count is known now, so the other pages are read a few
+        // at a time instead of one after another.
+        let rest: Vec<_> = futures::stream::iter(2..=first.total_pages)
+            .map(|page| fetch(kind, page))
+            .buffer_unordered(TMDB_CHANGES_CONCURRENCY)
+            .try_collect()
+            .await?;
+        requests += rest.len();
+        let ids: &mut std::collections::BTreeSet<i64> = match kind {
+            ChangesKind::Movie => &mut movies,
+            ChangesKind::Tv => &mut series,
+        };
+        for resp in std::iter::once(&first).chain(&rest) {
             ids.extend(
                 resp.results
                     .iter()
                     .map(|c| c.id),
             );
-            if page >= resp.total_pages {
-                break;
-            }
-            page += 1;
         }
     }
     info!(
@@ -413,16 +421,34 @@ async fn plan_tmdb_changes(
             .series
             .keys(),
     );
+    let mut changes = db::TmdbChanges {
+        movies,
+        series,
+        // Everything refreshed since yesterday ended already has
+        // yesterday's changes.
+        refreshed_before: today
+            .and_hms_opt(0, 0, 0)
+            .unwrap_or_default(),
+    };
+    // The lists cover all of TMDB; keep only the titles in the library, so
+    // the refresh queries don't carry thousands of ids they never match.
+    match changes
+        .retain_in_library(&ctx.db)
+        .await
+    {
+        Ok(()) => info!(
+            movies = changes
+                .movies
+                .len(),
+            series = changes
+                .series
+                .len(),
+            "changed titles in the library"
+        ),
+        Err(e) => warn!(error = %e, "could not match TMDB changes to the library"),
+    }
     TmdbChangesPlan {
-        changes: Some(db::TmdbChanges {
-            movies,
-            series,
-            // Everything refreshed since yesterday ended already has
-            // yesterday's changes.
-            refreshed_before: today
-                .and_hms_opt(0, 0, 0)
-                .unwrap_or_default(),
-        }),
+        changes: Some(changes),
         through: Some(yesterday.max(through)),
         retry,
     }
@@ -986,6 +1012,33 @@ mod tests {
         assert_eq!(movies.hits(), 1);
         assert_eq!(tv.hits(), 1);
         assert_eq!(through(ctx).await, Some(yesterday(now).to_string()));
+    }
+
+    #[tokio::test]
+    async fn tmdb_changes_keep_only_titles_in_the_library() {
+        let now = chrono::Utc::now();
+        let tmdb = httpmock::MockServer::start_async().await;
+        let guard = ctx_with_tmdb(&tmdb).await;
+        let ctx = &guard.0;
+        changes_page(&tmdb, "/movie/changes", 1, 2, &[42, 7001]);
+        changes_page(&tmdb, "/movie/changes", 2, 2, &[7002]);
+        changes_page(&tmdb, "/tv/changes", 1, 1, &[42, 7003]);
+        let changed = save_movie(ctx, 42, 3).await;
+        set_through(ctx, yesterday(now) - chrono::Duration::days(1)).await;
+
+        let plan = plan_tmdb_changes(ctx, now, 100).await;
+        let changes = plan
+            .changes
+            .as_ref()
+            .unwrap();
+        // Only the movie the library has is kept; 42 is no series here.
+        assert_eq!(changes.movies, [42].into());
+        assert!(
+            changes
+                .series
+                .is_empty()
+        );
+        assert_eq!(picked(ctx, &plan).await, [changed].into());
     }
 
     #[tokio::test]
