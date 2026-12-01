@@ -9362,7 +9362,7 @@ fn push_collection_visibility(
         qb: &mut sqlx::QueryBuilder<sqlx::Sqlite>,
         tags: &BTreeSet<String>,
     ) {
-        qb.push("media.id IN (SELECT mt.media_id FROM media_tags mt WHERE lower(mt.tag) IN (");
+        qb.push("media.id IN (SELECT mt.media_id FROM media_tags mt WHERE mt.tag COLLATE NOCASE IN (");
         let mut sep = qb.separated(", ");
         for tag in tags {
             sep.push_bind(tag.clone());
@@ -16208,7 +16208,7 @@ mod genre_ids_filter_tests {
         let theirs = save_titled(db, "Picks For Ben", MediaKind::Collection).await;
         save_titled(db, "Untagged Collection", MediaKind::Collection).await;
         save_titled(db, "Tag Rule Movie", MediaKind::Movie).await;
-        for (id, tag) in [(mine, "for:anna"), (theirs, "for:ben")] {
+        for (id, tag) in [(mine, "for:anna"), (theirs, "For:Ben")] {
             sqlx::query("INSERT INTO media_tags (media_id, tag) VALUES (?, ?)")
                 .bind(id)
                 .bind(tag)
