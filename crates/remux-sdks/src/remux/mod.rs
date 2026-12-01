@@ -2988,10 +2988,10 @@ impl MediaSourceInfo {
     ///
     /// Audio precedence when `play_default_audio_track` is true:
     ///   client-requested → remembered → original-language (from TMDB metadata) →
-    ///   container embedded default.
+    ///   container embedded default → first audio track.
     /// Audio precedence when `play_default_audio_track` is false:
     ///   client-requested → remembered → audio_language_preference →
-    ///   container embedded default.
+    ///   container embedded default → first audio track.
     /// Subtitle precedence (independent of `play_default_audio_track`):
     ///   client-requested → remembered → subtitle_language_preference →
     ///   server metadata-language fallback → container embedded default → subtitle mode.
@@ -3217,16 +3217,25 @@ impl MediaSourceInfo {
             }
         }
 
-        // --- container default as last fallback ---
-        // Only a stream actually flagged `default` in the container counts; if
-        // neither a preference nor the server language matched and nothing is
-        // flagged, there is no default (None).
+        // --- container default, then the first audio track ---
+        // A stream flagged `default` in the container comes first. Without
+        // one (MPEG-TS, so every live channel, never flags a track), the
+        // first audio track is the default, as in Jellyfin's
+        // `MediaStreamSelector.GetDefaultAudioStreamIndex`: clients such as
+        // Moonfin on Roku otherwise guess a track and can play silence. A
+        // filename guess gets no default: its tracks are not the file's.
         if self
             .default_audio_stream_index
             .is_none()
         {
             if let Some(s) = self.default_audio_stream() {
                 self.default_audio_stream_index = Some(s.index);
+            } else if !self.is_filename_guess() {
+                self.default_audio_stream_index = self
+                    .media_streams
+                    .iter()
+                    .find(|s| matches!(s.type_, MediaStreamType::Audio))
+                    .map(|s| s.index);
             }
         }
         // A subtitle choice already made, "off" included, is not second-guessed.
@@ -9591,14 +9600,53 @@ mod tests {
         assert_eq!(back, cfg);
     }
 
-    /// No prefs, no server language, nothing flagged → no default stream
-    /// indexes (None).
+    /// No prefs, no server language, nothing flagged → the first audio track
+    /// is the default, as in Jellyfin, and no subtitle is.
     #[test]
     fn resolve_no_container_default_when_nothing_flagged() {
         let mut src = source_with_subs();
         src.resolve_default_streams(&user_cfg(), None, None, None, None, None, None);
-        assert_eq!(src.default_audio_stream_index, None);
+        assert_eq!(src.default_audio_stream_index, Some(1));
         assert_eq!(src.default_subtitle_stream_index, None);
+    }
+
+    /// A live MPEG-TS channel flags no track. Its audio is still the default,
+    /// or some clients (Moonfin on Roku) play it silent.
+    #[test]
+    fn resolve_an_unflagged_live_channel_defaults_to_its_audio() {
+        let mut src = MediaSourceInfo {
+            media_streams: vec![
+                MediaStream {
+                    type_: MediaStreamType::Video,
+                    index: 0,
+                    ..Default::default()
+                },
+                MediaStream {
+                    type_: MediaStreamType::Audio,
+                    index: 1,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        src.resolve_default_streams(&user_cfg(), None, None, None, None, None, None);
+        assert_eq!(src.default_audio_stream_index, Some(1));
+        assert!(
+            !src.media_streams[1].is_default,
+            "the container's flag is left as it is"
+        );
+    }
+
+    /// A filename guess's tracks are not the file's, so they get no default.
+    #[test]
+    fn resolve_a_filename_guess_gets_no_default_audio() {
+        let mut src = source_with_subs();
+        src.remux = Some(MediaSourceRemuxInfo {
+            source: Some(ProbeOrigin::FilenameGuess),
+            ..Default::default()
+        });
+        src.resolve_default_streams(&user_cfg(), None, None, None, None, None, None);
+        assert_eq!(src.default_audio_stream_index, None);
     }
 
     /// A flagged stream is the container default.
@@ -9607,7 +9655,7 @@ mod tests {
         let mut src = source_with_subs();
         src.media_streams[3].is_default = true; // eng sub (index 4) flagged
         src.resolve_default_streams(&user_cfg(), None, None, None, None, None, None);
-        assert_eq!(src.default_audio_stream_index, None); // audio unflagged
+        assert_eq!(src.default_audio_stream_index, Some(1)); // audio unflagged: first
         assert_eq!(src.default_subtitle_stream_index, Some(4));
     }
 
@@ -9726,7 +9774,7 @@ mod tests {
             None,
             None,
         );
-        assert_eq!(src2.default_audio_stream_index, None);
+        assert_eq!(src2.default_audio_stream_index, Some(1));
         assert_eq!(src2.default_subtitle_stream_index, None);
     }
 
@@ -9788,8 +9836,12 @@ mod tests {
         // The index belongs to another release: it must not pick an
         // unrelated language here.
         let mut src = source_with_subs();
-        resolve_with(&mut src, &user_cfg(), Some(1), &languages(Some("de"), None));
-        assert_eq!(src.default_audio_stream_index, None);
+        resolve_with(&mut src, &user_cfg(), Some(2), &languages(Some("de"), None));
+        assert_eq!(
+            src.default_audio_stream_index,
+            Some(1),
+            "the first track, not the other release's index"
+        );
         let mut cfg = user_cfg();
         cfg.play_default_audio_track = false;
         cfg.audio_language_preference = Some("eng".to_string());
@@ -9855,7 +9907,7 @@ mod tests {
             None,
             &languages(Some("fr"), Some(RememberedSubtitle::Language("fr".into()))),
         );
-        assert_eq!(src.default_audio_stream_index, None);
+        assert_eq!(src.default_audio_stream_index, Some(1));
         assert_eq!(src.default_subtitle_stream_index, None);
     }
 

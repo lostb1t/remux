@@ -4002,8 +4002,8 @@ mod tests {
         let info = playback_info(&first).await;
         assert_eq!(
             info["MediaSources"][0]["DefaultAudioStreamIndex"],
-            json!(null),
-            "nothing remembered and no preference: no default"
+            json!(1),
+            "nothing remembered and no preference: the first audio track"
         );
         let psid = info["PlaySessionId"]
             .as_str()
@@ -5275,9 +5275,9 @@ mod tests {
 
     /// `AudioLanguagePreference` set to a language not present in the source
     /// → nothing matches and no stream is flagged default, so
-    /// `DefaultAudioStreamIndex` is null.
+    /// `DefaultAudioStreamIndex` is the first audio track, as in Jellyfin.
     #[tokio::test]
-    async fn test_audio_language_preference_no_match_leaves_unset() {
+    async fn test_audio_language_preference_no_match_falls_back_to_first_audio() {
         let (server, guard, token) = authenticated_server().await;
         let auth = auth_header_with_token(&token);
         let media = insert_multilang_source(&guard.0).await;
@@ -5316,9 +5316,10 @@ mod tests {
 
         resp.assert_status_ok();
         let body: serde_json::Value = resp.json();
-        assert!(
-            body["MediaSources"][0]["DefaultAudioStreamIndex"].is_null(),
-            "With no German track present and no stream flagged default, DefaultAudioStreamIndex should be null"
+        assert_eq!(
+            body["MediaSources"][0]["DefaultAudioStreamIndex"].as_i64(),
+            Some(1),
+            "With no German track present and no stream flagged default, the first audio track is the default"
         );
     }
 
@@ -5789,9 +5790,10 @@ mod tests {
 
         resp.assert_status_ok();
         let body: serde_json::Value = resp.json();
-        assert!(
-            body["MediaSources"][0]["DefaultAudioStreamIndex"].is_null(),
-            "With RememberAudioSelections=false, audio track switch must not be recalled and nothing is flagged default"
+        assert_eq!(
+            body["MediaSources"][0]["DefaultAudioStreamIndex"].as_i64(),
+            Some(1),
+            "With RememberAudioSelections=false, the switch to track 2 is not recalled: the first audio track is the default"
         );
     }
 

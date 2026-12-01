@@ -1022,8 +1022,13 @@ mod tests {
         let guess = guess_media_source_from_filename(
             "Movie.2023.1080p.WEB-DL.x264.AAC.5.1-GROUP.mp4",
         );
+        // Tagged as `apply_filename_guess` tags it.
         let mut info = api::MediaSourceInfo {
             media_streams: guess.media_streams,
+            remux: Some(remux_sdks::remux::MediaSourceRemuxInfo {
+                source: Some(api::ProbeOrigin::FilenameGuess),
+                ..Default::default()
+            }),
             ..Default::default()
         };
         info.resolve_default_streams(
