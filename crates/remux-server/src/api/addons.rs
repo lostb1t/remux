@@ -649,6 +649,7 @@ pub async fn get_addon_catalogs(
             max_items: c.max_items,
             tags: c.tags,
             collection_id: Some(c.collection_id),
+            collection: c.collection,
         })
         .collect();
 
@@ -693,12 +694,20 @@ pub async fn update_addon_catalogs(
                     })
                     .unwrap_or_default()
             });
+        let collection = req
+            .collection
+            .unwrap_or_else(|| {
+                states
+                    .get(&local_id)
+                    .is_some_and(|s| s.collection)
+            });
         states.insert(
             local_id.clone(),
             crate::addons::CatalogState {
                 enabled: req.enabled,
                 max_items: req.max_items,
                 tags: new_tags.clone(),
+                collection,
             },
         );
 

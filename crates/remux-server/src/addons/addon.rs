@@ -14,6 +14,9 @@ pub struct CatalogState {
     pub max_items: Option<i64>,
     #[serde(default)]
     pub tags: Vec<String>,
+    /// Keep a manual collection in sync with this catalog (items and order).
+    #[serde(default)]
+    pub collection: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
