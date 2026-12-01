@@ -242,13 +242,13 @@ jobs:
       - name: Build remux-server
         env:
           SQLX_OFFLINE: "true"
-        run: cargo build --release --target ${{ matrix.target }} -p remux-server
+        run: cargo build --profile dist --target ${{ matrix.target }} -p remux-server
 
       - name: Upload server artifact
         uses: actions/upload-artifact@v4
         with:
           name: server-${{ matrix.os_name }}-${{ matrix.arch }}
-          path: target/${{ matrix.target }}/release/remux-server
+          path: target/${{ matrix.target }}/dist/remux-server
           retention-days: 1
 
   build-desktop:

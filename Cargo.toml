@@ -4,3 +4,13 @@ members = ["crates/remux-dashboard", "crates/remux-server", "crates/remux-macros
 
 [patch.crates-io]
 
+# Profile for the server binary that CI ships (standalone downloads and the
+# Docker image). It is separate from `release` so that the dashboard (wasm),
+# `cargo bench`, the desktop bundle and everyday `--release` builds keep their
+# current build time and output. Use it with `cargo build --profile dist`.
+[profile.dist]
+inherits = "release"
+lto = "thin"
+codegen-units = 1
+strip = true
+
