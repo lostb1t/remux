@@ -1000,11 +1000,12 @@ pub fn UserForm(
             FilterRuleEditor {
                 match_mode: fr_match,
                 groups: fr_groups,
-                hidden_fields: vec!["collection_id"],
+                hidden_fields: vec!["collection_id", "collection_tag"],
             }
             CollectionRuleEditor {
                 rules: cf_rules,
-                hint: "Choose which collections this user sees in their library. Items in a hidden collection stay visible everywhere else.",
+                hint: "Choose which collections this user sees in their library, by collection or by tag. Items in a hidden collection stay visible everywhere else.",
+                fields: vec!["collection_id", "collection_tag"],
             }
 
             div { style: "margin-top:10px",
@@ -1046,7 +1047,7 @@ fn split_collection_rules(
     let Some(filter) = filter else {
         return (vec![FilterGroup::default()], Vec::new());
     };
-    let is_collection = |r: &FilterRule| matches!(r, FilterRule::CollectionId { .. });
+    let is_collection = |r: &FilterRule| r.is_collection_visibility();
     let groups: Vec<FilterGroup> = filter
         .groups
         .iter()
@@ -1147,6 +1148,24 @@ mod tests {
         assert_eq!(groups[0].rules, vec![genre("Drama")]);
         assert_eq!(groups[0].match_mode, FilterMatchMode::All);
         assert_eq!(collections, vec![collection(1), collection(2)]);
+    }
+
+    #[test]
+    fn collection_tag_rules_move_out_with_the_collection_rules() {
+        let tag = FilterRule::CollectionTag {
+            op: SetOp::In,
+            values: vec!["for:anna".to_string()],
+        };
+        let filter = CollectionFilter {
+            match_mode: FilterMatchMode::All,
+            groups: vec![FilterGroup {
+                match_mode: FilterMatchMode::All,
+                rules: vec![genre("Drama"), tag.clone(), collection(1)],
+            }],
+        };
+        let (groups, collections) = split_collection_rules(Some(&filter));
+        assert_eq!(groups[0].rules, vec![genre("Drama")]);
+        assert_eq!(collections, vec![tag, collection(1)]);
     }
 
     #[test]

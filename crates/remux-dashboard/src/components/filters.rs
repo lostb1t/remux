@@ -14,6 +14,7 @@ fn rule_values(rule: &FilterRule) -> Vec<String> {
         FilterRule::Genre { values, .. }
         | FilterRule::Certification { values, .. }
         | FilterRule::Tag { values, .. }
+        | FilterRule::CollectionTag { values, .. }
         | FilterRule::Studio { values, .. }
         | FilterRule::Country { values, .. }
         | FilterRule::OriginalLanguage { values, .. }
@@ -45,6 +46,7 @@ fn is_set_field(key: &str) -> bool {
         "genre"
             | "certification"
             | "tag"
+            | "collection_tag"
             | "studio"
             | "country"
             | "original_language"
@@ -80,7 +82,7 @@ async fn fetch_suggestions(
                 Err(_) => vec![],
             }
         }
-        "tag" => match client
+        "tag" | "collection_tag" => match client
             .execute(GetTagSuggestions {
                 search_term: query.into(),
             })
@@ -235,6 +237,7 @@ fn field_label(key: &str) -> &'static str {
         "person" => "Person",
         "catalog" => "Catalog",
         "collection_id" => "Collection",
+        "collection_tag" => "Collection Tag",
         "collection_member" => "Collection",
         "favorite" => "Favorite",
         "watchlist" => "Watchlist",
@@ -325,6 +328,9 @@ fn rule_to_raw(rule: &FilterRule) -> (String, String, String) {
         }
         FilterRule::Tag { op, values } => {
             ("tag".into(), set_op_str(op), values.join(", "))
+        }
+        FilterRule::CollectionTag { op, values } => {
+            ("collection_tag".into(), set_op_str(op), values.join(", "))
         }
         FilterRule::Studio { op, values } => {
             ("studio".into(), set_op_str(op), values.join(", "))
@@ -440,6 +446,10 @@ fn raw_to_rule(field: &str, op: &str, value_str: &str) -> FilterRule {
             values: set_values(),
         },
         "tag" => FilterRule::Tag {
+            op: set_op,
+            values: set_values(),
+        },
+        "collection_tag" => FilterRule::CollectionTag {
             op: set_op,
             values: set_values(),
         },
@@ -988,6 +998,8 @@ pub fn FilterRuleRow(
                 // It never filters content items, so a hidden collection's members
                 // stay visible everywhere else they'd otherwise appear.
                 if show_field("collection_id")   { option { value: "collection_id",    selected: field_val == "collection_id",    { field_label("collection_id") } } }
+                // "collection_tag" is the same, matching a collection by its own tags.
+                if show_field("collection_tag")  { option { value: "collection_tag",   selected: field_val == "collection_tag",   { field_label("collection_tag") } } }
                 if show_field("favorite")        { option { value: "favorite",         selected: field_val == "favorite",         { field_label("favorite") } } }
                 if show_field("watchlist")       { option { value: "watchlist",        selected: field_val == "watchlist",        { field_label("watchlist") } } }
                 if show_field("played")         { option { value: "played",          selected: field_val == "played",          { field_label("played") } } }
@@ -1352,11 +1364,17 @@ pub fn FilterRuleEditor(
 /// A flat list of collection rules ("collection is / is not ..."). Unlike media
 /// filters these never touch media items. For a user policy the server reads
 /// every collection rule regardless of grouping, so one flat list is enough.
+/// `fields` lists the rule fields offered; the first is used for a new rule.
 #[component]
 pub fn CollectionRuleEditor(
     rules: Signal<Vec<FilterRule>>,
     hint: &'static str,
+    #[props(default = vec!["collection_id"])] fields: Vec<&'static str>,
 ) -> Element {
+    let new_field = fields
+        .first()
+        .copied()
+        .unwrap_or("collection_id");
     let default_op = ops_for_field("collection_id")
         .first()
         .map(|(v, _)| *v)
@@ -1376,7 +1394,7 @@ pub fn CollectionRuleEditor(
                             idx,
                             rule: rule.clone(),
                             rules,
-                            allowed_fields: vec!["collection_id"],
+                            allowed_fields: fields.clone(),
                         }
                     }
                 }
@@ -1386,7 +1404,7 @@ pub fn CollectionRuleEditor(
                 class: "btn btn-ghost",
                 style: "font-size:0.82rem;margin-top:6px",
                 onclick: move |_| {
-                    rules.write().push(raw_to_rule("collection_id", default_op, ""));
+                    rules.write().push(raw_to_rule(new_field, default_op, ""));
                 },
                 "+ Add rule"
             }

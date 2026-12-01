@@ -4,8 +4,8 @@ use remux_sdks::remux::{
     BaseItemDto, CollectionFilter, CollectionImageConfig, CollectionOverlay,
     CollectionPosterLayout, CollectionType, CreateVirtualFolder,
     CreateVirtualFolderPayload, DeleteVirtualFolder, FilterGroup, FilterMatchMode,
-    FilterRule, GetItems, GetItemsQuery, GetWatchProviders, HexColor, ItemSortBy,
-    MediaType, PatchItem, PatchItemPayload, SortOrder, WatchProviderItem,
+    FilterRule, GetItems, GetItemsQuery, GetWatchProviders, HexColor, ItemFields,
+    ItemSortBy, MediaType, PatchItem, PatchItemPayload, SortOrder, WatchProviderItem,
 };
 
 /// Whether a smart collection's saved filter fits the flat "Collection Filters"
@@ -192,6 +192,7 @@ pub fn CollectionsPage(app_state: AppState) -> Element {
                 .execute(GetItems(GetItemsQuery {
                     include_item_types: Some(vec![MediaType::BoxSet]),
                     include_childless: Some(true),
+                    fields: Some(vec![ItemFields::Tags]),
                     sort_by: Some(vec![ItemSortBy::DisplayOrder]),
                     sort_order: Some(vec![SortOrder::Ascending]),
                     ..Default::default()
@@ -272,6 +273,9 @@ pub fn CollectionsPage(app_state: AppState) -> Element {
                                                     }
                                                     if is_group_container(&col) && !is_promoted(&col) {
                                                         span { class: "task-badge task-badge-idle", "Group" }
+                                                    }
+                                                    for tag in col.tags.clone() {
+                                                        span { class: "session-client-badge", "{tag}" }
                                                     }
                                                 }
                                             }
@@ -1577,7 +1581,7 @@ pub fn CollectionForm(
                     FilterRuleEditor {
                         match_mode: sf_match,
                         groups: sf_groups,
-                        hidden_fields: vec!["media_kind"],
+                        hidden_fields: vec!["media_kind", "collection_tag"],
                     }
 
                     div { class: "field",
