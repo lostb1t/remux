@@ -1,5 +1,12 @@
-use crate::{Auth, Endpoint, RestClient};
+use crate::{Auth, Body, Endpoint, RestClient};
+use chrono::{DateTime, Utc};
+use http::{HeaderMap, HeaderValue, Method, header};
 use serde::{Deserialize, Serialize};
+
+pub const API_URL: &str = "https://api.trakt.tv";
+
+/// Trakt's out-of-band redirect, which the device-code flow's refresh requires.
+const OOB_REDIRECT_URI: &str = "urn:ietf:wg:oauth:2.0:oob";
 
 #[derive(Clone, Debug)]
 pub struct TraktAuth {
@@ -7,18 +14,32 @@ pub struct TraktAuth {
 }
 
 impl Auth for TraktAuth {
+    // No Content-Type here: `Body::Json` sets it, and a second copy on a POST
+    // is not something to rely on a server tolerating.
     fn apply(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         req.header("trakt-api-key", &self.client_id)
             .header("trakt-api-version", "2")
-            .header("Content-Type", "application/json")
             .header("Accept", "application/json")
             .header("User-Agent", "Mozilla/5.0 (compatible; remux/1.0)")
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+/// The user's OAuth access token, sent on every `/sync` and `/users` call.
+fn bearer(access_token: &str) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    if let Ok(value) = HeaderValue::from_str(&format!("Bearer {access_token}")) {
+        headers.insert(header::AUTHORIZATION, value);
+    }
+    headers
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct TraktItemIds {
+    pub trakt: Option<i64>,
+    pub slug: Option<String>,
     pub imdb: Option<String>,
+    pub tmdb: Option<i64>,
+    pub tvdb: Option<i64>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -114,6 +135,361 @@ impl Endpoint for ShowStatsEndpoint {
     }
 }
 
+// ---------------------------------------------------------------------------
+// OAuth device-code flow
+// ---------------------------------------------------------------------------
+
+/// `POST /oauth/device/code`: what the user is shown, plus the code to poll with.
+#[derive(Clone, Deserialize, Serialize)]
+pub struct DeviceCode {
+    pub device_code: String,
+    pub user_code: String,
+    pub verification_url: String,
+    /// Seconds until `device_code` stops working.
+    pub expires_in: u64,
+    /// Seconds Trakt wants between polls.
+    pub interval: u64,
+}
+
+#[derive(Clone)]
+pub struct DeviceCodeEndpoint {
+    pub client_id: String,
+}
+
+impl Endpoint for DeviceCodeEndpoint {
+    type Output = DeviceCode;
+
+    fn path(&self) -> String {
+        "oauth/device/code".to_string()
+    }
+
+    fn method(&self) -> Method {
+        Method::POST
+    }
+
+    fn body(&self) -> Body {
+        Body::Json(serde_json::json!({ "client_id": self.client_id }))
+    }
+}
+
+/// An access/refresh token pair, from a device approval or a refresh.
+#[derive(Clone, Deserialize, Serialize)]
+pub struct TraktToken {
+    pub access_token: String,
+    pub refresh_token: String,
+    /// Seconds from `created_at`.
+    pub expires_in: i64,
+    /// Unix seconds.
+    pub created_at: i64,
+}
+
+impl TraktToken {
+    pub fn expires_at(&self) -> i64 {
+        self.created_at + self.expires_in
+    }
+}
+
+/// `POST /oauth/device/token`. Until the user approves, Trakt answers with a
+/// status instead of a token; see [`DevicePollStatus`].
+#[derive(Clone)]
+pub struct DeviceTokenEndpoint {
+    pub device_code: String,
+    pub client_id: String,
+    pub client_secret: String,
+}
+
+impl Endpoint for DeviceTokenEndpoint {
+    type Output = TraktToken;
+
+    fn path(&self) -> String {
+        "oauth/device/token".to_string()
+    }
+
+    fn method(&self) -> Method {
+        Method::POST
+    }
+
+    fn body(&self) -> Body {
+        Body::Json(serde_json::json!({
+            "code": self.device_code,
+            "client_id": self.client_id,
+            "client_secret": self.client_secret,
+        }))
+    }
+}
+
+/// What a non-200 answer to [`DeviceTokenEndpoint`] means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DevicePollStatus {
+    /// 400: not approved yet, keep polling.
+    Pending,
+    /// 429: polling faster than `interval`.
+    SlowDown,
+    /// 404 invalid code, 409 already used, 410 expired, 418 denied.
+    Rejected,
+}
+
+impl DevicePollStatus {
+    pub fn from_status(status: u16) -> Option<Self> {
+        match status {
+            400 => Some(Self::Pending),
+            429 => Some(Self::SlowDown),
+            404 | 409 | 410 | 418 => Some(Self::Rejected),
+            _ => None,
+        }
+    }
+}
+
+/// `POST /oauth/token` with `grant_type=refresh_token`.
+#[derive(Clone)]
+pub struct RefreshTokenEndpoint {
+    pub refresh_token: String,
+    pub client_id: String,
+    pub client_secret: String,
+}
+
+impl Endpoint for RefreshTokenEndpoint {
+    type Output = TraktToken;
+
+    fn path(&self) -> String {
+        "oauth/token".to_string()
+    }
+
+    fn method(&self) -> Method {
+        Method::POST
+    }
+
+    fn body(&self) -> Body {
+        Body::Json(serde_json::json!({
+            "refresh_token": self.refresh_token,
+            "client_id": self.client_id,
+            "client_secret": self.client_secret,
+            "redirect_uri": OOB_REDIRECT_URI,
+            "grant_type": "refresh_token",
+        }))
+    }
+}
+
+/// `POST /oauth/revoke`.
+#[derive(Clone)]
+pub struct RevokeTokenEndpoint {
+    pub access_token: String,
+    pub client_id: String,
+    pub client_secret: String,
+}
+
+impl Endpoint for RevokeTokenEndpoint {
+    type Output = serde_json::Value;
+
+    fn path(&self) -> String {
+        "oauth/revoke".to_string()
+    }
+
+    fn method(&self) -> Method {
+        Method::POST
+    }
+
+    fn body(&self) -> Body {
+        Body::Json(serde_json::json!({
+            "token": self.access_token,
+            "client_id": self.client_id,
+            "client_secret": self.client_secret,
+        }))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The user's own data
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct TraktUser {
+    pub username: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct TraktUserSettings {
+    pub user: TraktUser,
+}
+
+/// `GET /users/settings`: the cheapest call that proves a token works.
+#[derive(Clone)]
+pub struct UserSettingsEndpoint {
+    pub access_token: String,
+}
+
+impl Endpoint for UserSettingsEndpoint {
+    type Output = TraktUserSettings;
+
+    fn path(&self) -> String {
+        "users/settings".to_string()
+    }
+
+    fn headers(&self) -> HeaderMap {
+        bearer(&self.access_token)
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct TraktMovie {
+    pub title: Option<String>,
+    pub year: Option<i32>,
+    pub ids: TraktItemIds,
+    /// Minutes. Only sent with `extended=full`.
+    pub runtime: Option<i64>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct TraktShow {
+    pub title: Option<String>,
+    pub year: Option<i32>,
+    pub ids: TraktItemIds,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct TraktEpisode {
+    pub season: i64,
+    pub number: i64,
+    pub title: Option<String>,
+    #[serde(default)]
+    pub ids: TraktItemIds,
+    /// Minutes. Only sent with `extended=full`.
+    pub runtime: Option<i64>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct WatchedMovie {
+    pub plays: i64,
+    pub last_watched_at: Option<DateTime<Utc>>,
+    pub movie: TraktMovie,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct WatchedEpisode {
+    pub number: i64,
+    pub plays: i64,
+    pub last_watched_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct WatchedSeason {
+    pub number: i64,
+    #[serde(default)]
+    pub episodes: Vec<WatchedEpisode>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct WatchedShow {
+    pub plays: i64,
+    pub last_watched_at: Option<DateTime<Utc>>,
+    pub show: TraktShow,
+    #[serde(default)]
+    pub seasons: Vec<WatchedSeason>,
+}
+
+/// `GET /sync/watched/movies`: every movie the user has played at least once.
+#[derive(Clone)]
+pub struct WatchedMoviesEndpoint {
+    pub access_token: String,
+}
+
+impl Endpoint for WatchedMoviesEndpoint {
+    type Output = Vec<WatchedMovie>;
+
+    fn path(&self) -> String {
+        "sync/watched/movies".to_string()
+    }
+
+    fn headers(&self) -> HeaderMap {
+        bearer(&self.access_token)
+    }
+}
+
+/// `GET /sync/watched/shows`: every show with at least one played episode,
+/// down to the episode.
+#[derive(Clone)]
+pub struct WatchedShowsEndpoint {
+    pub access_token: String,
+}
+
+impl Endpoint for WatchedShowsEndpoint {
+    type Output = Vec<WatchedShow>;
+
+    fn path(&self) -> String {
+        "sync/watched/shows".to_string()
+    }
+
+    fn headers(&self) -> HeaderMap {
+        bearer(&self.access_token)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlaybackKind {
+    Movie,
+    Episode,
+}
+
+/// One paused playback. Trakt keeps a percentage, not a position.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct PlaybackItem {
+    /// 0-100.
+    pub progress: f64,
+    pub paused_at: Option<DateTime<Utc>>,
+    #[serde(rename = "type")]
+    pub kind: PlaybackKind,
+    pub movie: Option<TraktMovie>,
+    pub episode: Option<TraktEpisode>,
+    pub show: Option<TraktShow>,
+}
+
+impl PlaybackItem {
+    /// The runtime Trakt reports for the item, in minutes.
+    pub fn runtime_minutes(&self) -> Option<i64> {
+        match self.kind {
+            PlaybackKind::Movie => {
+                self.movie
+                    .as_ref()?
+                    .runtime
+            }
+            PlaybackKind::Episode => {
+                self.episode
+                    .as_ref()?
+                    .runtime
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ExtendedParams {
+    extended: &'static str,
+}
+
+/// `GET /sync/playback?extended=full`. `full` adds the runtimes needed to turn
+/// `progress` into a position.
+#[derive(Clone)]
+pub struct PlaybackEndpoint {
+    pub access_token: String,
+}
+
+impl Endpoint for PlaybackEndpoint {
+    type Output = Vec<PlaybackItem>;
+
+    fn path(&self) -> String {
+        "sync/playback".to_string()
+    }
+
+    fn query_params(&self) -> impl serde::Serialize + '_ {
+        ExtendedParams { extended: "full" }
+    }
+
+    fn headers(&self) -> HeaderMap {
+        bearer(&self.access_token)
+    }
+}
+
 pub fn trakt_client(
     client_id: &str,
     base_url: &str,
@@ -123,4 +499,424 @@ pub fn trakt_client(
             client_id: client_id.to_string(),
         })
         .with_retry(crate::ExponentialBackoff::builder().build_with_max_retries(3)))
+}
+
+/// Client for the `/oauth` endpoints (device code, device token, refresh,
+/// revoke). Unlike [`trakt_client`] it never retries and never sleeps on a
+/// header-less 429:
+/// - a device-token poll answered with 429 ("slow down") must come back to
+///   the caller at once, which then waits for the next poll itself;
+/// - Trakt rotates the refresh token on every successful refresh, so a
+///   replayed refresh after a server-side success would be refused and sign
+///   the user out.
+pub fn trakt_oauth_client(
+    client_id: &str,
+    base_url: &str,
+) -> Result<RestClient<TraktAuth>, url::ParseError> {
+    Ok(RestClient::new(base_url)?
+        .with_default_retry_after(std::time::Duration::ZERO)
+        .with_auth(TraktAuth {
+            client_id: client_id.to_string(),
+        }))
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use crate::ClientError;
+    use httpmock::{Method::GET, Method::POST, MockServer};
+    use serde_json::json;
+
+    fn client(server: &MockServer) -> RestClient<TraktAuth> {
+        trakt_client("cid", &server.base_url()).unwrap()
+    }
+
+    fn oauth_client(server: &MockServer) -> RestClient<TraktAuth> {
+        trakt_oauth_client("cid", &server.base_url()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_slow_down_poll_returns_at_once_without_a_retry() {
+        let server = MockServer::start();
+        let mock = server.mock(|when, then| {
+            when.method(POST)
+                .path("/oauth/device/token");
+            then.status(429);
+        });
+
+        let started = std::time::Instant::now();
+        let err = oauth_client(&server)
+            .execute(DeviceTokenEndpoint {
+                device_code: "dev".into(),
+                client_id: "cid".into(),
+                client_secret: "secret".into(),
+            })
+            .await
+            .err()
+            .unwrap();
+
+        assert!(matches!(err, ClientError::RateLimited { .. }), "got {err}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        mock.assert_hits(1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_refresh_is_sent_only_once() {
+        let server = MockServer::start();
+        let mock = server.mock(|when, then| {
+            when.method(POST)
+                .path("/oauth/token");
+            then.status(503);
+        });
+
+        let result = oauth_client(&server)
+            .execute(RefreshTokenEndpoint {
+                refresh_token: "rt".into(),
+                client_id: "cid".into(),
+                client_secret: "secret".into(),
+            })
+            .await;
+
+        assert!(result.is_err());
+        mock.assert_hits(1);
+    }
+
+    #[tokio::test]
+    async fn device_code_is_requested_with_the_client_id() {
+        let server = MockServer::start();
+        let mock = server.mock(|when, then| {
+            when.method(POST)
+                .path("/oauth/device/code")
+                .header("trakt-api-key", "cid")
+                .header("trakt-api-version", "2")
+                .json_body(json!({ "client_id": "cid" }));
+            then.status(200)
+                .json_body(json!({
+                    "device_code": "dev",
+                    "user_code": "ABCD1234",
+                    "verification_url": "https://trakt.tv/activate",
+                    "expires_in": 600,
+                    "interval": 5
+                }));
+        });
+
+        let code = oauth_client(&server)
+            .execute(DeviceCodeEndpoint {
+                client_id: "cid".into(),
+            })
+            .await
+            .unwrap();
+
+        mock.assert();
+        assert_eq!(code.user_code, "ABCD1234");
+        assert_eq!(code.interval, 5);
+        assert_eq!(code.expires_in, 600);
+    }
+
+    #[tokio::test]
+    async fn an_approved_device_returns_a_token_pair() {
+        let server = MockServer::start();
+        let mock = server.mock(|when, then| {
+            when.method(POST)
+                .path("/oauth/device/token")
+                .json_body(json!({
+                    "code": "dev",
+                    "client_id": "cid",
+                    "client_secret": "secret"
+                }));
+            then.status(200)
+                .json_body(json!({
+                    "access_token": "at",
+                    "token_type": "bearer",
+                    "expires_in": 86400,
+                    "refresh_token": "rt",
+                    "scope": "public",
+                    "created_at": 1_700_000_000
+                }));
+        });
+
+        let token = oauth_client(&server)
+            .execute(DeviceTokenEndpoint {
+                device_code: "dev".into(),
+                client_id: "cid".into(),
+                client_secret: "secret".into(),
+            })
+            .await
+            .unwrap();
+
+        mock.assert();
+        assert_eq!(token.access_token, "at");
+        assert_eq!(token.refresh_token, "rt");
+        assert_eq!(token.expires_at(), 1_700_086_400);
+    }
+
+    /// Trakt answers a poll with a bare status until the user decides. The
+    /// caller reads it back off `ClientError::Http`.
+    #[tokio::test]
+    async fn a_pending_device_poll_surfaces_its_status() {
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(POST)
+                .path("/oauth/device/token");
+            then.status(400);
+        });
+
+        let err = oauth_client(&server)
+            .execute(DeviceTokenEndpoint {
+                device_code: "dev".into(),
+                client_id: "cid".into(),
+                client_secret: "secret".into(),
+            })
+            .await
+            .err()
+            .unwrap();
+
+        let ClientError::Http { status, .. } = err else {
+            panic!("expected an http status, got {err}");
+        };
+        assert_eq!(
+            DevicePollStatus::from_status(status),
+            Some(DevicePollStatus::Pending)
+        );
+    }
+
+    #[test]
+    fn device_poll_statuses_follow_trakts_table() {
+        assert_eq!(
+            DevicePollStatus::from_status(400),
+            Some(DevicePollStatus::Pending)
+        );
+        assert_eq!(
+            DevicePollStatus::from_status(429),
+            Some(DevicePollStatus::SlowDown)
+        );
+        for status in [404, 409, 410, 418] {
+            assert_eq!(
+                DevicePollStatus::from_status(status),
+                Some(DevicePollStatus::Rejected),
+                "{status}"
+            );
+        }
+        assert_eq!(DevicePollStatus::from_status(500), None);
+    }
+
+    #[tokio::test]
+    async fn refresh_sends_the_oob_redirect_and_grant_type() {
+        let server = MockServer::start();
+        let mock = server.mock(|when, then| {
+            when.method(POST)
+                .path("/oauth/token")
+                .json_body(json!({
+                    "refresh_token": "rt",
+                    "client_id": "cid",
+                    "client_secret": "secret",
+                    "redirect_uri": "urn:ietf:wg:oauth:2.0:oob",
+                    "grant_type": "refresh_token"
+                }));
+            then.status(200)
+                .json_body(json!({
+                    "access_token": "at2",
+                    "refresh_token": "rt2",
+                    "expires_in": 86400,
+                    "created_at": 1
+                }));
+        });
+
+        let token = oauth_client(&server)
+            .execute(RefreshTokenEndpoint {
+                refresh_token: "rt".into(),
+                client_id: "cid".into(),
+                client_secret: "secret".into(),
+            })
+            .await
+            .unwrap();
+
+        mock.assert();
+        assert_eq!(token.access_token, "at2");
+    }
+
+    #[tokio::test]
+    async fn user_calls_carry_the_bearer_token() {
+        let server = MockServer::start();
+        let mock = server.mock(|when, then| {
+            when.method(GET)
+                .path("/users/settings")
+                .header("authorization", "Bearer at");
+            then.status(200)
+                .json_body(json!({ "user": { "username": "sean" } }));
+        });
+
+        let settings = client(&server)
+            .execute(UserSettingsEndpoint {
+                access_token: "at".into(),
+            })
+            .await
+            .unwrap();
+
+        mock.assert();
+        assert_eq!(
+            settings
+                .user
+                .username,
+            "sean"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rejected_token_is_unauthorized() {
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.path("/users/settings");
+            then.status(401);
+        });
+
+        let err = client(&server)
+            .execute(UserSettingsEndpoint {
+                access_token: "stale".into(),
+            })
+            .await
+            .err()
+            .unwrap();
+
+        assert!(matches!(err, ClientError::Unauthorized), "{err}");
+    }
+
+    #[tokio::test]
+    async fn watched_shows_parse_down_to_the_episode() {
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(GET)
+                .path("/sync/watched/shows");
+            then.status(200)
+                .json_body(json!([{
+                    "plays": 2,
+                    "last_watched_at": "2024-03-02T20:00:00.000Z",
+                    "last_updated_at": "2024-03-02T20:00:00.000Z",
+                    "show": {
+                        "title": "Breaking Bad",
+                        "year": 2008,
+                        "ids": { "trakt": 1388, "slug": "breaking-bad", "tvdb": 81189, "imdb": "tt0903747", "tmdb": 1396 }
+                    },
+                    "seasons": [{
+                        "number": 1,
+                        "episodes": [
+                            { "number": 1, "plays": 1, "last_watched_at": "2024-03-01T20:00:00.000Z" },
+                            { "number": 2, "plays": 1, "last_watched_at": "2024-03-02T20:00:00.000Z" }
+                        ]
+                    }]
+                }]));
+        });
+
+        let shows = client(&server)
+            .execute(WatchedShowsEndpoint {
+                access_token: "at".into(),
+            })
+            .await
+            .unwrap();
+
+        let show = &shows[0];
+        assert_eq!(
+            show.show
+                .ids
+                .tvdb,
+            Some(81189)
+        );
+        assert_eq!(
+            show.show
+                .ids
+                .imdb
+                .as_deref(),
+            Some("tt0903747")
+        );
+        assert_eq!(show.seasons[0].episodes[1].number, 2);
+        assert!(
+            show.seasons[0].episodes[1]
+                .last_watched_at
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn watched_movies_parse_their_ids() {
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(GET)
+                .path("/sync/watched/movies");
+            then.status(200)
+                .json_body(json!([{
+                    "plays": 3,
+                    "last_watched_at": "2024-01-01T00:00:00.000Z",
+                    "movie": {
+                        "title": "Heat",
+                        "year": 1995,
+                        "ids": { "trakt": 1, "slug": "heat-1995", "imdb": "tt0113277", "tmdb": 949 }
+                    }
+                }]));
+        });
+
+        let movies = client(&server)
+            .execute(WatchedMoviesEndpoint {
+                access_token: "at".into(),
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(movies[0].plays, 3);
+        assert_eq!(
+            movies[0]
+                .movie
+                .ids
+                .tmdb,
+            Some(949)
+        );
+    }
+
+    #[tokio::test]
+    async fn playback_asks_for_runtimes_and_reads_them_per_kind() {
+        let server = MockServer::start();
+        let mock = server.mock(|when, then| {
+            when.method(GET)
+                .path("/sync/playback")
+                .query_param("extended", "full");
+            then.status(200)
+                .json_body(json!([
+                    {
+                        "progress": 25.0,
+                        "paused_at": "2024-01-01T00:00:00.000Z",
+                        "id": 1,
+                        "type": "movie",
+                        "movie": { "title": "Heat", "year": 1995, "runtime": 170, "ids": { "imdb": "tt0113277" } }
+                    },
+                    {
+                        "progress": 50.5,
+                        "paused_at": "2024-01-02T00:00:00.000Z",
+                        "id": 2,
+                        "type": "episode",
+                        "episode": { "season": 1, "number": 3, "runtime": 47, "ids": { "trakt": 73484 } },
+                        "show": { "title": "Breaking Bad", "year": 2008, "ids": { "tvdb": 81189 } }
+                    }
+                ]));
+        });
+
+        let items = client(&server)
+            .execute(PlaybackEndpoint {
+                access_token: "at".into(),
+            })
+            .await
+            .unwrap();
+
+        mock.assert();
+        assert_eq!(items[0].kind, PlaybackKind::Movie);
+        assert_eq!(items[0].runtime_minutes(), Some(170));
+        assert_eq!(items[1].kind, PlaybackKind::Episode);
+        assert_eq!(items[1].runtime_minutes(), Some(47));
+        assert_eq!(
+            items[1]
+                .episode
+                .as_ref()
+                .unwrap()
+                .number,
+            3
+        );
+    }
 }
