@@ -410,7 +410,8 @@ pub(crate) async fn save_pending_tags(ctx: &AppContext, items: &[db::Media]) {
         return;
     }
 
-    // One DELETE for all affected media IDs, one batch INSERT for all tags.
+    // One DELETE for the provider tags the items no longer have, one batch
+    // INSERT OR IGNORE for the rest, so tags that stay are not rewritten.
     let mut delete_qb = sqlx::QueryBuilder::new(
         "DELETE FROM media_tags WHERE tag LIKE 'provider:%' AND media_id IN (",
     );
@@ -418,6 +419,12 @@ pub(crate) async fn save_pending_tags(ctx: &AppContext, items: &[db::Media]) {
     for id in &ids_with_tags {
         sep.push_bind(id);
     }
+    // BINARY: a tag whose case changed is still replaced, as before.
+    delete_qb.push(") AND (media_id, tag COLLATE BINARY) NOT IN (");
+    delete_qb.push_values(&rows, |mut b, (id, tag)| {
+        b.push_bind(id)
+            .push_bind(tag);
+    });
     delete_qb.push(")");
 
     let mut insert_qb =

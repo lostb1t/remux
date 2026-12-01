@@ -667,7 +667,9 @@ impl MediaRelation {
                     .push_bind(&item.character);
             });
 
-            qb.push(" ON CONFLICT (left_media_id, right_media_id, COALESCE(role, '')) DO UPDATE SET weight = excluded.weight, character = excluded.character");
+            qb.push(" ON CONFLICT (left_media_id, right_media_id, COALESCE(role, '')) DO UPDATE SET weight = excluded.weight, character = excluded.character \
+                 WHERE (media_relations.weight, media_relations.character) \
+                   IS NOT (excluded.weight, excluded.character)");
 
             qb.build()
                 .execute(&mut *conn)
@@ -3375,13 +3377,95 @@ impl Media {
                 locked_fields = CASE WHEN media.id IS NOT NULL THEN media.locked_fields ELSE excluded.locked_fields END,
                 collection_image_config = COALESCE(media.collection_image_config, excluded.collection_image_config),
                 album_kind = COALESCE(excluded.album_kind, media.album_kind),
-                end_date = COALESCE(excluded.end_date, media.end_date)",
+                end_date = COALESCE(excluded.end_date, media.end_date)
+            -- Skip the write when nothing would change, so a refresh that
+            -- finds the same metadata leaves the row, its index entries and
+            -- updated_at alone. The right side repeats the values set above.
+            -- Columns that always keep the stored value are left out, and so
+            -- is refreshed_at: it is written on its own below. Streams and
+            -- live TV rows are always written: updated_at is their fetch
+            -- stamp, and rows it doesn't move are pruned as stale.
+            WHERE media.kind IN ('stream', 'tv_channel', 'tv_program')
+               OR (
+                media.title, media.idx, media.released_at, media.digital_released_at,
+                media.runtime, media.rating_critic, media.rating_audience,
+                media.description, media.trailers, media.stream_info,
+                media.external_ids, media.external_ratings, media.probe_data,
+                media.grandparent_id, media.promoted, media.certification,
+                media.certification_age, media.parent_id, media.parent_idx,
+                media.live_start, media.live_end, media.tvg_id, media.channel_number,
+                media.status, media.country, media.program_kind,
+                media.original_language, media.album_kind, media.end_date
+               ) IS NOT (
+                CASE WHEN media.custom_name IS NOT NULL THEN media.title ELSE excluded.title END,
+                COALESCE(excluded.idx, media.idx),
+                COALESCE(excluded.released_at, media.released_at),
+                COALESCE(excluded.digital_released_at, media.digital_released_at),
+                COALESCE(excluded.runtime, media.runtime),
+                COALESCE(excluded.rating_critic, media.rating_critic),
+                COALESCE(excluded.rating_audience, media.rating_audience),
+                COALESCE(excluded.description, media.description),
+                COALESCE(excluded.trailers, media.trailers),
+                COALESCE(excluded.stream_info, media.stream_info),
+                json_patch(
+                    CASE WHEN json_valid(media.external_ids)
+                         THEN media.external_ids ELSE '{}' END,
+                    excluded.external_ids
+                ),
+                COALESCE(excluded.external_ratings, media.external_ratings),
+                COALESCE(excluded.probe_data, media.probe_data),
+                excluded.grandparent_id,
+                excluded.promoted,
+                excluded.certification,
+                excluded.certification_age,
+                excluded.parent_id,
+                COALESCE(excluded.parent_idx, media.parent_idx),
+                excluded.live_start,
+                excluded.live_end,
+                excluded.tvg_id,
+                excluded.channel_number,
+                COALESCE(excluded.status, media.status),
+                COALESCE(excluded.country, media.country),
+                excluded.program_kind,
+                COALESCE(excluded.original_language, media.original_language),
+                COALESCE(excluded.album_kind, media.album_kind),
+                COALESCE(excluded.end_date, media.end_date)
+               )",
             );
 
             query_builder
                 .build()
                 .execute(&mut *tx)
                 .await?;
+
+            // refreshed_at moves on every refresh that reached an addon, also
+            // when the metadata is the same. Set it alone so such a row keeps
+            // its updated_at and index entries. A row written above already
+            // has it and matches nothing here.
+            let refreshed: Vec<(&Uuid, &NaiveDateTime)> = chunk
+                .iter()
+                .filter_map(|item| {
+                    item.refreshed_at
+                        .as_ref()
+                        .map(|at| (&item.id, at))
+                })
+                .collect();
+            if !refreshed.is_empty() {
+                let mut qb = sqlx::QueryBuilder::new(
+                    "UPDATE media SET refreshed_at = v.column2 FROM (",
+                );
+                qb.push_values(refreshed, |mut b, (id, at)| {
+                    b.push_bind(id)
+                        .push_bind(at);
+                });
+                qb.push(
+                    ") AS v WHERE media.id = v.column1 \
+                     AND media.refreshed_at IS NOT v.column2",
+                );
+                qb.build()
+                    .execute(&mut *tx)
+                    .await?;
+            }
 
             let chunk_images: Vec<(Uuid, &MediaImage)> = chunk
                 .iter()
@@ -3426,13 +3510,20 @@ impl Media {
                         .is_empty()
                 })
             {
-                let mut qb = sqlx::QueryBuilder::new("UPDATE media SET ");
-                let mut sep = qb.separated(", ");
+                let mut qb = sqlx::QueryBuilder::new("UPDATE media SET updated_at = ");
+                qb.push_bind(now);
                 for field in &item.cleared {
-                    sep.push(format!("{field} = NULL"));
+                    qb.push(format!(", {field} = NULL"));
                 }
                 qb.push(" WHERE id = ")
                     .push_bind(item.id);
+                // Only when one of them still holds a value.
+                qb.push(" AND (");
+                let mut any = qb.separated(" OR ");
+                for field in &item.cleared {
+                    any.push(format!("{field} IS NOT NULL"));
+                }
+                qb.push(")");
                 qb.build()
                     .execute(&mut *tx)
                     .await?;
@@ -18097,6 +18188,242 @@ mod trailer_tests {
         assert_eq!(description, None);
         assert_eq!(runtime, None);
         assert_eq!(country.as_deref(), Some("US"));
+    }
+
+    /// Logs every row written to the tables a metadata refresh touches.
+    async fn log_writes(db: &SqlitePool) {
+        sqlx::query("CREATE TABLE write_log (tbl TEXT NOT NULL)")
+            .execute(db)
+            .await
+            .unwrap();
+        for tbl in [
+            "media",
+            "media_images",
+            "media_translations",
+            "media_relations",
+            "media_tags",
+        ] {
+            for op in ["INSERT", "UPDATE", "DELETE"] {
+                sqlx::query(&format!(
+                    "CREATE TRIGGER log_{tbl}_{op} AFTER {op} ON {tbl} \
+                     BEGIN INSERT INTO write_log VALUES ('{op} {tbl}'); END"
+                ))
+                .execute(db)
+                .await
+                .unwrap();
+            }
+        }
+    }
+
+    async fn logged_writes(db: &SqlitePool) -> Vec<String> {
+        sqlx::query_scalar("SELECT tbl FROM write_log")
+            .fetch_all(db)
+            .await
+            .unwrap()
+    }
+
+    async fn updated_and_refreshed_at(
+        db: &SqlitePool,
+        id: Uuid,
+    ) -> (NaiveDateTime, Option<NaiveDateTime>) {
+        sqlx::query_as("SELECT updated_at, refreshed_at FROM media WHERE id = ?")
+            .bind(id)
+            .fetch_one(db)
+            .await
+            .unwrap()
+    }
+
+    /// An item with a row in every table a refresh writes.
+    fn refreshed_movie() -> (Media, Media, MediaRelation) {
+        let mut item =
+            movie(Some(vec![direct("https://cdn.example/a.mp4", "A 1080p")]));
+        item.description = NonEmptyString::try_new("A dream.".to_string()).ok();
+        item.runtime = Some(8880);
+        item.refreshed_at = Some(Utc::now().naive_utc() - Duration::days(1));
+        item.cleared = vec![ClearedField::Country];
+        item.tags = vec!["provider:example".into()];
+        item.images
+            .primary
+            .push(MediaImage {
+                id: Uuid::new_v4(),
+                media_id: item.id,
+                image_type: ImageKind::Primary.to_string(),
+                image_index: 0,
+                path: "https://img.example/poster.jpg".into(),
+                width: None,
+                height: None,
+            });
+        item.translations = vec![crate::db::TranslatedText {
+            language: "es"
+                .parse()
+                .unwrap(),
+            title: Some("El origen".into()),
+            description: Some("Un sueño.".into()),
+            primary_image: None,
+        }];
+        let person = Media {
+            title: "Leonardo DiCaprio".into(),
+            kind: MediaKind::Person,
+            ..Default::default()
+        };
+        let relation = MediaRelation {
+            left_media_id: item.id,
+            right_media_id: person.id,
+            weight: Some(0),
+            role: Some(RelationRole::Actor),
+            character: Some("Cobb".into()),
+            ..Default::default()
+        };
+        (item, person, relation)
+    }
+
+    async fn save_refreshed(
+        ctx: &crate::AppContext,
+        items: &[Media],
+        relation: &MediaRelation,
+    ) {
+        Media::upsert(&ctx.db, items)
+            .await
+            .unwrap();
+        MediaRelation::upsert(&ctx.db, std::slice::from_ref(relation))
+            .await
+            .unwrap();
+        crate::addons::save_pending_tags(ctx, items).await;
+    }
+
+    /// Saving an item again with the same metadata writes no row, so a
+    /// refresh that finds nothing new costs no disk writes.
+    #[tokio::test]
+    async fn upsert_of_unchanged_item_writes_nothing() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let db = &ctx.db;
+
+        let (item, person, relation) = refreshed_movie();
+        let items = [item.clone(), person];
+        save_refreshed(ctx, &items, &relation).await;
+        let before = updated_and_refreshed_at(db, item.id).await;
+
+        log_writes(db).await;
+        save_refreshed(ctx, &items, &relation).await;
+
+        assert_eq!(logged_writes(db).await, Vec::<String>::new());
+        assert_eq!(updated_and_refreshed_at(db, item.id).await, before);
+    }
+
+    /// A real change is still written and moves updated_at; a refresh
+    /// that only moves refreshed_at writes it and leaves updated_at.
+    #[tokio::test]
+    async fn upsert_writes_real_changes() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let db = &ctx.db;
+
+        let (mut item, person, mut relation) = refreshed_movie();
+        save_refreshed(ctx, &[item.clone(), person.clone()], &relation).await;
+        let (updated, _) = updated_and_refreshed_at(db, item.id).await;
+
+        let refreshed = Utc::now().naive_utc();
+        item.refreshed_at = Some(refreshed);
+        Media::upsert(db, &[item.clone()])
+            .await
+            .unwrap();
+        assert_eq!(
+            updated_and_refreshed_at(db, item.id).await,
+            (updated, Some(refreshed))
+        );
+
+        log_writes(db).await;
+        item.description = NonEmptyString::try_new("A heist.".to_string()).ok();
+        item.translations[0].title = Some("Origen".into());
+        item.tags = vec!["provider:other".into()];
+        relation.character = Some("Dom Cobb".into());
+        save_refreshed(ctx, &[item.clone(), person], &relation).await;
+        let mut writes = logged_writes(db).await;
+        writes.sort();
+        assert_eq!(
+            writes,
+            [
+                "DELETE media_tags",
+                "INSERT media_tags",
+                "UPDATE media",
+                "UPDATE media_relations",
+                "UPDATE media_translations",
+            ]
+        );
+
+        let (description, now_updated): (Option<String>, NaiveDateTime) =
+            sqlx::query_as("SELECT description, updated_at FROM media WHERE id = ?")
+                .bind(item.id)
+                .fetch_one(db)
+                .await
+                .unwrap();
+        assert_eq!(description.as_deref(), Some("A heist."));
+        assert!(now_updated > updated);
+
+        // Clearing a field that holds a value is a change too.
+        item.description = None;
+        item.cleared = vec![ClearedField::Description];
+        Media::upsert(db, &[item.clone()])
+            .await
+            .unwrap();
+        let (description, cleared_updated): (Option<String>, NaiveDateTime) =
+            sqlx::query_as("SELECT description, updated_at FROM media WHERE id = ?")
+                .bind(item.id)
+                .fetch_one(db)
+                .await
+                .unwrap();
+        assert_eq!(description, None);
+        assert!(cleared_updated > now_updated);
+    }
+
+    /// updated_at is the fetch stamp of stream and live TV rows (rows it
+    /// doesn't move are pruned as stale), so those are written every time.
+    #[tokio::test]
+    async fn upsert_always_stamps_live_tv_and_stream_rows() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+
+        let channel = Media {
+            title: "News".into(),
+            kind: MediaKind::TvChannel,
+            ..Default::default()
+        };
+        let stream = Media {
+            title: "1080p".into(),
+            kind: MediaKind::Stream,
+            ..Default::default()
+        };
+        let rows = [channel.clone(), stream.clone()];
+        Media::upsert(db, &rows)
+            .await
+            .unwrap();
+        let channel_before = updated_and_refreshed_at(db, channel.id).await;
+        let stream_before = updated_and_refreshed_at(db, stream.id).await;
+
+        Media::upsert(db, &rows)
+            .await
+            .unwrap();
+        assert!(
+            updated_and_refreshed_at(db, channel.id)
+                .await
+                .0
+                > channel_before.0
+        );
+        assert!(
+            updated_and_refreshed_at(db, stream.id)
+                .await
+                .0
+                > stream_before.0
+        );
     }
 
     async fn trailer_urls(db: &SqlitePool, owner: &Uuid) -> Vec<String> {
