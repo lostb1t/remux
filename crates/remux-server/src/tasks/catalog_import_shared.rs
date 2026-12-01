@@ -22,7 +22,7 @@ use crate::{AppContext, addons::ResolvedCatalog, db};
 #[tracing::instrument(level = "debug", target = "remux_server::metadata_refresh", skip_all, fields(catalog = media_id))]
 pub async fn import_catalog_items(
     ctx: &AppContext,
-    _catalog: &ResolvedCatalog,
+    catalog: &ResolvedCatalog,
     media_id: &str,
     max: usize,
     stream: crate::addons::CatalogStream,
@@ -531,6 +531,12 @@ pub async fn import_catalog_items(
                 }
             }
         }
+    }
+
+    if catalog.collection
+        && let Err(e) = sync_catalog_collection(&ctx.db, catalog).await
+    {
+        warn!(catalog = media_id, error = %e, "failed to sync catalog collection");
     }
 
     Ok((counts, new_counts))
@@ -1359,6 +1365,75 @@ mod tests {
                 .await
                 .is_empty()
         );
+    }
+
+    /// Every catalog import syncs its collection, not only the library
+    /// refresh: an IPTV catalog goes through the same shared import.
+    #[tokio::test]
+    async fn catalog_import_syncs_the_catalog_collection() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let addon_id = Uuid::new_v4();
+        let collection_id = Uuid::new_v5(&addon_id, b"live");
+        let catalog = ResolvedCatalog {
+            provider_catalog_id: "live".into(),
+            catalog_id: format!("addon:{addon_id}:live"),
+            collection_id,
+            name: "Live".into(),
+            media_kind: Some(db::MediaKind::TvChannel),
+            collection_media_kind: None,
+            enabled: true,
+            max_items: None,
+            tags: vec![],
+            collection: true,
+        };
+        db::Media {
+            id: collection_id,
+            kind: db::MediaKind::Collection,
+            title: "Live".into(),
+            ..Default::default()
+        }
+        .save(&ctx.db)
+        .await
+        .unwrap();
+        let channels: Vec<db::Media> = (0..3)
+            .map(|n| db::Media {
+                id: Uuid::new_v5(&addon_id, format!("http://stream/{n}").as_bytes()),
+                kind: db::MediaKind::TvChannel,
+                title: format!("Channel {n}"),
+                external_ids: db::ExternalIds {
+                    iptv_source_id: Some("source".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .collect();
+        let ids: Vec<Uuid> = channels
+            .iter()
+            .map(|c| c.id)
+            .collect();
+
+        let progress = ProgressReporter::new(Default::default());
+        import_catalog_items(
+            ctx,
+            &catalog,
+            &catalog.catalog_id,
+            100,
+            crate::addons::CatalogStream::complete(futures::stream::iter(channels)),
+            &progress,
+        )
+        .await
+        .unwrap();
+
+        let id = catalog_collection_id(&collection_id);
+        let collection = db::Media::get_by_id(&ctx.db, &id)
+            .await
+            .unwrap()
+            .expect("the import creates the catalog collection");
+        assert_eq!(collection.collection_kind, Some(db::CollectionKind::Manual));
+        assert_eq!(collection_members(&ctx.db, &id).await, ids);
     }
 
     #[test]
