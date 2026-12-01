@@ -1739,4 +1739,66 @@ mod tests {
             .assert_status(http::StatusCode::NO_CONTENT);
         assert_eq!(custom_name().await, None);
     }
+
+    /// A channel's IPTV group is one of its tags: `Tags=` finds the channel
+    /// by it, and the parental blocked/allowed tags see it, matched
+    /// case-insensitively like stored tags.
+    #[tokio::test]
+    async fn a_channels_iptv_group_counts_as_a_tag() {
+        let (server, guard, token) = authenticated_server().await;
+        let db = &guard
+            .0
+            .db;
+        let auth = auth_header_with_token(&token);
+        let get = |path: &str| {
+            server
+                .get(path)
+                .add_header(
+                    http::header::AUTHORIZATION,
+                    HeaderValue::from_str(&auth).unwrap(),
+                )
+        };
+        for (number, group) in [(1, Some("News")), (2, Some("Adult")), (3, None)] {
+            let mut channel =
+                insert_channel(db, &format!("Channel {number}"), number).await;
+            channel
+                .external_ids
+                .iptv_group = group.map(str::to_owned);
+            channel
+                .save(db)
+                .await
+                .unwrap();
+        }
+
+        let channels = |query: &'static str| {
+            let request = get(&format!(
+                "/Items?Recursive=true&IncludeItemTypes=TvChannel&SortBy=SortName{query}"
+            ));
+            async move {
+                let body: serde_json::Value = request
+                    .await
+                    .json();
+                names(&body)
+            }
+        };
+        assert_eq!(channels("&Tags=news").await, vec!["Channel 1"]);
+
+        let set_policy = |change: fn(&mut crate::api::UserPolicy)| async move {
+            let mut user = db::User::get_by_username(db, "test")
+                .await
+                .unwrap()
+                .unwrap();
+            let mut policy = crate::api::UserPolicy::default();
+            change(&mut policy);
+            user.policy = Some(sqlx::types::Json(policy));
+            user.save(db)
+                .await
+                .unwrap();
+        };
+        set_policy(|p| p.blocked_tags = vec!["adult".to_string()]).await;
+        assert_eq!(channels("").await, vec!["Channel 1", "Channel 3"]);
+
+        set_policy(|p| p.allowed_tags = vec!["News".to_string()]).await;
+        assert_eq!(channels("").await, vec!["Channel 1"]);
+    }
 }

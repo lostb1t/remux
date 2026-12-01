@@ -5410,14 +5410,7 @@ impl Media {
 
             // GetItemsQuery.tags: item must have ANY of these tags
             if let Some(tags) = &filter.tags {
-                if !tags.is_empty() {
-                    qb.push(" AND EXISTS (SELECT 1 FROM media_tags mt WHERE mt.media_id = media.id AND mt.tag IN (");
-                    let mut sep = qb.separated(", ");
-                    for t in tags {
-                        sep.push_bind(t);
-                    }
-                    qb.push("))");
-                }
+                push_has_any_tag(qb, tags, false);
             }
 
             if let Some(enabled) = &filter.enabled {
@@ -9404,25 +9397,11 @@ fn push_policy_conditions(
     }
 
     if let Some(blocked) = &filter.blocked_tags {
-        if !blocked.is_empty() {
-            qb.push(" AND NOT EXISTS (SELECT 1 FROM media_tags mt WHERE mt.media_id = media.id AND mt.tag IN (");
-            let mut sep = qb.separated(", ");
-            for t in blocked {
-                sep.push_bind(t.clone());
-            }
-            qb.push("))");
-        }
+        push_has_any_tag(qb, blocked, true);
     }
 
     if let Some(allowed) = &filter.allowed_tags {
-        if !allowed.is_empty() {
-            qb.push(" AND EXISTS (SELECT 1 FROM media_tags mt WHERE mt.media_id = media.id AND mt.tag IN (");
-            let mut sep = qb.separated(", ");
-            for t in allowed {
-                sep.push_bind(t.clone());
-            }
-            qb.push("))");
-        }
+        push_has_any_tag(qb, allowed, false);
     }
 
     if let Some(ref f) = filter.policy_filter {
@@ -9814,6 +9793,43 @@ fn push_related_to_any<'a>(
     qb.push("))");
 }
 
+/// Opens a SQL subquery selecting the channels whose IPTV group is in the
+/// list that follows (lowercased values, then `)`). A channel's group counts
+/// as one of its tags (the API returns it in `Tags`). The expression and the
+/// `kind` literal match the partial index `idx_media_channel_group`, so the
+/// subquery reads only the matching channels, once per statement, instead of
+/// parsing every channel's `external_ids` per row.
+const CHANNEL_GROUP_IDS_SQL: &str = "SELECT id FROM media WHERE kind = 'tv_channel' \
+     AND lower(json_extract(external_ids, '$.iptv_group')) IN (";
+
+/// Keep only media that has any of `tags` (or none of them when `negate`).
+/// Matching is case-insensitive like `media_tags.tag`, and a channel's IPTV
+/// group counts as a tag.
+fn push_has_any_tag(
+    qb: &mut sqlx::QueryBuilder<'_, sqlx::Sqlite>,
+    tags: &[String],
+    negate: bool,
+) {
+    if tags.is_empty() {
+        return;
+    }
+    qb.push(if negate { " AND NOT (" } else { " AND (" });
+    qb.push("EXISTS (SELECT 1 FROM media_tags mt WHERE mt.media_id = media.id AND mt.tag IN (");
+    let mut sep = qb.separated(", ");
+    for t in tags {
+        sep.push_bind(t.clone());
+    }
+    qb.push(")) OR media.id IN (")
+        .push(CHANNEL_GROUP_IDS_SQL);
+    let mut sep = qb.separated(", ");
+    for t in tags {
+        sep.push("lower(")
+            .push_bind_unseparated(t.clone())
+            .push_unseparated(")");
+    }
+    qb.push(")))");
+}
+
 /// played=true — non-correlated IN. Two branches unioned:
 ///   1. Direct: episodes/movies/series marked played themselves.
 ///   2. Rollup: series whose episodes have play_count > 0.
@@ -9858,7 +9874,7 @@ fn push_played_filter<'a>(
 ///
 /// # SQL strategy per field
 /// - `year` / `rating_*` / `certification` — direct column comparison
-/// - `tag` — `media.id IN (SELECT media_id FROM media_tags WHERE ...)`
+/// - `tag` — `media.id IN (SELECT media_id FROM media_tags WHERE ...)`, or a channel's IPTV group
 /// - `genre` / `studio` / `country` / `person` — `media.id IN (SELECT left_media_id FROM media_relations JOIN media WHERE ...)`
 /// - `catalog` / `collection_member` — `media.id IN (SELECT right_media_id FROM media_relations WHERE ...)`
 /// - `has_trailer` — json_array_length check
@@ -10316,13 +10332,13 @@ fn filter_rule_to_sql(
                         .map(|s| s.as_str())
                         .unwrap_or(""));
                     format!(
-                        "media.id IN (SELECT mt.media_id FROM media_tags mt WHERE mt.tag COLLATE NOCASE = lower('{v}'))"
+                        "(media.id IN (SELECT mt.media_id FROM media_tags mt WHERE mt.tag COLLATE NOCASE = lower('{v}')) OR media.id IN ({CHANNEL_GROUP_IDS_SQL}lower('{v}'))))"
                     )
                 }
                 SetOp::In | SetOp::NotIn => {
                     let list = in_list(values)?;
                     format!(
-                        "media.id IN (SELECT mt.media_id FROM media_tags mt WHERE mt.tag COLLATE NOCASE IN ({list}))"
+                        "(media.id IN (SELECT mt.media_id FROM media_tags mt WHERE mt.tag COLLATE NOCASE IN ({list})) OR media.id IN ({CHANNEL_GROUP_IDS_SQL}{list})))"
                     )
                 }
             };
@@ -10654,6 +10670,54 @@ pub(crate) fn build_genre_relations_from_names(
 
 #[cfg(test)]
 mod tests {
+    async fn query_plan(db: &sqlx::SqlitePool, sql: &str) -> String {
+        use sqlx::Row;
+        sqlx::query(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .fetch_all(db)
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.get::<String, _>(3))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// A tag lookup finds channels by IPTV group through the partial
+    /// expression index, both as a `Tag` rule and as a `Tags` filter or tag
+    /// policy, instead of parsing every channel's `external_ids`.
+    #[tokio::test]
+    async fn channel_group_tag_lookup_uses_its_index() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        for op in [remux_sdks::remux::SetOp::Is, remux_sdks::remux::SetOp::In] {
+            let (rule, _) = super::filter_rule_to_sql(
+                &remux_sdks::remux::FilterRule::Tag {
+                    op,
+                    values: vec!["News".into()],
+                },
+                None,
+                false,
+            )
+            .unwrap();
+            let plan =
+                query_plan(db, &format!("SELECT id FROM media WHERE {rule}")).await;
+            assert!(plan.contains("idx_media_channel_group"), "{plan}");
+        }
+        let mut qb = sqlx::QueryBuilder::new("SELECT id FROM media WHERE 1=1");
+        super::push_has_any_tag(&mut qb, &["News".to_string()], false);
+        let plan = query_plan(
+            db,
+            &qb.sql()
+                .replace('?', "'News'"),
+        )
+        .await;
+        assert!(plan.contains("idx_media_channel_group"), "{plan}");
+    }
+
     #[test]
     fn renumbered_episodes_are_matched_by_an_unambiguous_external_id() {
         use super::{ExternalIds, Media, renumbered_episodes};
