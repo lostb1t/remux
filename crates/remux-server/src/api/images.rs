@@ -102,6 +102,53 @@ fn request_host(headers: &header::HeaderMap, uri: &axum::http::Uri) -> Option<St
         .filter(|h| !h.is_empty())
 }
 
+/// Store key for [`host_languages`]. Deleted when the server configuration
+/// is saved.
+pub(crate) const HOST_LANGUAGES_CACHE_KEY: &str = "images:host_languages";
+
+/// The configured host languages that differ from the server language, read
+/// from the server configuration at most once a minute: tagless poster
+/// requests are hot, and nearly all servers configure none.
+async fn host_languages(
+    state: &AppState,
+) -> std::sync::Arc<Vec<sdks::remux::MetadataLanguageHost>> {
+    let ctx = &state.ctx;
+    if let Some(hosts) = ctx
+        .store
+        .get::<Vec<sdks::remux::MetadataLanguageHost>>(HOST_LANGUAGES_CACHE_KEY)
+    {
+        return hosts;
+    }
+    let config = db::Settings::get_config_or_default(&ctx.db).await;
+    let server_default = config
+        .preferred_metadata_language
+        .as_deref()
+        .and_then(|l| {
+            l.parse::<sdks::remux::MetadataLanguage>()
+                .ok()
+        });
+    let hosts: Vec<_> = config
+        .metadata_language_hosts
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|h| {
+            !server_default
+                .as_ref()
+                .is_some_and(|d| {
+                    h.language
+                        .is_covered_by(d)
+                })
+        })
+        .collect();
+    ctx.store
+        .save(
+            HOST_LANGUAGES_CACHE_KEY,
+            hosts.clone(),
+            std::time::Duration::from_secs(60),
+        );
+    std::sync::Arc::new(hosts)
+}
+
 /// `media`'s `kind` image in the metadata language configured for `host`,
 /// when that isn't the server language and the item has one.
 async fn host_language_image(
@@ -110,29 +157,10 @@ async fn host_language_image(
     media: &db::Media,
     kind: ImageKind,
 ) -> Result<Option<db::MediaImage>> {
-    let config = db::Settings::get_config_or_default(
-        &state
-            .ctx
-            .db,
-    )
-    .await;
-    let Some(language) = config
-        .metadata_language_hosts
-        .as_deref()
-        .and_then(|hosts| sdks::remux::MetadataLanguageHost::find(hosts, host))
-    else {
+    let hosts = host_languages(state).await;
+    let Some(language) = sdks::remux::MetadataLanguageHost::find(&hosts, host) else {
         return Ok(None);
     };
-    let server_default = config
-        .preferred_metadata_language
-        .as_deref()
-        .and_then(|l| {
-            l.parse::<sdks::remux::MetadataLanguage>()
-                .ok()
-        });
-    if server_default.is_some_and(|d| language.is_covered_by(&d)) {
-        return Ok(None);
-    }
     Ok(db::MediaImage::get_translated(
         &state
             .ctx

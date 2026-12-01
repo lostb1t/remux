@@ -6150,7 +6150,7 @@ mod tests {
                     .body(body);
             });
         }
-        let (server, guard, _token) = authenticated_server().await;
+        let (server, guard, token) = authenticated_server().await;
         let db = &guard
             .0
             .db;
@@ -6215,9 +6215,17 @@ mod tests {
             ]))
             .unwrap(),
         );
-        db::Settings::set_config(db, &config)
+        // Saved through the API, which drops the cached host languages the
+        // first request read.
+        server
+            .post("/system/configuration")
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth_header_with_token(&token)).unwrap(),
+            )
+            .json(&config)
             .await
-            .unwrap();
+            .assert_status(http::StatusCode::NO_CONTENT);
 
         assert_eq!(
             image(&server, movie.id, "es.example.com:8096", None).await,

@@ -66,6 +66,10 @@ async fn after_metadata_language_change(
         .ctx
         .store
         .delete(crate::addons::tmdb::TRANSLATION_LANGUAGES_CACHE_KEY);
+    state
+        .ctx
+        .store
+        .delete(crate::api::images::HOST_LANGUAGES_CACHE_KEY);
     let after = active_metadata_languages(state).await;
     let added: Vec<_> = after
         .difference(before)
