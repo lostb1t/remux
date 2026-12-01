@@ -307,6 +307,8 @@ pub async fn remove_collection_items(
             &state
                 .ctx
                 .db,
+            &id,
+            db::RelationRole::Collection,
             &ids,
         )
         .await

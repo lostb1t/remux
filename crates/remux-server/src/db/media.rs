@@ -821,16 +821,26 @@ impl MediaRelation {
         Ok(())
     }
 
+    /// Delete the entries `relation_ids` of the playlist or collection
+    /// `left_media_id` (relations of `role`). An id that belongs to another
+    /// playlist or collection is left alone, so editing one never reaches
+    /// another's entries.
     pub async fn delete_by_relation_ids(
         db: &SqlitePool,
+        left_media_id: &Uuid,
+        role: RelationRole,
         relation_ids: &[Uuid],
     ) -> Result<()> {
         if relation_ids.is_empty() {
             return Ok(());
         }
         let mut qb = sqlx::QueryBuilder::new(
-            "DELETE FROM media_relations WHERE relation_id IN (",
+            "DELETE FROM media_relations WHERE left_media_id = ",
         );
+        qb.push_bind(left_media_id);
+        qb.push(" AND role = ");
+        qb.push_bind(role);
+        qb.push(" AND relation_id IN (");
         let mut sep = qb.separated(", ");
         for id in relation_ids {
             sep.push_bind(id);
