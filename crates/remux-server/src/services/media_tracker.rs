@@ -45,7 +45,10 @@ fn describe(media: &db::Media, series: Option<&db::Media>) -> MediaTrackerTarget
 /// The series an episode hangs off. The ancestor walk follows `parent_id`, so
 /// an episode saved without a season row above it falls back to the
 /// `grandparent_id` its row names, which `Media::validate` requires of it.
-async fn series_of(ctx: &AppContext, media: &db::Media) -> Result<Option<db::Media>> {
+pub(crate) async fn series_of(
+    ctx: &AppContext,
+    media: &db::Media,
+) -> Result<Option<db::Media>> {
     if media.kind != db::MediaKind::Episode {
         return Ok(None);
     }

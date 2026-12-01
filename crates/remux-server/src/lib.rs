@@ -362,6 +362,10 @@ pub async fn init_app(
     ctx.signals
         .register(api::webhooks::WebhookSubscriber { ctx: ctx.clone() });
     ctx.signals
+        .register(services::playback_activity::PlaybackActivitySubscriber {
+            ctx: ctx.clone(),
+        });
+    ctx.signals
         .register(services::four_k_capability::FourKCapabilitySubscriber::new(
             ctx.clone(),
         ));

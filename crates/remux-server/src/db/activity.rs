@@ -17,6 +17,25 @@ pub struct ActivityLog {
     pub device_id: Option<String>,
     pub device_name: Option<String>,
     pub details: Option<String>,
+    /// Display sentence of entries that carry their own, like playback ones.
+    pub name: Option<String>,
+    pub item_id: Option<String>,
+}
+
+/// A playback start or stop, logged like Jellyfin's `PlaybackStartLogger` /
+/// `PlaybackStopLogger`.
+#[derive(Debug, Clone)]
+pub struct PlaybackActivity<'a> {
+    pub user_id: &'a Uuid,
+    pub user_name: &'a str,
+    /// `VideoPlayback`, `VideoPlaybackStopped`, `AudioPlayback` or
+    /// `AudioPlaybackStopped`.
+    pub action: &'a str,
+    pub name: &'a str,
+    pub item_id: &'a Uuid,
+    pub device_id: &'a str,
+    pub device_name: &'a str,
+    pub details: Option<&'a str>,
 }
 
 impl ActivityLog {
@@ -49,6 +68,28 @@ impl ActivityLog {
         Ok(())
     }
 
+    pub async fn insert_playback(
+        db: &SqlitePool,
+        entry: &PlaybackActivity<'_>,
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO activity_log (id, user_id, user_name, action, name, item_id, device_id, device_name, details) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(Uuid::new_v4().to_string())
+        .bind(entry.user_id.to_string())
+        .bind(entry.user_name)
+        .bind(entry.action)
+        .bind(entry.name)
+        .bind(entry.item_id.simple().to_string())
+        .bind(entry.device_id)
+        .bind(entry.device_name)
+        .bind(entry.details)
+        .execute(db)
+        .await?;
+        Ok(())
+    }
+
     pub async fn rotate(db: &SqlitePool, retention_days: u32) -> Result<()> {
         sqlx::query(
             "DELETE FROM activity_log WHERE timestamp < datetime('now', '-' || ? || ' days')",
@@ -73,7 +114,7 @@ impl ActivityLog {
             sqlx::query_scalar(
                 "SELECT COUNT(*) FROM activity_log \
                  WHERE user_name LIKE ?1 OR target_user_name LIKE ?1 \
-                 OR action LIKE ?1 OR device_name LIKE ?1",
+                 OR action LIKE ?1 OR device_name LIKE ?1 OR name LIKE ?1",
             )
             .bind(p)
             .fetch_one(db)
@@ -88,7 +129,7 @@ impl ActivityLog {
             sqlx::query_as::<_, Self>(
                 "SELECT * FROM activity_log \
                  WHERE user_name LIKE ?1 OR target_user_name LIKE ?1 \
-                 OR action LIKE ?1 OR device_name LIKE ?1 \
+                 OR action LIKE ?1 OR device_name LIKE ?1 OR name LIKE ?1 \
                  ORDER BY timestamp DESC, id LIMIT ?2 OFFSET ?3",
             )
             .bind(p)

@@ -477,14 +477,14 @@ pub fn ActivityCard(app_state: AppState) -> Element {
             } else if let Some(err) = error.read().as_ref() {
                 ErrorAlert { message: err.clone() }
             } else if activity_items.read().is_empty() {
-                EmptyState { message: if search_input.read().is_empty() { "No admin actions recorded yet" } else { "No results match your filter" } }
+                EmptyState { message: if search_input.read().is_empty() { "No activity recorded yet" } else { "No results match your filter" } }
             } else {
                 div { class: "data-table-container",
                     div { style: "overflow-x:auto;-webkit-overflow-scrolling:touch",
                         div { class: "row-list", style: "min-width:520px;width:100%",
                             div { class: "activity-col-header",
                                 span { class: "activity-col-date", "Date" }
-                                span { class: "activity-col-admin", "Admin" }
+                                span { class: "activity-col-admin", "User" }
                                 span { class: "activity-col-action", "Action" }
                                 span { class: "activity-col-target", "Target" }
                             }

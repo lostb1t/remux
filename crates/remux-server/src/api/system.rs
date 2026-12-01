@@ -760,10 +760,14 @@ pub async fn system_activity_log(
         .into_iter()
         .map(|r| ActivityLogEntry {
             id: Some(r.id),
-            name: Some(action_display_name(&r.action)),
+            name: Some(
+                r.name
+                    .unwrap_or_else(|| action_display_name(&r.action)),
+            ),
             overview: r.details,
             short_overview: None,
             type_: Some(r.action),
+            item_id: r.item_id,
             date: Some(r.timestamp),
             user_id: Some(r.user_id),
             severity: Some("Information".to_string()),
