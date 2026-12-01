@@ -253,12 +253,13 @@ pub async fn init_app(
     info!("starting remux {}", env!("CARGO_PKG_VERSION"));
     info!("config: {}", serde_json::to_string_pretty(&config).unwrap());
 
-    let conn = db::connect(
+    let conn = db::connect_with_mmap_size(
         config
             .database_url
             .as_deref()
             .expect("Config::resolve() must be called before init_app"),
         config.slow_query_threshold_ms,
+        config.sqlite_mmap_size,
     )
     .await?;
 
@@ -608,6 +609,10 @@ pub struct Config {
     /// Log queries that exceed this threshold in milliseconds. Defaults to 10 000 ms.
     #[serde(default = "default_slow_query_threshold_ms")]
     pub slow_query_threshold_ms: u64,
+    /// SQLite `mmap_size` in bytes (`SQLITE_MMAP_SIZE`). Defaults to 8 GiB; it
+    /// should be at least the size of the database file. `0` disables mmap.
+    #[serde(default = "default_sqlite_mmap_size")]
+    pub sqlite_mmap_size: u64,
     /// Disable the DHT gossip socket. Useful when no Torznab sources are
     /// configured or when running in a restricted network environment.
     #[serde(default)]
@@ -706,6 +711,10 @@ fn default_bgutil_script_path() -> std::path::PathBuf {
 
 fn default_slow_query_threshold_ms() -> u64 {
     10_000
+}
+
+fn default_sqlite_mmap_size() -> u64 {
+    db::DEFAULT_MMAP_SIZE
 }
 
 fn ensure_writable_directory(path: &std::path::Path) -> std::io::Result<()> {
@@ -811,6 +820,7 @@ impl Default for Config {
             port: default_port(),
             torrent_http_port: default_torrent_http_port_opt(),
             slow_query_threshold_ms: default_slow_query_threshold_ms(),
+            sqlite_mmap_size: default_sqlite_mmap_size(),
             disable_dht: false,
             disable_startup_tasks: false,
             torrent_peer_port: default_torrent_peer_port(),

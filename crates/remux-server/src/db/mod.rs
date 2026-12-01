@@ -35,13 +35,29 @@ pub use user::*;
 pub use user_media_tracker::*;
 pub use webhook::*;
 
+/// Default `mmap_size` (8 GiB). It only reserves address space: the mapped
+/// pages live in the OS page cache, shared and reclaimable, not in this
+/// process's heap. It should cover the whole database file, so reads are
+/// served from the mapping instead of a `pread` and a copy per page.
+pub const DEFAULT_MMAP_SIZE: u64 = 8 << 30;
+
 pub async fn connect(url: &str, slow_query_threshold_ms: u64) -> Result<SqlitePool> {
+    connect_with_mmap_size(url, slow_query_threshold_ms, DEFAULT_MMAP_SIZE).await
+}
+
+pub async fn connect_with_mmap_size(
+    url: &str,
+    slow_query_threshold_ms: u64,
+    mmap_size: u64,
+) -> Result<SqlitePool> {
     let opts = SqliteConnectOptions::from_str(url)?
         .journal_mode(SqliteJournalMode::Wal)
         .synchronous(SqliteSynchronous::Normal)
         .pragma("wal_autocheckpoint", "1000")
-        .pragma("cache_size", "-16384")
-        .pragma("mmap_size", "33554432")
+        // Reads go through the mmap, so a small per-connection page cache is
+        // enough (4 MiB, times 5 connections).
+        .pragma("cache_size", "-4096")
+        .pragma("mmap_size", mmap_size.to_string())
         .pragma("temp_store", "memory")
         // Allow up to 10s of retrying when blocked by another connection's
         // write lock. This is what makes wal_checkpoint(TRUNCATE) actually
@@ -522,6 +538,47 @@ impl<'q> QueryBuilderExt<'q> for sqlx::QueryBuilder<'q, sqlx::Sqlite> {
 
 #[cfg(test)]
 mod tests {
+    /// Reads should be served from the mmap rather than a small page cache,
+    /// and the bundled SQLite must not clamp the mapping to its 2 GB default
+    /// ceiling (`SQLITE_MAX_MMAP_SIZE`, raised in `.cargo/config.toml`).
+    #[tokio::test]
+    async fn pool_connections_map_the_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!(
+            "sqlite://{}?mode=rwc",
+            dir.path()
+                .join("db.sqlite")
+                .display()
+        );
+        let db = super::connect(&url, 10_000)
+            .await
+            .unwrap();
+        let mut conn = db
+            .acquire()
+            .await
+            .unwrap();
+        let mmap_size: i64 = sqlx::query_scalar("PRAGMA mmap_size")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        assert_eq!(mmap_size as u64, super::DEFAULT_MMAP_SIZE);
+        let cache_size: i64 = sqlx::query_scalar("PRAGMA cache_size")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        assert_eq!(cache_size, -4096);
+        drop(conn);
+
+        let db = super::connect_with_mmap_size(&url, 10_000, 0)
+            .await
+            .unwrap();
+        let mmap_size: i64 = sqlx::query_scalar("PRAGMA mmap_size")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(mmap_size, 0, "SQLITE_MMAP_SIZE=0 turns mmap off");
+    }
+
     /// SQL in this crate names media kinds as string literals (`kind = 'movie'`,
     /// `kind IN ('season', 'episode')`). Each must be a value `MediaKind` (or
     /// `OpendalKind`, for `opendal_files.media_kind`) actually stores, or a
