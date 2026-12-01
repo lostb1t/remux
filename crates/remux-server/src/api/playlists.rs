@@ -15,7 +15,11 @@ use crate::{
 use axum_anyhow::ApiResult as Result;
 use tracing::warn;
 
-fn require_playlist_read(media: &db::Media, session: &auth::AuthSession) -> Result<()> {
+/// A private playlist is readable only by its owner and admins.
+pub(crate) fn require_playlist_read(
+    media: &db::Media,
+    session: &auth::AuthSession,
+) -> Result<()> {
     if !media.public
         && media.user_id
             != Some(

@@ -560,6 +560,9 @@ pub async fn get_items(
     if let Some(parent) = &parent {
         // playlist browse
         if parent.kind == db::MediaKind::Playlist {
+            // The same check as `GET /Playlists/{id}/Items`: another user's
+            // private playlist is not readable by its id.
+            crate::api::playlists::require_playlist_read(parent, &session)?;
             let relations = db::MediaRelation::get_playlist_items(
                 &state
                     .ctx
@@ -9483,5 +9486,63 @@ mod tests {
         })
         .await;
         assert_visible([true, false, true]).await;
+    }
+
+    /// GHSA-xxxr: another user's private playlist can't be listed through
+    /// `/Items?ParentId=`, as `/Playlists/{id}/Items` already refuses.
+    #[tokio::test]
+    async fn a_private_playlist_is_not_listed_for_another_user() {
+        let (server, _guard, token) = authenticated_server().await;
+        let header = |token: &str| {
+            HeaderValue::from_str(&auth_header_with_token(token)).unwrap()
+        };
+        let mut tokens = vec![];
+        for name in ["alice", "bob"] {
+            server
+                .post("/users/new")
+                .add_header(http::header::AUTHORIZATION, header(&token))
+                .json(&serde_json::json!({ "Name": name, "Password": "pw" }))
+                .await;
+            let login = server
+                .post("/users/authenticatebyname")
+                .add_header(
+                    http::header::AUTHORIZATION,
+                    HeaderValue::from_static(crate::integration_test::AUTH_HEADER),
+                )
+                .json(&serde_json::json!({ "Username": name, "Pw": "pw" }))
+                .await;
+            tokens.push(
+                login.json::<serde_json::Value>()["AccessToken"]
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+            );
+        }
+        let (alice, bob) = (&tokens[0], &tokens[1]);
+        let playlist = server
+            .post("/playlists")
+            .add_header(http::header::AUTHORIZATION, header(bob))
+            .json(&serde_json::json!({ "Name": "Bob private", "IsPublic": false }))
+            .await
+            .json::<serde_json::Value>()["Id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let list = |token: &str| {
+            server
+                .get(&format!("/items?ParentId={playlist}"))
+                .add_header(http::header::AUTHORIZATION, header(token))
+        };
+
+        list(alice)
+            .expect_failure()
+            .await
+            .assert_status(http::StatusCode::FORBIDDEN);
+        list(bob)
+            .await
+            .assert_status_ok();
+        list(&token)
+            .await
+            .assert_status_ok();
     }
 }
