@@ -4452,6 +4452,35 @@ pub async fn patch_item(
         }
     }
 
+    // A collection's first image config keeps the cover it already has as
+    // the configurator's source; the invalidation below drops that Primary.
+    if payload
+        .image_config
+        .is_some()
+    {
+        if let Some(item) = db::Media::get_by_id(
+            &state
+                .ctx
+                .db,
+            &id,
+        )
+        .await?
+        {
+            ImageService::adopt_existing_cover(
+                &state
+                    .ctx
+                    .config
+                    .data_dir,
+                &item,
+                &state
+                    .ctx
+                    .db,
+            )
+            .await
+            .context_internal("failed to keep the existing collection image")?;
+        }
+    }
+
     let updated_at = Utc::now().naive_utc();
     let mut qb = sqlx::QueryBuilder::new("UPDATE media SET updated_at = ");
     qb.push_bind(updated_at);

@@ -841,7 +841,224 @@ mod tests {
         integration_test::{AUTH_HEADER, auth_header_with_token, authenticated_server},
     };
     use axum::http::{HeaderValue, StatusCode, header::AUTHORIZATION};
+    use axum_test::TestServer;
+    use base64::Engine as _;
     use serde_json::json;
+
+    /// A test server whose images land in a temp data dir, signed in as admin.
+    async fn image_server() -> (
+        TestServer,
+        crate::integration_test::TestGuard,
+        String,
+        tempfile::TempDir,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (server, guard) =
+            crate::integration_test::new_test_server_with_config(crate::Config {
+                database_url: Some("sqlite::memory:".into()),
+                data_dir: dir
+                    .path()
+                    .to_path_buf(),
+                torrent_http_port: None,
+                torrent_peer_port: None,
+                disable_dht: true,
+                disable_startup_tasks: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let body: serde_json::Value = server
+            .post("/users/authenticatebyname")
+            .add_header(AUTHORIZATION, HeaderValue::from_static(AUTH_HEADER))
+            .json(&json!({"Username": "test", "Pw": "test"}))
+            .await
+            .json();
+        let auth = auth_header_with_token(
+            body["AccessToken"]
+                .as_str()
+                .unwrap(),
+        );
+        (server, guard, auth, dir)
+    }
+
+    async fn collection(db: &sqlx::SqlitePool) -> db::Media {
+        let mut collection = db::Media {
+            title: "Heist Night".into(),
+            kind: db::MediaKind::Collection,
+            ..Default::default()
+        };
+        collection
+            .save(db)
+            .await
+            .unwrap();
+        collection
+    }
+
+    async fn collection_cover(
+        server: &TestServer,
+        auth: &str,
+        id: uuid::Uuid,
+    ) -> serde_json::Value {
+        let item: serde_json::Value = server
+            .get(&format!("/items/{id}"))
+            .add_header(AUTHORIZATION, HeaderValue::from_str(auth).unwrap())
+            .await
+            .json();
+        item["Remux"]["CollectionCover"].clone()
+    }
+
+    async fn save_text_overlay(server: &TestServer, auth: &str, id: uuid::Uuid) {
+        server
+            .patch(&format!("/items/{id}"))
+            .add_header(AUTHORIZATION, HeaderValue::from_str(auth).unwrap())
+            .json(&json!({
+                "ImageConfig": {"overlay": {"type": "text"}, "layout": "none"}
+            }))
+            .await
+            .assert_status_success();
+    }
+
+    fn png(width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        image::RgbImage::from_pixel(width, height, image::Rgb([200, 40, 40]))
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        bytes
+    }
+
+    /// A cover uploaded before the collection had an image config (before the
+    /// configurator existed) is offered to it, and the first saved config
+    /// keeps it as the source image instead of replacing it with a collage.
+    #[tokio::test]
+    async fn first_image_config_keeps_an_uploaded_cover() {
+        let (server, guard, auth, _dir) = image_server().await;
+        let db = &guard
+            .0
+            .db;
+        let collection = collection(db).await;
+        let cover = png(200, 300);
+        server
+            .post(&format!("/items/{}/images/primary", collection.id))
+            .add_header(AUTHORIZATION, HeaderValue::from_str(&auth).unwrap())
+            .text(base64::engine::general_purpose::STANDARD.encode(&cover))
+            .await
+            .assert_status_success();
+        assert_eq!(
+            collection_cover(&server, &auth, collection.id).await,
+            json!("uploaded")
+        );
+
+        save_text_overlay(&server, &auth, collection.id).await;
+
+        let images = db::MediaImage::get_for_media(db, &collection.id)
+            .await
+            .unwrap();
+        let source = images
+            .get(db::ImageKind::Backdrop)
+            .expect("the cover is kept as the source image");
+        assert_eq!(
+            tokio::fs::read(&source.path)
+                .await
+                .unwrap(),
+            cover
+        );
+        assert!(
+            images
+                .get(db::ImageKind::Primary)
+                .is_none(),
+            "Primary is regenerated from the source with the overlay"
+        );
+        assert_eq!(
+            collection_cover(&server, &auth, collection.id).await,
+            json!(null)
+        );
+        let generated = server
+            .get(&format!("/items/{}/images/primary", collection.id))
+            .await;
+        generated.assert_status_ok();
+        assert_eq!(
+            generated.header("content-type"),
+            "image/jpeg",
+            "{}",
+            generated.text()
+        );
+    }
+
+    /// A fallback cover generated before the collection had a config is just
+    /// regenerated: keeping it would draw the old title under the overlay.
+    #[tokio::test]
+    async fn first_image_config_replaces_a_generated_cover() {
+        let (server, guard, auth, dir) = image_server().await;
+        let db = &guard
+            .0
+            .db;
+        let collection = collection(db).await;
+        let path = dir
+            .path()
+            .join("primary.jpg");
+        tokio::fs::write(&path, b"generated")
+            .await
+            .unwrap();
+        db::MediaImage::save(
+            db,
+            collection.id,
+            db::ImageKind::Primary,
+            path.to_str()
+                .unwrap(),
+            Some(960),
+            Some(540),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            collection_cover(&server, &auth, collection.id).await,
+            json!(null),
+            "the configurator is not hidden for it"
+        );
+
+        save_text_overlay(&server, &auth, collection.id).await;
+
+        assert!(
+            db::MediaImage::get_for_media(db, &collection.id)
+                .await
+                .unwrap()
+                .get(db::ImageKind::Backdrop)
+                .is_none()
+        );
+    }
+
+    /// A GIF cover keeps the configurator hidden and is never flattened.
+    #[tokio::test]
+    async fn a_gif_cover_is_not_taken_as_a_source() {
+        let (server, guard, auth, _dir) = image_server().await;
+        let db = &guard
+            .0
+            .db;
+        let collection = collection(db).await;
+        server
+            .post(&format!("/items/{}/images/primary", collection.id))
+            .add_header(AUTHORIZATION, HeaderValue::from_str(&auth).unwrap())
+            .text("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7")
+            .await
+            .assert_status_success();
+        assert_eq!(
+            collection_cover(&server, &auth, collection.id).await,
+            json!("gif")
+        );
+
+        save_text_overlay(&server, &auth, collection.id).await;
+
+        assert!(
+            db::MediaImage::get_for_media(db, &collection.id)
+                .await
+                .unwrap()
+                .get(db::ImageKind::Backdrop)
+                .is_none()
+        );
+    }
 
     /// As in Jellyfin (`RequiresElevation`), only admins change an item's
     /// artwork; any user could replace or delete posters before.

@@ -665,6 +665,40 @@ impl ImageService {
         Self::delete_image(data_dir, id, ImageKind::Primary, db).await
     }
 
+    /// Keep a collection's existing cover when its first image config is
+    /// saved: copy it to Backdrop, where `upload_item_image` puts a fresh
+    /// upload, so `generate` draws the overlay on it instead of replacing it.
+    /// Call before storing the config; it does nothing for a GIF, a generated
+    /// fallback cover or a collection that already has a config or source.
+    pub async fn adopt_existing_cover(
+        data_dir: &std::path::Path,
+        media: &db::Media,
+        db: &sqlx::SqlitePool,
+    ) -> anyhow::Result<()> {
+        let Some(ExistingCover::Source(primary)) = existing_cover(media) else {
+            return Ok(());
+        };
+        if primary
+            .path
+            .contains("://")
+        {
+            db::MediaImage::save(
+                db,
+                media.id,
+                ImageKind::Backdrop,
+                &primary.path,
+                primary.width,
+                primary.height,
+            )
+            .await?;
+        } else {
+            let bytes = tokio::fs::read(&primary.path).await?;
+            Self::save_image(data_dir, media.id, ImageKind::Backdrop, &bytes, db)
+                .await?;
+        }
+        Ok(())
+    }
+
     /// `config_override`/`smart_filter_override` take precedence over whatever
     /// is stored on the collection row when present — the preview path
     /// (`generate_preview`) supplies unsaved draft state this way, while the
@@ -724,12 +758,18 @@ impl ImageService {
                 .ok()
                 .map(|img| img.into_rgba8())
         } else {
+            // Before the first config is saved, a preview draws on the cover
+            // `adopt_existing_cover` will keep as the source.
             let custom_background_path = config
                 .as_ref()
                 .and_then(|_| {
                     collection
                         .images
                         .get(ImageKind::Backdrop)
+                        .or_else(|| match existing_cover(&collection) {
+                            Some(ExistingCover::Source(primary)) => Some(primary),
+                            _ => None,
+                        })
                         .map(|image| {
                             image
                                 .path
@@ -1748,6 +1788,53 @@ fn draw_text_with_fallback<'f>(
         let font = run_font.unwrap();
         draw_text_mut(canvas, color, cursor_x as i32, y, scale, font, &run);
     }
+}
+
+/// A collection's Primary image from before it had an image config.
+#[derive(Debug, Clone, Copy)]
+pub enum ExistingCover<'a> {
+    /// An uploaded or provider cover the configurator can use as its source.
+    Source(&'a db::MediaImage),
+    /// A GIF, served as-is to keep its animation, so it gets no config.
+    Gif,
+}
+
+/// Classify the Primary of a collection that has no image config yet. A
+/// cover `library_image` generated (always `OUT_W`x`OUT_H`) is not one: it
+/// is rebuilt from the config, and keeping it would draw the old title under
+/// the new overlay. A collection that already has a Backdrop uses that as
+/// its source instead.
+pub fn existing_cover(media: &db::Media) -> Option<ExistingCover<'_>> {
+    if !matches!(
+        media.kind,
+        db::MediaKind::Collection | db::MediaKind::Folder
+    ) || media
+        .collection_image_config
+        .is_some()
+    {
+        return None;
+    }
+    let primary = media
+        .images
+        .get(ImageKind::Primary)?;
+    if primary
+        .path
+        .to_ascii_lowercase()
+        .ends_with(".gif")
+    {
+        return Some(ExistingCover::Gif);
+    }
+    let generated =
+        primary.width == Some(OUT_W as i64) && primary.height == Some(OUT_H as i64);
+    if generated
+        || media
+            .images
+            .get(ImageKind::Backdrop)
+            .is_some()
+    {
+        return None;
+    }
+    Some(ExistingCover::Source(primary))
 }
 
 fn ext_for_content_type(ct: &str) -> &'static str {

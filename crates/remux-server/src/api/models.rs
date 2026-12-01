@@ -1035,6 +1035,14 @@ fn db_media_to_item_inner(
             image_config: media
                 .collection_image_config
                 .clone(),
+            collection_cover: crate::services::image::existing_cover(&media).map(
+                |cover| match cover {
+                    crate::services::image::ExistingCover::Source(_) => {
+                        CollectionCover::Uploaded
+                    }
+                    crate::services::image::ExistingCover::Gif => CollectionCover::Gif,
+                },
+            ),
             sort_order: media.sort_order,
             stremio_id: media
                 .external_ids
