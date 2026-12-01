@@ -424,6 +424,7 @@ pub async fn init_app(
 
     let router = router
         .layer(on_error(log_api_error))
+        .layer(axum::middleware::from_fn(scope_request))
         .layer(
             tower_http::trace::TraceLayer::new_for_http()
                 .make_span_with(|_request: &axum::http::Request<axum::body::Body>| {
@@ -433,7 +434,12 @@ pub async fn init_app(
                     //     Some(q) => format!("{path}?{q}"),
                     //     None => path.to_string(),
                     // };
-                    tracing::info_span!("request", user = tracing::field::Empty)
+                    tracing::info_span!(
+                        "request",
+                        user = tracing::field::Empty,
+                        method = tracing::field::Empty,
+                        uri = tracing::field::Empty
+                    )
                 })
                 .on_request(|request: &axum::http::Request<axum::body::Body>, _span: &tracing::Span| {
                     let full = logging::loggable_uri(request.uri());
@@ -1036,9 +1042,43 @@ pub fn setup_logging(
         .ok(); // try_init + ok() so tests don't panic on repeated calls
 }
 
+tokio::task_local! {
+    /// Method and URI of the request being handled, so a server error can
+    /// name the request that failed without putting the URI on every log line.
+    static REQUEST: (axum::http::Method, axum::http::Uri);
+}
+
+async fn scope_request(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let current = (
+        request
+            .method()
+            .clone(),
+        request
+            .uri()
+            .clone(),
+    );
+    REQUEST
+        .scope(current, next.run(request))
+        .await
+}
+
+fn record_request_on_span() {
+    let _ = REQUEST.try_with(|(method, uri)| {
+        let span = tracing::Span::current();
+        span.record("method", tracing::field::display(method));
+        span.record("uri", tracing::field::display(logging::loggable_uri(uri)));
+    });
+}
+
 fn log_api_error(err: &axum_anyhow::ApiError) {
     let status = err.status();
     let is_server_error = status.is_server_error();
+    if is_server_error {
+        record_request_on_span();
+    }
     if let Some(cause) = err.error() {
         if is_server_error {
             error!(
@@ -1071,6 +1111,105 @@ fn log_api_error(err: &axum_anyhow::ApiError) {
             detail = %err.detail(),
             "api error"
         );
+    }
+}
+
+#[cfg(test)]
+mod api_error_log_tests {
+    use super::{log_api_error, scope_request};
+    use axum::http::StatusCode;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Capture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap()
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+        type Writer = Capture;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    async fn logged(status: StatusCode) -> String {
+        use tower::ServiceExt;
+        use tracing::Instrument;
+
+        let capture = Capture::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(capture.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .finish();
+        let _default = tracing::subscriber::set_default(subscriber);
+        let router = axum::Router::new()
+            .route(
+                "/Items",
+                axum::routing::get(move || async move {
+                    let err = axum_anyhow::ApiError::builder()
+                        .status(status)
+                        .build();
+                    log_api_error(&err);
+                    err
+                }),
+            )
+            .layer(axum::middleware::from_fn(scope_request));
+        let request = axum::http::Request::builder()
+            .uri("/Items?ParentId=1&api_key=secret")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let span = tracing::info_span!(
+            "request",
+            user = tracing::field::Empty,
+            method = tracing::field::Empty,
+            uri = tracing::field::Empty
+        );
+        let response = router
+            .oneshot(request)
+            .instrument(span)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status);
+        String::from_utf8(
+            capture
+                .0
+                .lock()
+                .unwrap()
+                .clone(),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn server_errors_log_the_request_method_and_redacted_uri() {
+        let line = logged(StatusCode::INTERNAL_SERVER_ERROR).await;
+        assert!(line.contains("method=GET"), "{line}");
+        assert!(
+            line.contains("uri=/Items?ParentId=1&api_key=<redacted>"),
+            "{line}"
+        );
+        assert!(!line.contains("secret"), "{line}");
+    }
+
+    #[tokio::test]
+    async fn client_errors_do_not_log_the_request_uri() {
+        let line = logged(StatusCode::NOT_FOUND).await;
+        assert!(line.contains("api error"), "{line}");
+        assert!(!line.contains("uri="), "{line}");
     }
 }
 
