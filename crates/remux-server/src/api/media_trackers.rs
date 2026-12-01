@@ -367,8 +367,13 @@ mod tests {
     }
 
     async fn trakt(ctx: &AppContext, server: &MockServer) -> Uuid {
-        let addon =
-            TraktAddon::new("cid".into(), "secret".into(), &server.base_url()).unwrap();
+        let addon = TraktAddon::new(
+            "cid".into(),
+            "secret".into(),
+            &server.base_url(),
+            remux_sdks::SharedRateLimit::new(),
+        )
+        .unwrap();
         crate::integration_test::register_media_tracker(ctx, "Trakt", Arc::new(addon))
             .await
             .id
@@ -487,6 +492,34 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         assert!(played, "the imported movie should be marked played");
+    }
+
+    #[tokio::test]
+    async fn a_slow_down_poll_answers_pending_at_once() {
+        let (server, guard, token) = authenticated_server().await;
+        let trakt_api = MockServer::start();
+        let slow_down = trakt_api.mock(|when, then| {
+            when.path("/oauth/device/token");
+            then.status(429);
+        });
+        let addon_id = trakt(&guard.0, &trakt_api).await;
+        let uid = user_id(&guard.0).await;
+        let (h, v) = auth(&token);
+
+        let started = std::time::Instant::now();
+        let resp = server
+            .post(&format!(
+                "/remux/users/{uid}/trackers/{addon_id}/device/poll"
+            ))
+            .add_header(h, v)
+            .json(&json!({ "pollToken": "dev" }))
+            .await;
+
+        resp.assert_status_ok();
+        let poll: DeviceAuthPollDto = resp.json();
+        assert_eq!(poll.status, DeviceAuthPollStatus::Pending);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        slow_down.assert_hits(1);
     }
 
     #[tokio::test]

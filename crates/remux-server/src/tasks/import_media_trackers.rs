@@ -118,8 +118,13 @@ mod tests {
         user: &db::User,
         status: MediaTrackerStatus,
     ) {
-        let addon =
-            TraktAddon::new("cid".into(), "secret".into(), &server.base_url()).unwrap();
+        let addon = TraktAddon::new(
+            "cid".into(),
+            "secret".into(),
+            &server.base_url(),
+            remux_sdks::SharedRateLimit::new(),
+        )
+        .unwrap();
         let row = register_media_tracker(ctx, "Trakt", Arc::new(addon)).await;
         let creds = MediaTrackerCredentials::new(json!({
             "access_token": "at", "refresh_token": "rt", "expires_at": 4_102_444_800_i64
