@@ -20,11 +20,25 @@ pub struct EpgProgram {
     pub poster: Option<String>,
 }
 
-/// Parse XMLTV from any buffered reader, calling `on_program` for each
-/// complete programme element. The full XML is never held in memory.
-pub fn parse_xmltv<R: std::io::BufRead, F: FnMut(EpgProgram)>(
+/// A `<channel>` entry from XMLTV: its id and every `<display-name>`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct EpgChannel {
+    pub id: String,
+    pub display_names: Vec<String>,
+}
+
+/// One complete element streamed out of an XMLTV document.
+#[derive(Debug, Clone)]
+pub enum XmltvItem {
+    Channel(EpgChannel),
+    Programme(EpgProgram),
+}
+
+/// Parse XMLTV from any buffered reader, calling `on_item` for each complete
+/// channel and programme element. The full XML is never held in memory.
+pub fn parse_xmltv<R: std::io::BufRead, F: FnMut(XmltvItem)>(
     input: R,
-    mut on_program: F,
+    mut on_item: F,
 ) -> Result<()> {
     let mut reader = Reader::from_reader(input);
     reader
@@ -32,6 +46,8 @@ pub fn parse_xmltv<R: std::io::BufRead, F: FnMut(EpgProgram)>(
         .trim_text(true);
 
     let mut current: Option<EpgProgram> = None;
+    let mut channel: Option<EpgChannel> = None;
+    let mut in_display_name = false;
     let mut in_title = false;
     let mut in_desc = false;
     let mut in_category = false;
@@ -65,6 +81,26 @@ pub fn parse_xmltv<R: std::io::BufRead, F: FnMut(EpgProgram)>(
                     }
                     current = Some(prog);
                 }
+                b"channel" if current.is_none() => {
+                    channel = Some(EpgChannel {
+                        id: e
+                            .attributes()
+                            .flatten()
+                            .find(|a| {
+                                a.key
+                                    .as_ref()
+                                    == b"id"
+                            })
+                            .map(|a| String::from_utf8_lossy(&a.value).into_owned())
+                            .unwrap_or_default(),
+                        display_names: Vec::new(),
+                    });
+                }
+                b"display-name" => {
+                    if channel.is_some() {
+                        in_display_name = true;
+                    }
+                }
                 b"title" => {
                     if current.is_some() {
                         in_title = true;
@@ -83,7 +119,15 @@ pub fn parse_xmltv<R: std::io::BufRead, F: FnMut(EpgProgram)>(
                 _ => {}
             },
             Ok(Event::Text(ref e)) => {
-                if let Some(ref mut prog) = current {
+                if in_display_name && let Some(ref mut ch) = channel {
+                    let name = e
+                        .unescape()
+                        .unwrap_or_default();
+                    if !name.is_empty() {
+                        ch.display_names
+                            .push(name.into_owned());
+                    }
+                } else if let Some(ref mut prog) = current {
                     let text = e
                         .unescape()
                         .unwrap_or_default()
@@ -107,6 +151,16 @@ pub fn parse_xmltv<R: std::io::BufRead, F: FnMut(EpgProgram)>(
                 .name()
                 .as_ref()
             {
+                b"display-name" => in_display_name = false,
+                b"channel" => {
+                    if let Some(ch) = channel.take()
+                        && !ch
+                            .id
+                            .is_empty()
+                    {
+                        on_item(XmltvItem::Channel(ch));
+                    }
+                }
                 b"title" => in_title = false,
                 b"desc" => in_desc = false,
                 b"category" => in_category = false,
@@ -126,7 +180,7 @@ pub fn parse_xmltv<R: std::io::BufRead, F: FnMut(EpgProgram)>(
                                 with_kind += 1;
                             }
                             total += 1;
-                            on_program(prog);
+                            on_item(XmltvItem::Programme(prog));
                         }
                     }
                 }
@@ -182,4 +236,34 @@ fn parse_xmltv_datetime(s: &str) -> Option<NaiveDateTime> {
     NaiveDateTime::parse_from_str(dt_part, "%Y%m%d%H%M%S")
         .or_else(|_| NaiveDateTime::parse_from_str(dt_part, "%Y%m%d%H%M"))
         .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_channels_with_every_display_name() {
+        let xml = r#"<?xml version="1.0"?><tv>
+<channel id="cnn.us"><display-name lang="en">CNN</display-name><display-name>CNN &amp; Friends</display-name><icon src="x.png"/></channel>
+<channel id=""><display-name>No id</display-name></channel>
+<programme start="20990101120000 +0000" channel="cnn.us"><title>News</title></programme>
+</tv>"#;
+        let mut channels = Vec::new();
+        let mut programmes = Vec::new();
+        parse_xmltv(xml.as_bytes(), |item| match item {
+            XmltvItem::Channel(c) => channels.push(c),
+            XmltvItem::Programme(p) => programmes.push(p.title),
+        })
+        .unwrap();
+
+        assert_eq!(
+            channels,
+            vec![EpgChannel {
+                id: "cnn.us".into(),
+                display_names: vec!["CNN".into(), "CNN & Friends".into()],
+            }]
+        );
+        assert_eq!(programmes, vec!["News"]);
+    }
 }

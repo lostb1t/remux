@@ -229,8 +229,8 @@ impl Task for RefreshIptvTask {
             let source_id = addon_id
                 .simple()
                 .to_string();
-            let channel_refs: Vec<(Uuid, Option<String>)> = sqlx::query_as(
-                "SELECT id, tvg_id FROM media \
+            let channel_refs: Vec<(Uuid, Option<String>, String)> = sqlx::query_as(
+                "SELECT id, tvg_id, title FROM media \
                  WHERE kind = 'tv_channel' \
                    AND json_extract(external_ids, '$.iptv_source_id') = ? \
                    AND enabled = TRUE",
