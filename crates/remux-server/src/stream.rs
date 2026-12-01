@@ -251,6 +251,29 @@ impl StreamDescriptor {
             .then_some(url.as_str())
     }
 
+    /// The `-headers` value ffprobe expects (`"Name: value\r\n"` lines) for a
+    /// stream whose upstream needs request headers. `None` when there are no
+    /// headers to send, so a plain HTTP source still probes with the URL alone.
+    pub fn request_headers_string(&self) -> Option<String> {
+        let Self::Http {
+            request_headers, ..
+        } = self
+        else {
+            return None;
+        };
+        if request_headers.is_empty() {
+            return None;
+        }
+        let mut headers = String::new();
+        for (name, value) in request_headers {
+            headers.push_str(name);
+            headers.push_str(": ");
+            headers.push_str(value);
+            headers.push_str("\r\n");
+        }
+        Some(headers)
+    }
+
     /// The URL of an HLS playlist a client can open itself: an `.m3u8` it can
     /// reach (see `client_reachable_url`). A live master playlist ffmpeg
     /// refuses by mistake is handed to the client this way (see
@@ -1191,6 +1214,30 @@ mod tests {
         assert_eq!(with_headers.passthrough_hls_url(), None);
         assert_eq!(
             StreamDescriptor::rtsp("rtsp://cam/live.m3u8").passthrough_hls_url(),
+            None
+        );
+    }
+
+    /// A stream that asks for headers must hand them to ffprobe too; without
+    /// this, probing a protected addon source fails even though playback
+    /// through the relay would have worked.
+    #[test]
+    fn request_headers_become_ffprobe_header_lines() {
+        let with_headers = StreamDescriptor::Http {
+            url: "https://example.com/movie.mkv".into(),
+            request_headers: [("User-Agent".to_string(), "AIOStreams/1.0".to_string())]
+                .into(),
+            response_headers: Default::default(),
+        };
+        assert_eq!(
+            with_headers
+                .request_headers_string()
+                .as_deref(),
+            Some("User-Agent: AIOStreams/1.0\r\n")
+        );
+        assert_eq!(
+            StreamDescriptor::http("https://example.com/movie.mkv")
+                .request_headers_string(),
             None
         );
     }

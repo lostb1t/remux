@@ -1502,10 +1502,10 @@ pub(crate) async fn probe_stream(
         restrict_resolution,
         port,
         db,
-        move |url| {
+        move |url, headers| {
             probe_media_with(
                 &url,
-                None,
+                headers.as_deref(),
                 Some(std::time::Duration::from_secs(timeout_secs)),
             )
         },
@@ -1646,6 +1646,7 @@ async fn probe_with_fallback<F>(
 where
     F: Fn(
             String,
+            Option<String>,
         )
             -> anyhow::Result<(api::MediaSourceInfo, remux_sdks::remux::MediaSegments)>
         + Clone
@@ -1693,12 +1694,21 @@ where
             );
         }
         let url2 = url.clone();
+        // Headers belong to the stream being probed, not to the one that
+        // started the cascade: a fallback candidate may need different ones.
+        let headers = stream
+            .stream_info
+            .as_ref()
+            .and_then(|si| {
+                si.descriptor
+                    .request_headers_string()
+            });
         let stream2 = stream.clone();
         let db2 = db.clone();
         let f = probe_fn.clone();
         let probe_result = tokio::time::timeout(
             std::time::Duration::from_secs(timeout_secs),
-            tokio::task::spawn_blocking(move || f(url2)),
+            tokio::task::spawn_blocking(move || f(url2, headers)),
         )
         .await;
 
@@ -2356,12 +2366,15 @@ mod probe_tests {
 
     fn queued_probe(
         results: Vec<anyhow::Result<(api::MediaSourceInfo, MediaSegments)>>,
-    ) -> impl Fn(String) -> anyhow::Result<(api::MediaSourceInfo, MediaSegments)>
+    ) -> impl Fn(
+        String,
+        Option<String>,
+    ) -> anyhow::Result<(api::MediaSourceInfo, MediaSegments)>
     + Clone
     + Send
     + 'static {
         let q = Arc::new(Mutex::new(VecDeque::from(results)));
-        move |_url: String| {
+        move |_url: String, _headers: Option<String>| {
             q.lock()
                 .unwrap()
                 .pop_front()
@@ -2487,6 +2500,52 @@ mod probe_tests {
         assert_eq!(
             effective.id, primary_id,
             "primary succeeded — effective stream must be the primary"
+        );
+    }
+
+    /// The headers sent to ffprobe are the probed stream's own. A fallback
+    /// candidate can need different ones from the stream that started the
+    /// cascade, so the headers are resolved inside the loop, not captured.
+    #[tokio::test]
+    async fn probe_passes_the_probed_streams_request_headers() {
+        let db = test_db().await;
+        let mut primary = http_media("http://a.example.com");
+        primary
+            .stream_info
+            .as_mut()
+            .unwrap()
+            .descriptor = StreamDescriptor::Http {
+            url: "http://a.example.com".to_string(),
+            request_headers: [("X-Test".to_string(), "1".to_string())].into(),
+            response_headers: Default::default(),
+        };
+        let all = vec![primary.clone()];
+        let seen: Arc<Mutex<Option<Option<String>>>> = Arc::new(Mutex::new(None));
+        let seen2 = seen.clone();
+        let result = probe_with_fallback(
+            primary,
+            Some("http://a.example.com".to_string()),
+            10,
+            false,
+            0,
+            &all,
+            false,
+            3000,
+            &db,
+            move |_url, headers| {
+                *seen2
+                    .lock()
+                    .unwrap() = Some(headers);
+                video_probe()
+            },
+        )
+        .await;
+        result.unwrap();
+        assert_eq!(
+            seen.lock()
+                .unwrap()
+                .clone(),
+            Some(Some("X-Test: 1\r\n".to_string()))
         );
     }
 
