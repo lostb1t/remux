@@ -748,10 +748,7 @@ async fn items_playbackinfo_inner(
             && effective_stream
                 .stream_info
                 .as_ref()
-                .and_then(|si| {
-                    si.descriptor
-                        .client_reachable_url()
-                })
+                .and_then(|si| si.client_reachable_url())
                 .is_none()
         {
             transcode_reasons.insert(api::TranscodeReason::ContainerNotSupported(
@@ -1527,7 +1524,9 @@ async fn videos_stream_inner(
         );
         return Ok(no_streams_response().into_response());
     };
-    let descriptor = si.descriptor;
+    let descriptor = si
+        .descriptor
+        .clone();
     let encoding_opts = crate::db::Settings::get_encoding_config(
         &state
             .ctx
@@ -1636,12 +1635,12 @@ async fn videos_stream_inner(
         // it itself (`ProbeOrigin::Passthrough`), or when it probed as HLS and
         // the client can reach it, whatever its URL says. Proxied, its
         // relative variant and segment URLs would resolve against our own URL.
-        if let Some(url) = descriptor
+        if let Some(url) = si
             .passthrough_hls_url()
             .or_else(|| {
                 media
                     .probes_as_hls()
-                    .then(|| descriptor.client_reachable_url())
+                    .then(|| si.client_reachable_url())
                     .flatten()
             })
             && db::Media::get_by_id(
@@ -1673,6 +1672,7 @@ async fn videos_stream_inner(
                 })
                 .unwrap_or(true);
             if !host_is_internal
+                && !si.not_web_ready
                 && state
                     .ctx
                     .addons

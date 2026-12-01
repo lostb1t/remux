@@ -2373,6 +2373,11 @@ async fn stremio_streams(
                             .as_ref()
                     })
                     .map(remux_sdks::remux::MediaSourceInfo::from),
+                not_web_ready: s
+                    .behavior_hints
+                    .as_ref()
+                    .and_then(|bh| bh.not_web_ready)
+                    .unwrap_or(false),
                 ..Default::default()
             })
         })
