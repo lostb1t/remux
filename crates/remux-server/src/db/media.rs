@@ -1178,6 +1178,89 @@ impl ExternalRatings {
 
 pub use remux_utils::NonEmptyString;
 
+/// The TMDB ids TMDB reports as edited (`/movie/changes`, `/tv/changes`),
+/// plus the ones whose refresh failed on an earlier run.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TmdbChanges {
+    pub movies: std::collections::BTreeSet<i64>,
+    pub series: std::collections::BTreeSet<i64>,
+    /// A listed title refreshed at or after this already has the changes
+    /// (the window ended before it), so it is not refreshed again.
+    pub refreshed_before: NaiveDateTime,
+}
+
+impl TmdbChanges {
+    /// `OR` branch matching a listed movie or series not refreshed since
+    /// `refreshed_before`. Binds the movie ids and the series ids, each as a
+    /// JSON array, then `refreshed_before`.
+    const SQL: &'static str = "OR (((kind = 'movie' AND json_extract(external_ids, '$.tmdb') IN (SELECT value FROM json_each(?))) \
+         OR (kind = 'series' AND json_extract(external_ids, '$.tmdb') IN (SELECT value FROM json_each(?)))) \
+         AND datetime(refreshed_at) < datetime(?))";
+
+    fn movies_json(&self) -> String {
+        serde_json::to_string(&self.movies).unwrap_or_else(|_| "[]".into())
+    }
+
+    fn series_json(&self) -> String {
+        serde_json::to_string(&self.series).unwrap_or_else(|_| "[]".into())
+    }
+
+    fn refreshed_before_sql(&self) -> String {
+        self.refreshed_before
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string()
+    }
+
+    /// Drops the ids no movie or series in the library has. TMDB's lists
+    /// cover all of TMDB, so this keeps the ids every refresh query binds to
+    /// the few the library can match. Each lookup uses the TMDB id index.
+    pub async fn retain_in_library(&mut self, db: &SqlitePool) -> Result<()> {
+        let (movies_json, series_json) = (self.movies_json(), self.series_json());
+        for (kind, json, ids) in [
+            (MediaKind::Movie, movies_json, &mut self.movies),
+            (MediaKind::Series, series_json, &mut self.series),
+        ] {
+            if ids.is_empty() {
+                continue;
+            }
+            let found: Vec<(i64,)> = sqlx::query_as(
+                "SELECT json_extract(external_ids, '$.tmdb') FROM media \
+                 WHERE json_extract(external_ids, '$.tmdb') IS NOT NULL \
+                 AND json_extract(external_ids, '$.tmdb') IN (SELECT value FROM json_each(?)) \
+                 AND kind = ?",
+            )
+            .bind(json)
+            .bind(kind)
+            .fetch_all(db)
+            .await?;
+            *ids = found
+                .into_iter()
+                .map(|(id,)| id)
+                .collect();
+        }
+        Ok(())
+    }
+
+    /// Whether TMDB reported `media` as changed.
+    pub fn contains(&self, media: &Media) -> bool {
+        let Some(id) = media
+            .external_ids
+            .tmdb
+        else {
+            return false;
+        };
+        match media.kind {
+            MediaKind::Movie => self
+                .movies
+                .contains(&id),
+            MediaKind::Series => self
+                .series
+                .contains(&id),
+            _ => false,
+        }
+    }
+}
+
 #[skip_serializing_none]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExternalIds {
@@ -6983,11 +7066,17 @@ impl Media {
         })
     }
 
+    /// The movies and series `RefreshLibrary` refreshes on this run.
+    ///
+    /// With `changed` (the TMDB ids TMDB reports as edited since the last
+    /// run), the titles in that list are picked as well as the ones the age
+    /// rules below pick, each once.
     pub async fn get_refreshable(
         db: &SqlitePool,
         limit: u32,
         after_id: Option<Uuid>,
         total_count: bool,
+        changed: Option<&TmdbChanges>,
     ) -> Result<(Vec<Self>, Option<u32>)> {
         // The missing-digital-date branch used to retry forever with no cutoff:
         // TMDB's release_dates data often has no Digital/Physical/TV entry at
@@ -7019,11 +7108,19 @@ impl Media {
         const RECENTLY_ADDED_DAYS: u32 = 7;
         const EPISODE_WINDOW_DAYS: u32 = 14;
         const MOVIE_RELEASE_WINDOW_DAYS: u32 = 30;
+        let changed_binds = changed
+            .map(|c| (c.movies_json(), c.series_json(), c.refreshed_before_sql()));
+        let changed_clause = if changed.is_some() {
+            TmdbChanges::SQL
+        } else {
+            ""
+        };
         let where_clause = format!(
             r#"
         WHERE kind IN (?, ?)
           AND (
             refreshed_at IS NULL
+            {changed_clause}
             OR (
               kind = 'series' AND (status IS NULL OR status != 'ended')
               AND datetime(created_at) < datetime('now', '-1 hour')
@@ -7065,41 +7162,80 @@ impl Media {
         let where_clause = where_clause.as_str();
 
         let total = if total_count {
-            let row: (i64,) =
-                sqlx::query_as(&format!("SELECT COUNT(*) FROM media {where_clause}"))
-                    .bind(MediaKind::Movie)
-                    .bind(MediaKind::Series)
-                    .fetch_one(db)
-                    .await?;
-            Some(row.0 as u32)
+            let sql = format!("SELECT COUNT(*) FROM media {where_clause}");
+            let mut q = sqlx::query_as::<_, (i64,)>(&sql)
+                .bind(MediaKind::Movie)
+                .bind(MediaKind::Series);
+            if let Some((m, s, before)) = &changed_binds {
+                q = q
+                    .bind(m)
+                    .bind(s)
+                    .bind(before);
+            }
+            Some(
+                q.fetch_one(db)
+                    .await?
+                    .0 as u32,
+            )
         } else {
             None
         };
 
         // Cursor-based pagination: WHERE id > after_id avoids the OFFSET bug where
         // processed items shift out of the ORDER BY position causing skips/re-reads.
-        let rows = if let Some(cursor) = after_id {
-            sqlx::query_as::<_, Self>(&format!(
-                "SELECT * FROM media {where_clause} AND id > ? ORDER BY id LIMIT ?"
-            ))
-            .bind(MediaKind::Movie)
-            .bind(MediaKind::Series)
-            .bind(cursor)
-            .bind(limit)
-            .fetch_all(db)
-            .await?
+        let sql = if after_id.is_some() {
+            format!("SELECT * FROM media {where_clause} AND id > ? ORDER BY id LIMIT ?")
         } else {
-            sqlx::query_as::<_, Self>(&format!(
-                "SELECT * FROM media {where_clause} ORDER BY id LIMIT ?"
-            ))
+            format!("SELECT * FROM media {where_clause} ORDER BY id LIMIT ?")
+        };
+        let mut q = sqlx::query_as::<_, Self>(&sql)
             .bind(MediaKind::Movie)
-            .bind(MediaKind::Series)
+            .bind(MediaKind::Series);
+        if let Some((m, s, before)) = &changed_binds {
+            q = q
+                .bind(m)
+                .bind(s)
+                .bind(before);
+        }
+        if let Some(cursor) = after_id {
+            q = q.bind(cursor);
+        }
+        let rows = q
             .bind(limit)
             .fetch_all(db)
-            .await?
-        };
+            .await?;
 
         Ok((rows, total))
+    }
+
+    /// The TMDB ids of the titles in `changed` that are still not refreshed
+    /// since `changed.refreshed_before`: after a pass, the ones whose
+    /// refresh failed. Returns `(movies, series)`.
+    pub async fn changed_not_refreshed(
+        db: &SqlitePool,
+        changed: &TmdbChanges,
+    ) -> Result<(Vec<i64>, Vec<i64>)> {
+        let sql = format!(
+            "SELECT kind, json_extract(external_ids, '$.tmdb') FROM media \
+             WHERE kind IN (?, ?) AND (0 {})",
+            TmdbChanges::SQL
+        );
+        let rows: Vec<(MediaKind, i64)> = sqlx::query_as(&sql)
+            .bind(MediaKind::Movie)
+            .bind(MediaKind::Series)
+            .bind(changed.movies_json())
+            .bind(changed.series_json())
+            .bind(changed.refreshed_before_sql())
+            .fetch_all(db)
+            .await?;
+        let (mut movies, mut series) = (Vec::new(), Vec::new());
+        for (kind, id) in rows {
+            match kind {
+                MediaKind::Movie => movies.push(id),
+                _ => series.push(id),
+            }
+        }
+        Ok((movies, series))
     }
 
     /// Picks which titles `RefreshPopularityTask` fetches on this run.
@@ -12737,7 +12873,7 @@ mod tests {
             .await
             .unwrap();
 
-        let (batch, _) = Media::get_refreshable(db, 100, None, false)
+        let (batch, _) = Media::get_refreshable(db, 100, None, false, None)
             .await
             .unwrap();
         let ids: HashSet<Uuid> = batch
@@ -12848,7 +12984,7 @@ mod tests {
             .await
             .unwrap();
 
-        let (batch, _) = Media::get_refreshable(db, 100, None, false)
+        let (batch, _) = Media::get_refreshable(db, 100, None, false, None)
             .await
             .unwrap();
         let ids: HashSet<Uuid> = batch
@@ -12982,7 +13118,7 @@ mod tests {
             movie_ids.push(id);
         }
 
-        let (batch, _) = Media::get_refreshable(db, 100, None, false)
+        let (batch, _) = Media::get_refreshable(db, 100, None, false, None)
             .await
             .unwrap();
         let ids: HashSet<Uuid> = batch
@@ -13034,6 +13170,120 @@ mod tests {
         assert!(
             ids.contains(&movie_ids[4]),
             "never-refreshed movie must be selected"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_refreshable_with_tmdb_changes_adds_changed_titles_to_the_age_rules() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        let now = chrono::Utc::now().naive_utc();
+        let days = chrono::Duration::days;
+
+        // (kind, imdb, tmdb, refreshed days ago, released days ago)
+        let mut ids = Vec::new();
+        for (kind, imdb, tmdb, refreshed, released) in [
+            // A ten-year-old movie TMDB edited: picked, the age rules never would.
+            (MediaKind::Movie, "tt9993001", Some(101), Some(1), 3650),
+            // Released 10 days ago but unchanged on TMDB: the age rules
+            // still pick it.
+            (MediaKind::Movie, "tt9993002", Some(102), Some(1), 10),
+            // Never refreshed: always picked.
+            (MediaKind::Movie, "tt9993003", Some(103), None, 3650),
+            // No TMDB id, released 10 days ago: the age rules still apply.
+            (MediaKind::Movie, "tt9993004", None, Some(1), 10),
+            // Same TMDB id as a changed movie, but a series: skipped.
+            (MediaKind::Series, "tt9993005", Some(101), Some(1), 3650),
+            // A series TMDB edited.
+            (MediaKind::Series, "tt9993006", Some(201), Some(1), 3650),
+            // Edited, but refreshed after the change window ended: skipped.
+            (MediaKind::Movie, "tt9993007", Some(104), Some(0), 3650),
+            // Released 10 days ago and edited: picked by both, listed once.
+            (MediaKind::Movie, "tt9993008", Some(105), Some(1), 10),
+        ] {
+            let ext = ExternalIds {
+                imdb: Some(NonEmptyString::try_new(imdb.to_string()).unwrap()),
+                tmdb,
+                ..Default::default()
+            };
+            let id = uuid::Uuid::from(&MediaIdRaw {
+                kind: kind.clone(),
+                external_ids: ext.clone(),
+                season: None,
+                episode: None,
+            });
+            Media {
+                id,
+                title: imdb.to_string(),
+                kind,
+                external_ids: ext,
+                status: Some(MediaStatus::Ended),
+                released_at: Some(now - days(released)),
+                created_at: now - days(300),
+                refreshed_at: refreshed.map(|d| now - days(d)),
+                ..Default::default()
+            }
+            .save(db)
+            .await
+            .unwrap();
+            ids.push(id);
+        }
+        let changed = TmdbChanges {
+            movies: [101, 104, 105, 999].into(),
+            series: [201].into(),
+            refreshed_before: now - chrono::Duration::hours(1),
+        };
+
+        let (batch, total) =
+            Media::get_refreshable(db, 100, None, true, Some(&changed))
+                .await
+                .unwrap();
+        let picked: HashSet<Uuid> = batch
+            .iter()
+            .map(|m| m.id)
+            .collect();
+        let expected: HashSet<Uuid> =
+            [ids[0], ids[1], ids[2], ids[3], ids[5], ids[7]].into();
+        assert_eq!(picked, expected);
+        assert_eq!(batch.len(), expected.len());
+        assert_eq!(total, Some(6));
+
+        // Without the list, only the age rules pick.
+        let (batch, _) = Media::get_refreshable(db, 100, None, false, None)
+            .await
+            .unwrap();
+        let picked: HashSet<Uuid> = batch
+            .iter()
+            .map(|m| m.id)
+            .collect();
+        assert!(picked.contains(&ids[1]));
+        assert!(!picked.contains(&ids[0]));
+
+        // Before the pass the picked movie and series count as not
+        // refreshed; once their refresh lands they no longer do.
+        assert_eq!(
+            Media::changed_not_refreshed(db, &changed)
+                .await
+                .unwrap(),
+            (vec![101, 105], vec![201])
+        );
+        for id in [ids[0], ids[5], ids[7]] {
+            sqlx::query("UPDATE media SET refreshed_at = ? WHERE id = ?")
+                .bind(now)
+                .bind(id)
+                .execute(db)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            Media::changed_not_refreshed(db, &changed)
+                .await
+                .unwrap(),
+            (vec![], vec![])
         );
     }
 

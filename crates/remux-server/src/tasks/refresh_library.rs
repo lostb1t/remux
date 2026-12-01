@@ -226,14 +226,310 @@ async fn import_catalogs(
     Ok(cumulative)
 }
 
+/// Settings key holding the last UTC day whose TMDB changes were processed
+/// (`YYYY-MM-DD`). The next run reads the complete days after it.
+const TMDB_CHANGES_THROUGH_KEY: &str = "tmdb_changes_through";
+
+/// Settings key holding the changed titles whose refresh failed (JSON
+/// `TmdbRetry`), retried on the next runs.
+const TMDB_CHANGES_RETRY_KEY: &str = "tmdb_changes_retry";
+
+/// Runs a changed title is tried before it is dropped from the retry list,
+/// so one that always fails (say, a TMDB id that now returns 404) stops
+/// costing a refresh.
+const TMDB_CHANGES_MAX_ATTEMPTS: u32 = 3;
+
+/// TMDB serves at most this many pages of any list.
+const TMDB_MAX_PAGES: u32 = 500;
+
+/// TMDB change-list pages read at once.
+const TMDB_CHANGES_CONCURRENCY: usize = 4;
+
+/// Changed titles whose refresh failed, by TMDB id, with how many runs
+/// tried them.
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize,
+)]
+struct TmdbRetry {
+    #[serde(default)]
+    movies: std::collections::BTreeMap<i64, u32>,
+    #[serde(default)]
+    series: std::collections::BTreeMap<i64, u32>,
+}
+
+/// The TMDB titles this run refreshes on top of the ones the age rules pick.
+#[derive(Debug)]
+struct TmdbChangesPlan {
+    /// The changed titles, or `None` when there are none to add (no TMDB
+    /// client, or the first run).
+    changes: Option<db::TmdbChanges>,
+    /// The day saved as processed once the pass completes, or `None` to keep
+    /// the saved one (the lists could not be read, so the days are read
+    /// again next run).
+    through: Option<chrono::NaiveDate>,
+    /// The retry list this run started from.
+    retry: TmdbRetry,
+}
+
+/// The ids TMDB lists as changed on the days `start..=end`. Empty when the
+/// range is longer than TMDB's changes window or there is no TMDB client;
+/// the age rules still cover those days.
+async fn fetch_tmdb_changes(
+    ctx: &AppContext,
+    start: chrono::NaiveDate,
+    end: chrono::NaiveDate,
+) -> Result<(
+    std::collections::BTreeSet<i64>,
+    std::collections::BTreeSet<i64>,
+)> {
+    use futures::{StreamExt, TryStreamExt};
+    use remux_sdks::tmdb::{CHANGES_MAX_DAYS, ChangesEndpoint, ChangesKind};
+
+    let (mut movies, mut series) = (Default::default(), Default::default());
+    if (end - start).num_days() >= CHANGES_MAX_DAYS {
+        info!(%start, "last processed day is outside TMDB's changes window, skipping it");
+        return Ok((movies, series));
+    }
+    let Some(client) = crate::common::tmdb_client(
+        &ctx.db,
+        &ctx.config
+            .tmdb_base_url,
+    )
+    .await
+    else {
+        return Ok((movies, series));
+    };
+    let mut requests = 0usize;
+    let fetch = |kind, page| {
+        client.execute(ChangesEndpoint {
+            kind,
+            start_date: Some(start),
+            end_date: Some(end),
+            page: Some(page),
+        })
+    };
+    for kind in [ChangesKind::Movie, ChangesKind::Tv] {
+        let first = fetch(kind, 1).await?;
+        requests += 1;
+        // The page count is known now, so the other pages are read a few
+        // at a time instead of one after another.
+        let rest: Vec<_> = futures::stream::iter(
+            2..=first
+                .total_pages
+                .min(TMDB_MAX_PAGES),
+        )
+        .map(|page| fetch(kind, page))
+        .buffer_unordered(TMDB_CHANGES_CONCURRENCY)
+        .try_collect()
+        .await?;
+        requests += rest.len();
+        let ids: &mut std::collections::BTreeSet<i64> = match kind {
+            ChangesKind::Movie => &mut movies,
+            ChangesKind::Tv => &mut series,
+        };
+        for resp in std::iter::once(&first).chain(&rest) {
+            ids.extend(
+                resp.results
+                    .iter()
+                    .map(|c| c.id),
+            );
+        }
+    }
+    info!(
+        %start,
+        %end,
+        movies = movies.len(),
+        series = series.len(),
+        requests,
+        "read TMDB changes"
+    );
+    Ok((movies, series))
+}
+
+/// Picks the TMDB titles this run refreshes on top of the age rules. Only
+/// complete UTC days are read, each once: the days after the saved one up
+/// to yesterday. When that range is empty (a second run on the same day, a
+/// restart) no list is read and only the retry list is added. Without a
+/// saved day (first run) nothing is added and the next run starts from
+/// today.
+async fn plan_tmdb_changes(
+    ctx: &AppContext,
+    now: chrono::DateTime<chrono::Utc>,
+) -> TmdbChangesPlan {
+    let today = now.date_naive();
+    let yesterday = today - chrono::Duration::days(1);
+    let saved = |key: &'static str| async move {
+        db::Settings::get(&ctx.db, key)
+            .await
+            .ok()
+            .flatten()
+    };
+    let through = saved(TMDB_CHANGES_THROUGH_KEY)
+        .await
+        .and_then(|v| chrono::NaiveDate::parse_from_str(&v, "%Y-%m-%d").ok());
+    let retry: TmdbRetry = saved(TMDB_CHANGES_RETRY_KEY)
+        .await
+        .and_then(|v| serde_json::from_str(&v).ok())
+        .unwrap_or_default();
+    let has_tmdb = crate::common::tmdb_client(
+        &ctx.db,
+        &ctx.config
+            .tmdb_base_url,
+    )
+    .await
+    .is_some();
+    let Some(saved_through) = through.filter(|_| has_tmdb) else {
+        return TmdbChangesPlan {
+            changes: None,
+            through: Some(yesterday),
+            retry: TmdbRetry::default(),
+        };
+    };
+    let start = saved_through + chrono::Duration::days(1);
+    let mut through = Some(yesterday.max(saved_through));
+    let (mut movies, mut series) = if start > yesterday {
+        Default::default()
+    } else {
+        match fetch_tmdb_changes(ctx, start, yesterday).await {
+            Ok(listed) => listed,
+            Err(e) => {
+                warn!(error = %e, "could not read TMDB changes, reading them again next run");
+                through = None;
+                Default::default()
+            }
+        }
+    };
+    movies.extend(
+        retry
+            .movies
+            .keys(),
+    );
+    series.extend(
+        retry
+            .series
+            .keys(),
+    );
+    let mut changes = db::TmdbChanges {
+        movies,
+        series,
+        // Everything refreshed since yesterday ended already has
+        // yesterday's changes.
+        refreshed_before: today
+            .and_hms_opt(0, 0, 0)
+            .unwrap_or_default(),
+    };
+    // The lists cover all of TMDB; keep only the titles in the library, so
+    // the refresh queries don't carry thousands of ids they never match.
+    match changes
+        .retain_in_library(&ctx.db)
+        .await
+    {
+        Ok(()) => info!(
+            movies = changes
+                .movies
+                .len(),
+            series = changes
+                .series
+                .len(),
+            "changed titles in the library"
+        ),
+        Err(e) => warn!(error = %e, "could not match TMDB changes to the library"),
+    }
+    TmdbChangesPlan {
+        changes: Some(changes),
+        through,
+        retry,
+    }
+}
+
+/// After the pass: saves the processed day, and keeps the changed titles
+/// whose refresh failed for the next runs, up to
+/// `TMDB_CHANGES_MAX_ATTEMPTS` runs each.
+async fn finish_tmdb_changes(ctx: &AppContext, plan: &TmdbChangesPlan) -> Result<()> {
+    let mut next = TmdbRetry::default();
+    if let Some(changes) = &plan.changes {
+        let (movies, series) =
+            db::Media::changed_not_refreshed(&ctx.db, changes).await?;
+        for (failed, tried, out) in [
+            (
+                movies,
+                &plan
+                    .retry
+                    .movies,
+                &mut next.movies,
+            ),
+            (
+                series,
+                &plan
+                    .retry
+                    .series,
+                &mut next.series,
+            ),
+        ] {
+            for id in failed {
+                let attempts = tried
+                    .get(&id)
+                    .copied()
+                    .unwrap_or(0)
+                    + 1;
+                if attempts < TMDB_CHANGES_MAX_ATTEMPTS {
+                    out.insert(id, attempts);
+                } else {
+                    warn!(
+                        tmdb_id = id,
+                        attempts, "changed title keeps failing to refresh, giving up"
+                    );
+                }
+            }
+        }
+        let retrying = next
+            .movies
+            .len()
+            + next
+                .series
+                .len();
+        if retrying > 0 {
+            warn!(
+                retrying,
+                "some changed titles failed to refresh, will retry them next run"
+            );
+        }
+    }
+    db::Settings::set(
+        &ctx.db,
+        TMDB_CHANGES_RETRY_KEY,
+        &serde_json::to_string(&next)?,
+    )
+    .await?;
+    if let Some(through) = plan.through {
+        db::Settings::set(&ctx.db, TMDB_CHANGES_THROUGH_KEY, &through.to_string())
+            .await?;
+    }
+    Ok(())
+}
+
+/// Splits a refresh batch into the titles TMDB listed, refreshed in full
+/// (`true`), and the ones the age rules picked (`false`).
+fn split_changed(
+    batch: Vec<db::Media>,
+    changed: Option<&db::TmdbChanges>,
+) -> [(Vec<db::Media>, bool); 2] {
+    let (forced, rest) = batch
+        .into_iter()
+        .partition(|m| changed.is_some_and(|c| c.contains(m)));
+    [(forced, true), (rest, false)]
+}
+
 /// Runs the metadata refresh pass over `db::Media::get_refreshable`.
 /// `refreshable_estimate` is the count taken before the earlier phases ran; it
-/// is corrected against the real count here.
+/// is corrected against the real count here. Titles in `changed` are
+/// refreshed in full, since TMDB says their data is different now.
 async fn refresh_metadata(
     ctx: &AppContext,
     item_progress: &ItemProgress,
     meta_base: usize,
     refreshable_estimate: usize,
+    changed: Option<&db::TmdbChanges>,
 ) -> Result<()> {
     const CHUNK_SIZE: u32 = 100;
     let mut total: Option<u32> = None;
@@ -247,9 +543,14 @@ async fn refresh_metadata(
     info!("starting metadata refresh pass");
     let meta_start = std::time::Instant::now();
     loop {
-        let (batch, count) =
-            db::Media::get_refreshable(&ctx.db, CHUNK_SIZE, last_id, total.is_none())
-                .await?;
+        let (batch, count) = db::Media::get_refreshable(
+            &ctx.db,
+            CHUNK_SIZE,
+            last_id,
+            total.is_none(),
+            changed,
+        )
+        .await?;
 
         if let Some(c) = count {
             total = Some(c.max(1));
@@ -265,9 +566,13 @@ async fn refresh_metadata(
             .last()
             .map(|m| m.id);
         let batch_start = std::time::Instant::now();
-        ctx.addons
-            .process_meta_batch(batch, ctx, false, None)
-            .await?;
+        for (items, force) in split_changed(batch, changed) {
+            if !items.is_empty() {
+                ctx.addons
+                    .process_meta_batch(items, ctx, force, None)
+                    .await?;
+            }
+        }
         processed += fetched;
         debug!(
             target: "remux_server::metadata_refresh",
@@ -347,8 +652,12 @@ impl Task for RefreshLibraryTask {
             .addons
             .estimate_index_items(&ctx)
             .await;
+        let tmdb_plan = plan_tmdb_changes(&ctx, chrono::Utc::now()).await;
+        let changed = tmdb_plan
+            .changes
+            .as_ref();
         let (_, refreshable_count) =
-            db::Media::get_refreshable(&ctx.db, 0, None, true).await?;
+            db::Media::get_refreshable(&ctx.db, 0, None, true, changed).await?;
         let refreshable_estimate = refreshable_count.unwrap_or(0) as usize;
         let grand_total =
             (index_estimate + plan.total_items + refreshable_estimate).max(1);
@@ -368,8 +677,10 @@ impl Task for RefreshLibraryTask {
             &item_progress,
             index_actual + imported,
             refreshable_estimate,
+            changed,
         )
         .await?;
+        finish_tmdb_changes(&ctx, &tmdb_plan).await?;
 
         // Bust the generated poster cache for all collections so the grid
         // reflects any newly imported items on the next request.
@@ -478,6 +789,430 @@ impl Task for RefreshIndexesTask {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A server whose TMDB calls go to `mock`.
+    async fn ctx_with_tmdb(
+        mock: &httpmock::MockServer,
+    ) -> crate::integration_test::TestGuard {
+        crate::integration_test::new_test_server_with_config(crate::Config {
+            database_url: Some("sqlite::memory:".into()),
+            torrent_http_port: None,
+            disable_dht: true,
+            tmdb_base_url: mock.base_url(),
+            // The startup library refresh would run its own TMDB changes pass
+            // next to the test and use up the retries it checks.
+            disable_startup_tasks: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .1
+    }
+
+    fn changes_page<'a>(
+        mock: &'a httpmock::MockServer,
+        path: &str,
+        page: u32,
+        total_pages: u32,
+        ids: &[i64],
+    ) -> httpmock::Mock<'a> {
+        let results: Vec<_> = ids
+            .iter()
+            .map(|id| serde_json::json!({"id": id, "adult": false}))
+            .collect();
+        let path = path.to_string();
+        let total_results = ids.len();
+        mock.mock(move |when, then| {
+            when.path(path)
+                .query_param("page", page.to_string());
+            then.status(200)
+                .json_body(serde_json::json!({
+                    "results": results,
+                    "page": page,
+                    "total_pages": total_pages,
+                    "total_results": total_results,
+                }));
+        })
+    }
+
+    #[tokio::test]
+    async fn tmdb_changes_read_every_page_of_both_lists() {
+        let now = chrono::Utc::now();
+        let tmdb = httpmock::MockServer::start_async().await;
+        let guard = ctx_with_tmdb(&tmdb).await;
+        let ctx = &guard.0;
+        let movies_1 = changes_page(&tmdb, "/movie/changes", 1, 2, &[1, 2]);
+        let movies_2 = changes_page(&tmdb, "/movie/changes", 2, 2, &[3]);
+        let tv = changes_page(&tmdb, "/tv/changes", 1, 1, &[10]);
+        let day = yesterday(now);
+
+        let (movies, series) = fetch_tmdb_changes(ctx, day, day)
+            .await
+            .unwrap();
+        assert_eq!(movies, [1, 2, 3].into());
+        assert_eq!(series, [10].into());
+        movies_1.assert();
+        movies_2.assert();
+        tv.assert();
+    }
+
+    #[tokio::test]
+    async fn tmdb_changes_skip_days_outside_the_changes_window() {
+        let now = chrono::Utc::now();
+        let tmdb = httpmock::MockServer::start_async().await;
+        let guard = ctx_with_tmdb(&tmdb).await;
+        let ctx = &guard.0;
+        let movies = changes_page(&tmdb, "/movie/changes", 1, 1, &[1]);
+        let day = yesterday(now);
+
+        let changes = fetch_tmdb_changes(ctx, day - chrono::Duration::days(14), day)
+            .await
+            .unwrap();
+        assert_eq!(changes, Default::default());
+        assert_eq!(movies.hits(), 0);
+    }
+
+    fn yesterday(now: chrono::DateTime<chrono::Utc>) -> chrono::NaiveDate {
+        now.date_naive() - chrono::Duration::days(1)
+    }
+
+    /// Saves a movie with TMDB id `tmdb`, last refreshed `refreshed_days_ago`.
+    async fn save_movie(ctx: &AppContext, tmdb: i64, refreshed_days_ago: i64) -> Uuid {
+        let ext = db::ExternalIds {
+            imdb: Some(db::NonEmptyString::try_new(format!("tt999{tmdb:04}")).unwrap()),
+            tmdb: Some(tmdb),
+            ..Default::default()
+        };
+        let id = Uuid::from(&db::MediaIdRaw {
+            kind: db::MediaKind::Movie,
+            external_ids: ext.clone(),
+            season: None,
+            episode: None,
+        });
+        db::Media {
+            id,
+            title: format!("movie {tmdb}"),
+            kind: db::MediaKind::Movie,
+            external_ids: ext,
+            refreshed_at: Some(
+                (chrono::Utc::now() - chrono::Duration::days(refreshed_days_ago))
+                    .naive_utc(),
+            ),
+            ..Default::default()
+        }
+        .save(&ctx.db)
+        .await
+        .unwrap();
+        id
+    }
+
+    /// Saves a movie the age rules pick: released 10 days ago, refreshed
+    /// yesterday.
+    async fn save_recent_movie(ctx: &AppContext, tmdb: i64) -> Uuid {
+        let id = save_movie(ctx, tmdb, 1).await;
+        let now = chrono::Utc::now().naive_utc();
+        sqlx::query("UPDATE media SET released_at = ?, created_at = ? WHERE id = ?")
+            .bind(now - chrono::Duration::days(10))
+            .bind(now - chrono::Duration::days(300))
+            .bind(id)
+            .execute(&ctx.db)
+            .await
+            .unwrap();
+        id
+    }
+
+    /// Plans a run where TMDB lists movies 42 (old) and 44 (recent), next to
+    /// the recent movie 43 it did not list, and splits the refresh batch.
+    /// Returns the forced and the other ids, and how many rows the batch had.
+    async fn split_listed_and_aged(
+        ctx: &AppContext,
+        tmdb: &httpmock::MockServer,
+    ) -> (HashSet<i64>, HashSet<i64>, usize) {
+        let now = chrono::Utc::now();
+        changes_page(tmdb, "/movie/changes", 1, 1, &[42, 44]);
+        changes_page(tmdb, "/tv/changes", 1, 1, &[]);
+        save_movie(ctx, 42, 3).await;
+        save_recent_movie(ctx, 43).await;
+        save_recent_movie(ctx, 44).await;
+        set_through(ctx, yesterday(now) - chrono::Duration::days(1)).await;
+
+        let plan = plan_tmdb_changes(ctx, now).await;
+        let (batch, _) = db::Media::get_refreshable(
+            &ctx.db,
+            100,
+            None,
+            false,
+            plan.changes
+                .as_ref(),
+        )
+        .await
+        .unwrap();
+        let rows = batch.len();
+        let [(forced, true), (rest, false)] = split_changed(
+            batch,
+            plan.changes
+                .as_ref(),
+        ) else {
+            unreachable!()
+        };
+        let tmdb_ids = |items: Vec<db::Media>| {
+            items
+                .into_iter()
+                .filter_map(|m| {
+                    m.external_ids
+                        .tmdb
+                })
+                .collect()
+        };
+        (tmdb_ids(forced), tmdb_ids(rest), rows)
+    }
+
+    #[tokio::test]
+    async fn tmdb_changes_still_refresh_titles_the_age_rules_pick() {
+        let tmdb = httpmock::MockServer::start_async().await;
+        let guard = ctx_with_tmdb(&tmdb).await;
+        let (_, rest, _) = split_listed_and_aged(&guard.0, &tmdb).await;
+        assert_eq!(rest, [43].into());
+    }
+
+    #[tokio::test]
+    async fn tmdb_changes_force_refresh_listed_titles() {
+        let tmdb = httpmock::MockServer::start_async().await;
+        let guard = ctx_with_tmdb(&tmdb).await;
+        let (forced, _, _) = split_listed_and_aged(&guard.0, &tmdb).await;
+        assert_eq!(forced, [42, 44].into());
+    }
+
+    #[tokio::test]
+    async fn tmdb_changes_refresh_a_title_both_rules_pick_once() {
+        let tmdb = httpmock::MockServer::start_async().await;
+        let guard = ctx_with_tmdb(&tmdb).await;
+        let (forced, rest, rows) = split_listed_and_aged(&guard.0, &tmdb).await;
+        assert_eq!(rows, 3);
+        assert!(forced.contains(&44) && !rest.contains(&44));
+    }
+
+    /// What a successful refresh of `id` leaves behind.
+    async fn mark_refreshed(ctx: &AppContext, id: Uuid) {
+        sqlx::query("UPDATE media SET refreshed_at = ? WHERE id = ?")
+            .bind(chrono::Utc::now().naive_utc())
+            .bind(id)
+            .execute(&ctx.db)
+            .await
+            .unwrap();
+    }
+
+    async fn set_through(ctx: &AppContext, day: chrono::NaiveDate) {
+        db::Settings::set(&ctx.db, TMDB_CHANGES_THROUGH_KEY, &day.to_string())
+            .await
+            .unwrap();
+    }
+
+    async fn through(ctx: &AppContext) -> Option<String> {
+        db::Settings::get(&ctx.db, TMDB_CHANGES_THROUGH_KEY)
+            .await
+            .unwrap()
+    }
+
+    /// The ids `RefreshLibrary` would refresh with `plan`.
+    async fn picked(ctx: &AppContext, plan: &TmdbChangesPlan) -> HashSet<Uuid> {
+        db::Media::get_refreshable(
+            &ctx.db,
+            100,
+            None,
+            false,
+            plan.changes
+                .as_ref(),
+        )
+        .await
+        .unwrap()
+        .0
+        .iter()
+        .map(|m| m.id)
+        .collect()
+    }
+
+    #[tokio::test]
+    async fn tmdb_changes_two_runs_on_the_same_day_read_each_day_once() {
+        let now = chrono::Utc::now();
+        let tmdb = httpmock::MockServer::start_async().await;
+        let guard = ctx_with_tmdb(&tmdb).await;
+        let ctx = &guard.0;
+        let movies = changes_page(&tmdb, "/movie/changes", 1, 1, &[42]);
+        let tv = changes_page(&tmdb, "/tv/changes", 1, 1, &[]);
+        let changed = save_movie(ctx, 42, 3).await;
+        set_through(ctx, yesterday(now) - chrono::Duration::days(1)).await;
+
+        let plan = plan_tmdb_changes(ctx, now).await;
+        assert_eq!(picked(ctx, &plan).await, [changed].into());
+        mark_refreshed(ctx, changed).await;
+        finish_tmdb_changes(ctx, &plan)
+            .await
+            .unwrap();
+        assert_eq!(through(ctx).await, Some(yesterday(now).to_string()));
+
+        // Later the same day: yesterday is done and today is not complete,
+        // so no list is read and nothing TMDB listed is refreshed again.
+        let plan = plan_tmdb_changes(ctx, now).await;
+        assert!(
+            picked(ctx, &plan)
+                .await
+                .is_empty()
+        );
+        finish_tmdb_changes(ctx, &plan)
+            .await
+            .unwrap();
+        assert_eq!(movies.hits(), 1);
+        assert_eq!(tv.hits(), 1);
+        assert_eq!(through(ctx).await, Some(yesterday(now).to_string()));
+    }
+
+    #[tokio::test]
+    async fn tmdb_changes_keep_only_titles_in_the_library() {
+        let now = chrono::Utc::now();
+        let tmdb = httpmock::MockServer::start_async().await;
+        let guard = ctx_with_tmdb(&tmdb).await;
+        let ctx = &guard.0;
+        changes_page(&tmdb, "/movie/changes", 1, 2, &[42, 7001]);
+        changes_page(&tmdb, "/movie/changes", 2, 2, &[7002]);
+        changes_page(&tmdb, "/tv/changes", 1, 1, &[42, 7003]);
+        let changed = save_movie(ctx, 42, 3).await;
+        set_through(ctx, yesterday(now) - chrono::Duration::days(1)).await;
+
+        let plan = plan_tmdb_changes(ctx, now).await;
+        let changes = plan
+            .changes
+            .as_ref()
+            .unwrap();
+        // Only the movie the library has is kept; 42 is no series here.
+        assert_eq!(changes.movies, [42].into());
+        assert!(
+            changes
+                .series
+                .is_empty()
+        );
+        assert_eq!(picked(ctx, &plan).await, [changed].into());
+    }
+
+    #[tokio::test]
+    async fn tmdb_changes_restart_skips_titles_already_refreshed() {
+        let now = chrono::Utc::now();
+        let tmdb = httpmock::MockServer::start_async().await;
+        let guard = ctx_with_tmdb(&tmdb).await;
+        let ctx = &guard.0;
+        changes_page(&tmdb, "/movie/changes", 1, 1, &[42, 43]);
+        changes_page(&tmdb, "/tv/changes", 1, 1, &[]);
+        let done = save_movie(ctx, 42, 3).await;
+        let pending = save_movie(ctx, 43, 3).await;
+        set_through(ctx, yesterday(now) - chrono::Duration::days(1)).await;
+
+        // The pass refreshes one title, then the server restarts before the
+        // day is saved.
+        let plan = plan_tmdb_changes(ctx, now).await;
+        assert_eq!(picked(ctx, &plan).await, [done, pending].into());
+        mark_refreshed(ctx, done).await;
+
+        // The rerun reads the same day but only refreshes the other title.
+        let plan = plan_tmdb_changes(ctx, now).await;
+        assert_eq!(picked(ctx, &plan).await, [pending].into());
+    }
+
+    #[tokio::test]
+    async fn tmdb_changes_failing_title_is_retried_then_dropped() {
+        let now = chrono::Utc::now();
+        let tmdb = httpmock::MockServer::start_async().await;
+        let guard = ctx_with_tmdb(&tmdb).await;
+        let ctx = &guard.0;
+        let movies = changes_page(&tmdb, "/movie/changes", 1, 1, &[42]);
+        changes_page(&tmdb, "/tv/changes", 1, 1, &[]);
+        // Its refresh never lands, as with a TMDB id that now returns 404.
+        let failing = save_movie(ctx, 42, 3).await;
+        set_through(ctx, yesterday(now) - chrono::Duration::days(1)).await;
+
+        for attempt in 1..=TMDB_CHANGES_MAX_ATTEMPTS {
+            let plan = plan_tmdb_changes(ctx, now).await;
+            assert_eq!(
+                picked(ctx, &plan).await,
+                [failing].into(),
+                "attempt {attempt}"
+            );
+            finish_tmdb_changes(ctx, &plan)
+                .await
+                .unwrap();
+            // The day is saved even though the title failed.
+            assert_eq!(through(ctx).await, Some(yesterday(now).to_string()));
+        }
+        let plan = plan_tmdb_changes(ctx, now).await;
+        assert!(
+            picked(ctx, &plan)
+                .await
+                .is_empty()
+        );
+        // Only the first run read the list; the retries came from settings.
+        assert_eq!(movies.hits(), 1);
+    }
+
+    #[tokio::test]
+    async fn tmdb_changes_catch_up_after_downtime_reads_missed_days_once() {
+        let now = chrono::Utc::now();
+        let tmdb = httpmock::MockServer::start_async().await;
+        let guard = ctx_with_tmdb(&tmdb).await;
+        let ctx = &guard.0;
+        let start = yesterday(now) - chrono::Duration::days(4);
+        let window = |path: &'static str, ids: Vec<i64>| {
+            tmdb.mock(move |when, then| {
+                when.path(path)
+                    .query_param("start_date", start.to_string())
+                    .query_param("end_date", yesterday(now).to_string());
+                then.status(200)
+                    .json_body(serde_json::json!({
+                        "results": ids.iter().map(|id| serde_json::json!({"id": id})).collect::<Vec<_>>(),
+                        "page": 1,
+                        "total_pages": 1,
+                        "total_results": ids.len(),
+                    }));
+            })
+        };
+        let movies = window("/movie/changes", vec![42]);
+        let tv = window("/tv/changes", vec![]);
+        let changed = save_movie(ctx, 42, 10).await;
+
+        // First run ever: nothing is added to the age rules and the next run
+        // starts from today.
+        let plan = plan_tmdb_changes(ctx, now).await;
+        assert!(
+            plan.changes
+                .is_none()
+        );
+        finish_tmdb_changes(ctx, &plan)
+            .await
+            .unwrap();
+        assert_eq!(through(ctx).await, Some(yesterday(now).to_string()));
+
+        // Down for five days: the missed days are read in one range.
+        set_through(ctx, start - chrono::Duration::days(1)).await;
+        let plan = plan_tmdb_changes(ctx, now).await;
+        assert_eq!(picked(ctx, &plan).await, [changed].into());
+        mark_refreshed(ctx, changed).await;
+        finish_tmdb_changes(ctx, &plan)
+            .await
+            .unwrap();
+        assert_eq!(through(ctx).await, Some(yesterday(now).to_string()));
+        assert_eq!(movies.hits(), 1);
+        assert_eq!(tv.hits(), 1);
+
+        // Down for longer than TMDB keeps changes: no list is read and the
+        // age rules cover those days.
+        set_through(ctx, yesterday(now) - chrono::Duration::days(20)).await;
+        let plan = plan_tmdb_changes(ctx, now).await;
+        assert!(
+            picked(ctx, &plan)
+                .await
+                .is_empty()
+        );
+        assert_eq!(plan.through, Some(yesterday(now)));
+        assert_eq!(movies.hits(), 1);
+    }
 
     #[test]
     fn scope_all_includes_every_addon() {

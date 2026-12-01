@@ -8,6 +8,8 @@
 use crate::Endpoint;
 use serde::{Deserialize, Serialize};
 
+pub mod changes;
+pub use changes::*;
 pub mod movie;
 pub use movie::*;
 pub mod series;
