@@ -2019,15 +2019,23 @@ async fn item_for_user(
     fields: Option<&[api::ItemFields]>,
     target_user_id: Option<Uuid>,
 ) -> Result<Option<api::BaseItemDto>> {
-    let want_streams = fields
-        .map(|f| f.contains(&api::ItemFields::MediaSources))
-        .unwrap_or(true);
     let server_config = db::Settings::get_config_or_default(
         &state
             .ctx
             .db,
     )
     .await;
+    // `Fields` only carries the optional parts of an item; the version list is
+    // part of the item itself. Clients that read `MediaSources` without asking
+    // for the field (JellyRock, Infuse, SenPlayer) would otherwise get the two
+    // listing stubs. Resolving costs an addon round trip per item, so it stays
+    // opt-in through `ResolveStreamsOnItemDetail`.
+    let want_streams = server_config
+        .resolve_streams_on_item_detail
+        .unwrap_or(false)
+        || fields
+            .map(|f| f.contains(&api::ItemFields::MediaSources))
+            .unwrap_or(true);
     let show_ungrouped = server_config
         .stream_groups_show_ungrouped
         .unwrap_or(true);
@@ -10333,5 +10341,119 @@ mod tests {
         })
         .await;
         assert_visible([true, false, true]).await;
+    }
+
+    /// Clients such as JellyRock, Infuse and SenPlayer read the version list
+    /// from a single item's `MediaSources` without asking for that field. The
+    /// default keeps the lazy listing stubs; with the setting on the detail
+    /// response carries the same real sources PlaybackInfo would offer.
+    #[tokio::test]
+    async fn resolve_streams_on_item_detail_returns_real_sources_without_the_field() {
+        use crate::api;
+        use crate::db::Settings;
+
+        let (server, guard, token) = authenticated_server().await;
+        let auth = auth_header_with_token(&token);
+        let ctx = &guard.0;
+        let now = Utc::now().naive_utc();
+
+        let movie =
+            insert_media(&ctx.db, "Test Movie", db::MediaKind::Movie, "tt7777777")
+                .await;
+        sqlx::query("UPDATE media SET streams_refreshed_at = ? WHERE id = ?")
+            .bind(now)
+            .bind(movie.id)
+            .execute(&ctx.db)
+            .await
+            .unwrap();
+
+        let mut stream = db::Media {
+            title: "TestMovie.2026.1080p.WEB-DL.H264.mkv".to_string(),
+            kind: db::MediaKind::Stream,
+            parent_id: Some(movie.id),
+            idx: Some(0),
+            stream_info: Some(crate::stream::StreamInfo {
+                descriptor: crate::stream::StreamDescriptor::Local(
+                    "TestMovie.2026.1080p.WEB-DL.H264.mkv".into(),
+                ),
+                filename: Some("TestMovie.2026.1080p.WEB-DL.H264.mkv".to_string()),
+                ..Default::default()
+            }),
+            probe_data: Some(api::MediaSourceInfo {
+                container: Some(VideoContainer::Mkv),
+                bitrate: Some(8_000_000),
+                run_time_ticks: Some(100_000_000),
+                media_streams: vec![api::MediaStream {
+                    codec: Some("h264".to_string()),
+                    type_: api::MediaStreamType::Video,
+                    index: 0,
+                    width: Some(1920),
+                    height: Some(1080),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            created_at: now,
+            updated_at: now,
+            ..Default::default()
+        };
+        stream
+            .save(&ctx.db)
+            .await
+            .unwrap();
+
+        // The detail request JellyRock sends: no `MediaSources` in `Fields`.
+        let detail = || {
+            server
+                .get(&format!("/items/{}", movie.id))
+                .add_header(
+                    http::header::AUTHORIZATION,
+                    HeaderValue::from_str(&auth).unwrap(),
+                )
+                .add_query_params(&[(
+                    "Fields",
+                    "Chapters,Trickplay,Genres,Studios,People",
+                )])
+        };
+
+        let lazy: serde_json::Value = detail()
+            .await
+            .json();
+        let lazy_sources = lazy["MediaSources"]
+            .as_array()
+            .unwrap();
+        assert_eq!(lazy_sources.len(), 2, "the lazy response keeps both stubs");
+        assert_eq!(lazy_sources[1]["Name"], "Test Movie (2)");
+
+        Settings::set_config(
+            &ctx.db,
+            &ServerConfiguration {
+                resolve_streams_on_item_detail: Some(true),
+                ..ServerConfiguration::default()
+            },
+        )
+        .await
+        .expect("set server config");
+
+        let eager: serde_json::Value = detail()
+            .await
+            .json();
+        let sources = eager["MediaSources"]
+            .as_array()
+            .unwrap();
+        assert!(
+            sources
+                .iter()
+                .all(|s| s["Name"] != "Test Movie (2)"),
+            "the setting must replace the listing stubs with the resolved streams"
+        );
+        assert!(
+            sources
+                .iter()
+                .any(|s| s["MediaStreams"]
+                    .as_array()
+                    .is_some_and(|streams| !streams.is_empty())),
+            "resolved sources carry their probed streams"
+        );
     }
 }

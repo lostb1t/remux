@@ -780,6 +780,13 @@ pub struct ServerConfiguration {
     /// the best stream in each. Off keeps the order set on the groups page.
     #[default(Some(false))]
     pub stream_groups_auto_sort: Option<bool>,
+    /// Resolve stream add-ons for a single item's detail response even when the
+    /// client did not ask for `MediaSources` in `Fields`. Some clients
+    /// (JellyRock, Infuse, SenPlayer) read the version list straight off the
+    /// item and otherwise get the two listing stubs instead of real sources.
+    /// Resolving costs an addon round trip per item, so this is off by default.
+    #[default(Some(false))]
+    pub resolve_streams_on_item_detail: Option<bool>,
     /// Enable submitting probe data to remuxdb (default true).
     #[default(Some(true))]
     pub remuxdb_enabled: Option<bool>,
