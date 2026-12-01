@@ -135,7 +135,7 @@ pub async fn livetv_channels(
                     favorite: Some(favorite),
                     ..Default::default()
                 }),
-            ..Default::default()
+            ..db::user_policy_filter(&user).unwrap_or_default()
         },
     )
     .await?;
@@ -164,7 +164,7 @@ pub async fn livetv_channel(
     TargetUser(user): TargetUser,
     Path(channel_id): Path<Uuid>,
 ) -> Result<impl IntoResponse> {
-    let mut media = db::Media::get_by_id(
+    let media = db::Media::get_by_id(
         &state
             .ctx
             .db,
@@ -172,6 +172,18 @@ pub async fn livetv_channel(
     )
     .await?
     .context_not_found("channel not found")?;
+    // A channel the user's policy hides is not found, as on `/Items/{id}`.
+    let hidden = media
+        .is_hidden_by_policy(
+            &state
+                .ctx
+                .db,
+            &user,
+        )
+        .await?;
+    let mut media = Some(media)
+        .filter(|_| !hidden)
+        .context_not_found("channel not found")?;
     media
         .user_state(
             &state
@@ -1186,6 +1198,9 @@ fn channel_to_editor_dto(m: &db::Media) -> ChannelEditorDto {
 #[cfg(test)]
 mod tests {
     use http::header::HeaderValue;
+    use remux_sdks::remux::{
+        CollectionFilter, FilterGroup, FilterMatchMode, FilterRule, SetOp,
+    };
     use uuid::Uuid;
 
     use crate::{
@@ -1505,6 +1520,163 @@ mod tests {
         }
     }
 
+    /// The channel list, a single channel and `/Items/{id}` follow the user's
+    /// blocked and allowed tags and filter rules, like `/Items`, and a hidden
+    /// channel doesn't play. A rating limit hides no channel: channels are
+    /// unrated.
+    #[tokio::test]
+    async fn channel_routes_apply_the_users_policy() {
+        let (server, guard, token) = authenticated_server().await;
+        let db = &guard
+            .0
+            .db;
+        let auth = auth_header_with_token(&token);
+        let get = |path: String| {
+            server
+                .get(&path)
+                .add_header(
+                    http::header::AUTHORIZATION,
+                    HeaderValue::from_str(&auth).unwrap(),
+                )
+        };
+
+        let kids = insert_channel(db, "Kids", 1).await;
+        let adult = insert_channel(db, "Adult", 2).await;
+        let plain = insert_channel(db, "Plain", 3).await;
+        for (channel, tag) in [(&kids, "kids"), (&adult, "adult")] {
+            sqlx::query("INSERT INTO media_tags (media_id, tag) VALUES (?1, ?2)")
+                .bind(channel.id)
+                .bind(tag)
+                .execute(db)
+                .await
+                .unwrap();
+        }
+
+        let set_policy = |change: fn(&mut crate::api::UserPolicy)| async move {
+            let mut user = db::User::get_by_username(db, "test")
+                .await
+                .unwrap()
+                .unwrap();
+            let mut policy = crate::api::UserPolicy::default();
+            change(&mut policy);
+            user.policy = Some(sqlx::types::Json(policy));
+            user.save(db)
+                .await
+                .unwrap();
+        };
+        let (get, ids) = (&get, [kids.id, adult.id, plain.id]);
+        // The listed names, and which of the three channels open by id.
+        let check = |listed: &'static [&'static str], opens: [bool; 3]| async move {
+            let body: serde_json::Value = get("/livetv/channels".to_string())
+                .await
+                .json();
+            assert_eq!(names(&body), listed);
+            assert_eq!(body["TotalRecordCount"], listed.len());
+            for (id, visible) in ids
+                .into_iter()
+                .zip(opens)
+            {
+                if visible {
+                    for path in
+                        [format!("/livetv/channels/{id}"), format!("/items/{id}")]
+                    {
+                        get(path)
+                            .await
+                            .assert_status_ok();
+                    }
+                } else {
+                    for path in [
+                        format!("/livetv/channels/{id}"),
+                        format!("/items/{id}"),
+                        format!("/items/{id}/playbackinfo"),
+                    ] {
+                        get(path)
+                            .expect_failure()
+                            .await
+                            .assert_status(http::StatusCode::NOT_FOUND);
+                    }
+                }
+            }
+        };
+
+        check(&["Kids", "Adult", "Plain"], [true, true, true]).await;
+
+        set_policy(|p| p.blocked_tags = vec!["adult".to_string()]).await;
+        check(&["Kids", "Plain"], [true, false, true]).await;
+
+        set_policy(|p| p.allowed_tags = vec!["kids".to_string()]).await;
+        check(&["Kids"], [true, false, false]).await;
+
+        set_policy(|p| {
+            p.filter_rules = Some(CollectionFilter {
+                match_mode: FilterMatchMode::All,
+                groups: vec![FilterGroup {
+                    match_mode: FilterMatchMode::All,
+                    rules: vec![FilterRule::Tag {
+                        op: SetOp::IsNot,
+                        values: vec!["adult".to_string()],
+                    }],
+                }],
+            })
+        })
+        .await;
+        check(&["Kids", "Plain"], [true, false, true]).await;
+
+        set_policy(|p| p.max_parental_rating = Some(12)).await;
+        check(&["Kids", "Adult", "Plain"], [true, true, true]).await;
+    }
+
+    /// A rating limit leaves channels alone: they are unrated, so a
+    /// rating-limited user still lists, opens and plays them.
+    #[tokio::test]
+    async fn a_rating_limited_user_can_play_a_channel() {
+        let (server, guard, token) = authenticated_server().await;
+        let db = &guard
+            .0
+            .db;
+        let auth = auth_header_with_token(&token);
+        let mut channel = crate::integration_test::insert_test_source_of_kind(
+            &guard.0,
+            db::MediaKind::TvChannel,
+        )
+        .await;
+        channel.enabled = true;
+        channel
+            .save(db)
+            .await
+            .unwrap();
+        let mut user = db::User::get_by_username(db, "test")
+            .await
+            .unwrap()
+            .unwrap();
+        user.policy = Some(sqlx::types::Json(crate::api::UserPolicy {
+            max_parental_rating: Some(12),
+            ..Default::default()
+        }));
+        user.save(db)
+            .await
+            .unwrap();
+        let header = HeaderValue::from_str(&auth).unwrap();
+
+        let body: serde_json::Value = server
+            .get("/livetv/channels")
+            .add_header(http::header::AUTHORIZATION, header.clone())
+            .await
+            .json();
+        assert_eq!(body["TotalRecordCount"], 1);
+        server
+            .post(&format!("/items/{}/playbackinfo", channel.id))
+            .add_header(http::header::AUTHORIZATION, header.clone())
+            .json(&serde_json::json!({ "MaxStreamingBitrate": 1_000_000 }))
+            .await
+            .assert_status_ok();
+        server
+            .get(&format!("/items/{}", channel.id))
+            .add_header(http::header::AUTHORIZATION, header)
+            .await
+            .assert_status_ok();
+    }
+
     /// The dashboard sends every field of the patch, `null` for the ones it
     /// doesn't change: toggling a channel must keep its custom name.
     #[tokio::test]
@@ -1566,5 +1738,67 @@ mod tests {
             .await
             .assert_status(http::StatusCode::NO_CONTENT);
         assert_eq!(custom_name().await, None);
+    }
+
+    /// A channel's IPTV group is one of its tags: `Tags=` finds the channel
+    /// by it, and the parental blocked/allowed tags see it, matched
+    /// case-insensitively like stored tags.
+    #[tokio::test]
+    async fn a_channels_iptv_group_counts_as_a_tag() {
+        let (server, guard, token) = authenticated_server().await;
+        let db = &guard
+            .0
+            .db;
+        let auth = auth_header_with_token(&token);
+        let get = |path: &str| {
+            server
+                .get(path)
+                .add_header(
+                    http::header::AUTHORIZATION,
+                    HeaderValue::from_str(&auth).unwrap(),
+                )
+        };
+        for (number, group) in [(1, Some("News")), (2, Some("Adult")), (3, None)] {
+            let mut channel =
+                insert_channel(db, &format!("Channel {number}"), number).await;
+            channel
+                .external_ids
+                .iptv_group = group.map(str::to_owned);
+            channel
+                .save(db)
+                .await
+                .unwrap();
+        }
+
+        let channels = |query: &'static str| {
+            let request = get(&format!(
+                "/Items?Recursive=true&IncludeItemTypes=TvChannel&SortBy=SortName{query}"
+            ));
+            async move {
+                let body: serde_json::Value = request
+                    .await
+                    .json();
+                names(&body)
+            }
+        };
+        assert_eq!(channels("&Tags=news").await, vec!["Channel 1"]);
+
+        let set_policy = |change: fn(&mut crate::api::UserPolicy)| async move {
+            let mut user = db::User::get_by_username(db, "test")
+                .await
+                .unwrap()
+                .unwrap();
+            let mut policy = crate::api::UserPolicy::default();
+            change(&mut policy);
+            user.policy = Some(sqlx::types::Json(policy));
+            user.save(db)
+                .await
+                .unwrap();
+        };
+        set_policy(|p| p.blocked_tags = vec!["adult".to_string()]).await;
+        assert_eq!(channels("").await, vec!["Channel 1", "Channel 3"]);
+
+        set_policy(|p| p.allowed_tags = vec!["News".to_string()]).await;
+        assert_eq!(channels("").await, vec!["Channel 1"]);
     }
 }

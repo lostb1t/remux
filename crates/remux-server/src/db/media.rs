@@ -1761,6 +1761,18 @@ static STREAM_FETCHES: LazyLock<
         .build()
 });
 
+/// Similar's genre weights: (item kind, genre id) → (items of that kind with
+/// the genre, items of that kind). Counting them took a scan of the genre's
+/// relations on every request; they change only when the library does, and a
+/// few minutes of lag only shifts the ranking slightly.
+static SIMILAR_GENRE_COUNTS: LazyLock<moka::sync::Cache<(String, Uuid), (i64, i64)>> =
+    LazyLock::new(|| {
+        moka::sync::Cache::builder()
+            .max_capacity(10_000)
+            .time_to_live(std::time::Duration::from_secs(5 * 60))
+            .build()
+    });
+
 #[derive(Debug, Clone, default2::Default, Serialize, Deserialize, sqlx::FromRow)]
 pub struct Media {
     // shared
@@ -4039,16 +4051,19 @@ impl Media {
     }
 
     /// Return items of the same kind that share genres with `source_id`, scored by
-    /// genre overlap count (descending).  Both `genre` and `music_genre` kinds are
-    /// included.  Returns empty for episodes and items with no genres (matching
-    /// Jellyfin behaviour).
+    /// the summed rarity of the shared genres (descending).  A genre's weight is
+    /// `ln((N + 1) / n)`, where `N` is the number of items of this kind and `n`
+    /// the number of them that carry the genre, so sharing a niche genre counts for
+    /// more than sharing one most of the library has.  Both `genre` and
+    /// `music_genre` kinds are included.  Returns empty for episodes and items
+    /// with no genres (matching Jellyfin behaviour).
     pub async fn get_similar_by_genres(
         db: &SqlitePool,
         source_id: &Uuid,
         user: &super::User,
         limit: u32,
         offset: u32,
-    ) -> Result<(Vec<(Uuid, i64)>, i64)> {
+    ) -> Result<(Vec<(Uuid, f64)>, i64)> {
         // Get the source item's kind — only primary media types are supported.
         let kind_str: Option<String> =
             sqlx::query_scalar("SELECT kind FROM media WHERE id = ?")
@@ -4084,12 +4099,80 @@ impl Media {
             return Ok((vec![], 0));
         }
 
+        // How many items of this kind carry each shared genre, and how many
+        // items of this kind there are, to weight each genre by its rarity.
+        // They only move when the library does, so they are cached briefly
+        // rather than counted again on every request.
+        let cached: Vec<(Uuid, (i64, i64))> = genre_ids
+            .iter()
+            .filter_map(|gid| {
+                SIMILAR_GENRE_COUNTS
+                    .get(&(kind_str.clone(), *gid))
+                    .map(|counts| (*gid, counts))
+            })
+            .collect();
+        let (df, kind_total): (HashMap<Uuid, i64>, i64) = if cached.len()
+            == genre_ids.len()
+        {
+            let kind_total = cached
+                .iter()
+                .map(|(_, (_, total))| *total)
+                .max()
+                .unwrap_or(0);
+            (
+                cached
+                    .into_iter()
+                    .map(|(gid, (n, _))| (gid, n))
+                    .collect(),
+                kind_total,
+            )
+        } else {
+            let mut df_qb = sqlx::QueryBuilder::new(
+                "SELECT mr.right_media_id, COUNT(*) FROM media_relations mr \
+                 JOIN media m ON m.id = mr.left_media_id AND m.kind = ",
+            );
+            df_qb.push_bind(&kind_str);
+            df_qb.push(" WHERE mr.right_media_id IN (");
+            let mut sep = df_qb.separated(", ");
+            for gid in &genre_ids {
+                sep.push_bind(*gid);
+            }
+            df_qb.push(") GROUP BY mr.right_media_id");
+            let df: HashMap<Uuid, i64> = df_qb
+                .build_query_as::<(Uuid, i64)>()
+                .fetch_all(db)
+                .await?
+                .into_iter()
+                .collect();
+            let kind_total: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM media WHERE kind = ?")
+                    .bind(&kind_str)
+                    .fetch_one(db)
+                    .await?;
+            for gid in &genre_ids {
+                let n = df
+                    .get(gid)
+                    .copied()
+                    .unwrap_or(0);
+                SIMILAR_GENRE_COUNTS.insert((kind_str.clone(), *gid), (n, kind_total));
+            }
+            (df, kind_total)
+        };
+        let weight = |gid: &Uuid| {
+            let n = df
+                .get(gid)
+                .copied()
+                .unwrap_or(1)
+                .max(1) as f64;
+            ((kind_total as f64 + 1.0) / n).ln()
+        };
+
         // Drive from media_relations using idx_media_relations_right_left so we
         // only visit rows that share one of the target genres, then join to media
         // by primary key to filter by kind. genre_ids are already filtered to
         // genre/music_genre kinds by the query above, so no JOIN back to media g
         // is needed.
-        let base = "SELECT mr.left_media_id as id, COUNT(DISTINCT mr.right_media_id) as score \
+        let base = "SELECT mr.left_media_id as id \
                     FROM media_relations mr \
                     JOIN media m ON m.id = mr.left_media_id AND m.kind = ";
 
@@ -4116,8 +4199,22 @@ impl Media {
             .fetch_one(db)
             .await?;
 
-        // Fetch scored page.
-        let mut qb = sqlx::QueryBuilder::new(base);
+        // Fetch scored page. A (left, right) pair is unique for genres (no
+        // role), so summing per relation row counts each shared genre once.
+        let mut qb = sqlx::QueryBuilder::new(
+            "SELECT mr.left_media_id as id, SUM(CASE mr.right_media_id",
+        );
+        for gid in &genre_ids {
+            qb.push(" WHEN ");
+            qb.push_bind(*gid);
+            qb.push(" THEN ");
+            qb.push_bind(weight(gid));
+        }
+        qb.push(
+            " ELSE 0 END) as score \
+             FROM media_relations mr \
+             JOIN media m ON m.id = mr.left_media_id AND m.kind = ",
+        );
         qb.push_bind(&kind_str);
         qb.push(" AND m.id != ");
         qb.push_bind(source_id);
@@ -4132,12 +4229,14 @@ impl Media {
             push_policy_conditions(&mut qb, policy);
             qb.push(")");
         }
-        qb.push(" GROUP BY mr.left_media_id ORDER BY score DESC LIMIT ");
+        qb.push(
+            " GROUP BY mr.left_media_id ORDER BY score DESC, mr.left_media_id LIMIT ",
+        );
         qb.push_bind(limit as i64);
         qb.push(" OFFSET ");
         qb.push_bind(offset as i64);
 
-        let scored: Vec<(Uuid, i64)> = qb
+        let scored: Vec<(Uuid, f64)> = qb
             .build_query_as()
             .fetch_all(db)
             .await?;
@@ -5311,14 +5410,7 @@ impl Media {
 
             // GetItemsQuery.tags: item must have ANY of these tags
             if let Some(tags) = &filter.tags {
-                if !tags.is_empty() {
-                    qb.push(" AND EXISTS (SELECT 1 FROM media_tags mt WHERE mt.media_id = media.id AND mt.tag IN (");
-                    let mut sep = qb.separated(", ");
-                    for t in tags {
-                        sep.push_bind(t);
-                    }
-                    qb.push("))");
-                }
+                push_has_any_tag(qb, tags, false);
             }
 
             if let Some(enabled) = &filter.enabled {
@@ -8459,6 +8551,7 @@ impl From<sdks::stremio::Stream> for Media {
             torrent_file_idx: None,
             service_id: None,
             service_cached: source.cached_status(),
+            not_web_ready: false,
         });
 
         // Merge name + description: AIOStreams puts the provider/addon name in `name`
@@ -9260,7 +9353,7 @@ pub fn push_release_date_filter(
 /// The policy part of a filter for `user`: rating, tag and filter-rule limits,
 /// plus the user id the rules are evaluated for. `None` when the policy doesn't
 /// restrict content (no policy, or one that only hides collections).
-fn user_policy_filter(user: &super::User) -> Option<MediaFilter> {
+pub(crate) fn user_policy_filter(user: &super::User) -> Option<MediaFilter> {
     let policy = user
         .policy
         .as_ref()
@@ -9296,32 +9389,19 @@ fn push_policy_conditions(
     qb: &mut sqlx::QueryBuilder<sqlx::Sqlite>,
     filter: &MediaFilter,
 ) {
+    // Channels are unrated by design: a rating limit leaves them alone.
     if let Some(max_rating) = filter.max_parental_rating {
-        qb.push(" AND COALESCE(certification_age, (SELECT p.certification_age FROM media p WHERE p.id = COALESCE(media.grandparent_id, media.parent_id))) <= ")
+        qb.push(" AND (media.kind = 'tv_channel' OR COALESCE(certification_age, (SELECT p.certification_age FROM media p WHERE p.id = COALESCE(media.grandparent_id, media.parent_id))) <= ")
             .push_bind(max_rating)
-            .push("");
+            .push(")");
     }
 
     if let Some(blocked) = &filter.blocked_tags {
-        if !blocked.is_empty() {
-            qb.push(" AND NOT EXISTS (SELECT 1 FROM media_tags mt WHERE mt.media_id = media.id AND mt.tag IN (");
-            let mut sep = qb.separated(", ");
-            for t in blocked {
-                sep.push_bind(t.clone());
-            }
-            qb.push("))");
-        }
+        push_has_any_tag(qb, blocked, true);
     }
 
     if let Some(allowed) = &filter.allowed_tags {
-        if !allowed.is_empty() {
-            qb.push(" AND EXISTS (SELECT 1 FROM media_tags mt WHERE mt.media_id = media.id AND mt.tag IN (");
-            let mut sep = qb.separated(", ");
-            for t in allowed {
-                sep.push_bind(t.clone());
-            }
-            qb.push("))");
-        }
+        push_has_any_tag(qb, allowed, false);
     }
 
     if let Some(ref f) = filter.policy_filter {
@@ -9713,6 +9793,43 @@ fn push_related_to_any<'a>(
     qb.push("))");
 }
 
+/// Opens a SQL subquery selecting the channels whose IPTV group is in the
+/// list that follows (lowercased values, then `)`). A channel's group counts
+/// as one of its tags (the API returns it in `Tags`). The expression and the
+/// `kind` literal match the partial index `idx_media_channel_group`, so the
+/// subquery reads only the matching channels, once per statement, instead of
+/// parsing every channel's `external_ids` per row.
+const CHANNEL_GROUP_IDS_SQL: &str = "SELECT id FROM media WHERE kind = 'tv_channel' \
+     AND lower(json_extract(external_ids, '$.iptv_group')) IN (";
+
+/// Keep only media that has any of `tags` (or none of them when `negate`).
+/// Matching is case-insensitive like `media_tags.tag`, and a channel's IPTV
+/// group counts as a tag.
+fn push_has_any_tag(
+    qb: &mut sqlx::QueryBuilder<'_, sqlx::Sqlite>,
+    tags: &[String],
+    negate: bool,
+) {
+    if tags.is_empty() {
+        return;
+    }
+    qb.push(if negate { " AND NOT (" } else { " AND (" });
+    qb.push("EXISTS (SELECT 1 FROM media_tags mt WHERE mt.media_id = media.id AND mt.tag IN (");
+    let mut sep = qb.separated(", ");
+    for t in tags {
+        sep.push_bind(t.clone());
+    }
+    qb.push(")) OR media.id IN (")
+        .push(CHANNEL_GROUP_IDS_SQL);
+    let mut sep = qb.separated(", ");
+    for t in tags {
+        sep.push("lower(")
+            .push_bind_unseparated(t.clone())
+            .push_unseparated(")");
+    }
+    qb.push(")))");
+}
+
 /// played=true — non-correlated IN. Two branches unioned:
 ///   1. Direct: episodes/movies/series marked played themselves.
 ///   2. Rollup: series whose episodes have play_count > 0.
@@ -9757,7 +9874,7 @@ fn push_played_filter<'a>(
 ///
 /// # SQL strategy per field
 /// - `year` / `rating_*` / `certification` — direct column comparison
-/// - `tag` — `media.id IN (SELECT media_id FROM media_tags WHERE ...)`
+/// - `tag` — `media.id IN (SELECT media_id FROM media_tags WHERE ...)`, or a channel's IPTV group
 /// - `genre` / `studio` / `country` / `person` — `media.id IN (SELECT left_media_id FROM media_relations JOIN media WHERE ...)`
 /// - `catalog` / `collection_member` — `media.id IN (SELECT right_media_id FROM media_relations WHERE ...)`
 /// - `has_trailer` — json_array_length check
@@ -10215,13 +10332,13 @@ fn filter_rule_to_sql(
                         .map(|s| s.as_str())
                         .unwrap_or(""));
                     format!(
-                        "media.id IN (SELECT mt.media_id FROM media_tags mt WHERE lower(mt.tag) = lower('{v}'))"
+                        "(media.id IN (SELECT mt.media_id FROM media_tags mt WHERE mt.tag COLLATE NOCASE = lower('{v}')) OR media.id IN ({CHANNEL_GROUP_IDS_SQL}lower('{v}'))))"
                     )
                 }
                 SetOp::In | SetOp::NotIn => {
                     let list = in_list(values)?;
                     format!(
-                        "media.id IN (SELECT mt.media_id FROM media_tags mt WHERE lower(mt.tag) IN ({list}))"
+                        "(media.id IN (SELECT mt.media_id FROM media_tags mt WHERE mt.tag COLLATE NOCASE IN ({list})) OR media.id IN ({CHANNEL_GROUP_IDS_SQL}{list})))"
                     )
                 }
             };
@@ -10553,6 +10670,54 @@ pub(crate) fn build_genre_relations_from_names(
 
 #[cfg(test)]
 mod tests {
+    async fn query_plan(db: &sqlx::SqlitePool, sql: &str) -> String {
+        use sqlx::Row;
+        sqlx::query(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .fetch_all(db)
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.get::<String, _>(3))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// A tag lookup finds channels by IPTV group through the partial
+    /// expression index, both as a `Tag` rule and as a `Tags` filter or tag
+    /// policy, instead of parsing every channel's `external_ids`.
+    #[tokio::test]
+    async fn channel_group_tag_lookup_uses_its_index() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        for op in [remux_sdks::remux::SetOp::Is, remux_sdks::remux::SetOp::In] {
+            let (rule, _) = super::filter_rule_to_sql(
+                &remux_sdks::remux::FilterRule::Tag {
+                    op,
+                    values: vec!["News".into()],
+                },
+                None,
+                false,
+            )
+            .unwrap();
+            let plan =
+                query_plan(db, &format!("SELECT id FROM media WHERE {rule}")).await;
+            assert!(plan.contains("idx_media_channel_group"), "{plan}");
+        }
+        let mut qb = sqlx::QueryBuilder::new("SELECT id FROM media WHERE 1=1");
+        super::push_has_any_tag(&mut qb, &["News".to_string()], false);
+        let plan = query_plan(
+            db,
+            &qb.sql()
+                .replace('?', "'News'"),
+        )
+        .await;
+        assert!(plan.contains("idx_media_channel_group"), "{plan}");
+    }
+
     #[test]
     fn renumbered_episodes_are_matched_by_an_unambiguous_external_id() {
         use super::{ExternalIds, Media, renumbered_episodes};
@@ -15821,6 +15986,180 @@ mod genre_ids_filter_tests {
         assert_eq!(total, 3, "the total leaves out hidden titles");
     }
 
+    /// The genre counts behind the weights are cached, so a second request
+    /// runs no counting queries and scores the same until they expire.
+    #[tokio::test]
+    async fn similar_by_genres_caches_genre_counts() {
+        let db = crate::db::connect("sqlite::memory:", 10_000)
+            .await
+            .unwrap();
+        crate::db::migrate(&db)
+            .await
+            .unwrap();
+        let mut genre = Media {
+            kind: MediaKind::Genre,
+            ..Default::default()
+        };
+        genre
+            .save(&db)
+            .await
+            .unwrap();
+        let save_movie = |i: i64| {
+            let db = db.clone();
+            async move {
+                let mut m = Media {
+                    kind: MediaKind::Movie,
+                    external_ids: ExternalIds {
+                        tmdb: Some(9_000_400 + i),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                m.save(&db)
+                    .await
+                    .unwrap();
+                m.id
+            }
+        };
+        let (source, other) = (save_movie(0).await, save_movie(1).await);
+        let links: Vec<MediaRelation> = [source, other]
+            .iter()
+            .map(|id| MediaRelation {
+                left_media_id: *id,
+                right_media_id: genre.id,
+                ..Default::default()
+            })
+            .collect();
+        MediaRelation::upsert(&db, &links)
+            .await
+            .unwrap();
+        let user = crate::db::User {
+            policy: Some(sqlx::types::Json(crate::api::UserPolicy::default())),
+            ..Default::default()
+        };
+
+        let (first, _) = Media::get_similar_by_genres(&db, &source, &user, 6, 0)
+            .await
+            .unwrap();
+        assert_eq!(first.len(), 1);
+        assert!((first[0].1 - (3.0f64 / 2.0).ln()).abs() < 1e-9);
+
+        // More movies would make the genre rarer, but the cached counts
+        // still apply.
+        for i in 2..6 {
+            save_movie(i).await;
+        }
+        let (second, _) = Media::get_similar_by_genres(&db, &source, &user, 6, 0)
+            .await
+            .unwrap();
+        assert_eq!(second, first);
+    }
+
+    /// Similar titles weight each shared genre by its rarity: sharing a genre
+    /// few titles have counts for more than sharing one most titles have.
+    #[tokio::test]
+    async fn similar_by_genres_weights_rare_genres_higher() {
+        let db = crate::db::connect("sqlite::memory:", 10_000)
+            .await
+            .unwrap();
+        crate::db::migrate(&db)
+            .await
+            .unwrap();
+        let mut genres = HashMap::new();
+        for name in [
+            "Animation",
+            "Adventure",
+            "Comedy",
+            "Family",
+            "Fantasy",
+            "Action",
+        ] {
+            let mut g = Media {
+                kind: MediaKind::Genre,
+                title: name.into(),
+                ..Default::default()
+            };
+            g.save(&db)
+                .await
+                .unwrap();
+            genres.insert(name, g.id);
+        }
+        let library: [(&str, &[&str]); 12] = [
+            ("Toy Story", &["Animation", "Adventure", "Comedy", "Family"]),
+            ("The Hangover", &["Comedy"]),
+            ("Superbad", &["Comedy"]),
+            ("Mean Girls", &["Comedy"]),
+            ("Bridesmaids", &["Comedy"]),
+            ("Step Brothers", &["Comedy"]),
+            ("Home Alone", &["Comedy", "Family"]),
+            ("Raiders of the Lost Ark", &["Adventure", "Action"]),
+            ("Ratatouille", &["Animation", "Comedy"]),
+            ("Finding Nemo", &["Animation", "Family"]),
+            ("Jumanji", &["Adventure", "Comedy", "Family", "Fantasy"]),
+            ("Up", &["Animation", "Adventure", "Comedy", "Family"]),
+        ];
+        let mut titles = HashMap::new();
+        let mut links = Vec::new();
+        for (i, (title, movie_genres)) in library
+            .iter()
+            .enumerate()
+        {
+            let mut m = Media {
+                kind: MediaKind::Movie,
+                title: (*title).into(),
+                external_ids: ExternalIds {
+                    tmdb: Some(9_000_300 + i as i64),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            m.save(&db)
+                .await
+                .unwrap();
+            titles.insert(m.id, *title);
+            for g in *movie_genres {
+                links.push(MediaRelation {
+                    left_media_id: m.id,
+                    right_media_id: genres[g],
+                    ..Default::default()
+                });
+            }
+        }
+        MediaRelation::upsert(&db, &links)
+            .await
+            .unwrap();
+        let source = titles
+            .iter()
+            .find(|(_, t)| **t == "Toy Story")
+            .map(|(id, _)| *id)
+            .unwrap();
+
+        let user = crate::db::User {
+            policy: Some(sqlx::types::Json(crate::api::UserPolicy::default())),
+            ..Default::default()
+        };
+        let (page, total) = Media::get_similar_by_genres(&db, &source, &user, 6, 0)
+            .await
+            .unwrap();
+        let ranked: Vec<&str> = page
+            .iter()
+            .map(|(id, _)| titles[id])
+            .collect();
+        assert_eq!(
+            ranked,
+            [
+                "Up",
+                "Jumanji",
+                "Finding Nemo",
+                "Ratatouille",
+                "Home Alone",
+                "Raiders of the Lost Ark",
+            ],
+            "titles sharing rarer genres rank first"
+        );
+        assert_eq!(total, 11);
+    }
+
     /// A filter without a limit can match more rows than SQLite allows bound
     /// variables in one statement (32766). The per-record follow-up lookups
     /// (tags, images, relations, user state) must still work for such a result.
@@ -16698,6 +17037,93 @@ mod played_filter_plan_tests {
         );
         let plan = plan_with_sampled_stats(&sql, None).await;
         assert_rollup_starts_from_play_state(&plan);
+    }
+
+    fn tag_rule(op: remux_sdks::remux::SetOp, values: &[&str]) -> String {
+        let (sql, _) = filter_rule_to_sql(
+            &remux_sdks::remux::FilterRule::Tag {
+                op,
+                values: values
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect(),
+            },
+            None,
+            false,
+        )
+        .unwrap();
+        sql
+    }
+
+    /// The `Tag` rule must look tags up through `idx_media_tags_tag`
+    /// (`tag COLLATE NOCASE`) instead of scanning every row of `media_tags`
+    /// with `lower(tag)`.
+    #[tokio::test]
+    async fn tag_rule_uses_the_nocase_tag_index() {
+        use remux_sdks::remux::SetOp;
+        for (op, values) in [
+            (SetOp::Is, vec!["Sci-Fi"]),
+            (SetOp::In, vec!["Sci-Fi", "Drama"]),
+        ] {
+            let sql = format!(
+                "EXPLAIN QUERY PLAN SELECT id FROM media WHERE {}",
+                tag_rule(op, &values)
+            );
+            let plan = plan_with_sampled_stats(&sql, None).await;
+            assert!(
+                plan.contains("idx_media_tags_tag"),
+                "the tag lookup must use the NOCASE tag index; plan: {plan}"
+            );
+            assert!(
+                !plan.contains("SCAN mt"),
+                "the tag lookup must not scan media_tags; plan: {plan}"
+            );
+        }
+    }
+
+    /// Matching stays case-insensitive whatever the case of the stored tag
+    /// and of the rule value.
+    #[tokio::test]
+    async fn tag_rule_matches_tags_case_insensitively() {
+        use remux_sdks::remux::SetOp;
+        let db = crate::db::connect("sqlite::memory:", 10_000)
+            .await
+            .unwrap();
+        crate::db::migrate(&db)
+            .await
+            .unwrap();
+        let mut m = Media {
+            kind: MediaKind::Movie,
+            external_ids: ExternalIds {
+                tmdb: Some(9_000_301),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        m.save(&db)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO media_tags (media_id, tag) VALUES (?, ?)")
+            .bind(m.id)
+            .bind("Sci-Fi Night")
+            .execute(&db)
+            .await
+            .unwrap();
+        for (op, value, expected) in [
+            (SetOp::Is, "sci-fi night", 1),
+            (SetOp::Is, "SCI-FI NIGHT", 1),
+            (SetOp::Is, "sci-fi", 0),
+            (SetOp::In, "SCI-fi Night", 1),
+            (SetOp::In, "other", 0),
+        ] {
+            let label = format!("{op:?} {value}");
+            let sql = format!("SELECT id FROM media WHERE {}", tag_rule(op, &[value]));
+            let rows = sqlx::query(&sql)
+                .fetch_all(&db)
+                .await
+                .unwrap();
+            assert_eq!(rows.len(), expected, "{label}");
+        }
     }
 }
 

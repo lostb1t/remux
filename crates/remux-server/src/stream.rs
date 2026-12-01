@@ -251,6 +251,29 @@ impl StreamDescriptor {
             .then_some(url.as_str())
     }
 
+    /// The `-headers` value ffprobe expects (`"Name: value\r\n"` lines) for a
+    /// stream whose upstream needs request headers. `None` when there are no
+    /// headers to send, so a plain HTTP source still probes with the URL alone.
+    pub fn request_headers_string(&self) -> Option<String> {
+        let Self::Http {
+            request_headers, ..
+        } = self
+        else {
+            return None;
+        };
+        if request_headers.is_empty() {
+            return None;
+        }
+        let mut headers = String::new();
+        for (name, value) in request_headers {
+            headers.push_str(name);
+            headers.push_str(": ");
+            headers.push_str(value);
+            headers.push_str("\r\n");
+        }
+        Some(headers)
+    }
+
     /// The URL of an HLS playlist a client can open itself: an `.m3u8` it can
     /// reach (see `client_reachable_url`). A live master playlist ffmpeg
     /// refuses by mistake is handed to the client this way (see
@@ -473,6 +496,14 @@ pub struct StreamInfo {
     /// Extracted into `db::Media.probe_data` on conversion; not persisted here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub probe_data: Option<crate::api::MediaSourceInfo>,
+    /// Stremio `behaviorHints.notWebReady`: the URL is not meant to be opened
+    /// directly by a client (it needs a proxy, headers, or a referer).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub not_web_ready: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// Sizes shown to three significant digits ("11.9 GB") are off by up to 1/200.
@@ -514,6 +545,26 @@ impl StreamInfo {
             && self
                 .usenet_guid
                 .is_none()
+    }
+
+    /// The URL a client can open itself, or `None` when Stremio marked the
+    /// stream `notWebReady`: those URLs are for a proxy, not the client.
+    pub fn client_reachable_url(&self) -> Option<&str> {
+        if self.not_web_ready {
+            None
+        } else {
+            self.descriptor
+                .client_reachable_url()
+        }
+    }
+
+    pub fn passthrough_hls_url(&self) -> Option<&str> {
+        if self.not_web_ready {
+            None
+        } else {
+            self.descriptor
+                .passthrough_hls_url()
+        }
     }
 
     /// Redacted view for `remux.provider_info` in API responses. `descriptor`
@@ -1235,6 +1286,44 @@ mod tests {
         assert_eq!(with_headers.passthrough_hls_url(), None);
         assert_eq!(
             StreamDescriptor::rtsp("rtsp://cam/live.m3u8").passthrough_hls_url(),
+            None
+        );
+    }
+
+    /// `notWebReady` means the addon itself says the URL is not for a client:
+    /// it may need a proxy, headers or a referer. Such a stream must stay on
+    /// the relay even when its host is public and it names an `.m3u8`.
+    #[test]
+    fn a_not_web_ready_stream_is_not_client_reachable() {
+        let info = StreamInfo {
+            descriptor: StreamDescriptor::http("https://cdn.example.com/movie.m3u8"),
+            not_web_ready: true,
+            ..Default::default()
+        };
+        assert_eq!(info.client_reachable_url(), None);
+        assert_eq!(info.passthrough_hls_url(), None);
+    }
+
+    /// A stream that asks for headers must hand them to ffprobe too; without
+    /// this, probing a protected addon source fails even though playback
+    /// through the relay would have worked.
+    #[test]
+    fn request_headers_become_ffprobe_header_lines() {
+        let with_headers = StreamDescriptor::Http {
+            url: "https://example.com/movie.mkv".into(),
+            request_headers: [("User-Agent".to_string(), "AIOStreams/1.0".to_string())]
+                .into(),
+            response_headers: Default::default(),
+        };
+        assert_eq!(
+            with_headers
+                .request_headers_string()
+                .as_deref(),
+            Some("User-Agent: AIOStreams/1.0\r\n")
+        );
+        assert_eq!(
+            StreamDescriptor::http("https://example.com/movie.mkv")
+                .request_headers_string(),
             None
         );
     }

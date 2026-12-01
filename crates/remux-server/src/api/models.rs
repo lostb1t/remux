@@ -1035,6 +1035,14 @@ fn db_media_to_item_inner(
             image_config: media
                 .collection_image_config
                 .clone(),
+            collection_cover: crate::services::image::existing_cover(&media).map(
+                |cover| match cover {
+                    crate::services::image::ExistingCover::Source(_) => {
+                        CollectionCover::Uploaded
+                    }
+                    crate::services::image::ExistingCover::Gif => CollectionCover::Gif,
+                },
+            ),
             sort_order: media.sort_order,
             stremio_id: media
                 .external_ids
@@ -1252,6 +1260,23 @@ fn db_media_to_item_inner(
         item.can_download = Some(false);
         item.lock_data = Some(false);
         item.is_place_holder = Some(false);
+        // Expose the IPTV group (M3U group-title / Xtream category) as a
+        // tag, so clients can group and filter channels by it. The tag
+        // filters and the parental tag policy match it in SQL the same way
+        // (`push_has_any_tag` in db/media.rs).
+        if let Some(group) = media
+            .external_ids
+            .iptv_group
+            .as_ref()
+            .filter(|g| !g.is_empty())
+            && !item
+                .tags
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case(group))
+        {
+            item.tags
+                .push(group.clone());
+        }
         if include_sources {
             // Channels use direct-play passthrough — no GStreamer probe needed.
             item.media_sources = Some(vec![MediaSourceInfo {
@@ -1456,5 +1481,55 @@ mod stream_row_tests {
                 .media_sources
                 .is_none()
         );
+    }
+}
+
+#[cfg(test)]
+mod channel_tag_tests {
+    use super::*;
+
+    fn channel(group: Option<&str>, tags: &[&str]) -> db::Media {
+        db::Media {
+            kind: db::MediaKind::TvChannel,
+            title: "News 24".into(),
+            tags: tags
+                .iter()
+                .map(|t| t.to_string())
+                .collect(),
+            external_ids: db::ExternalIds {
+                iptv_group: group.map(str::to_owned),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    fn tags(media: db::Media) -> Vec<String> {
+        db_media_to_item(media, false, &db::Translations::none()).tags
+    }
+
+    #[test]
+    fn a_channel_carries_its_iptv_group_as_a_tag() {
+        assert_eq!(tags(channel(Some("News"), &[])), vec!["News"]);
+    }
+
+    #[test]
+    fn the_group_is_added_once_next_to_existing_tags() {
+        assert_eq!(tags(channel(Some("News"), &["HD"])), vec!["HD", "News"]);
+        assert_eq!(tags(channel(Some("News"), &["News"])), vec!["News"]);
+        assert_eq!(tags(channel(Some("News"), &["news"])), vec!["news"]);
+    }
+
+    #[test]
+    fn a_channel_without_a_group_gets_no_tag() {
+        assert!(tags(channel(None, &[])).is_empty());
+        assert!(tags(channel(Some(""), &[])).is_empty());
+    }
+
+    #[test]
+    fn other_kinds_do_not_get_the_group_tag() {
+        let mut movie = channel(Some("News"), &[]);
+        movie.kind = db::MediaKind::Movie;
+        assert!(tags(movie).is_empty());
     }
 }
