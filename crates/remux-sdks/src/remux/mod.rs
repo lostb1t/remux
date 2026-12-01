@@ -5978,6 +5978,7 @@ pub struct ChannelEditorItem {
     pub id: String,
     pub name: String,
     pub custom_name: Option<String>,
+    pub guide_id: Option<String>,
     pub channel_number: Option<i64>,
     pub sort_order: Option<i64>,
     pub enabled: bool,
@@ -5991,6 +5992,7 @@ pub struct PatchChannelRequest {
     pub enabled: Option<bool>,
     pub sort_order: Option<i64>,
     pub custom_name: Option<String>,
+    pub guide_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
