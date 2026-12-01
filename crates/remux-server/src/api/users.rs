@@ -264,6 +264,15 @@ pub async fn update_display_preferences(
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
+/// A disabled account can't sign in (`Policy.IsDisabled`), as in Jellyfin.
+fn require_enabled(user: &User) -> Result<()> {
+    if user.is_disabled() {
+        return Err(anyhow::anyhow!("user account is disabled")
+            .context_unauthorized("User account has been disabled."));
+    }
+    Ok(())
+}
+
 fn require_self_or_admin(target_id: Uuid, session: &auth::AuthSession) -> Result<()> {
     if target_id
         != session
@@ -372,6 +381,7 @@ pub async fn users_authenticatebyname(
     )
     .await?
     .context_unauthorized("not found")?;
+    require_enabled(&user)?;
     let device = auth::Device::new_from_header(auth_header, &user)?;
     device
         .save(
@@ -413,6 +423,7 @@ pub async fn authenticate_with_quickconnect(
     )
     .await?
     .context_unauthorized("User not found")?;
+    require_enabled(&user)?;
 
     let device = auth::Device {
         id: auth_header
@@ -4755,6 +4766,73 @@ mod e2e_tests {
             false,
             "the caller was marked instead of the target"
         );
+    }
+
+    /// GHSA-3hq2: a disabled account can't sign in, and a token it already
+    /// has stops working, as in Jellyfin.
+    #[tokio::test]
+    async fn a_disabled_user_cannot_sign_in_or_use_a_token() {
+        let (server, ctx, token) = authenticated_server().await;
+        let admin = HeaderValue::from_str(&auth_header_with_token(&token)).unwrap();
+        server
+            .post("/users/new")
+            .add_header(http::header::AUTHORIZATION, admin.clone())
+            .json(&json!({ "Name": "kid", "Password": "pw" }))
+            .await;
+        let sign_in = || {
+            server
+                .post("/users/authenticatebyname")
+                .add_header(
+                    http::header::AUTHORIZATION,
+                    HeaderValue::from_static(AUTH_HEADER),
+                )
+                .json(&json!({ "Username": "kid", "Pw": "pw" }))
+        };
+        let kid_token = sign_in()
+            .await
+            .json::<serde_json::Value>()["AccessToken"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let kid = HeaderValue::from_str(&auth_header_with_token(&kid_token)).unwrap();
+        server
+            .get("/users/me")
+            .add_header(http::header::AUTHORIZATION, kid.clone())
+            .await
+            .assert_status_ok();
+
+        let mut user = db::User::get_by_username(
+            &ctx.0
+                .db,
+            "kid",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let mut policy = user
+            .policy
+            .clone()
+            .map(|p| p.0)
+            .unwrap_or_default();
+        policy.is_disabled = true;
+        user.policy = Some(sqlx::types::Json(policy));
+        user.save(
+            &ctx.0
+                .db,
+        )
+        .await
+        .unwrap();
+
+        server
+            .get("/users/me")
+            .add_header(http::header::AUTHORIZATION, kid)
+            .expect_failure()
+            .await
+            .assert_status(http::StatusCode::UNAUTHORIZED);
+        sign_in()
+            .expect_failure()
+            .await
+            .assert_status(http::StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]

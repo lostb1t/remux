@@ -569,6 +569,11 @@ impl FromRequestParts<AppState> for AuthSession {
             )
             .await?
             .context_unauthorized("forbidden")?;
+            // A disabled account's existing tokens stop working, as in Jellyfin.
+            if user.is_disabled() {
+                return Err(anyhow!("user account is disabled")
+                    .context_unauthorized("User account has been disabled."));
+            }
             tracing::Span::current().record(
                 "user",
                 user.username
