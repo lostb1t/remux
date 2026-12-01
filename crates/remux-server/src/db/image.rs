@@ -662,11 +662,13 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(MediaImage::get_for_media(&db, &media_id)
-            .await
-            .unwrap()
-            .get(ImageKind::Primary)
-            .is_none());
+        assert!(
+            MediaImage::get_for_media(&db, &media_id)
+                .await
+                .unwrap()
+                .get(ImageKind::Primary)
+                .is_none()
+        );
         let kept =
             MediaImage::get_translated(&db, &[media_id], &pt, ImageKind::Primary)
                 .await
