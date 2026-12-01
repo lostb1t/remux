@@ -3863,14 +3863,15 @@ pub struct UserPolicy {
 
 impl UserPolicy {
     /// Whether this policy hides any content from the user: filter rules, a
-    /// parental rating limit, or blocked/allowed tags. `CollectionId` rules
-    /// only hide collection rows, not content, so they don't count.
+    /// parental rating limit, or blocked/allowed tags. `CollectionId` and
+    /// `CollectionTag` rules only hide collection rows, not content, so they
+    /// don't count.
     pub fn restricts_content(&self) -> bool {
         self.filter_rules
             .iter()
             .flat_map(|f| &f.groups)
             .flat_map(|g| &g.rules)
-            .any(|r| !matches!(r, FilterRule::CollectionId { .. }))
+            .any(|r| !r.is_collection_visibility())
             || self
                 .max_parental_rating
                 .is_some()
@@ -4467,6 +4468,14 @@ pub enum FilterRule {
         op: SetOp,
         ids: Vec<Uuid>,
     },
+    /// Matches collections that have (or don't have) any of the given tags.
+    /// In a user policy, like `CollectionId`, it shows or hides collection
+    /// rows by tag and never filters their content.
+    CollectionTag {
+        #[serde(default)]
+        op: SetOp,
+        values: Vec<String>,
+    },
     /// Matches items the requesting user has (or has not) marked as a favourite.
     Favorite {
         value: bool,
@@ -4504,6 +4513,17 @@ pub enum FilterMatchMode {
     #[default]
     All,
     Any,
+}
+
+impl FilterRule {
+    /// Whether, in a user policy, this rule decides which collection rows the
+    /// user sees rather than which content.
+    pub fn is_collection_visibility(&self) -> bool {
+        matches!(
+            self,
+            FilterRule::CollectionId { .. } | FilterRule::CollectionTag { .. }
+        )
+    }
 }
 
 impl CollectionFilter {

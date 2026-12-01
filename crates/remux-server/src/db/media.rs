@@ -25,7 +25,7 @@ use serde_with::skip_serializing_none;
 use sqlx::{Row, SqlitePool};
 use std::{
     self,
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     sync::{Arc, LazyLock},
 };
 use thiserror::Error;
@@ -9431,39 +9431,94 @@ fn kinds_are_container_only(kinds: &[MediaKind]) -> bool {
 }
 
 /// Pushes the `AND ...` clauses that restrict container rows to the ones a
-/// user's policy lets them see (`CollectionId` allow and hide rules). Shared by
-/// the container listing and the smart collection child counts, so a count never
-/// includes a collection the listing hides.
+/// user's policy lets them see (`CollectionId` and `CollectionTag` allow and
+/// hide rules). Shared by the container listing and the smart collection child
+/// counts, so a count never includes a collection the listing hides.
 fn push_collection_visibility(
     qb: &mut sqlx::QueryBuilder<sqlx::Sqlite>,
     policy: &remux_sdks::remux::CollectionFilter,
 ) {
-    let (deny, allow) = collection_visibility_filters(policy);
-    if let Some(allow) = &allow {
-        if allow.is_empty() {
-            qb.push(" AND 0");
-        } else {
-            qb.push(" AND media.id IN (");
+    fn push_tag_subquery(
+        qb: &mut sqlx::QueryBuilder<sqlx::Sqlite>,
+        tags: &BTreeSet<String>,
+    ) {
+        qb.push("media.id IN (SELECT mt.media_id FROM media_tags mt WHERE mt.tag COLLATE NOCASE IN (");
+        let mut sep = qb.separated(", ");
+        for tag in tags {
+            sep.push_bind(tag.clone());
+        }
+        qb.push("))");
+    }
+
+    let v = collection_visibility_filters(policy);
+    if v.restricts_to_allowed() {
+        // A row is shown when its id or one of its tags is allowed.
+        qb.push(" AND (0");
+        if !v
+            .allow_ids
+            .is_empty()
+        {
+            qb.push(" OR media.id IN (");
             let mut sep = qb.separated(", ");
-            for id in allow {
+            for id in &v.allow_ids {
                 sep.push_bind(*id);
             }
             qb.push(")");
         }
+        if !v
+            .allow_tags
+            .is_empty()
+        {
+            qb.push(" OR ");
+            push_tag_subquery(qb, &v.allow_tags);
+        }
+        qb.push(")");
     }
-    if !deny.is_empty() {
+    if !v
+        .deny_ids
+        .is_empty()
+    {
         qb.push(" AND media.id NOT IN (");
         let mut sep = qb.separated(", ");
-        for id in &deny {
+        for id in &v.deny_ids {
             sep.push_bind(*id);
         }
         qb.push(")");
     }
+    if !v
+        .deny_tags
+        .is_empty()
+    {
+        qb.push(" AND NOT ");
+        push_tag_subquery(qb, &v.deny_tags);
+    }
 }
 
-/// Collects `CollectionId` rules from a policy filter into (deny, allow) id
-/// sets, ignoring the filter's AND/OR group structure — this is a deliberate,
-/// narrow exception to "policy filters don't apply to container queries"
+/// The collection rows a user policy allows or hides, by id and by tag (tags
+/// lowercased, matched case-insensitively like the `Tag` rule).
+#[derive(Debug, Default)]
+struct CollectionVisibility {
+    deny_ids: HashSet<Uuid>,
+    deny_tags: BTreeSet<String>,
+    allow_ids: HashSet<Uuid>,
+    allow_tags: BTreeSet<String>,
+}
+
+impl CollectionVisibility {
+    /// Whether any allow rule exists, so only allowed rows are shown.
+    fn restricts_to_allowed(&self) -> bool {
+        !self
+            .allow_ids
+            .is_empty()
+            || !self
+                .allow_tags
+                .is_empty()
+    }
+}
+
+/// Collects `CollectionId` and `CollectionTag` rules from a policy filter into
+/// allow and hide sets, ignoring the filter's AND/OR group structure — this is
+/// a deliberate, narrow exception to "policy filters don't apply to container queries"
 /// (see AGENTS.md): it hides the *collection row itself* from browse views
 /// (userviews, boxset listings), never its member content, which stays
 /// visible everywhere else it would otherwise appear. Applied by
@@ -9474,34 +9529,49 @@ fn push_collection_visibility(
 /// short pages and an inaccurate total once a query is paginated.
 fn collection_visibility_filters(
     pf: &remux_sdks::remux::CollectionFilter,
-) -> (HashSet<Uuid>, Option<HashSet<Uuid>>) {
+) -> CollectionVisibility {
     use remux_sdks::remux::{FilterRule, SetOp};
 
-    let mut deny = HashSet::new();
-    let mut allow: Option<HashSet<Uuid>> = None;
+    let mut v = CollectionVisibility::default();
     for group in &pf.groups {
         for rule in &group.rules {
-            if let FilterRule::CollectionId { op, ids } = rule {
-                if ids.is_empty() {
-                    continue;
+            match rule {
+                FilterRule::CollectionId { op, ids } => {
+                    if matches!(op, SetOp::IsNot | SetOp::NotIn) {
+                        v.deny_ids
+                            .extend(
+                                ids.iter()
+                                    .copied(),
+                            );
+                    } else {
+                        v.allow_ids
+                            .extend(
+                                ids.iter()
+                                    .copied(),
+                            );
+                    }
                 }
-                if matches!(op, SetOp::IsNot | SetOp::NotIn) {
-                    deny.extend(
-                        ids.iter()
-                            .copied(),
-                    );
-                } else {
-                    allow
-                        .get_or_insert_with(HashSet::new)
-                        .extend(
-                            ids.iter()
-                                .copied(),
-                        );
+                FilterRule::CollectionTag { op, values } => {
+                    let tags = values
+                        .iter()
+                        .map(|t| {
+                            t.trim()
+                                .to_lowercase()
+                        })
+                        .filter(|t| !t.is_empty());
+                    if matches!(op, SetOp::IsNot | SetOp::NotIn) {
+                        v.deny_tags
+                            .extend(tags);
+                    } else {
+                        v.allow_tags
+                            .extend(tags);
+                    }
                 }
+                _ => {}
             }
         }
     }
-    (deny, allow)
+    v
 }
 
 /// Prepends the `WITH RECURSIVE subtree` CTE `push_genre_count_scope` needs
@@ -9949,7 +10019,7 @@ pub fn apply_filter_rules(
 }
 
 /// [`apply_filter_rules`] for a user's *policy* filter. Policy `CollectionId`
-/// rules hide collection rows from browse views (`collection_visibility_filters`);
+/// and `CollectionTag` rules hide collection rows from browse views (`collection_visibility_filters`);
 /// they never describe media, whose ids are never collection ids, so applying
 /// them here would match nothing and empty every content query.
 fn apply_policy_filter_rules(
@@ -9958,8 +10028,6 @@ fn apply_policy_filter_rules(
     user_id: Option<&Uuid>,
     skip_watched_true: bool,
 ) {
-    use remux_sdks::remux::FilterRule;
-
     let media_rules = remux_sdks::remux::CollectionFilter {
         match_mode: policy
             .match_mode
@@ -9974,7 +10042,7 @@ fn apply_policy_filter_rules(
                 rules: g
                     .rules
                     .iter()
-                    .filter(|r| !matches!(r, FilterRule::CollectionId { .. }))
+                    .filter(|r| !r.is_collection_visibility())
                     .cloned()
                     .collect(),
             })
@@ -10323,7 +10391,10 @@ fn filter_rule_to_sql(
             };
             Some((sql, negated))
         }
-        R::Tag { op, values } => {
+        // `CollectionTag` matches a collection row by its own tags, the same
+        // query as `Tag`; in a user policy it hides collection rows instead,
+        // through `collection_visibility_filters`.
+        R::Tag { op, values } | R::CollectionTag { op, values } => {
             let negated = matches!(op, SetOp::IsNot | SetOp::NotIn);
             let sql = match op {
                 SetOp::Is | SetOp::IsNot => {
@@ -16457,6 +16528,85 @@ mod genre_ids_filter_tests {
         )
         .await;
         assert_eq!(only, vec!["Shown Collection"], "{only:?}");
+    }
+
+    /// A policy `CollectionTag` rule shows or hides collection rows by tag
+    /// (case-insensitively), like `CollectionId`, and leaves content alone
+    /// (#589).
+    #[tokio::test]
+    async fn policy_collection_tag_rule_hides_and_allows_collection_rows() {
+        use remux_sdks::remux::{CollectionFilter, FilterGroup, FilterRule, SetOp};
+
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        let mine = save_titled(db, "Picks For Anna", MediaKind::Collection).await;
+        let theirs = save_titled(db, "Picks For Ben", MediaKind::Collection).await;
+        save_titled(db, "Untagged Collection", MediaKind::Collection).await;
+        save_titled(db, "Tag Rule Movie", MediaKind::Movie).await;
+        for (id, tag) in [(mine, "for:anna"), (theirs, "For:Ben")] {
+            sqlx::query("INSERT INTO media_tags (media_id, tag) VALUES (?, ?)")
+                .bind(id)
+                .bind(tag)
+                .execute(db)
+                .await
+                .unwrap();
+        }
+        let tag_filter = |op: SetOp, tag: &str| CollectionFilter {
+            groups: vec![FilterGroup {
+                rules: vec![FilterRule::CollectionTag {
+                    op,
+                    values: vec![tag.to_string()],
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let collections = |policy| MediaFilter {
+            kind: Some(vec![MediaKind::Collection]),
+            policy_filter: Some(policy),
+            ..Default::default()
+        };
+
+        let hide =
+            titles_of(db, collections(tag_filter(SetOp::NotIn, "FOR:BEN"))).await;
+        assert!(hide.contains(&"Picks For Anna".to_string()), "{hide:?}");
+        assert!(
+            hide.contains(&"Untagged Collection".to_string()),
+            "{hide:?}"
+        );
+        assert!(!hide.contains(&"Picks For Ben".to_string()), "{hide:?}");
+
+        let only = titles_of(db, collections(tag_filter(SetOp::In, "for:anna"))).await;
+        assert_eq!(only, vec!["Picks For Anna"]);
+
+        // An id rule and a tag rule both allow: a row passes either.
+        let mut both = tag_filter(SetOp::In, "for:anna");
+        both.groups[0]
+            .rules
+            .push(FilterRule::CollectionId {
+                op: SetOp::In,
+                ids: vec![theirs],
+            });
+        let mut got = titles_of(db, collections(both)).await;
+        got.sort();
+        assert_eq!(got, vec!["Picks For Anna", "Picks For Ben"]);
+
+        for op in [SetOp::In, SetOp::NotIn] {
+            let movies = titles_of(
+                db,
+                MediaFilter {
+                    kind: Some(vec![MediaKind::Movie]),
+                    policy_filter: Some(tag_filter(op, "for:anna")),
+                    ..Default::default()
+                },
+            )
+            .await;
+            assert!(movies.contains(&"Tag Rule Movie".to_string()), "{movies:?}");
+        }
     }
 
     /// The child count of a smart collection of collections must match what
