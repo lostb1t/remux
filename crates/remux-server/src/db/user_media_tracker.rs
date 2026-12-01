@@ -231,6 +231,26 @@ impl UserMediaTracker {
         Ok(())
     }
 
+    /// Store refreshed credentials on an existing connection. An update by
+    /// id, unlike [`Self::upsert`]: a connection deleted meanwhile stays
+    /// deleted, and its status and filters are left as they are now.
+    pub async fn set_credentials(
+        db: &SqlitePool,
+        id: Uuid,
+        credentials: &MediaTrackerCredentials,
+    ) -> Result<()> {
+        sqlx::query(
+            "UPDATE user_media_trackers SET credentials = ?2, updated_at = ?3 \
+             WHERE id = ?1",
+        )
+        .bind(id)
+        .bind(sqlx::types::Json(credentials))
+        .bind(Utc::now().naive_utc())
+        .execute(db)
+        .await?;
+        Ok(())
+    }
+
     pub async fn mark_success(db: &SqlitePool, id: Uuid) -> Result<()> {
         let now = Utc::now().naive_utc();
         sqlx::query(
@@ -738,6 +758,63 @@ mod tests {
         assert!(
             !json.contains("super-secret"),
             "credentials leaked into the wire format: {json}"
+        );
+    }
+
+    #[tokio::test]
+    async fn set_credentials_only_updates_a_connection_that_still_exists() {
+        let (_srv, guard) = new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        let addon = seed_addon(db).await;
+        let user = seed_user(db, "alice").await;
+        let row = UserMediaTracker::new(
+            user,
+            addon,
+            creds("abc"),
+            vec![MediaTrackerEventKind::PlaybackStop],
+        );
+        row.upsert(db)
+            .await
+            .unwrap();
+        UserMediaTracker::set_event_filters(db, row.id, &[])
+            .await
+            .unwrap();
+
+        UserMediaTracker::set_credentials(db, row.id, &creds("def"))
+            .await
+            .unwrap();
+
+        let got = UserMediaTracker::get(db, row.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            got.credentials
+                .get_str("token"),
+            Some("def")
+        );
+        // A filter change made meanwhile is kept; upserting the older
+        // snapshot would have put the filter back.
+        assert!(
+            got.event_filters
+                .is_empty()
+        );
+
+        UserMediaTracker::delete(db, row.id)
+            .await
+            .unwrap();
+        UserMediaTracker::set_credentials(db, row.id, &creds("ghi"))
+            .await
+            .unwrap();
+        assert!(
+            UserMediaTracker::get(db, row.id)
+                .await
+                .unwrap()
+                .is_none()
         );
     }
 }

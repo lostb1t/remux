@@ -574,14 +574,12 @@ impl Task for JellyfinImportTask {
                                 if let (Some(season_num), Some(ep_num)) =
                                     (item.parent_index_number, item.index_number)
                                 {
-                                    sqlx::query_scalar(
-                                        "SELECT id FROM media WHERE kind = 'episode' \
-                                         AND grandparent_id = ? AND parent_idx = ? AND idx = ? LIMIT 1",
+                                    db::Media::find_episode_id(
+                                        &ctx.db,
+                                        series_uuid,
+                                        season_num as i64,
+                                        ep_num as i64,
                                     )
-                                    .bind(series_uuid)
-                                    .bind(season_num as i64)
-                                    .bind(ep_num as i64)
-                                    .fetch_optional(&ctx.db)
                                     .await
                                     .ok()
                                     .flatten()

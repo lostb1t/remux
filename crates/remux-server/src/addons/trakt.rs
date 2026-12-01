@@ -74,7 +74,7 @@ impl AddonPreset for TraktPreset {
 
     fn from_cfg(
         &self,
-        _addon_id: Uuid,
+        addon_id: Uuid,
         cfg: &serde_json::Value,
         _config: &crate::Config,
     ) -> Result<AddonCapabilities> {
@@ -89,6 +89,7 @@ impl AddonPreset for TraktPreset {
             field("client_id")?,
             field("client_secret")?,
             trakt::API_URL,
+            crate::common::addon_rate_limit(addon_id),
         )?);
         Ok(AddonCapabilities {
             kind: Some(addon.clone()),
@@ -142,20 +143,30 @@ impl From<trakt::TraktToken> for TraktCredentials {
 pub struct TraktAddon {
     client_id: String,
     client_secret: String,
+    /// `/sync` and `/users` reads: retried, and parked by the app's shared
+    /// 429 cooldown.
     client: RestClient<TraktAuth>,
+    /// `/oauth` calls: sent once, never parked (see `trakt_oauth_client`).
+    oauth: RestClient<TraktAuth>,
 }
 
 impl TraktAddon {
+    /// `rate_limit` is shared by every user of one Trakt app, since Trakt
+    /// limits per app: a 429 for one user parks the others' calls too.
     pub fn new(
         client_id: String,
         client_secret: String,
         base_url: &str,
+        rate_limit: remux_sdks::SharedRateLimit,
     ) -> Result<Self> {
-        let client = trakt::trakt_client(&client_id, base_url)?;
+        let client = trakt::trakt_client(&client_id, base_url)?
+            .with_shared_rate_limit(rate_limit);
+        let oauth = trakt::trakt_oauth_client(&client_id, base_url)?;
         Ok(Self {
             client_id,
             client_secret,
             client,
+            oauth,
         })
     }
 }
@@ -296,7 +307,7 @@ impl MediaTrackerAddon for TraktAddon {
         _ctx: &MediaTrackerCtx,
     ) -> MediaTrackerResult<DeviceAuthStart> {
         let code = self
-            .client
+            .oauth
             .execute(trakt::DeviceCodeEndpoint {
                 client_id: self
                     .client_id
@@ -319,7 +330,7 @@ impl MediaTrackerAddon for TraktAddon {
         _ctx: &MediaTrackerCtx,
     ) -> MediaTrackerResult<DeviceAuthPoll> {
         let result = self
-            .client
+            .oauth
             .execute(trakt::DeviceTokenEndpoint {
                 device_code: poll_token.to_string(),
                 client_id: self
@@ -367,7 +378,7 @@ impl MediaTrackerAddon for TraktAddon {
             return Ok(creds.clone());
         }
         let token = self
-            .client
+            .oauth
             .execute(trakt::RefreshTokenEndpoint {
                 refresh_token: current.refresh_token,
                 client_id: self
@@ -408,7 +419,7 @@ impl MediaTrackerAddon for TraktAddon {
         creds: &MediaTrackerCredentials,
         _ctx: &MediaTrackerCtx,
     ) -> MediaTrackerResult<()> {
-        self.client
+        self.oauth
             .execute(trakt::RevokeTokenEndpoint {
                 access_token: TraktCredentials::parse(creds)?.access_token,
                 client_id: self
@@ -513,7 +524,13 @@ mod tests {
     use serde_json::json;
 
     fn addon(server: &MockServer) -> TraktAddon {
-        TraktAddon::new("cid".into(), "secret".into(), &server.base_url()).unwrap()
+        TraktAddon::new(
+            "cid".into(),
+            "secret".into(),
+            &server.base_url(),
+            remux_sdks::SharedRateLimit::new(),
+        )
+        .unwrap()
     }
 
     fn ctx() -> MediaTrackerCtx {
@@ -636,6 +653,25 @@ mod tests {
                 .unwrap(),
             DeviceAuthPoll::Denied
         ));
+    }
+
+    #[tokio::test]
+    async fn a_slow_down_poll_is_pending_at_once_and_sent_once() {
+        let server = MockServer::start();
+        let mock = server.mock(|when, then| {
+            when.path("/oauth/device/token");
+            then.status(429);
+        });
+
+        let started = std::time::Instant::now();
+        let poll = addon(&server)
+            .poll_device_auth("dev", &ctx())
+            .await
+            .unwrap();
+
+        assert!(matches!(poll, DeviceAuthPoll::Pending));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        mock.assert_hits(1);
     }
 
     #[tokio::test]
