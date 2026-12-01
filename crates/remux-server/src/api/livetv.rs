@@ -135,7 +135,7 @@ pub async fn livetv_channels(
                     favorite: Some(favorite),
                     ..Default::default()
                 }),
-            ..Default::default()
+            ..channel_tag_policy(&user)
         },
     )
     .await?;
@@ -152,6 +152,30 @@ pub async fn livetv_channels(
             .unwrap_or(0) as i32,
         items: dtos,
     }))
+}
+
+/// The part of `user`'s policy that applies to channels: the blocked and
+/// allowed tags, as `/Items` applies them. The rating limit is left out,
+/// channels have no rating, so it would hide every one of them.
+fn channel_tag_policy(user: &db::User) -> db::MediaFilter {
+    let policy = user
+        .policy
+        .as_ref();
+    db::MediaFilter {
+        blocked_tags: policy
+            .map(|p| {
+                p.blocked_tags
+                    .clone()
+            })
+            .filter(|v| !v.is_empty()),
+        allowed_tags: policy
+            .map(|p| {
+                p.allowed_tags
+                    .clone()
+            })
+            .filter(|v| !v.is_empty()),
+        ..Default::default()
+    }
 }
 
 // --------------------------------------------------------------------------
@@ -172,6 +196,30 @@ pub async fn livetv_channel(
     )
     .await?
     .context_not_found("channel not found")?;
+    // A channel the user's tags hide is not found, as on `/Items/{id}`.
+    let tags = channel_tag_policy(&user);
+    if tags
+        .blocked_tags
+        .is_some()
+        || tags
+            .allowed_tags
+            .is_some()
+    {
+        db::Media::get_by_filter(
+            &state
+                .ctx
+                .db,
+            &db::MediaFilter {
+                id: Some(vec![channel_id]),
+                ..tags
+            },
+        )
+        .await?
+        .records
+        .into_iter()
+        .next()
+        .context_not_found("channel not found")?;
+    }
     media
         .user_state(
             &state
@@ -1503,6 +1551,87 @@ mod tests {
                 .await;
             assert_eq!(resp.status_code(), items.status_code(), "{path}");
         }
+    }
+
+    /// The channel list and a single channel follow the user's blocked and
+    /// allowed tags, like `/Items`. A rating limit hides nothing: channels
+    /// have no rating.
+    #[tokio::test]
+    async fn channel_routes_apply_the_users_tag_policy() {
+        let (server, guard, token) = authenticated_server().await;
+        let db = &guard
+            .0
+            .db;
+        let auth = auth_header_with_token(&token);
+        let get = |path: String| {
+            server
+                .get(&path)
+                .add_header(
+                    http::header::AUTHORIZATION,
+                    HeaderValue::from_str(&auth).unwrap(),
+                )
+        };
+
+        let kids = insert_channel(db, "Kids", 1).await;
+        let adult = insert_channel(db, "Adult", 2).await;
+        let plain = insert_channel(db, "Plain", 3).await;
+        for (channel, tag) in [(&kids, "kids"), (&adult, "adult")] {
+            sqlx::query("INSERT INTO media_tags (media_id, tag) VALUES (?1, ?2)")
+                .bind(channel.id)
+                .bind(tag)
+                .execute(db)
+                .await
+                .unwrap();
+        }
+
+        let set_policy = |change: fn(&mut crate::api::UserPolicy)| async move {
+            let mut user = db::User::get_by_username(db, "test")
+                .await
+                .unwrap()
+                .unwrap();
+            let mut policy = crate::api::UserPolicy::default();
+            change(&mut policy);
+            user.policy = Some(sqlx::types::Json(policy));
+            user.save(db)
+                .await
+                .unwrap();
+        };
+        let (get, ids) = (&get, [kids.id, adult.id, plain.id]);
+        // The listed names, and which of the three channels open by id.
+        let check = |listed: &'static [&'static str], opens: [bool; 3]| async move {
+            let body: serde_json::Value = get("/livetv/channels".to_string())
+                .await
+                .json();
+            assert_eq!(names(&body), listed);
+            assert_eq!(body["TotalRecordCount"], listed.len());
+            for (id, visible) in ids
+                .into_iter()
+                .zip(opens)
+            {
+                let request = get(format!("/livetv/channels/{id}"));
+                if visible {
+                    request
+                        .await
+                        .assert_status_ok();
+                } else {
+                    request
+                        .expect_failure()
+                        .await
+                        .assert_status(http::StatusCode::NOT_FOUND);
+                }
+            }
+        };
+
+        check(&["Kids", "Adult", "Plain"], [true, true, true]).await;
+
+        set_policy(|p| p.blocked_tags = vec!["adult".to_string()]).await;
+        check(&["Kids", "Plain"], [true, false, true]).await;
+
+        set_policy(|p| p.allowed_tags = vec!["kids".to_string()]).await;
+        check(&["Kids"], [true, false, false]).await;
+
+        set_policy(|p| p.max_parental_rating = Some(12)).await;
+        check(&["Kids", "Adult", "Plain"], [true, true, true]).await;
     }
 
     /// The dashboard sends every field of the patch, `null` for the ones it
