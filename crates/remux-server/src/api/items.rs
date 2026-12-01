@@ -10176,7 +10176,7 @@ mod tests {
     async fn person_page_holds_only_the_remote_credits_it_lists() {
         let tmdb = httpmock::MockServer::start_async().await;
         tmdb.mock(|when, then| {
-            when.path("/person/31/combined_credits");
+            when.path("/person/33/combined_credits");
             then.status(200)
                 .json_body(serde_json::json!({
                     "cast": [
@@ -10213,7 +10213,7 @@ mod tests {
         let auth = HeaderValue::from_str(&auth_header_with_token(&token)).unwrap();
         let ctx = &guard.0;
         let external_ids = db::ExternalIds {
-            tmdb: Some(31),
+            tmdb: Some(33),
             ..Default::default()
         };
         let mut person = db::Media {

@@ -3549,7 +3549,11 @@ mod tests {
         crate::integration_test::new_test_server_with_config(crate::Config {
             database_url: Some("sqlite::memory:".into()),
             torrent_http_port: None,
+            // The default peer port range is shared by every test process
+            // and server, so parallel tests clash on it.
+            torrent_peer_port: None,
             disable_dht: true,
+            disable_startup_tasks: true,
             tmdb_base_url: mock.base_url(),
             ..Default::default()
         })
@@ -4556,6 +4560,10 @@ mod tests {
         translated_season.assert_hits(1);
     }
 
+    // The SDK's HTTP cache is process-wide and keyed on the url, and httpmock
+    // pools its servers (so a port, and with it a url, is reused from test to
+    // test). Each test that mocks person credits therefore uses its own
+    // person id (31, 32 here and 33 in api::items) so no two share a url.
     #[tokio::test]
     async fn person_credits_list_unstored_titles_once_newest_first() {
         let tmdb = httpmock::MockServer::start();
@@ -4643,7 +4651,7 @@ mod tests {
     async fn person_credits_show_titles_in_the_readers_language() {
         let tmdb = httpmock::MockServer::start();
         let translated = tmdb.mock(|when, then| {
-            when.path("/person/31/combined_credits")
+            when.path("/person/32/combined_credits")
                 .query_param("language", "es");
             then.status(200)
                 .json_body(serde_json::json!({ "cast": [
@@ -4652,7 +4660,7 @@ mod tests {
                 ]}));
         });
         tmdb.mock(|when, then| {
-            when.path("/person/31/combined_credits")
+            when.path("/person/32/combined_credits")
                 .query_param("language", "en");
             then.status(200)
                 .json_body(serde_json::json!({ "cast": [
@@ -4667,7 +4675,7 @@ mod tests {
             title: "Tom Hanks".into(),
             kind: db::MediaKind::Person,
             external_ids: db::ExternalIds {
-                tmdb: Some(31),
+                tmdb: Some(32),
                 ..Default::default()
             },
             ..Default::default()
