@@ -1543,6 +1543,12 @@ pub async fn start_transcode(
 
         loop {
             let args = build_hls_args(&params);
+            // Whether this run decodes on the GPU. Software tone mapping and a
+            // CPU subtitle overlay already decode on the CPU, so a failure
+            // there has no GPU decode to drop.
+            let hw_decoded = args
+                .iter()
+                .any(|a| a == "-hwaccel");
             debug!(
                 "ffmpeg args: {}",
                 crate::playback::probe::redact_urls_in(&args.join(" "))
@@ -1612,6 +1618,7 @@ pub async fn start_transcode(
             // software encoding.
             if !sw_fallback
                 && using_hw
+                && hw_decoded
                 && matches!(&result, Some(Ok(s)) if !s.success())
                 && params
                     .accelerator
