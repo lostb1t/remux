@@ -1840,11 +1840,11 @@ pub struct StreamGroupData {
 }
 
 /// When each addon last fetched streams for an item: item id → addon id →
-/// fetch time. Only the last minute decides whether to fetch again
-/// (`STREAMS_TTL_SECS`), and a restart just fetches once more, so it lives in
-/// memory. Entries outlast that minute so an addon whose latest fetch
-/// returned nothing keeps its older rows hidden; rows older than a day are
-/// deleted anyway.
+/// fetch time. Only the server's `stream_ttl_secs` (60 s by default, an hour
+/// at most) decides whether to fetch again, and a restart just fetches once
+/// more, so it lives in memory. Entries outlast that TTL so an addon whose
+/// latest fetch returned nothing keeps its older rows hidden; rows older than
+/// a day are deleted anyway.
 static STREAM_FETCHES: LazyLock<
     moka::sync::Cache<Uuid, Arc<HashMap<Uuid, NaiveDateTime>>>,
 > = LazyLock::new(|| {
