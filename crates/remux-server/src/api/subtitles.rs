@@ -1231,6 +1231,20 @@ pub(crate) fn push_local_sidecars(
         let index = start + offset as i64;
         let mut stream = crate::conversions::subtitle_to_media_stream(sub);
         stream.index = index;
+        // Only a file next to the video belongs to it; subtitles an addon
+        // attached to the stream rank after the file's own tracks.
+        stream.from_addon = !matches!(
+            sub.url,
+            Some(
+                crate::stream::StreamDescriptor::Local(_)
+                    | crate::stream::StreamDescriptor::Opendal { .. }
+            )
+        );
+        // Like appended addon subtitles: one named for another episode stays
+        // listed but is never picked automatically.
+        stream.skip_default_selection = stream.from_addon
+            && crate::subtitle_selection::release_fit(sub, provider_filename(source))
+                == crate::subtitle_selection::ReleaseFit::OtherEpisode;
         // Clients without PlaybackInfo's DeliveryUrl tell the format by it.
         stream.path = sub
             .filename
@@ -2055,10 +2069,7 @@ pub(crate) fn append_external_subtitles(
             device_profile,
             dedup,
         );
-        let wants_default = !sub_langs.is_empty()
-            && source
-                .default_subtitle_stream_index
-                .is_none();
+        let source_filename = provider_filename(source).map(str::to_owned);
         for (i, sub) in scored
             .into_iter()
             .enumerate()
@@ -2070,21 +2081,19 @@ pub(crate) fn append_external_subtitles(
                 "/Videos/{item_id}/{source_id}/Subtitles/{idx}/0/Stream.vtt?ApiKey={api_key}",
                 source_id = source.id,
             ));
-            // Local sidecars outside the preferred languages stay listed but
-            // are never promoted to the default.
-            let in_preferred_language = sub_langs
-                .iter()
-                .any(|lang| {
-                    crate::subtitle_selection::normalized_language(Some(lang))
-                        == crate::subtitle_selection::normalized_language(
-                            sub.lang
-                                .as_deref(),
-                        )
-                });
-            if wants_default && i == 0 && in_preferred_language {
-                stream.is_default = true;
-                source.default_subtitle_stream_index = Some(next_idx);
-            }
+            // No default is chosen here: the list is ranked (release match,
+            // then the addon's own order), and the user's subtitle mode picks
+            // from it in `resolve_default_streams_remembering`. A subtitle
+            // named for another episode stays listed but is never picked.
+            // A sidecar belongs to the file like its own tracks; everything
+            // else an addon offers ranks after the file's own subtitles.
+            stream.from_addon = !crate::subtitle_selection::is_local_sidecar(
+                sub,
+                source_filename.as_deref(),
+            );
+            stream.skip_default_selection =
+                crate::subtitle_selection::release_fit(sub, source_filename.as_deref())
+                    == crate::subtitle_selection::ReleaseFit::OtherEpisode;
             source
                 .media_streams
                 .push(stream);
@@ -2545,7 +2554,15 @@ mod tests {
             "key",
             DEDUP_ON,
         );
-        assert_eq!(sources[0].default_subtitle_stream_index, Some(1));
+        // Appending only lists and ranks; the user's subtitle mode picks the
+        // default later, in `resolve_default_streams_remembering`.
+        assert_eq!(sources[0].default_subtitle_stream_index, None);
+        assert!(
+            sources[0]
+                .media_streams
+                .iter()
+                .all(|s| !s.is_default)
+        );
     }
 
     #[test]

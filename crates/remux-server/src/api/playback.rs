@@ -6222,7 +6222,7 @@ mod tests {
                 http::header::AUTHORIZATION,
                 HeaderValue::from_str(&auth).unwrap(),
             )
-            .json(&default_user_config())
+            .json(&user_config_with(json!({ "SubtitleMode": "Always" })))
             .await;
 
         let resp = server
@@ -6345,7 +6345,7 @@ mod tests {
                 HeaderValue::from_str(&auth).unwrap(),
             )
             .json(&user_config_with(
-                json!({ "SubtitleLanguagePreference": "" }),
+                json!({ "SubtitleLanguagePreference": "", "SubtitleMode": "Always" }),
             ))
             .await;
 
@@ -6420,7 +6420,7 @@ mod tests {
                 http::header::AUTHORIZATION,
                 HeaderValue::from_str(&auth).unwrap(),
             )
-            .json(&default_user_config())
+            .json(&user_config_with(json!({ "SubtitleMode": "Always" })))
             .await;
 
         let resp = server
