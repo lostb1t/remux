@@ -247,6 +247,7 @@ fn field_label(key: &str) -> &'static str {
         "collection_member" => "Collection",
         "favorite" => "Favorite",
         "watchlist" => "Watchlist",
+        "in_progress" => "In Progress",
         "played" => "Played",
         "upcoming" => "Upcoming",
         "media_kind" => "Media Kind",
@@ -383,6 +384,9 @@ fn rule_to_raw(rule: &FilterRule) -> (String, String, String) {
         }
         FilterRule::Watchlist { value } => {
             ("watchlist".into(), String::new(), value.to_string())
+        }
+        FilterRule::InProgress { value } => {
+            ("in_progress".into(), String::new(), value.to_string())
         }
         FilterRule::Played { value } => {
             ("played".into(), String::new(), value.to_string())
@@ -550,6 +554,9 @@ fn raw_to_rule(field: &str, op: &str, value_str: &str) -> FilterRule {
             value: value_str == "true",
         },
         "watchlist" => FilterRule::Watchlist {
+            value: value_str == "true",
+        },
+        "in_progress" => FilterRule::InProgress {
             value: value_str == "true",
         },
         "played" => FilterRule::Played {
@@ -949,7 +956,7 @@ pub fn FilterRuleRow(
     let is_parental_rating = field_val == "parental_rating";
     let is_catalog = field_val == "catalog";
     // Yes/No fields: one rule per field, no operator.
-    let boolean_field = ["favorite", "watchlist", "played", "upcoming"]
+    let boolean_field = ["favorite", "watchlist", "in_progress", "played", "upcoming"]
         .into_iter()
         .find(|field| *field == field_val);
     let is_media_kind = field_val == "media_kind";
@@ -1056,6 +1063,7 @@ pub fn FilterRuleRow(
                 if show_field("collection_tag")  { option { value: "collection_tag",   selected: field_val == "collection_tag",   { field_label("collection_tag") } } }
                 if show_field("favorite")        { option { value: "favorite",         selected: field_val == "favorite",         { field_label("favorite") } } }
                 if show_field("watchlist")       { option { value: "watchlist",        selected: field_val == "watchlist",        { field_label("watchlist") } } }
+                if show_field("in_progress")     { option { value: "in_progress",      selected: field_val == "in_progress",      { field_label("in_progress") } } }
                 if show_field("played")         { option { value: "played",          selected: field_val == "played",          { field_label("played") } } }
                 if show_field("upcoming")        { option { value: "upcoming",         selected: field_val == "upcoming",         { field_label("upcoming") } } }
                 if show_field("media_kind")      { option { value: "media_kind",       selected: field_val == "media_kind",       { field_label("media_kind") } } }

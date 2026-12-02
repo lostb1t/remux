@@ -11161,7 +11161,44 @@ fn filter_rule_to_sql(
             Some((format!("media.kind IN ({list})"), negated))
         }
         R::MediaKind { .. } => None,
+        R::InProgress { value } => {
+            // Progress is one user's. With no requesting user nothing is in
+            // progress, rather than anything anyone has started.
+            let sql = user_id.map_or_else(|| "0".to_string(), in_progress_sql);
+            Some((sql, !*value))
+        }
     }
+}
+
+/// SQL for "`user_id` has started this and not finished it": a movie or
+/// episode with a resume position, or a series with a played or partly watched
+/// episode and an aired episode outside the specials they haven't played.
+///
+/// Both halves start from the user's own state rows (`idx_ums_user_play_state`);
+/// only the series they started are checked for an unplayed episode, through
+/// `idx_media_kind_grandparent`.
+fn in_progress_sql(user_id: &Uuid) -> String {
+    format!(
+        "media.id IN (\
+          SELECT ums.media_id FROM user_media_state ums \
+          WHERE ums.user_id = X'{0}' AND ums.playback_position > 0 \
+          UNION \
+          SELECT started.series_id FROM (\
+            SELECT DISTINCT ep.grandparent_id AS series_id FROM user_media_state ums \
+            CROSS JOIN media ep ON ep.id = ums.media_id \
+            WHERE ums.user_id = X'{0}' \
+              AND (ums.play_count > 0 OR ums.playback_position > 0) \
+              AND ep.kind = 'episode' AND ep.grandparent_id IS NOT NULL) started \
+          WHERE EXISTS (SELECT 1 FROM media unplayed \
+            WHERE unplayed.kind = 'episode' \
+              AND unplayed.grandparent_id = started.series_id \
+              AND COALESCE(unplayed.parent_idx, 1) <> 0 \
+              AND unplayed.released_at <= datetime('now') \
+              AND NOT EXISTS (SELECT 1 FROM user_media_state seen \
+                WHERE seen.user_id = X'{0}' AND seen.media_id = unplayed.id \
+                  AND seen.play_count > 0)))",
+        user_id.simple()
+    )
 }
 
 fn build_episode_relations_from_ep(
@@ -18251,6 +18288,250 @@ mod played_filter_plan_tests {
                 .unwrap();
             assert_eq!(rows.len(), expected, "{label}");
         }
+    }
+}
+
+#[cfg(test)]
+mod in_progress_rule_tests {
+    use super::*;
+    use remux_sdks::remux::{
+        CollectionFilter, FilterGroup, FilterMatchMode, FilterRule,
+    };
+
+    async fn insert(
+        db: &sqlx::SqlitePool,
+        kind: MediaKind,
+        title: &str,
+        edit: impl FnOnce(&mut Media),
+    ) -> Media {
+        let id = Uuid::new_v4();
+        let mut media = Media {
+            id,
+            title: title.to_string(),
+            external_ids: ExternalIds {
+                imdb: NonEmptyString::try_new(format!(
+                    "tt{}",
+                    id.as_u128() % 10_000_000
+                ))
+                .ok(),
+                ..Default::default()
+            },
+            kind,
+            ..Default::default()
+        };
+        edit(&mut media);
+        media
+            .save(db)
+            .await
+            .unwrap();
+        media
+    }
+
+    /// An episode of `series` in season `season`, aired `days_ago` days ago
+    /// (negative: still to air).
+    async fn episode(
+        db: &sqlx::SqlitePool,
+        series: &Media,
+        season: i64,
+        number: i64,
+        days_ago: i64,
+    ) -> Media {
+        let title = format!("{} S{season}E{number}", series.title);
+        insert(db, MediaKind::Episode, &title, |m| {
+            m.parent_id = Some(series.id);
+            m.grandparent_id = Some(series.id);
+            m.parent_idx = Some(season);
+            m.idx = Some(number);
+            m.released_at = Some(
+                (chrono::Utc::now() - chrono::Duration::days(days_ago)).naive_utc(),
+            );
+        })
+        .await
+    }
+
+    async fn progress(
+        db: &sqlx::SqlitePool,
+        user_id: Uuid,
+        media_id: Uuid,
+        play_count: i64,
+        position: i64,
+    ) {
+        sqlx::query(
+            "INSERT INTO user_media_state (user_id, media_id, play_count, playback_position) \
+             VALUES (?1, ?2, ?3, ?4)",
+        )
+        .bind(user_id)
+        .bind(media_id)
+        .bind(play_count)
+        .bind(position)
+        .execute(db)
+        .await
+        .unwrap();
+    }
+
+    async fn titles(
+        db: &sqlx::SqlitePool,
+        kind: MediaKind,
+        value: bool,
+        user_id: Option<Uuid>,
+    ) -> Vec<String> {
+        let filter = CollectionFilter {
+            groups: vec![FilterGroup {
+                rules: vec![FilterRule::InProgress { value }],
+                match_mode: FilterMatchMode::All,
+            }],
+            match_mode: FilterMatchMode::All,
+        };
+        Media::get_by_filter(
+            db,
+            &MediaFilter {
+                kind: Some(vec![kind]),
+                filter_rules: Some(filter),
+                user_id,
+                sort_by: vec![api::ItemSortBy::SortName],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .records
+        .into_iter()
+        .map(|m| m.title)
+        .collect()
+    }
+
+    #[tokio::test]
+    async fn in_progress_movies_are_the_requesting_users_resumable_ones() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        let (me, other) = (Uuid::new_v4(), Uuid::new_v4());
+        let mine = insert(db, MediaKind::Movie, "Mine", |_| {}).await;
+        let theirs = insert(db, MediaKind::Movie, "Theirs", |_| {}).await;
+        let finished = insert(db, MediaKind::Movie, "Finished", |_| {}).await;
+        insert(db, MediaKind::Movie, "Untouched", |_| {}).await;
+        progress(db, me, mine.id, 0, 600).await;
+        progress(db, other, theirs.id, 0, 300).await;
+        progress(db, me, finished.id, 1, 0).await;
+
+        assert_eq!(
+            titles(db, MediaKind::Movie, true, Some(me)).await,
+            ["Mine"],
+            "another user's resume position must not show"
+        );
+        assert_eq!(
+            titles(db, MediaKind::Movie, false, Some(me)).await,
+            ["Finished", "Theirs", "Untouched"]
+        );
+        assert_eq!(
+            titles(db, MediaKind::Movie, true, Some(other)).await,
+            ["Theirs"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_series_is_in_progress_until_every_aired_episode_is_played() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        let (me, other) = (Uuid::new_v4(), Uuid::new_v4());
+
+        // Started: one of two aired episodes played.
+        let started = insert(db, MediaKind::Series, "Started", |_| {}).await;
+        let s1 = episode(db, &started, 1, 1, 30).await;
+        episode(db, &started, 1, 2, 20).await;
+        progress(db, me, s1.id, 1, 0).await;
+
+        // Partly watched: the only aired episode has a resume position.
+        let partly = insert(db, MediaKind::Series, "Partly", |_| {}).await;
+        let p1 = episode(db, &partly, 1, 1, 30).await;
+        progress(db, me, p1.id, 0, 900).await;
+
+        // Caught up: every aired episode played. A special and an episode
+        // that hasn't aired yet don't count.
+        let caught_up = insert(db, MediaKind::Series, "CaughtUp", |_| {}).await;
+        let c1 = episode(db, &caught_up, 1, 1, 30).await;
+        let c2 = episode(db, &caught_up, 1, 2, 20).await;
+        episode(db, &caught_up, 0, 1, 25).await;
+        episode(db, &caught_up, 1, 3, -7).await;
+        progress(db, me, c1.id, 1, 0).await;
+        progress(db, me, c2.id, 2, 0).await;
+
+        // Never started.
+        let untouched = insert(db, MediaKind::Series, "Untouched", |_| {}).await;
+        episode(db, &untouched, 1, 1, 30).await;
+
+        assert_eq!(
+            titles(db, MediaKind::Series, true, Some(me)).await,
+            ["Partly", "Started"]
+        );
+        assert_eq!(
+            titles(db, MediaKind::Series, false, Some(me)).await,
+            ["CaughtUp", "Untouched"]
+        );
+        assert!(
+            titles(db, MediaKind::Series, true, Some(other))
+                .await
+                .is_empty(),
+            "another user's progress must not show"
+        );
+    }
+
+    #[tokio::test]
+    async fn without_a_user_nothing_is_in_progress() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        let item = insert(db, MediaKind::Movie, "Started", |_| {}).await;
+        progress(db, Uuid::new_v4(), item.id, 0, 600).await;
+
+        assert!(
+            titles(db, MediaKind::Movie, true, None)
+                .await
+                .is_empty()
+        );
+        assert_eq!(titles(db, MediaKind::Movie, false, None).await, ["Started"]);
+    }
+
+    /// The rule starts from the user's own state rows and only looks up
+    /// episodes of the series they started, never scanning every episode.
+    #[tokio::test]
+    async fn in_progress_rule_starts_from_the_users_state() {
+        use sqlx::Row;
+        let db = crate::db::connect("sqlite::memory:", 10_000)
+            .await
+            .unwrap();
+        crate::db::migrate(&db)
+            .await
+            .unwrap();
+        let sql = in_progress_sql(&Uuid::new_v4());
+        let plan = sqlx::query(&format!(
+            "EXPLAIN QUERY PLAN SELECT id FROM media WHERE kind = 'series' AND {sql}"
+        ))
+        .fetch_all(&db)
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.get::<String, _>(3))
+        .collect::<Vec<_>>()
+        .join("\n");
+        assert!(plan.contains("idx_ums_user_play_state"), "{plan}");
+        assert!(plan.contains("idx_media_kind_grandparent"), "{plan}");
+        assert!(
+            !plan
+                .lines()
+                .any(|l| l.trim_start_matches(['|', '-', '`', ' ']) == "SCAN unplayed"),
+            "{plan}"
+        );
     }
 }
 

@@ -4594,6 +4594,13 @@ pub enum FilterRule {
     Played {
         value: bool,
     },
+    /// Matches what the requesting user has started but not finished: a movie
+    /// or episode with a resume position, or a series with a played or partly
+    /// watched episode and an aired episode (specials aside) they haven't
+    /// played. Without a requesting user nothing is in progress.
+    InProgress {
+        value: bool,
+    },
     /// Matches items whose media kind is (or is not) in the given set.
     /// Accepted values: "movie", "series", "music", "live_tv".
     /// "music" expands to track/album/artist/musicgenre; "live_tv" to tvchannel/tvprogram.
@@ -4646,7 +4653,8 @@ impl CollectionFilter {
             .any(|r| {
                 matches!(
                     r,
-                    FilterRule::Favorite { .. }
+                    FilterRule::InProgress { .. }
+                        | FilterRule::Favorite { .. }
                         | FilterRule::Watchlist { .. }
                         | FilterRule::Played { .. }
                 )
@@ -10518,6 +10526,7 @@ mod tests {
             }],
             ..Default::default()
         };
+        assert!(with(FilterRule::InProgress { value: true }).is_per_user());
         assert!(with(FilterRule::Watchlist { value: true }).is_per_user());
         assert!(with(FilterRule::Favorite { value: true }).is_per_user());
         assert!(with(FilterRule::Played { value: false }).is_per_user());
@@ -10534,6 +10543,14 @@ mod tests {
             serde_json::to_value(&rule).unwrap(),
             serde_json::json!({"field": "watchlist", "value": true})
         );
+    }
+
+    #[test]
+    fn in_progress_rule_round_trips_as_a_snake_case_field() {
+        let json = serde_json::json!({"field": "in_progress", "value": true});
+        let rule: FilterRule = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(rule, FilterRule::InProgress { value: true });
+        assert_eq!(serde_json::to_value(&rule).unwrap(), json);
     }
 
     #[test]
