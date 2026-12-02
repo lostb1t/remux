@@ -2974,6 +2974,24 @@ pub fn lang_to_two_letter(lang: &str) -> Option<String> {
 /// Jellyfin clients serialize unset preferences as `""` (empty string), which
 /// must be treated the same as `null`: the preference is unset, so the server's
 /// global metadata-language fallback may fire.
+/// The subtitle languages a user prefers, as two-letter codes: their own
+/// preference, else the server's metadata language. Empty means any language.
+fn preferred_subtitle_languages(
+    user: &UserConfiguration,
+    server_metadata_language: Option<&str>,
+) -> Vec<String> {
+    let preference = if lang_pref_set(&user.subtitle_language_preference) {
+        user.subtitle_language_preference
+            .as_deref()
+    } else {
+        server_metadata_language
+    };
+    preference
+        .and_then(lang_to_two_letter)
+        .into_iter()
+        .collect()
+}
+
 pub fn lang_pref_set(pref: &Option<String>) -> bool {
     pref.as_deref()
         .is_some_and(|s| {
@@ -3026,6 +3044,7 @@ impl MediaSourceInfo {
     fn best_subtitle_for_language(&self, target: &str) -> Option<&MediaStream> {
         let matches_lang = |s: &&MediaStream| {
             matches!(s.type_, MediaStreamType::Subtitle)
+                && !s.skip_default_selection
                 && s.language
                     .as_deref()
                     .and_then(lang_to_two_letter)
@@ -3057,8 +3076,10 @@ impl MediaSourceInfo {
     ///   client-requested → remembered → audio_language_preference →
     ///   container embedded default → first audio track.
     /// Subtitle precedence (independent of `play_default_audio_track`):
-    ///   client-requested → remembered → subtitle_language_preference →
-    ///   server metadata-language fallback → container embedded default → subtitle mode.
+    ///   client-requested → remembered (not in mode "None") → the user's
+    ///   subtitle mode over their preferred languages (their preference, else
+    ///   the server metadata language), as Jellyfin's
+    ///   `GetDefaultSubtitleStreamIndex`.
     /// Per-stream `is_default` flags are container metadata and are never modified.
     pub fn resolve_default_streams(
         &mut self,
@@ -3122,7 +3143,6 @@ impl MediaSourceInfo {
         let mut subtitle_decided = false;
         // The user last watched without subtitles: no subtitle mode turns them
         // back on.
-        let mut subtitles_remembered_off = false;
 
         // --- client explicit selection wins ---
         if client_wants_audio {
@@ -3153,12 +3173,15 @@ impl MediaSourceInfo {
                 audio_decided = true;
             }
         }
-        if !client_wants_subtitle && user.remember_subtitle_selections {
+        // Subtitle mode "None" turns remembered subtitles off too, as in
+        // Jellyfin's `SetDefaultSubtitleStreamIndex`.
+        let remember_subtitles = user.remember_subtitle_selections
+            && user.subtitle_mode != SubtitleMode::None;
+        if !client_wants_subtitle && remember_subtitles {
             match &languages.subtitle {
                 Some(RememberedSubtitle::Off) => {
                     self.default_subtitle_stream_index = None;
                     subtitle_decided = true;
-                    subtitles_remembered_off = true;
                 }
                 Some(RememberedSubtitle::Language(lang)) => {
                     if let Some(stream) = self.best_subtitle_for_language(lang) {
@@ -3193,7 +3216,7 @@ impl MediaSourceInfo {
             && languages
                 .subtitle
                 .is_none()
-            && user.remember_subtitle_selections
+            && remember_subtitles
         {
             if let Some(idx) = remembered_subtitle {
                 if self.stream_exists(idx, MediaStreamType::Subtitle) {
@@ -3251,36 +3274,6 @@ impl MediaSourceInfo {
             }
         }
 
-        // --- subtitle_language_preference ---
-        // Overrides the container default when it matches; the server fallback
-        // below only fires when the user has no preference at all.
-        if !subtitle_decided && lang_pref_set(&user.subtitle_language_preference) {
-            if let Some(ref pref) = user.subtitle_language_preference {
-                let pref_two = lang_to_two_letter(pref);
-                if let Some(ref target) = pref_two {
-                    if let Some(stream) = self.best_subtitle_for_language(target) {
-                        self.default_subtitle_stream_index = Some(stream.index);
-                        subtitle_decided = true;
-                    }
-                }
-            }
-        }
-
-        // --- server preferred_metadata_language fallback ---
-        // Only fires when the user has no SubtitleLanguagePreference configured
-        // at all (empty string counts as unset).
-        if !subtitle_decided && !lang_pref_set(&user.subtitle_language_preference) {
-            if let Some(pref) = server_metadata_language {
-                let pref_two = lang_to_two_letter(pref);
-                if let Some(ref target) = pref_two {
-                    if let Some(stream) = self.best_subtitle_for_language(target) {
-                        self.default_subtitle_stream_index = Some(stream.index);
-                        subtitle_decided = true;
-                    }
-                }
-            }
-        }
-
         // --- container default, then the first audio track ---
         // A stream flagged `default` in the container comes first. Without
         // one (MPEG-TS, so every live channel, never flags a track), the
@@ -3302,112 +3295,136 @@ impl MediaSourceInfo {
                     .map(|s| s.index);
             }
         }
-        // A subtitle choice already made, "off" included, is not second-guessed.
-        if !subtitle_decided
-            && self
-                .default_subtitle_stream_index
-                .is_none()
-        {
-            if let Some(s) = self.default_subtitle_stream() {
-                self.default_subtitle_stream_index = Some(s.index);
-            }
-        }
-
-        // --- subtitle_mode ---
-        if !subtitles_remembered_off {
-            self.apply_subtitle_mode(&user.subtitle_mode);
+        // --- subtitle mode ---
+        // Jellyfin's `MediaStreamSelector.GetDefaultSubtitleStreamIndex`: a
+        // choice already made ("off" included) stands, everything else is the
+        // user's subtitle mode over their preferred languages.
+        if !subtitle_decided {
+            let preferred =
+                preferred_subtitle_languages(user, server_metadata_language);
+            let audio_language = self
+                .default_audio_stream_index
+                .and_then(|idx| {
+                    self.media_streams
+                        .iter()
+                        .find(|s| {
+                            s.index == idx && matches!(s.type_, MediaStreamType::Audio)
+                        })
+                })
+                .and_then(|s| {
+                    s.language
+                        .as_deref()
+                })
+                .and_then(lang_to_two_letter);
+            self.default_subtitle_stream_index = self.subtitle_for_mode(
+                &user.subtitle_mode,
+                &preferred,
+                audio_language.as_deref(),
+            );
         }
     }
 
-    /// Modes only decide the *selection* (`default_subtitle_stream_index`); the
-    /// container's per-stream `is_default` flags are metadata and are left
-    /// untouched.
-    fn apply_subtitle_mode(&mut self, mode: &SubtitleMode) {
-        match mode {
-            SubtitleMode::None => {
-                // Never auto-show subtitles
-                self.default_subtitle_stream_index = None;
-            }
-            SubtitleMode::Always => {
-                // If no subtitle is already selected, pick the first non-forced
-                // subtitle.
-                if self
-                    .default_subtitle_stream_index
-                    .is_none()
-                {
-                    let idx = self
-                        .media_streams
+    /// The subtitle Jellyfin's `GetDefaultSubtitleStreamIndex` picks for
+    /// `mode`. Streams are ordered external first (a file next to the video,
+    /// or an addon subtitle ranked for this release), then the file's default
+    /// flag, then the preferred languages; equal streams keep their order, so
+    /// the external ranking (release match, then the addon's own order) holds.
+    /// Streams marked [`MediaStream::skip_default_selection`] are never picked.
+    fn subtitle_for_mode(
+        &self,
+        mode: &SubtitleMode,
+        preferred: &[String],
+        audio_language: Option<&str>,
+    ) -> Option<i64> {
+        let language = |s: &MediaStream| {
+            s.language
+                .as_deref()
+                .and_then(lang_to_two_letter)
+        };
+        let undefined = |s: &MediaStream| {
+            s.language
+                .as_deref()
+                .is_none_or(|l| {
+                    l.is_empty()
+                        || ["und", "unknown", "undetermined", "mul", "zxx"]
+                            .iter()
+                            .any(|u| l.eq_ignore_ascii_case(u))
+                })
+        };
+        // An empty preference list means any language, as in Jellyfin.
+        let matches_preferred = |s: &MediaStream| {
+            preferred.is_empty()
+                || language(s).is_some_and(|l| {
+                    preferred
                         .iter()
-                        .find_map(|s| {
-                            if matches!(s.type_, MediaStreamType::Subtitle)
-                                && !s.is_forced
-                            {
-                                Some(s.index)
-                            } else {
-                                None
-                            }
-                        });
-                    if idx.is_some() {
-                        self.default_subtitle_stream_index = idx;
-                    }
-                }
-            }
-            SubtitleMode::OnlyForced => {
-                // Only a forced subtitle may be default; clear any non-forced
-                // default.
-                let forced_idx = self
-                    .media_streams
-                    .iter()
-                    .find_map(|s| {
-                        if matches!(s.type_, MediaStreamType::Subtitle) && s.is_forced {
-                            Some(s.index)
-                        } else {
-                            None
-                        }
-                    });
-                self.default_subtitle_stream_index = forced_idx;
-            }
+                        .any(|p| *p == l)
+                })
+        };
+        let rank = |s: &MediaStream| {
+            language(s)
+                .and_then(|l| {
+                    preferred
+                        .iter()
+                        .position(|p| *p == l)
+                })
+                .unwrap_or(usize::MAX)
+        };
+        let mut sorted: Vec<&MediaStream> = self
+            .media_streams
+            .iter()
+            .filter(|s| {
+                matches!(s.type_, MediaStreamType::Subtitle)
+                    && !s.skip_default_selection
+            })
+            .collect();
+        sorted.sort_by_key(|s| {
+            (
+                !s.is_external,
+                !s.is_default,
+                !(!s.is_forced && matches_preferred(s)),
+                !(s.is_forced && matches_preferred(s)),
+                rank(s),
+                !(s.is_forced && undefined(s)),
+                !s.is_forced,
+                // Not in Jellyfin: text before image, which needs no burn-in.
+                !s.is_text_subtitle_stream(),
+            )
+        });
+        let only_forced = || {
+            sorted
+                .iter()
+                .filter(|s| s.is_forced && (matches_preferred(s) || undefined(s)))
+                .min_by_key(|s| (!matches_preferred(s), !undefined(s)))
+                .copied()
+        };
+        let stream = match mode {
+            SubtitleMode::None => None,
+            SubtitleMode::Default => sorted
+                .iter()
+                .find(|s| s.is_external || s.is_default || s.is_forced)
+                .copied(),
             SubtitleMode::Smart => {
-                // Like Default but clear the selection if the subtitle language
-                // already matches the audio language (no translation needed).
-                if let Some(def_idx) = self.default_subtitle_stream_index {
-                    let audio_lang = self
-                        .media_streams
+                if audio_language.is_some_and(|a| {
+                    preferred
                         .iter()
-                        .find(|s| {
-                            matches!(s.type_, MediaStreamType::Audio)
-                                && Some(s.index) == self.default_audio_stream_index
-                        })
-                        .and_then(|s| {
-                            s.language
-                                .clone()
-                        });
-
-                    let sub_lang = self
-                        .media_streams
+                        .any(|p| p == a)
+                }) {
+                    only_forced()
+                } else {
+                    sorted
                         .iter()
-                        .find(|s| s.index == def_idx)
-                        .and_then(|s| {
-                            s.language
-                                .clone()
-                        });
-
-                    let audio_two = audio_lang
-                        .as_deref()
-                        .and_then(lang_to_two_letter);
-                    let sub_two = sub_lang
-                        .as_deref()
-                        .and_then(lang_to_two_letter);
-
-                    if audio_two.is_some() && audio_two == sub_two {
-                        // Subtitle language matches audio — no need to display it
-                        self.default_subtitle_stream_index = None;
-                    }
+                        .find(|s| matches_preferred(s))
+                        .copied()
                 }
             }
-            // Default: do not alter what was already set by prior steps
-            SubtitleMode::Default => {}
-        }
+            SubtitleMode::Always => sorted
+                .iter()
+                .find(|s| !s.is_forced && matches_preferred(s))
+                .copied()
+                .or_else(only_forced),
+            SubtitleMode::OnlyForced => only_forced(),
+        };
+        stream.map(|s| s.index)
     }
 }
 
@@ -4051,6 +4068,10 @@ pub struct MediaStream {
     #[serde(default)]
     pub is_external: bool,
     pub is_external_url: Option<bool>,
+    /// Server-side only: listed for manual choice but never picked as the
+    /// default subtitle, e.g. an addon subtitle named for another episode.
+    #[serde(skip)]
+    pub skip_default_selection: bool,
     #[serde(default)]
     pub is_forced: bool,
     #[serde(default)]
@@ -9791,11 +9812,13 @@ mod tests {
         assert_eq!(src.default_subtitle_stream_index, Some(4));
     }
 
-    /// User subtitle preference overrides the container default.
+    /// In "Always" mode the user's subtitle language wins.
     #[test]
     fn resolve_subtitle_preference_overrides_container_default() {
         let mut src = source_with_subs();
+        src.media_streams[2].is_default = true; // fra sub flagged
         let mut cfg = user_cfg();
+        cfg.subtitle_mode = SubtitleMode::Always;
         cfg.subtitle_language_preference = Some("eng".to_string());
         src.resolve_default_streams(&cfg, None, None, None, None, None, None);
         assert_eq!(src.default_subtitle_stream_index, Some(4));
@@ -9832,6 +9855,7 @@ mod tests {
             }
         }
         let mut cfg = user_cfg();
+        cfg.subtitle_mode = SubtitleMode::Always;
         cfg.subtitle_language_preference = Some("eng".to_string());
 
         let mut image_first = source(true);
@@ -9852,15 +9876,9 @@ mod tests {
     #[test]
     fn resolve_server_language_fallback() {
         let mut src = source_with_subs();
-        src.resolve_default_streams(
-            &user_cfg(),
-            Some("fr"),
-            None,
-            None,
-            None,
-            None,
-            None,
-        );
+        let mut cfg = user_cfg();
+        cfg.subtitle_mode = SubtitleMode::Always;
+        src.resolve_default_streams(&cfg, Some("fr"), None, None, None, None, None);
         assert_eq!(src.default_subtitle_stream_index, Some(3));
     }
 
@@ -9870,6 +9888,7 @@ mod tests {
     fn resolve_empty_string_pref_is_unset() {
         let mut src = source_with_subs();
         let mut cfg = user_cfg();
+        cfg.subtitle_mode = SubtitleMode::Always;
         cfg.subtitle_language_preference = Some(String::new());
         src.resolve_default_streams(&cfg, Some("fr"), None, None, None, None, None);
         assert_eq!(src.default_subtitle_stream_index, Some(3));
@@ -10282,6 +10301,106 @@ mod tests {
         assert_eq!(range(tagged), VideoRangeType::DoviWithHdr10);
     }
 
+    /// A source with one embedded English subtitle (index 2) and two addon
+    /// subtitles appended after it: Dutch (3) and English (4).
+    fn source_with_addon_subs() -> MediaSourceInfo {
+        let subtitle = |index, lang: &str, is_external| MediaStream {
+            type_: MediaStreamType::Subtitle,
+            index,
+            language: Some(lang.to_string()),
+            codec: Some("subrip".to_string()),
+            is_external,
+            ..Default::default()
+        };
+        MediaSourceInfo {
+            media_streams: vec![
+                MediaStream {
+                    type_: MediaStreamType::Audio,
+                    index: 1,
+                    language: Some("eng".to_string()),
+                    ..Default::default()
+                },
+                subtitle(2, "eng", false),
+                subtitle(3, "nld", true),
+                subtitle(4, "eng", true),
+            ],
+            ..Default::default()
+        }
+    }
+
+    /// Jellyfin's "Default" mode turns on an external subtitle, in the
+    /// preferred language first, and nothing when there is no external,
+    /// default or forced one.
+    #[test]
+    fn default_mode_turns_on_an_external_subtitle_like_jellyfin() {
+        let mut cfg = user_cfg();
+        cfg.subtitle_language_preference = Some("nld".to_string());
+        let mut src = source_with_addon_subs();
+        src.resolve_default_streams(&cfg, None, None, None, None, None, None);
+        assert_eq!(src.default_subtitle_stream_index, Some(3));
+
+        let mut src = source_with_addon_subs();
+        src.media_streams
+            .retain(|s| !s.is_external);
+        src.resolve_default_streams(&cfg, None, None, None, None, None, None);
+        assert_eq!(src.default_subtitle_stream_index, None);
+    }
+
+    /// A subtitle marked `skip_default_selection` (named for another episode)
+    /// stays listed but is never picked.
+    #[test]
+    fn a_subtitle_marked_skip_is_never_the_default() {
+        let mut cfg = user_cfg();
+        cfg.subtitle_mode = SubtitleMode::Always;
+        cfg.subtitle_language_preference = Some("nld".to_string());
+        let mut src = source_with_addon_subs();
+        src.media_streams[2].skip_default_selection = true;
+        src.resolve_default_streams(&cfg, None, None, None, None, None, None);
+        assert_eq!(src.default_subtitle_stream_index, None);
+    }
+
+    /// "Always" takes the first full subtitle in the preferred language,
+    /// external first; "Smart" turns nothing on when the audio is already in
+    /// that language.
+    #[test]
+    fn always_and_smart_follow_the_preferred_language() {
+        let mut cfg = user_cfg();
+        cfg.subtitle_language_preference = Some("eng".to_string());
+        cfg.subtitle_mode = SubtitleMode::Always;
+        let mut src = source_with_addon_subs();
+        src.resolve_default_streams(&cfg, None, None, None, None, None, None);
+        assert_eq!(src.default_subtitle_stream_index, Some(4));
+
+        cfg.subtitle_mode = SubtitleMode::Smart;
+        let mut src = source_with_addon_subs();
+        src.resolve_default_streams(&cfg, None, None, None, None, None, None);
+        assert_eq!(
+            src.default_subtitle_stream_index, None,
+            "audio is English already"
+        );
+
+        cfg.subtitle_language_preference = Some("nld".to_string());
+        let mut src = source_with_addon_subs();
+        src.resolve_default_streams(&cfg, None, None, None, None, None, None);
+        assert_eq!(src.default_subtitle_stream_index, Some(3));
+    }
+
+    /// Subtitle mode "None" also ignores a remembered subtitle, as in
+    /// Jellyfin; a subtitle the client asks for still wins.
+    #[test]
+    fn none_mode_ignores_remembered_subtitles_but_not_a_request() {
+        let mut cfg = user_cfg();
+        cfg.subtitle_mode = SubtitleMode::None;
+        cfg.remember_subtitle_selections = true;
+        let mut src = source_with_addon_subs();
+        src.resolve_default_streams(&cfg, None, None, None, None, None, Some(4));
+        assert_eq!(src.default_subtitle_stream_index, None);
+
+        let mut src = source_with_addon_subs();
+        src.resolve_default_streams(&cfg, None, None, None, Some(3), None, Some(4));
+        assert_eq!(src.default_subtitle_stream_index, Some(3));
+    }
+
     /// A subtitle language preference picks the full track, not a forced-only
     /// one listed before it.
     #[test]
@@ -10304,16 +10423,18 @@ mod tests {
             ..Default::default()
         };
         let mut cfg = user_cfg();
+        cfg.subtitle_mode = SubtitleMode::Always;
         cfg.subtitle_language_preference = Some("eng".to_string());
 
         let mut src = source();
         src.resolve_default_streams(&cfg, None, None, None, None, None, None);
         assert_eq!(src.default_subtitle_stream_index, Some(6));
 
+        // Forced only: the text one of the two forced tracks.
         cfg.subtitle_mode = SubtitleMode::OnlyForced;
         let mut src = source();
         src.resolve_default_streams(&cfg, None, None, None, None, None, None);
-        assert_eq!(src.default_subtitle_stream_index, Some(3));
+        assert_eq!(src.default_subtitle_stream_index, Some(4));
     }
 
     /// Resolving must never rewrite per-stream is_default flags.
