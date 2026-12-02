@@ -8,7 +8,7 @@ use async_trait::async_trait;
 
 use crate::{
     AppContext, db,
-    services::media_tracker::series_of,
+    services::{media_tracker::series_of, stream_service::StreamService},
     signals::{Event, EventType, PlaybackContext, Subscriber},
 };
 
@@ -61,14 +61,17 @@ async fn log_playback(
         (true, false) => "AudioPlayback",
         (true, true) => "AudioPlaybackStopped",
     };
-    let source = match p
-        .media_source_id
-        .as_deref()
-        .and_then(|id| {
-            id.parse()
-                .ok()
-        })
-        .filter(|id| *id != item.id)
+    // The release the PlaybackInfo answer selected, else the named source.
+    // The reported `MediaSourceId` alone is not enough: auto-play answers
+    // stamp the first source with the item id.
+    let source = match StreamService::played_release(
+        ctx,
+        &p.session_id,
+        p.media_id,
+        p.media_source_id
+            .as_deref(),
+    )
+    .filter(|id| *id != item.id)
     {
         Some(id) => db::Media::get_by_id(&ctx.db, &id)
             .await?
@@ -215,6 +218,49 @@ mod tests {
                 .as_deref()
                 .is_some_and(|d| d.ends_with("Position: 1:02:03")),
             "{stopped:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_first_version_keeps_its_source() {
+        let (_s, guard) = new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let movie = seed_movie(ctx).await;
+        let release = seed_episode(ctx).await;
+        // Auto-play: the answer selected `release` and stamped it with the
+        // item id, so the client reports MediaSourceId == item id.
+        ctx.store
+            .save(
+                crate::store_keys::session_selected_stream("play-1", movie.id),
+                release.id,
+                std::time::Duration::from_secs(60),
+            );
+        let sub = PlaybackActivitySubscriber { ctx: ctx.clone() };
+
+        sub.handle(Event::PlaybackStarted(PlaybackContext {
+            session_id: "play-1".into(),
+            media_source_id: Some(
+                movie
+                    .id
+                    .to_string(),
+            ),
+            ..playback(ctx, movie.id).await
+        }))
+        .await
+        .unwrap();
+
+        let (rows, _) = db::ActivityLog::list(&ctx.db, 0, 10, Some("Heat"))
+            .await
+            .unwrap();
+        assert!(
+            rows.first()
+                .and_then(|r| r
+                    .details
+                    .as_deref())
+                .is_some_and(|d| d.contains("Source: The Target")),
+            "{rows:?}"
         );
     }
 
