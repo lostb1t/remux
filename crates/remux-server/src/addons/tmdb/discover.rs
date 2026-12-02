@@ -26,8 +26,6 @@ pub const CFG_KEY: &str = "discover_catalogs";
 const ID_PREFIX: &str = "discover:";
 /// TMDB serves discover pages 1 to 500 only.
 pub const TMDB_LAST_PAGE: u32 = 500;
-const DEFAULT_MAX_PAGES: u32 = 10;
-const DEFAULT_CAP: i64 = 100;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -60,6 +58,9 @@ pub struct DiscoverCatalog {
     pub without_genres: Option<String>,
     /// Series only.
     pub with_networks: Option<String>,
+    /// Series only: TMDB show types, `0` Documentary, `1` News, `2`
+    /// Miniseries, `3` Reality, `4` Scripted, `5` Talk Show, `6` Video.
+    pub with_type: Option<String>,
     pub with_companies: Option<String>,
     /// Movies only.
     pub with_people: Option<String>,
@@ -78,13 +79,21 @@ pub struct DiscoverCatalog {
     pub released_to: Option<NaiveDate>,
     /// Released in the last N days, counted from each refresh.
     pub released_within_days: Option<u32>,
+    /// Released more than N days ago, counted from each refresh.
+    pub released_before_days: Option<u32>,
     /// TMDB sort, `popularity.desc` when unset.
     pub sort_by: Option<String>,
     pub vote_count_min: Option<u32>,
+    pub vote_count_max: Option<u32>,
     pub vote_average_min: Option<f32>,
-    /// Default item cap, changeable per catalog like any other.
+    /// Runtime in minutes (series: episode runtime).
+    pub runtime_min: Option<u32>,
+    pub runtime_max: Option<u32>,
+    /// Default item cap, changeable per catalog like any other; unset
+    /// follows the server's catalog item limit.
     pub cap: Option<i64>,
-    /// Most TMDB pages (20 titles each) one refresh reads.
+    /// Most TMDB pages (20 titles each) one refresh reads, all 500 when
+    /// unset. Paging stops earlier once the cap is reached.
     pub max_pages: Option<u32>,
     /// Keep only titles already in the library, never add new ones.
     #[serde(default)]
@@ -152,7 +161,11 @@ impl DiscoverCatalog {
                 None,
                 self.with_networks
                     .as_ref()
-                    .map(|_| "with_networks"),
+                    .map(|_| "with_networks")
+                    .or(self
+                        .with_type
+                        .as_ref()
+                        .map(|_| "with_type")),
             ),
             DiscoverKind::Series => (
                 self.with_people
@@ -175,6 +188,16 @@ impl DiscoverCatalog {
             && !(1..=TMDB_LAST_PAGE).contains(&pages)
         {
             bail!("discover catalog '{id}': max_pages must be 1 to {TMDB_LAST_PAGE}");
+        }
+        for (field, min, max) in [
+            ("vote_count", self.vote_count_min, self.vote_count_max),
+            ("runtime", self.runtime_min, self.runtime_max),
+        ] {
+            if let (Some(min), Some(max)) = (min, max)
+                && min > max
+            {
+                bail!("discover catalog '{id}': {field}_min is above {field}_max");
+            }
         }
         if let Some(cap) = self.cap
             && cap < 1
@@ -213,10 +236,7 @@ impl DiscoverCatalog {
         CatalogInfo {
             // Defined on purpose, so on until switched off.
             default_enabled: true,
-            default_max_items: Some(
-                self.cap
-                    .unwrap_or(DEFAULT_CAP),
-            ),
+            default_max_items: self.cap,
             collection_media_kind: Some(match kind {
                 db::MediaKind::Movie => db::CollectionMediaKind::Movie,
                 _ => db::CollectionMediaKind::Series,
@@ -233,11 +253,11 @@ impl DiscoverCatalog {
 
     pub fn max_pages(&self) -> u32 {
         self.max_pages
-            .unwrap_or(DEFAULT_MAX_PAGES)
+            .unwrap_or(TMDB_LAST_PAGE)
     }
 
     /// The TMDB request, without the page. `today` anchors
-    /// `released_within_days`.
+    /// `released_within_days` and `released_before_days`.
     pub fn query(&self, today: NaiveDate) -> sdks::tmdb::DiscoverQuery {
         let date = |d: NaiveDate| {
             d.format("%Y-%m-%d")
@@ -248,9 +268,15 @@ impl DiscoverCatalog {
             .map(|days| today - chrono::Days::new(days.into()))
             .max(self.released_from)
             .map(date);
-        let to = self
-            .released_to
-            .map(date);
+        let to = match (
+            self.released_before_days
+                .map(|days| today - chrono::Days::new(days.into())),
+            self.released_to,
+        ) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+        .map(date);
         let mut q = sdks::tmdb::DiscoverQuery {
             sort_by: Some(
                 self.sort_by
@@ -271,6 +297,9 @@ impl DiscoverCatalog {
                 .clone(),
             with_networks: self
                 .with_networks
+                .clone(),
+            with_type: self
+                .with_type
                 .clone(),
             with_companies: self
                 .with_companies
@@ -297,7 +326,10 @@ impl DiscoverCatalog {
                 .with_watch_monetization_types
                 .clone(),
             vote_count_gte: self.vote_count_min,
+            vote_count_lte: self.vote_count_max,
             vote_average_gte: self.vote_average_min,
+            with_runtime_gte: self.runtime_min,
+            with_runtime_lte: self.runtime_max,
             ..Default::default()
         };
         match self.kind {
@@ -507,6 +539,17 @@ mod tests {
         assert!(info.default_enabled);
         assert_eq!(info.default_max_items, Some(300));
         assert_eq!(info.media_kind, Some(db::MediaKind::Series));
+        // Unset, the cap follows the server's catalog limit and paging may
+        // go as deep as TMDB serves.
+        let plain =
+            catalog(serde_json::json!({"id": "p", "name": "P", "kind": "movie"}));
+        assert_eq!(
+            plain
+                .catalog_info()
+                .default_max_items,
+            None
+        );
+        assert_eq!(plain.max_pages(), TMDB_LAST_PAGE);
 
         assert!(
             parse_cfg(&serde_json::json!({}))
@@ -522,6 +565,11 @@ mod tests {
             serde_json::json!([{"id": "a b", "name": "x", "kind": "movie"}]),
             serde_json::json!([{"id": "a", "name": "x", "kind": "movie", "with_networks": "210"}]),
             serde_json::json!([{"id": "a", "name": "x", "kind": "series", "with_people": "1"}]),
+            serde_json::json!([{"id": "a", "name": "x", "kind": "movie", "with_type": "2"}]),
+            serde_json::json!([{"id": "a", "name": "x", "kind": "movie",
+                                "runtime_min": 90, "runtime_max": 60}]),
+            serde_json::json!([{"id": "a", "name": "x", "kind": "movie",
+                                "vote_count_min": 900, "vote_count_max": 30}]),
             serde_json::json!([{"id": "a", "name": "x", "kind": "movie", "max_pages": 501}]),
             serde_json::json!([{"id": "a", "name": "x", "kind": "movie", "sort_by": "popularity"}]),
             serde_json::json!([{"id": "a", "name": "x", "kind": "movie", "typo": 1}]),
@@ -536,7 +584,8 @@ mod tests {
     }
 
     /// Every parameter of a definition reaches the TMDB request, the
-    /// release window under the kind's own date filter.
+    /// release window under the kind's own date filter; the relative bounds
+    /// count from today and the tighter of the two upper bounds wins.
     #[tokio::test]
     async fn parameters_reach_the_tmdb_request() {
         let tmdb = httpmock::MockServer::start();
@@ -556,8 +605,11 @@ mod tests {
                 .query_param("watch_region", "MX")
                 .query_param("with_watch_monetization_types", "flatrate|free")
                 .query_param("primary_release_date.gte", "2025-12-01")
-                .query_param("primary_release_date.lte", "2026-11-30")
+                .query_param("primary_release_date.lte", "2026-11-01")
                 .query_param("vote_count.gte", "50")
+                .query_param("vote_count.lte", "800")
+                .query_param("with_runtime.gte", "60")
+                .query_param("with_runtime.lte", "100")
                 .query_param("vote_average.gte", "6.5");
             then.status(200)
                 .json_body(page(serde_json::json!([{"id": 1, "title": "One"}])));
@@ -566,7 +618,9 @@ mod tests {
             when.path("/discover/tv")
                 .query_param("sort_by", "popularity.desc")
                 .query_param("with_networks", "210|625")
-                .query_param("first_air_date.gte", "2025-12-01");
+                .query_param("with_type", "2")
+                .query_param("first_air_date.gte", "2025-12-01")
+                .query_param("first_air_date.lte", "2026-11-01");
             then.status(200)
                 .json_body(page(serde_json::json!([{"id": 2, "name": "Two"}])));
         });
@@ -584,7 +638,9 @@ mod tests {
             "with_watch_monetization_types": "flatrate|free",
             "released_from": "2020-01-01", "released_within_days": 365,
             "released_to": "2026-11-30",
-            "sort_by": "vote_average.desc", "vote_count_min": 50, "vote_average_min": 6.5
+            "sort_by": "vote_average.desc", "vote_count_min": 50, "vote_count_max": 800,
+            "vote_average_min": 6.5, "runtime_min": 60, "runtime_max": 100,
+            "released_before_days": 30
         }));
         let items: Vec<db::Media> = movie
             .stream(client.clone(), db.clone(), today)
@@ -601,7 +657,8 @@ mod tests {
 
         let series = catalog(serde_json::json!({
             "id": "s", "name": "S", "kind": "series",
-            "with_networks": "210|625", "released_within_days": 365
+            "with_networks": "210|625", "with_type": "2", "released_within_days": 365,
+            "released_before_days": 30
         }));
         let items: Vec<db::Media> = series
             .stream(client, db, today)

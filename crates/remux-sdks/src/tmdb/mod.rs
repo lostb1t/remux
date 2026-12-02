@@ -422,6 +422,8 @@ pub struct DiscoverQuery {
     pub with_origin_country: Option<String>,
     #[serde(rename = "vote_count.gte")]
     pub vote_count_gte: Option<u32>,
+    #[serde(rename = "vote_count.lte")]
+    pub vote_count_lte: Option<u32>,
     #[serde(rename = "vote_average.gte")]
     pub vote_average_gte: Option<f32>,
 
@@ -799,6 +801,7 @@ mod tests {
                 with_runtime_gte: Some(20),
                 with_people: Some("287".into()),
                 vote_count_gte: Some(50),
+                vote_count_lte: Some(800),
                 ..Default::default()
             },
         };
@@ -810,6 +813,7 @@ mod tests {
                 ("first_air_date.gte", "2025-12-01"),
                 ("primary_release_date.lte", "2026-01-01"),
                 ("vote_count.gte", "50"),
+                ("vote_count.lte", "800"),
                 ("with_people", "287"),
                 ("with_runtime.gte", "20"),
             ]
