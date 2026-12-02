@@ -5008,9 +5008,18 @@ impl Media {
             // Both futures boxed: they are large, and inline they would
             // overflow a request's stack in debug builds.
             let pools = Arc::new(Box::pin(for_you_pools(db, filter)).await?);
-            FOR_YOU_POOLS
+            let mut result = FOR_YOU_POOLS
                 .scope(pools, Box::pin(Self::get_by_filter_inner(db, filter)))
-                .await
+                .await?;
+            if let Some(user_id) = filter.user_id {
+                Box::pin(Self::name_recent_seed_rows(
+                    db,
+                    &mut result.records,
+                    &user_id,
+                ))
+                .await;
+            }
+            Ok(result)
         }
         .timeout(std::time::Duration::from_secs(30))
         .await
@@ -6795,12 +6804,13 @@ impl Media {
                     .collect();
             }
             if !smart_coll_data.is_empty() {
-                // A `ForYou` rule reads its pool from FOR_YOU_POOLS. To only
-                // decide whether to hide a collection, ranking is not needed:
-                // with a seed the user almost always has matches, so it is
-                // listed (empty in the rare case all were played); without
-                // one the pool is empty and the rule matches nothing. A count
-                // that is reported ranks the pool first.
+                // A ranked rule (`ForYou`, `RecentSeed`) reads its pool from FOR_YOU_POOLS. To only
+                // decide whether to hide a collection, ranking is not needed
+                // for `ForYou`: with a seed the user almost always has
+                // matches, so it is listed (empty in the rare case all were
+                // played); without one the pool is empty and the rule matches
+                // nothing. `RecentSeed` has its own seed lookup, so it is
+                // always ranked. A count that is reported ranks the pool first.
                 let mut coll_pools = Vec::with_capacity(smart_coll_data.len());
                 let mut seeded = vec![false; smart_coll_data.len()];
                 for (n, (_, kinds, sf)) in smart_coll_data
@@ -6812,7 +6822,20 @@ impl Media {
                             if existence_only
                                 && sf
                                     .for_you_rule()
-                                    .is_some() =>
+                                    .is_some()
+                                && !sf
+                                    .groups
+                                    .iter()
+                                    .flat_map(|g| {
+                                        g.rules
+                                            .iter()
+                                    })
+                                    .any(|r| {
+                                        matches!(
+                                            r,
+                                            sdks::remux::FilterRule::RecentSeed { .. }
+                                        )
+                                    }) =>
                         {
                             seeded[n] = for_you_has_seed(db, &user_id, sf)
                                 .await
@@ -11082,6 +11105,12 @@ tokio::task_local! {
 
 /// How many of the best matches a `ForYou` rule keeps by default.
 const FOR_YOU_LIMIT: usize = 1000;
+/// How many recent plays a `ForYou` taste starts from by default.
+const FOR_YOU_SEEDS: usize = 50;
+/// Plays older than this many days don't count by default.
+const FOR_YOU_WINDOW_DAYS: u32 = 365;
+/// Attributes on more than this share of the titles are dropped by default.
+const FOR_YOU_MAX_SHARE: f64 = 0.25;
 /// Actors billed below this (TMDB order, 0 = top) count for `ForYou`.
 const FOR_YOU_TOP_BILLED: i64 = 5;
 /// The rating (0-10) `ForYou` assumes for a title without one. Providers
@@ -11140,13 +11169,13 @@ impl ForYouParams {
         Some(Self {
             dimension: *dimension,
             seeds: seeds
-                .unwrap_or(50)
+                .unwrap_or(FOR_YOU_SEEDS as u32)
                 .max(1) as usize,
-            window_days: window_days.unwrap_or(365),
+            window_days: window_days.unwrap_or(FOR_YOU_WINDOW_DAYS),
             top_attributes: top_attributes
                 .unwrap_or(if genre { 4 } else { FOR_YOU_TOP_PEOPLE as u32 })
                 .max(1) as usize,
-            max_share: max_share.unwrap_or(0.25),
+            max_share: max_share.unwrap_or(FOR_YOU_MAX_SHARE),
             min_overlap: min_overlap
                 .unwrap_or(if genre { 2 } else { 1 })
                 .max(1),
@@ -11370,12 +11399,13 @@ fn sort_for_you_hits(hits: &mut [ForYouHit]) {
 }
 
 /// Titles of `kind` that share at least `min_overlap` of the weighted
-/// attributes, best first, at most `limit`. The score is the sum of the
-/// shared attributes' weights times the title's rating squared (see
-/// `for_you_rating_sql`; the prior counts 1), so a title rated 3 needs about
-/// five times the shared weight of one rated 7, plus a small
-/// `ln(1 + popularity)` prior. With `people`, a title must also share one of
-/// them (see `for_you_people_role_sql`). Titles `user_id` played are left out, and
+/// attributes (each through its dimension's relations), best first, at most
+/// `limit`. The score is the sum of the shared attributes' weights times the
+/// title's rating squared (see `for_you_rating_sql`; the prior counts 1), so
+/// a title rated 3 needs about five times the shared weight of one rated 7,
+/// plus a small `ln(1 + popularity)` prior. With `people`, a title must also
+/// share one of them (see `for_you_people_role_sql`). Titles `user_id`
+/// played are left out, and
 /// `restrictions` (the requesting user's policy and the query's rating and
 /// tag limits) apply inside the query, so a hidden title never takes a slot.
 ///
@@ -11384,8 +11414,7 @@ fn sort_for_you_hits(hits: &mut [ForYouHit]) {
 async fn rank_by_attributes(
     db: &SqlitePool,
     kind: &str,
-    dimension: sdks::remux::ForYouDimension,
-    weights: &[(Uuid, f64)],
+    weights: &[(sdks::remux::ForYouDimension, Uuid, f64)],
     min_overlap: u32,
     people: &[Uuid],
     user_id: &Uuid,
@@ -11395,11 +11424,20 @@ async fn rank_by_attributes(
     if weights.is_empty() || limit == 0 {
         return Ok(vec![]);
     }
+    let mut dimensions: Vec<sdks::remux::ForYouDimension> = vec![];
+    for (d, ..) in weights {
+        if !dimensions.contains(d) {
+            dimensions.push(*d);
+        }
+    }
     // One pass over the relations of the chosen attributes, on
     // idx_media_relations_right_left. A person can be credited twice on a
-    // title (director and creator); DISTINCT counts them once. Genres and
-    // studios have one relation per title, so they skip it.
-    let distinct = if matches!(dimension, sdks::remux::ForYouDimension::Director) {
+    // title (director and creator, or in two dimensions); DISTINCT counts
+    // them once. Genres and studios have one relation per title, so a single
+    // dimension of them skips it.
+    let distinct = if dimensions.len() > 1
+        || dimensions.contains(&sdks::remux::ForYouDimension::Director)
+    {
         "DISTINCT "
     } else {
         ""
@@ -11412,7 +11450,7 @@ async fn rank_by_attributes(
          COALESCE(mm.popularity_all_time, 0.0) AS popularity \
          FROM (SELECT mr.left_media_id AS id, SUM(CASE mr.right_media_id"
     ));
-    for (id, w) in weights {
+    for (_, id, w) in weights {
         qb.push(" WHEN ");
         qb.push_bind(*id);
         qb.push(" THEN ");
@@ -11423,11 +11461,36 @@ async fn rank_by_attributes(
          FROM media_relations mr WHERE mr.right_media_id IN ("
     ));
     let mut sep = qb.separated(", ");
-    for (id, _) in weights {
+    for (_, id, _) in weights {
         sep.push_bind(*id);
     }
     qb.push(")");
-    qb.push(for_you_role_sql(dimension));
+    if let [dimension] = dimensions[..] {
+        qb.push(for_you_role_sql(dimension));
+    } else {
+        // Each attribute counts only through its own dimension's relations.
+        qb.push(" AND (");
+        for (i, dimension) in dimensions
+            .iter()
+            .enumerate()
+        {
+            if i > 0 {
+                qb.push(" OR ");
+            }
+            qb.push("(mr.right_media_id IN (");
+            let mut sep = qb.separated(", ");
+            for (_, id, _) in weights
+                .iter()
+                .filter(|(d, ..)| d == dimension)
+            {
+                sep.push_bind(*id);
+            }
+            qb.push(")");
+            qb.push(for_you_role_sql(*dimension));
+            qb.push(")");
+        }
+        qb.push(")");
+    }
     qb.push(") mr GROUP BY mr.left_media_id HAVING COUNT(*) >= ");
     qb.push_bind(min_overlap as i64);
     qb.push(") h JOIN media m ON m.id = h.id AND m.kind = ");
@@ -11788,11 +11851,14 @@ async fn for_you_pool(
         if taste.is_empty() || (!people_links.is_empty() && people.is_empty()) {
             continue;
         }
+        let weights: Vec<_> = taste
+            .into_iter()
+            .map(|(id, w)| (p.dimension, id, w))
+            .collect();
         let mut ranked = rank_by_attributes(
             db,
             &kind_str,
-            p.dimension,
-            &taste,
+            &weights,
             p.min_overlap,
             &people,
             user_id,
@@ -11821,8 +11887,8 @@ async fn for_you_pool(
         .collect())
 }
 
-/// The restrictions a `ForYou` ranking applies for `user_id`: the policy and
-/// the query's rating and tag limits, if there are any.
+/// The requesting user's policy and the query's rating and tag limits, for
+/// `rank_by_attributes`; `None` when there are none.
 fn ranking_restrictions(filter: &MediaFilter, user_id: Uuid) -> Option<MediaFilter> {
     let restricts = filter
         .policy_filter
@@ -11878,8 +11944,8 @@ async fn for_you_pools(
     .await
 }
 
-/// The pool of every `ForYou` rule in `rules` for `user_id`, each rule with
-/// its ids, best first.
+/// The pool of every ranked rule (`ForYou` or `RecentSeed`) in `rules` for
+/// `user_id`, each rule with its ids, best first.
 async fn ranked_pools(
     db: &SqlitePool,
     user_id: &Uuid,
@@ -11887,6 +11953,7 @@ async fn ranked_pools(
     kinds: Option<&[MediaKind]>,
     restrictions: Option<&MediaFilter>,
 ) -> Result<Vec<(sdks::remux::FilterRule, Arc<[Uuid]>)>> {
+    use sdks::remux::FilterRule as R;
     let mut pools: Vec<(sdks::remux::FilterRule, Arc<[Uuid]>)> = vec![];
     for rule in rules
         .groups
@@ -11895,7 +11962,7 @@ async fn ranked_pools(
             g.rules
                 .iter()
         })
-        .filter(|r| matches!(r, sdks::remux::FilterRule::ForYou { .. }))
+        .filter(|r| matches!(r, R::ForYou { .. } | R::RecentSeed { .. }))
     {
         if pools
             .iter()
@@ -11903,10 +11970,396 @@ async fn ranked_pools(
         {
             continue;
         }
-        let pool = for_you_pool(db, rule, user_id, kinds, restrictions).await?;
+        let pool = if matches!(rule, R::RecentSeed { .. }) {
+            recent_seed_pool(db, rule, user_id, kinds, restrictions).await?
+        } else {
+            for_you_pool(db, rule, user_id, kinds, restrictions).await?
+        };
         pools.push((rule.clone(), pool.into()));
     }
     Ok(pools)
+}
+
+/// Whether a query on `kinds` lists movies and whether it lists series
+/// (no kinds: both).
+fn lists_movies_and_series(kinds: Option<&[MediaKind]>) -> (bool, bool) {
+    match kinds {
+        Some(k) if !k.is_empty() => (
+            k.contains(&MediaKind::Movie),
+            k.contains(&MediaKind::Series),
+        ),
+        _ => (true, true),
+    }
+}
+
+/// The `count` most recent distinct plays of `user_id` in the last
+/// `window_days`, newest first, as (id, kind, title): movies if `movies`,
+/// series if `series`, an episode counting as its series. Imported history
+/// keeps its watch time, so it counts by age too.
+async fn recent_plays(
+    db: &SqlitePool,
+    user_id: &Uuid,
+    window_days: u32,
+    count: usize,
+    movies: bool,
+    series: bool,
+) -> Result<Vec<(Uuid, String, String)>> {
+    let kinds = match (movies, series) {
+        (true, true) => {
+            "(p.kind IN ('movie', 'series') \
+             OR (p.kind = 'episode' AND p.grandparent_id IS NOT NULL))"
+        }
+        (true, false) => "p.kind = 'movie'",
+        (false, true) => {
+            "(p.kind = 'series' OR (p.kind = 'episode' AND p.grandparent_id IS NOT NULL))"
+        }
+        (false, false) => return Ok(vec![]),
+    };
+    let since = Utc::now().naive_utc() - Duration::days(window_days as i64);
+    Ok(sqlx::query_as(&format!(
+        "SELECT s.id, s.kind, s.title FROM (\
+           SELECT CASE WHEN p.kind = 'episode' THEN p.grandparent_id ELSE p.id END AS id, \
+             MAX(COALESCE(ums.last_played_at, ums.played_at)) AS at \
+           FROM user_media_state ums \
+           CROSS JOIN media p ON p.id = ums.media_id \
+           WHERE ums.user_id = ? AND ums.play_count > 0 \
+             AND COALESCE(ums.last_played_at, ums.played_at) >= ? \
+             AND {kinds} \
+           GROUP BY 1 ORDER BY at DESC, 1 LIMIT ?\
+         ) seed JOIN media s ON s.id = seed.id ORDER BY seed.at DESC, seed.id"
+    ))
+    .bind(user_id)
+    .bind(since)
+    .bind(count as i64)
+    .fetch_all(db)
+    .await?)
+}
+
+/// A `RecentSeed` rule with its defaults filled in.
+#[derive(Debug, Clone, PartialEq)]
+struct RecentSeedParams {
+    seed: sdks::remux::RecentSeedKind,
+    /// From 1.
+    index: usize,
+    window_days: u32,
+    min_overlap: u32,
+    /// `usize::MAX` keeps every match.
+    limit: usize,
+}
+
+impl RecentSeedParams {
+    fn from_rule(rule: &sdks::remux::FilterRule) -> Option<Self> {
+        let sdks::remux::FilterRule::RecentSeed {
+            seed,
+            index,
+            window_days,
+            min_overlap,
+            limit,
+            ..
+        } = rule
+        else {
+            return None;
+        };
+        // A title brings a dozen attributes; one in common (often a genre)
+        // isn't "like it". An attribute seed is the one attribute.
+        let title = matches!(seed, sdks::remux::RecentSeedKind::Title);
+        Some(Self {
+            seed: *seed,
+            index: index
+                .unwrap_or(1)
+                .max(1) as usize,
+            window_days: window_days.unwrap_or(FOR_YOU_WINDOW_DAYS),
+            min_overlap: if title {
+                min_overlap
+                    .unwrap_or(2)
+                    .max(1)
+            } else {
+                1
+            },
+            limit: match limit.unwrap_or(FOR_YOU_LIMIT as u32) {
+                0 => usize::MAX,
+                n => n as usize,
+            },
+        })
+    }
+}
+
+/// The seed of a `RecentSeed` row: a recently played title (with its kind)
+/// or an attribute of the user's recent plays.
+#[derive(Debug, Clone, PartialEq)]
+struct RecentSeed {
+    id: Uuid,
+    /// The played title's kind; `None` for an attribute.
+    title_kind: Option<String>,
+    name: String,
+}
+
+/// Each user's `RecentSeed` seeds: (user, seed kind, index, window, lists
+/// movies, lists series) → seed, or none. A home screen resolves a row's
+/// seed for its name and again for its items; a new play shows within a
+/// minute.
+#[allow(clippy::type_complexity)]
+static RECENT_SEEDS: LazyLock<
+    moka::sync::Cache<
+        (Uuid, sdks::remux::RecentSeedKind, usize, u32, bool, bool),
+        Option<RecentSeed>,
+    >,
+> = LazyLock::new(|| {
+    moka::sync::Cache::builder()
+        .max_capacity(10_000)
+        .time_to_live(std::time::Duration::from_secs(60))
+        .build()
+});
+
+/// `user_id`'s seed for `p`, from plays of movies if `movies` and of series
+/// if `series`. A title seed is the `index`th most recent distinct play; an
+/// attribute seed the `index`th strongest attribute of its dimension in the
+/// user's taste, as `ForYou` weighs it (see `for_you_seeds` and
+/// `for_you_taste`).
+async fn recent_seed(
+    db: &SqlitePool,
+    p: &RecentSeedParams,
+    user_id: &Uuid,
+    movies: bool,
+    series: bool,
+) -> Result<Option<RecentSeed>> {
+    let key = (*user_id, p.seed, p.index, p.window_days, movies, series);
+    if let Some(seed) = RECENT_SEEDS.get(&key) {
+        return Ok(seed);
+    }
+    let seed = match p
+        .seed
+        .dimension()
+    {
+        None => recent_plays(db, user_id, p.window_days, p.index, movies, series)
+            .await?
+            .into_iter()
+            .nth(p.index - 1)
+            .map(|(id, kind, name)| RecentSeed {
+                id,
+                title_kind: Some(kind),
+                name,
+            }),
+        Some(dimension) => {
+            let plays: Vec<ForYouSeed> =
+                for_you_seeds(db, user_id, p.window_days, FOR_YOU_SEEDS.max(p.index))
+                    .await?
+                    .into_iter()
+                    .filter(|s| {
+                        (movies && s.kind == "movie") || (series && s.kind == "series")
+                    })
+                    .collect();
+            let weight: HashMap<Uuid, f64> = plays
+                .iter()
+                .map(|s| (s.id, s.weight))
+                .collect();
+            let play_ids: Vec<Uuid> = plays
+                .iter()
+                .map(|s| s.id)
+                .collect();
+            let seed_attributes: Vec<(f64, Uuid)> =
+                attribute_links(db, &play_ids, dimension)
+                    .await?
+                    .into_iter()
+                    .filter_map(|(title, attribute)| {
+                        Some((*weight.get(&title)?, attribute))
+                    })
+                    .collect();
+            let mut ids: Vec<Uuid> = seed_attributes
+                .iter()
+                .map(|(_, a)| *a)
+                .collect();
+            ids.sort();
+            ids.dedup();
+            // Rarity across the kinds listed.
+            let mut counts: HashMap<Uuid, i64> = HashMap::new();
+            let mut total = 0;
+            for (kind, listed) in
+                [(MediaKind::Movie, movies), (MediaKind::Series, series)]
+            {
+                if !listed || ids.is_empty() {
+                    continue;
+                }
+                let (n, kind_total) =
+                    attribute_counts(db, &kind.to_string(), dimension, &ids).await?;
+                for (id, n) in n {
+                    *counts
+                        .entry(id)
+                        .or_default() += n;
+                }
+                total += kind_total;
+            }
+            let taste = for_you_taste(
+                &seed_attributes,
+                &counts,
+                total,
+                p.index,
+                FOR_YOU_MAX_SHARE,
+            );
+            match taste.get(p.index - 1) {
+                Some((id, _)) => {
+                    let name: Option<String> =
+                        sqlx::query_scalar("SELECT title FROM media WHERE id = ?")
+                            .bind(id)
+                            .fetch_optional(db)
+                            .await?;
+                    name.map(|name| RecentSeed {
+                        id: *id,
+                        title_kind: None,
+                        name,
+                    })
+                }
+                None => None,
+            }
+        }
+    };
+    RECENT_SEEDS.insert(key, seed.clone());
+    Ok(seed)
+}
+
+/// The titles a `RecentSeed` rule recommends to `user_id`, best first. A
+/// title seed ranks titles of its kind by its genres, top-billed cast,
+/// directors and creators, writers and studios, each weighted by rarity
+/// (attributes on more than a quarter of the titles, or on the seed alone,
+/// are dropped); an attribute seed ranks the titles that have it. `kinds`
+/// and `restrictions`, see `for_you_pool`.
+async fn recent_seed_pool(
+    db: &SqlitePool,
+    rule: &sdks::remux::FilterRule,
+    user_id: &Uuid,
+    kinds: Option<&[MediaKind]>,
+    restrictions: Option<&MediaFilter>,
+) -> Result<Vec<Uuid>> {
+    use sdks::remux::ForYouDimension as D;
+    let Some(p) = RecentSeedParams::from_rule(rule) else {
+        return Ok(vec![]);
+    };
+    let (movies, series) = lists_movies_and_series(kinds);
+    let Some(seed) = recent_seed(db, &p, user_id, movies, series).await? else {
+        return Ok(vec![]);
+    };
+    let mut hits = vec![];
+    match (
+        p.seed
+            .dimension(),
+        seed.title_kind
+            .as_deref(),
+    ) {
+        (None, Some(kind)) => {
+            let mut weights = vec![];
+            for dimension in [D::Genre, D::Actor, D::Director, D::Writer, D::Studio] {
+                let ids: Vec<Uuid> = attribute_links(db, &[seed.id], dimension)
+                    .await?
+                    .into_iter()
+                    .map(|(_, a)| a)
+                    .collect();
+                if ids.is_empty() {
+                    continue;
+                }
+                let (counts, total) =
+                    attribute_counts(db, kind, dimension, &ids).await?;
+                for id in ids {
+                    let n = counts
+                        .get(&id)
+                        .copied()
+                        .unwrap_or(0);
+                    if n >= 2 && n as f64 <= FOR_YOU_MAX_SHARE * total as f64 {
+                        weights.push((
+                            dimension,
+                            id,
+                            ((total as f64 + 1.0) / n as f64).ln(),
+                        ));
+                    }
+                }
+            }
+            hits = rank_by_attributes(
+                db,
+                kind,
+                &weights,
+                p.min_overlap,
+                &[],
+                user_id,
+                restrictions,
+                p.limit,
+            )
+            .await?;
+        }
+        (Some(dimension), _) => {
+            for (kind, listed) in
+                [(MediaKind::Movie, movies), (MediaKind::Series, series)]
+            {
+                if listed {
+                    hits.extend(
+                        rank_by_attributes(
+                            db,
+                            &kind.to_string(),
+                            &[(dimension, seed.id, 1.0)],
+                            1,
+                            &[],
+                            user_id,
+                            restrictions,
+                            p.limit,
+                        )
+                        .await?,
+                    );
+                }
+            }
+            sort_for_you_hits(&mut hits);
+            hits.truncate(p.limit);
+        }
+        (None, None) => {}
+    }
+    Ok(hits
+        .into_iter()
+        .map(|h| h.id)
+        .collect())
+}
+
+impl Media {
+    /// Names each `RecentSeed` collection in `records` whose rule has a
+    /// `name` for `user_id`: the template with `{seed}` replaced by the
+    /// user's seed. A collection without a seed for the user keeps its name
+    /// (it has no items, so lists that hide empty collections skip it).
+    async fn name_recent_seed_rows(
+        db: &SqlitePool,
+        records: &mut [Media],
+        user_id: &Uuid,
+    ) {
+        for media in records
+            .iter_mut()
+            .filter(|m| m.kind == MediaKind::Collection)
+        {
+            let Some(rule) = media
+                .parse_smart_filter()
+                .and_then(|f| f.recent_seed_name_rule())
+                .cloned()
+            else {
+                continue;
+            };
+            let (
+                Some(p),
+                sdks::remux::FilterRule::RecentSeed {
+                    name: Some(template),
+                    ..
+                },
+            ) = (RecentSeedParams::from_rule(&rule), &rule)
+            else {
+                continue;
+            };
+            let kinds = media
+                .collection_media_kind
+                .as_ref()
+                .map(CollectionMediaKind::media_kinds);
+            let (movies, series) = lists_movies_and_series(kinds.as_deref());
+            match recent_seed(db, &p, user_id, movies, series).await {
+                Ok(Some(seed)) => media.title = template.replace("{seed}", &seed.name),
+                Ok(None) => {}
+                Err(e) => {
+                    warn!("failed to resolve the seed of collection {}: {e}", media.id)
+                }
+            }
+        }
+    }
 }
 
 /// The ids `rule` ranked for the running `get_by_filter`, best first.
@@ -12331,7 +12784,7 @@ fn filter_rule_to_sql(
             );
             Some((sql, !*value))
         }
-        R::ForYou { .. } => {
+        R::ForYou { .. } | R::RecentSeed { .. } => {
             // Recommendations are one user's: without a requesting user, or
             // with nothing ranked for them, nothing matches.
             let ids = user_id
@@ -17365,6 +17818,423 @@ mod tests {
                     .as_u128())
                 .collect::<Vec<_>>(),
             vec![9, 1, 2, 3]
+        );
+    }
+
+    /// A `RecentSeed` rule.
+    fn recent_seed(
+        seed: remux_sdks::remux::RecentSeedKind,
+        index: u32,
+        name: Option<&str>,
+        min_overlap: Option<u32>,
+    ) -> remux_sdks::remux::FilterRule {
+        remux_sdks::remux::FilterRule::RecentSeed {
+            seed,
+            index: Some(index),
+            name: name.map(str::to_string),
+            window_days: None,
+            min_overlap,
+            limit: None,
+        }
+    }
+
+    /// Library for the `RecentSeed` tests. "Seen" has genre Noir, top-billed
+    /// actor Lead, director Auteur and studio Lot (on no other title, so
+    /// dropped); "Close" and "Rated 18" share all three, "Auteur Film" two,
+    /// "Lead Only" one, and "Played Too" two. Twenty "Filler" movies keep
+    /// each attribute under a quarter of the movies. The series "Show" has
+    /// an episode "Pilot".
+    ///
+    /// User A played "Seen" a day ago, "Pilot" two days ago and "Played Too"
+    /// a month ago; user B played "Pilot" a day ago and "Lead Only" two days
+    /// ago.
+    async fn recent_seed_library(
+        db: &sqlx::SqlitePool,
+    ) -> (uuid::Uuid, uuid::Uuid, HashMap<String, uuid::Uuid>) {
+        let mut ids: HashMap<String, uuid::Uuid> = HashMap::new();
+        for (kind, name) in [
+            (MediaKind::Genre, "Noir"),
+            (MediaKind::Genre, "Drama"),
+            (MediaKind::Studio, "Lot"),
+            (MediaKind::Person, "Lead"),
+            (MediaKind::Person, "Auteur"),
+        ] {
+            let mut m = Media {
+                kind,
+                title: name.into(),
+                ..Default::default()
+            };
+            m.save(db)
+                .await
+                .unwrap();
+            ids.insert(name.into(), m.id);
+        }
+        let lead = ("Lead", Some(RelationRole::Actor), Some(0));
+        let auteur = ("Auteur", Some(RelationRole::Director), None);
+        let noir = ("Noir", None, None);
+        type Link = (&'static str, Option<RelationRole>, Option<i64>);
+        let mut titles: Vec<(MediaKind, String, Vec<Link>)> = vec![
+            (
+                MediaKind::Movie,
+                "Seen".into(),
+                vec![noir, lead, auteur, ("Lot", None, None)],
+            ),
+            (MediaKind::Movie, "Close".into(), vec![noir, lead, auteur]),
+            (
+                MediaKind::Movie,
+                "Rated 18".into(),
+                vec![noir, lead, auteur],
+            ),
+            (MediaKind::Movie, "Auteur Film".into(), vec![noir, auteur]),
+            (MediaKind::Movie, "Lead Only".into(), vec![lead]),
+            (MediaKind::Movie, "Played Too".into(), vec![lead, auteur]),
+            (MediaKind::Series, "Show".into(), vec![]),
+        ];
+        for i in 0..20 {
+            titles.push((
+                MediaKind::Movie,
+                format!("Filler {i:02}"),
+                vec![("Drama", None, None)],
+            ));
+        }
+        let mut links = vec![];
+        for (i, (kind, title, title_links)) in titles
+            .into_iter()
+            .enumerate()
+        {
+            let mut m = media_row(kind, &title, &format!("tt88850{i:02}"));
+            m.certification_age = Some(if title == "Rated 18" { 18 } else { 7 });
+            m.save(db)
+                .await
+                .unwrap();
+            links.extend(
+                title_links
+                    .into_iter()
+                    .map(|(to, role, weight)| MediaRelation {
+                        left_media_id: m.id,
+                        right_media_id: ids[to],
+                        role,
+                        weight,
+                        ..Default::default()
+                    }),
+            );
+            ids.insert(title, m.id);
+        }
+        MediaRelation::upsert(db, &links)
+            .await
+            .unwrap();
+        let mut episode = media_row(MediaKind::Episode, "Pilot", "tt8885099");
+        episode.parent_id = Some(ids["Show"]);
+        episode.grandparent_id = Some(ids["Show"]);
+        episode.parent_idx = Some(1);
+        episode.idx = Some(1);
+        episode
+            .save(db)
+            .await
+            .unwrap();
+        ids.insert("Pilot".into(), episode.id);
+
+        let (a, b) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        for (user, title, days_ago) in [
+            (a, "Seen", 1),
+            (a, "Pilot", 2),
+            (a, "Played Too", 30),
+            (b, "Pilot", 1),
+            (b, "Lead Only", 2),
+        ] {
+            insert_user_state(db, user, ids[title], 1, false).await;
+            sqlx::query(
+                "UPDATE user_media_state SET played_at = ? WHERE user_id = ? AND media_id = ?",
+            )
+            .bind(Utc::now().naive_utc() - Duration::days(days_ago))
+            .bind(user)
+            .bind(ids[title])
+            .execute(db)
+            .await
+            .unwrap();
+        }
+        (a, b, ids)
+    }
+
+    /// The seed is the requesting user's own: the `index`th recent play of
+    /// the kinds listed, or the `index`th strongest attribute of their plays.
+    /// Seeds are cached per user and kinds, so one user's never answers for
+    /// another.
+    #[tokio::test]
+    async fn recent_seed_resolves_per_user() {
+        use remux_sdks::remux::RecentSeedKind as K;
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        let (a, b, ids) = recent_seed_library(db).await;
+        let name = |seed, index, user, movies, series| async move {
+            let p = RecentSeedParams::from_rule(&recent_seed(seed, index, None, None))
+                .unwrap();
+            super::recent_seed(db, &p, &user, movies, series)
+                .await
+                .unwrap()
+                .map(|s| s.name)
+        };
+        // Resolved for A first, then B: the cache keeps them apart.
+        assert_eq!(
+            name(K::Title, 1, a, true, true)
+                .await
+                .as_deref(),
+            Some("Seen")
+        );
+        assert_eq!(
+            name(K::Title, 1, b, true, true)
+                .await
+                .as_deref(),
+            Some("Show")
+        );
+        assert_eq!(
+            name(K::Title, 2, a, true, true)
+                .await
+                .as_deref(),
+            Some("Show")
+        );
+        // Only plays of the kinds listed count.
+        assert_eq!(
+            name(K::Title, 1, b, true, false)
+                .await
+                .as_deref(),
+            Some("Lead Only")
+        );
+        assert_eq!(
+            name(K::Title, 1, a, false, true)
+                .await
+                .as_deref(),
+            Some("Show")
+        );
+        assert_eq!(
+            name(K::Actor, 1, a, true, false)
+                .await
+                .as_deref(),
+            Some("Lead")
+        );
+        assert_eq!(
+            name(K::Director, 1, a, true, false)
+                .await
+                .as_deref(),
+            Some("Auteur")
+        );
+        assert_eq!(
+            name(K::Genre, 1, a, true, false)
+                .await
+                .as_deref(),
+            Some("Noir")
+        );
+        // No seed at that index, and none for a user without plays.
+        assert_eq!(name(K::Title, 4, a, true, true).await, None);
+        assert_eq!(name(K::Actor, 2, a, true, false).await, None);
+        assert_eq!(
+            name(K::Title, 1, uuid::Uuid::new_v4(), true, true).await,
+            None
+        );
+        // Plays at the same time still give one seed per index.
+        let c = uuid::Uuid::new_v4();
+        let at = Utc::now().naive_utc() - Duration::days(1);
+        for title in ["Close", "Auteur Film", "Lead Only"] {
+            insert_user_state(db, c, ids[title], 1, false).await;
+        }
+        sqlx::query("UPDATE user_media_state SET played_at = ? WHERE user_id = ?")
+            .bind(at)
+            .bind(c)
+            .execute(db)
+            .await
+            .unwrap();
+        let mut seeds = vec![];
+        for index in 1..=3 {
+            seeds.extend(name(K::Title, index, c, true, true).await);
+        }
+        seeds.sort();
+        assert_eq!(seeds, vec!["Auteur Film", "Close", "Lead Only"]);
+    }
+
+    /// A title seed ranks the titles sharing at least two of its kept
+    /// attributes (Lot, on "Seen" alone, is dropped), leaves out what the
+    /// user played, applies their restrictions inside the ranking and lists
+    /// the matches best first; an attribute seed lists the titles with it.
+    #[tokio::test]
+    async fn recent_seed_ranks_like_the_seed() {
+        use remux_sdks::remux::RecentSeedKind as K;
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        let (a, b, _) = recent_seed_library(db).await;
+        let movies = |rule, user, tweak: fn(&mut MediaFilter)| async move {
+            titles_matching(db, vec![rule], Some(user), |f| {
+                f.kind = Some(vec![MediaKind::Movie]);
+                tweak(f);
+            })
+            .await
+        };
+        let ranked =
+            |f: &mut MediaFilter| f.sort_by = vec![api::ItemSortBy::SimilarityScore];
+        let mut titles = movies(recent_seed(K::Title, 1, None, None), a, ranked).await;
+        assert_eq!(
+            titles
+                .pop()
+                .as_deref(),
+            Some("Auteur Film"),
+            "{titles:?}"
+        );
+        titles.sort();
+        assert_eq!(titles, vec!["Close", "Rated 18"]);
+        assert_eq!(
+            movies(recent_seed(K::Title, 1, None, None), a, |f| {
+                f.max_parental_rating = Some(12);
+            })
+            .await,
+            vec!["Auteur Film", "Close"]
+        );
+        assert_eq!(
+            movies(recent_seed(K::Actor, 1, None, None), a, |_| {}).await,
+            vec!["Close", "Lead Only", "Rated 18"]
+        );
+        // B's seed is "Lead Only"; one attribute in common is enough here.
+        assert_eq!(
+            movies(recent_seed(K::Title, 1, None, Some(1)), b, |_| {}).await,
+            vec!["Close", "Played Too", "Rated 18", "Seen"]
+        );
+        // No seed: nothing matches.
+        assert!(
+            movies(recent_seed(K::Actor, 2, None, None), a, |_| {})
+                .await
+                .is_empty()
+        );
+        assert!(
+            titles_matching(
+                db,
+                vec![recent_seed(K::Title, 1, None, None)],
+                None,
+                |_| {}
+            )
+            .await
+            .is_empty()
+        );
+    }
+
+    /// Listed for a user, a `RecentSeed` collection with a `name` is named
+    /// after that user's seed, and one without a seed (so without items) is
+    /// left out of lists that hide empty collections. Ranked collections
+    /// with items for the user are listed (their pools are ranked for the
+    /// emptiness check too).
+    #[tokio::test]
+    async fn recent_seed_collections_are_named_per_user() {
+        use remux_sdks::remux::RecentSeedKind as K;
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        let (a, b, _) = recent_seed_library(db).await;
+        let now = Utc::now().naive_utc();
+        for (title, rule) in [
+            (
+                "Because you watched",
+                recent_seed(K::Title, 1, Some("Because you watched {seed}"), Some(1)),
+            ),
+            (
+                "More with",
+                recent_seed(K::Actor, 2, Some("More with {seed}"), None),
+            ),
+            // `ForYou` collections show the same way.
+            (
+                "More for you",
+                remux_sdks::remux::FilterRule::ForYou {
+                    dimension: remux_sdks::remux::ForYouDimension::Genre,
+                    seeds: None,
+                    window_days: None,
+                    top_attributes: None,
+                    max_share: None,
+                    min_overlap: Some(1),
+                    limit: None,
+                },
+            ),
+        ] {
+            let mut c = Media {
+                title: title.into(),
+                kind: MediaKind::Collection,
+                collection_kind: Some(CollectionKind::Smart),
+                collection_media_kind: Some(CollectionMediaKind::Movie),
+                collection_smart_filter: Some(remux_sdks::remux::CollectionFilter {
+                    groups: vec![remux_sdks::remux::FilterGroup {
+                        rules: vec![rule],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                promoted: true,
+                created_at: now,
+                updated_at: now,
+                ..Default::default()
+            };
+            c.save(db)
+                .await
+                .unwrap();
+        }
+        let rows = |user| async move {
+            let mut names: Vec<String> = Media::get_by_filter(
+                db,
+                &MediaFilter {
+                    kind: Some(vec![MediaKind::Collection]),
+                    promoted: Some(true),
+                    exclude_childless: true,
+                    user_id: Some(user),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .records
+            .into_iter()
+            .map(|m| m.title)
+            // Leave out the collections every new server has.
+            .filter(|t| t.starts_with("Because") || t.starts_with("More"))
+            .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(
+            rows(a).await,
+            vec!["Because you watched Seen", "More for you"]
+        );
+        // `ForYou` is listed for any user with a seed, even when nothing
+        // ends up matching.
+        assert_eq!(
+            rows(b).await,
+            vec!["Because you watched Lead Only", "More for you"]
+        );
+        assert!(
+            rows(uuid::Uuid::new_v4())
+                .await
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn recent_seed_params_default_per_kind() {
+        use remux_sdks::remux::RecentSeedKind as K;
+        let p =
+            RecentSeedParams::from_rule(&recent_seed(K::Title, 0, None, None)).unwrap();
+        assert_eq!((p.index, p.min_overlap, p.limit), (1, 2, FOR_YOU_LIMIT));
+        let p = RecentSeedParams::from_rule(&recent_seed(K::Actor, 3, None, Some(4)))
+            .unwrap();
+        assert_eq!((p.index, p.min_overlap), (3, 1));
+        assert!(
+            RecentSeedParams::from_rule(&for_you(
+                remux_sdks::remux::ForYouDimension::Genre
+            ))
+            .is_none()
         );
     }
 
