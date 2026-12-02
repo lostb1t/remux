@@ -48,6 +48,10 @@ pub enum WebhookEvent {
     UserDeleted,
     /// A task (scheduled, startup or run by hand) finished, with or without an error.
     TaskCompleted,
+    /// A movie, series or album was added to the library. Sent once per new
+    /// top-level item (not per season or episode), and only to webhooks that
+    /// select it explicitly.
+    ItemAdded,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]

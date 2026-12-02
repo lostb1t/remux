@@ -20,6 +20,7 @@ const WEBHOOK_EVENTS: &[WebhookEvent] = &[
     WebhookEvent::UserUpdated,
     WebhookEvent::UserDeleted,
     WebhookEvent::TaskCompleted,
+    WebhookEvent::ItemAdded,
 ];
 
 #[component]
