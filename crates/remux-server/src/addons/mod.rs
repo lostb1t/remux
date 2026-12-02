@@ -4081,6 +4081,15 @@ impl AddonService {
         // Fast path: every addon in scope fetched recently — nothing to do.
         let stale = stale_stream_addons(media.id, &candidates, ttl_secs);
         if stale.is_empty() {
+            // A list read before another request stored its rows is empty and
+            // must not be served as this item's sources.
+            if media
+                .sources
+                .as_ref()
+                .is_some_and(|s| s.is_empty())
+            {
+                media.sources = None;
+            }
             return Ok(());
         }
 
@@ -4174,6 +4183,17 @@ impl AddonService {
         // some of these addons.
         let stale = stale_stream_addons(media.id, &candidates, ttl_secs);
         if stale.is_empty() {
+            // The fetch we waited for is the one that stored this item's rows,
+            // and they are newer than the empty list the caller read while it
+            // was still running (the freshness check caches it on `media`).
+            // Serving that would show the item with no sources at all.
+            if media
+                .sources
+                .as_ref()
+                .is_some_and(|s| s.is_empty())
+            {
+                media.sources = None;
+            }
             return Ok(());
         }
 
@@ -7007,6 +7027,9 @@ mod tests {
         /// 0 serves `url`, 1 serves nothing, 2 fails.
         mode: std::sync::atomic::AtomicU8,
         calls: std::sync::atomic::AtomicUsize,
+        /// How long the fetch takes, so a test can make another request wait
+        /// on this one's lock.
+        delay_ms: std::sync::atomic::AtomicU64,
     }
 
     impl FixedStream {
@@ -7017,6 +7040,10 @@ mod tests {
         fn set_mode(&self, mode: u8) {
             self.mode
                 .store(mode, std::sync::atomic::Ordering::SeqCst);
+        }
+        fn set_delay_ms(&self, ms: u64) {
+            self.delay_ms
+                .store(ms, std::sync::atomic::Ordering::SeqCst);
         }
     }
 
@@ -7034,6 +7061,12 @@ mod tests {
             use std::sync::atomic::Ordering::SeqCst;
             self.calls
                 .fetch_add(1, SeqCst);
+            let delay = self
+                .delay_ms
+                .load(SeqCst);
+            if delay > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+            }
             match self
                 .mode
                 .load(SeqCst)
@@ -7085,6 +7118,7 @@ mod tests {
                 url,
                 mode: Default::default(),
                 calls: Default::default(),
+                delay_ms: Default::default(),
             });
             runtimes.push(AddonRuntime {
                 row,
@@ -7229,6 +7263,32 @@ mod tests {
         // And back again: the ES list is not served to an EN user, and EN's
         // own fetch is still current, so it isn't asked again.
         assert_eq!(urls_for(ctx, movie, earl).await, ["http://en/coco.mkv"]);
+        assert_eq!(stubs[0].calls(), 1);
+    }
+
+    /// Two requests for an item whose streams are not stored yet: the one that
+    /// waits for the other's fetch must answer from the rows that fetch stored,
+    /// not from the empty list it read before they landed. Serving that empty
+    /// list is what the web client shows as "No streams available" on a first
+    /// load, with a reload serving the list fine.
+    #[tokio::test]
+    async fn a_request_waiting_for_another_fetch_serves_the_stored_streams() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let (ids, stubs, movie) = stream_fixture(ctx, &["http://a/one.mkv"]).await;
+        let user = user_with_addons(ctx, "both", &[ids[0]]).await;
+        // Slow enough that the second request is certain to have cached its own
+        // (empty) read before the first one stores the streams.
+        stubs[0].set_delay_ms(200);
+
+        let (first, second) = tokio::join!(
+            urls_for_stale(ctx, movie, user),
+            urls_for_stale(ctx, movie, user)
+        );
+        assert_eq!(first, ["http://a/one.mkv"]);
+        assert_eq!(second, ["http://a/one.mkv"]);
         assert_eq!(stubs[0].calls(), 1);
     }
 
