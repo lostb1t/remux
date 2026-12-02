@@ -754,6 +754,11 @@ pub struct ServerConfiguration {
     /// before treating it as failed and moving on (default: 5).
     #[default(Some(5_i64))]
     pub addon_fetch_timeout_secs: Option<i64>,
+    /// How long (seconds) an addon's stream list for an item is reused
+    /// before the addon is asked again (default: 60). Read it through
+    /// [`ServerConfiguration::stream_ttl_secs`], which keeps it in bounds.
+    #[default(Some(Self::DEFAULT_STREAM_TTL_SECS))]
+    pub stream_ttl_secs: Option<i64>,
     #[default(Some(true))]
     pub p2p_enabled: Option<bool>,
     #[default(Some(0_i64))]
@@ -1129,6 +1134,25 @@ impl ServerConfiguration {
                 .unwrap_or(5)
                 .max(1) as u64,
         )
+    }
+
+    /// Default for `stream_ttl_secs`.
+    pub const DEFAULT_STREAM_TTL_SECS: i64 = 60;
+    /// The values `stream_ttl_secs` may take. Below 10 s an item's detail
+    /// view and the playback request that follows it would each ask the
+    /// addons; stored stream rows are dropped after a day anyway.
+    pub const STREAM_TTL_SECS_RANGE: std::ops::RangeInclusive<i64> = 10..=3600;
+
+    /// How long an addon's stream list for an item is reused, from
+    /// `stream_ttl_secs` (default 60 s), clamped to
+    /// [`Self::STREAM_TTL_SECS_RANGE`].
+    pub fn stream_ttl_secs(&self) -> i64 {
+        self.stream_ttl_secs
+            .unwrap_or(Self::DEFAULT_STREAM_TTL_SECS)
+            .clamp(
+                *Self::STREAM_TTL_SECS_RANGE.start(),
+                *Self::STREAM_TTL_SECS_RANGE.end(),
+            )
     }
 
     pub fn get_tmdb_key(&self) -> &str {

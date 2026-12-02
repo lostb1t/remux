@@ -1412,12 +1412,9 @@ impl AddonRuntime {
     }
 }
 
-/// How long one addon's streams for an item are reused before it is asked again.
-pub(crate) const STREAMS_TTL_SECS: i64 = 60;
-
 /// The addons among `addons` with no streams fetched for `media_id`, or
-/// fetched more than [`STREAMS_TTL_SECS`] ago.
-fn stale_stream_addons(media_id: Uuid, addons: &[Uuid]) -> Vec<Uuid> {
+/// fetched `ttl_secs` or more ago (the server's `stream_ttl_secs`).
+fn stale_stream_addons(media_id: Uuid, addons: &[Uuid], ttl_secs: i64) -> Vec<Uuid> {
     let fresh = db::Media::stream_addons_refreshed(media_id);
     let now = chrono::Utc::now().naive_utc();
     addons
@@ -1426,7 +1423,7 @@ fn stale_stream_addons(media_id: Uuid, addons: &[Uuid]) -> Vec<Uuid> {
         .filter(|id| {
             !fresh
                 .get(id)
-                .is_some_and(|r| (now - *r).num_seconds() < STREAMS_TTL_SECS)
+                .is_some_and(|r| (now - *r).num_seconds() < ttl_secs)
         })
         .collect()
 }
@@ -4007,7 +4004,8 @@ fn match_probe_version<'a>(
 
 impl AddonService {
     /// Fetches `media`'s streams from the user's stream addons whose rows for
-    /// it are missing or older than [`STREAMS_TTL_SECS`], and leaves the
+    /// it are missing or older than the server's `stream_ttl_secs`
+    /// ([`api::ServerConfiguration::stream_ttl_secs`]), and leaves the
     /// user's scope on `media` so [`db::Media::streams`] serves only those
     /// addons' rows. Freshness is kept per (item, addon) in memory
     /// (`db::Media::record_stream_fetches`), so users whose addon sets
@@ -4046,8 +4044,12 @@ impl AddonService {
             })
             .collect();
 
+        let ttl_secs = db::Settings::get_config_or_default(&ctx.db)
+            .await
+            .stream_ttl_secs();
+
         // Fast path: every addon in scope fetched recently — skip the lock.
-        if stale_stream_addons(media.id, &candidates).is_empty() {
+        if stale_stream_addons(media.id, &candidates, ttl_secs).is_empty() {
             return Ok(());
         }
 
@@ -4058,7 +4060,7 @@ impl AddonService {
 
         // Re-check after acquiring lock — another task may have just fetched
         // some of these addons.
-        let stale = stale_stream_addons(media.id, &candidates);
+        let stale = stale_stream_addons(media.id, &candidates, ttl_secs);
         if stale.is_empty() {
             return Ok(());
         }
@@ -7054,13 +7056,21 @@ mod tests {
             .collect()
     }
 
-    /// Ages one addon's fetch for `movie_id` past the TTL.
+    /// Ages one addon's fetch for `movie_id` past the default TTL.
     fn expire_addon(movie_id: Uuid, addon_id: Uuid) {
+        age_addon_fetch(
+            movie_id,
+            addon_id,
+            api::ServerConfiguration::DEFAULT_STREAM_TTL_SECS + 1,
+        );
+    }
+
+    /// Records one addon's fetch for `movie_id` as `secs` seconds old.
+    fn age_addon_fetch(movie_id: Uuid, addon_id: Uuid, secs: i64) {
         db::Media::record_stream_fetches(
             movie_id,
             &[addon_id],
-            chrono::Utc::now().naive_utc()
-                - chrono::Duration::seconds(STREAMS_TTL_SECS + 1),
+            chrono::Utc::now().naive_utc() - chrono::Duration::seconds(secs),
         );
     }
 
@@ -7090,6 +7100,73 @@ mod tests {
         // own fetch is still current, so it isn't asked again.
         assert_eq!(urls_for(ctx, movie, earl).await, ["http://en/coco.mkv"]);
         assert_eq!(stubs[0].calls(), 1);
+    }
+
+    // With nothing configured, an addon's streams are reused for 60 s.
+    #[tokio::test]
+    async fn stream_ttl_defaults_to_60_seconds() {
+        assert_eq!(api::ServerConfiguration::default().stream_ttl_secs(), 60);
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let (ids, stubs, movie) = stream_fixture(ctx, &["http://a/coco.mkv"]).await;
+        let user = user_with_addons(ctx, "a", &[ids[0]]).await;
+
+        urls_for(ctx, movie, user).await;
+        assert_eq!(stubs[0].calls(), 1);
+        age_addon_fetch(movie, ids[0], 59);
+        urls_for(ctx, movie, user).await;
+        assert_eq!(stubs[0].calls(), 1);
+        age_addon_fetch(movie, ids[0], 60);
+        urls_for(ctx, movie, user).await;
+        assert_eq!(stubs[0].calls(), 2);
+    }
+
+    // An admin-set `stream_ttl_secs` decides when the addons are asked
+    // again, kept within its bounds.
+    #[tokio::test]
+    async fn configured_stream_ttl_is_honoured() {
+        let clamped = |secs| {
+            api::ServerConfiguration {
+                stream_ttl_secs: Some(secs),
+                ..Default::default()
+            }
+            .stream_ttl_secs()
+        };
+        assert_eq!(clamped(1), 10);
+        assert_eq!(clamped(86_400), 3600);
+
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let (ids, stubs, movie) = stream_fixture(ctx, &["http://a/coco.mkv"]).await;
+        let user = user_with_addons(ctx, "a", &[ids[0]]).await;
+        let mut cfg = db::Settings::get_config_or_default(&ctx.db).await;
+        cfg.stream_ttl_secs = Some(300);
+        db::Settings::set_config(&ctx.db, &cfg)
+            .await
+            .unwrap();
+
+        urls_for(ctx, movie, user).await;
+        assert_eq!(stubs[0].calls(), 1);
+        // Past the default 60 s but within the configured 300 s: reused.
+        age_addon_fetch(movie, ids[0], 120);
+        urls_for(ctx, movie, user).await;
+        assert_eq!(stubs[0].calls(), 1);
+        age_addon_fetch(movie, ids[0], 300);
+        urls_for(ctx, movie, user).await;
+        assert_eq!(stubs[0].calls(), 2);
+
+        // A shorter TTL takes effect on the next request.
+        cfg.stream_ttl_secs = Some(10);
+        db::Settings::set_config(&ctx.db, &cfg)
+            .await
+            .unwrap();
+        age_addon_fetch(movie, ids[0], 30);
+        urls_for(ctx, movie, user).await;
+        assert_eq!(stubs[0].calls(), 3);
     }
 
     // An addon that returns nothing, or fails, gets its fetch stamped like any

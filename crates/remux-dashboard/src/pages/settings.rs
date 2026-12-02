@@ -25,6 +25,8 @@ pub fn ServerSettingsCard(app_state: AppState) -> Element {
     let mut catalog_max_items = use_signal(|| 100_i64);
     let mut meta_concurrency = use_signal(|| 20_i64);
     let mut addon_fetch_timeout_secs = use_signal(|| 5_i64);
+    let mut stream_ttl_secs =
+        use_signal(|| ServerConfiguration::DEFAULT_STREAM_TTL_SECS);
     let mut filter_digital_release = use_signal(|| true);
     let mut digital_release_buffer = use_signal(|| 0_i64);
     let mut subtitle_languages = use_signal(String::new);
@@ -73,6 +75,7 @@ pub fn ServerSettingsCard(app_state: AppState) -> Element {
                         cfg.addon_fetch_timeout_secs
                             .unwrap_or(5),
                     );
+                    stream_ttl_secs.set(cfg.stream_ttl_secs());
                     filter_digital_release.set(cfg.filter_by_digital_release_date);
                     digital_release_buffer.set(cfg.digital_release_buffer_days);
                     subtitle_languages.set(
@@ -129,6 +132,7 @@ pub fn ServerSettingsCard(app_state: AppState) -> Element {
         let max = *catalog_max_items.peek();
         let concurrency = *meta_concurrency.peek();
         let addon_timeout = *addon_fetch_timeout_secs.peek();
+        let stream_ttl = *stream_ttl_secs.peek();
         let filter_dr = *filter_digital_release.peek();
         let dr_buffer = *digital_release_buffer.peek();
         let sub_langs_str = subtitle_languages
@@ -152,6 +156,7 @@ pub fn ServerSettingsCard(app_state: AppState) -> Element {
         cfg.catalog_max_items = Some(max);
         cfg.meta_concurrency = concurrency;
         cfg.addon_fetch_timeout_secs = Some(addon_timeout);
+        cfg.stream_ttl_secs = Some(stream_ttl);
         cfg.filter_by_digital_release_date = filter_dr;
         cfg.digital_release_buffer_days = dr_buffer;
         cfg.subtitle_languages = Some(
@@ -180,6 +185,8 @@ pub fn ServerSettingsCard(app_state: AppState) -> Element {
         });
     };
 
+    let stream_ttl_min = *ServerConfiguration::STREAM_TTL_SECS_RANGE.start();
+    let stream_ttl_max = *ServerConfiguration::STREAM_TTL_SECS_RANGE.end();
     rsx! {
         Card { title: "General Settings",
             if *loading.read() {
@@ -308,6 +315,26 @@ pub fn ServerSettingsCard(app_state: AppState) -> Element {
                             }
                             p { class: "field-hint",
                                 "Max time to wait for a single metadata addon's response before treating it as failed and moving on. Lower values keep a slow or unreachable addon from stalling a refresh; higher values give slow addons more room to respond. Default: 5."
+                            }
+                        }
+
+                        div { class: "field",
+                            label { class: "field-label", r#for: "s-stream-ttl", "Stream List Cache (seconds)" }
+                            input {
+                                id: "s-stream-ttl",
+                                r#type: "number",
+                                class: "field-input",
+                                min: "{stream_ttl_min}",
+                                max: "{stream_ttl_max}",
+                                value: "{stream_ttl_secs}",
+                                oninput: move |e| {
+                                    if let Ok(n) = e.value().parse::<i64>() {
+                                        stream_ttl_secs.set(n);
+                                    }
+                                },
+                            }
+                            p { class: "field-hint",
+                                "How long an item's stream list from each addon is reused before the addon is asked again. Lower values keep lists fresher; higher values make fewer addon calls. {stream_ttl_min} to {stream_ttl_max}. Default: 60."
                             }
                         }
 

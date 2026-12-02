@@ -145,6 +145,9 @@ impl StremioService {
             .metas)
     }
 
+    /// Not cached here: `AddonService::refresh_streams` asks only once an
+    /// addon's list is older than the server's `stream_ttl_secs`, and a
+    /// response cache would hand back that same old list.
     pub async fn get_streams(
         &self,
         media_type: sdks::stremio::MediaType,
@@ -152,13 +155,10 @@ impl StremioService {
     ) -> Result<Vec<sdks::stremio::Stream>> {
         Ok(self
             .client
-            .execute(
-                self.ep(sdks::stremio::StreamEndpoint {
-                    kind: media_type,
-                    id: id.into(),
-                })
-                .with_cache(Duration::from_secs(300)),
-            )
+            .execute(self.ep(sdks::stremio::StreamEndpoint {
+                kind: media_type,
+                id: id.into(),
+            }))
             .await?
             .streams)
     }
