@@ -1592,6 +1592,7 @@ pub struct ActivityLogEntry {
     pub overview: Option<String>,
     pub short_overview: Option<String>,
     pub type_: Option<String>,
+    pub item_id: Option<String>,
     pub date: Option<DateTime<Utc>>,
     pub user_id: Option<String>,
     pub severity: Option<String>,

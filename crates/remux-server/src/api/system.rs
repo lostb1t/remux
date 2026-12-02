@@ -728,6 +728,30 @@ fn action_display_name(action: &str) -> String {
     .to_string()
 }
 
+/// The label of an entry: Jellyfin's sentence for a playback start or stop,
+/// built from the entry's raw parts, or the action's display name.
+fn entry_display_name(entry: &db::ActivityLog) -> String {
+    let verb = match entry
+        .action
+        .as_str()
+    {
+        "VideoPlayback" | "AudioPlayback" => "is playing",
+        "VideoPlaybackStopped" | "AudioPlaybackStopped" => "has finished playing",
+        action => return action_display_name(action),
+    };
+    let item = entry
+        .item_name
+        .as_deref()
+        .unwrap_or_default();
+    match entry
+        .device_name
+        .as_deref()
+    {
+        Some(device) => format!("{} {verb} {item} on {device}", entry.user_name),
+        None => format!("{} {verb} {item}", entry.user_name),
+    }
+}
+
 /// Get activity log entries
 #[get("/system/activitylog/entries")]
 pub async fn system_activity_log(
@@ -759,11 +783,12 @@ pub async fn system_activity_log(
     let items: Vec<ActivityLogEntry> = rows
         .into_iter()
         .map(|r| ActivityLogEntry {
+            name: Some(entry_display_name(&r)),
             id: Some(r.id),
-            name: Some(action_display_name(&r.action)),
             overview: r.details,
             short_overview: None,
             type_: Some(r.action),
+            item_id: r.item_id,
             date: Some(r.timestamp),
             user_id: Some(r.user_id),
             severity: Some("Information".to_string()),

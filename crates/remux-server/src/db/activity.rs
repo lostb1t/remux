@@ -17,6 +17,17 @@ pub struct ActivityLog {
     pub device_id: Option<String>,
     pub device_name: Option<String>,
     pub details: Option<String>,
+    /// The item a playback entry is about. The entry's label is built from
+    /// these raw parts when it is read.
+    pub item_id: Option<String>,
+    pub item_name: Option<String>,
+}
+
+/// The item an entry is about, like the movie or episode that was played.
+#[derive(Debug, Clone, Copy)]
+pub struct ActivityItem<'a> {
+    pub id: &'a Uuid,
+    pub name: &'a str,
 }
 
 impl ActivityLog {
@@ -30,10 +41,11 @@ impl ActivityLog {
         device_id: Option<&str>,
         device_name: Option<&str>,
         details: Option<&str>,
+        item: Option<ActivityItem<'_>>,
     ) -> Result<()> {
         sqlx::query(
-            "INSERT INTO activity_log (id, user_id, user_name, action, target_user_id, target_user_name, device_id, device_name, details) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO activity_log (id, user_id, user_name, action, target_user_id, target_user_name, device_id, device_name, details, item_id, item_name) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(Uuid::new_v4().to_string())
         .bind(user_id.to_string())
@@ -44,6 +56,8 @@ impl ActivityLog {
         .bind(device_id)
         .bind(device_name)
         .bind(details)
+        .bind(item.map(|i| i.id.simple().to_string()))
+        .bind(item.map(|i| i.name))
         .execute(db)
         .await?;
         Ok(())
@@ -73,7 +87,7 @@ impl ActivityLog {
             sqlx::query_scalar(
                 "SELECT COUNT(*) FROM activity_log \
                  WHERE user_name LIKE ?1 OR target_user_name LIKE ?1 \
-                 OR action LIKE ?1 OR device_name LIKE ?1",
+                 OR action LIKE ?1 OR device_name LIKE ?1 OR item_name LIKE ?1",
             )
             .bind(p)
             .fetch_one(db)
@@ -88,7 +102,7 @@ impl ActivityLog {
             sqlx::query_as::<_, Self>(
                 "SELECT * FROM activity_log \
                  WHERE user_name LIKE ?1 OR target_user_name LIKE ?1 \
-                 OR action LIKE ?1 OR device_name LIKE ?1 \
+                 OR action LIKE ?1 OR device_name LIKE ?1 OR item_name LIKE ?1 \
                  ORDER BY timestamp DESC, id LIMIT ?2 OFFSET ?3",
             )
             .bind(p)
@@ -139,6 +153,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -147,6 +162,7 @@ mod tests {
             &uid,
             "alice",
             "password_changed",
+            None,
             None,
             None,
             None,
@@ -188,6 +204,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -221,6 +238,7 @@ mod tests {
             Some("dev-id"),
             Some("Bob's phone"),
             Some("forced"),
+            None,
         )
         .await
         .unwrap();
