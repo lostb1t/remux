@@ -6761,6 +6761,39 @@ impl Media {
                     .collect();
             }
             if !smart_coll_data.is_empty() {
+                // A `ForYou` rule reads its pool from FOR_YOU_POOLS, so rank
+                // each such collection's rules for the user first; otherwise
+                // it would always look empty.
+                let mut coll_pools = Vec::with_capacity(smart_coll_data.len());
+                for (_, kinds, sf) in &smart_coll_data {
+                    let pools = match (filter.user_id, sf) {
+                        (Some(user_id), Some(sf))
+                            if sf
+                                .for_you_rule()
+                                .is_some() =>
+                        {
+                            // Boxed: the ranking futures are large and this
+                            // one would sit in every get_by_filter's.
+                            match Box::pin(ranked_pools(
+                                db,
+                                &user_id,
+                                sf,
+                                kinds.as_deref(),
+                                ranking_restrictions(filter, user_id).as_ref(),
+                            ))
+                            .await
+                            {
+                                Ok(pools) => Some(Arc::new(pools)),
+                                Err(e) => {
+                                    warn!("failed to rank a smart collection: {e}");
+                                    None
+                                }
+                            }
+                        }
+                        _ => None,
+                    };
+                    coll_pools.push(pools);
+                }
                 let mut qb = sqlx::QueryBuilder::new("");
                 for (n, (id, kinds, sf)) in smart_coll_data
                     .iter()
@@ -6789,24 +6822,30 @@ impl Media {
                         }
                     }
                     if let Some(sf) = sf {
-                        if ks_are_children(kinds.as_deref()) {
-                            push_child_collection_rules(
-                                &mut qb,
-                                sf,
-                                filter
-                                    .user_id
-                                    .as_ref(),
-                                upcoming_is_episode_level(None, kinds.as_deref()),
-                            );
-                        } else {
-                            apply_filter_rules(
-                                &mut qb,
-                                sf,
-                                filter
-                                    .user_id
-                                    .as_ref(),
-                                false,
-                            );
+                        let mut push_rules = || {
+                            if ks_are_children(kinds.as_deref()) {
+                                push_child_collection_rules(
+                                    &mut qb,
+                                    sf,
+                                    filter
+                                        .user_id
+                                        .as_ref(),
+                                    upcoming_is_episode_level(None, kinds.as_deref()),
+                                );
+                            } else {
+                                apply_filter_rules(
+                                    &mut qb,
+                                    sf,
+                                    filter
+                                        .user_id
+                                        .as_ref(),
+                                    false,
+                                );
+                            }
+                        };
+                        match coll_pools[n].clone() {
+                            Some(pools) => FOR_YOU_POOLS.sync_scope(pools, push_rules),
+                            None => push_rules(),
                         }
                     }
                     if let Some(pf) = child_policy_filter {
@@ -11332,6 +11371,37 @@ async fn for_you_pool(
         .collect())
 }
 
+/// The restrictions a `ForYou` ranking applies for `user_id`: the policy and
+/// the query's rating and tag limits, if there are any.
+fn ranking_restrictions(filter: &MediaFilter, user_id: Uuid) -> Option<MediaFilter> {
+    let restricts = filter
+        .policy_filter
+        .is_some()
+        || filter
+            .max_parental_rating
+            .is_some()
+        || filter
+            .blocked_tags
+            .is_some()
+        || filter
+            .allowed_tags
+            .is_some();
+    restricts.then(|| MediaFilter {
+        user_id: Some(user_id),
+        policy_filter: filter
+            .policy_filter
+            .clone(),
+        max_parental_rating: filter.max_parental_rating,
+        blocked_tags: filter
+            .blocked_tags
+            .clone(),
+        allowed_tags: filter
+            .allowed_tags
+            .clone(),
+        ..Default::default()
+    })
+}
+
 /// The pool of every `ForYou` rule in `filter`, for `FOR_YOU_POOLS`. Empty
 /// without a requesting user.
 async fn for_you_pools(
@@ -11346,32 +11416,27 @@ async fn for_you_pools(
     ) else {
         return Ok(vec![]);
     };
-    let restricts = filter
-        .policy_filter
-        .is_some()
-        || filter
-            .max_parental_rating
-            .is_some()
-        || filter
-            .blocked_tags
-            .is_some()
-        || filter
-            .allowed_tags
-            .is_some();
-    let restrictions = restricts.then(|| MediaFilter {
-        user_id: Some(user_id),
-        policy_filter: filter
-            .policy_filter
-            .clone(),
-        max_parental_rating: filter.max_parental_rating,
-        blocked_tags: filter
-            .blocked_tags
-            .clone(),
-        allowed_tags: filter
-            .allowed_tags
-            .clone(),
-        ..Default::default()
-    });
+    ranked_pools(
+        db,
+        &user_id,
+        rules,
+        filter
+            .kind
+            .as_deref(),
+        ranking_restrictions(filter, user_id).as_ref(),
+    )
+    .await
+}
+
+/// The pool of every `ForYou` rule in `rules` for `user_id`, each rule with
+/// its ids, best first.
+async fn ranked_pools(
+    db: &SqlitePool,
+    user_id: &Uuid,
+    rules: &sdks::remux::CollectionFilter,
+    kinds: Option<&[MediaKind]>,
+    restrictions: Option<&MediaFilter>,
+) -> Result<Vec<(sdks::remux::FilterRule, Arc<[Uuid]>)>> {
     let mut pools: Vec<(sdks::remux::FilterRule, Arc<[Uuid]>)> = vec![];
     for rule in rules
         .groups
@@ -11388,16 +11453,7 @@ async fn for_you_pools(
         {
             continue;
         }
-        let pool = for_you_pool(
-            db,
-            rule,
-            &user_id,
-            filter
-                .kind
-                .as_deref(),
-            restrictions.as_ref(),
-        )
-        .await?;
+        let pool = for_you_pool(db, rule, user_id, kinds, restrictions).await?;
         pools.push((rule.clone(), pool.into()));
     }
     Ok(pools)
@@ -16471,6 +16527,62 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A smart collection with a `ForYou` rule is listed for a user it has
+    /// items for, even when empty collections are hidden (the emptiness
+    /// check ranks the pool too), and hidden for one it has none for.
+    #[tokio::test]
+    async fn for_you_collections_are_listed_when_they_have_items() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        let (uid, _) = for_you_library(db).await;
+        let now = Utc::now().naive_utc();
+        let mut c = Media {
+            title: "More for you".into(),
+            kind: MediaKind::Collection,
+            collection_kind: Some(CollectionKind::Smart),
+            collection_media_kind: Some(CollectionMediaKind::Movie),
+            collection_smart_filter: Some(remux_sdks::remux::CollectionFilter {
+                groups: vec![remux_sdks::remux::FilterGroup {
+                    rules: vec![for_you_loose(
+                        remux_sdks::remux::ForYouDimension::Genre,
+                    )],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            promoted: true,
+            created_at: now,
+            updated_at: now,
+            ..Default::default()
+        };
+        c.save(db)
+            .await
+            .unwrap();
+        let listed = |user| async move {
+            Media::get_by_filter(
+                db,
+                &MediaFilter {
+                    kind: Some(vec![MediaKind::Collection]),
+                    promoted: Some(true),
+                    exclude_childless: true,
+                    user_id: Some(user),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .records
+            .iter()
+            .any(|m| m.title == "More for you")
+        };
+        assert!(listed(uid).await);
+        assert!(!listed(uuid::Uuid::new_v4()).await);
     }
 
     /// An attribute's weight is its recency (halving every `seeds / 2` plays
