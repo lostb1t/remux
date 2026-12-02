@@ -10664,6 +10664,30 @@ fn upcoming_is_episode_level(
     }
 }
 
+/// SQL comparison operator for a `NumericOp`. `NotEq` compares with `=` and
+/// is negated by the caller.
+fn numeric_op_sql(op: remux_sdks::remux::NumericOp) -> &'static str {
+    use remux_sdks::remux::NumericOp;
+    match op {
+        NumericOp::Eq | NumericOp::NotEq => "=",
+        NumericOp::Gt => ">",
+        NumericOp::Lt => "<",
+        NumericOp::Gte => ">=",
+        NumericOp::Lte => "<=",
+    }
+}
+
+/// `(sql, negated)` comparing `expr` with `value`, as `filter_rule_to_sql`
+/// returns it.
+fn numeric_rule(
+    expr: &str,
+    op: remux_sdks::remux::NumericOp,
+    value: impl std::fmt::Display,
+) -> (String, bool) {
+    let sql = format!("{expr} {} {value}", numeric_op_sql(op));
+    (sql, op == remux_sdks::remux::NumericOp::NotEq)
+}
+
 /// SQL for "this episode is the first not-yet-aired one of a series `user_id`
 /// follows": one they have started, or put on their watchlist or favourites.
 /// Once an episode has aired it leaves the list (it is next up). Without a
@@ -10734,40 +10758,16 @@ fn filter_rule_to_sql(
     }
 
     match rule {
-        R::Year { op, value } => {
-            let negated = *op == NumericOp::NotEq;
-            let sql = match op {
-                NumericOp::Eq | NumericOp::NotEq => {
-                    format!("CAST(strftime('%Y', released_at) AS INTEGER) = {value}")
-                }
-                NumericOp::Gt => {
-                    format!("CAST(strftime('%Y', released_at) AS INTEGER) > {value}")
-                }
-                NumericOp::Lt => {
-                    format!("CAST(strftime('%Y', released_at) AS INTEGER) < {value}")
-                }
-            };
-            Some((sql, negated))
-        }
+        R::Year { op, value } => Some(numeric_rule(
+            "CAST(strftime('%Y', released_at) AS INTEGER)",
+            *op,
+            value,
+        )),
         R::RatingAudience { op, value } => {
-            let negated = *op == NumericOp::NotEq;
-            let sql = match op {
-                NumericOp::Eq | NumericOp::NotEq => {
-                    format!("rating_audience = {value}")
-                }
-                NumericOp::Gt => format!("rating_audience > {value}"),
-                NumericOp::Lt => format!("rating_audience < {value}"),
-            };
-            Some((sql, negated))
+            Some(numeric_rule("rating_audience", *op, value))
         }
         R::RatingCritic { op, value } => {
-            let negated = *op == NumericOp::NotEq;
-            let sql = match op {
-                NumericOp::Eq | NumericOp::NotEq => format!("rating_critic = {value}"),
-                NumericOp::Gt => format!("rating_critic > {value}"),
-                NumericOp::Lt => format!("rating_critic < {value}"),
-            };
-            Some((sql, negated))
+            Some(numeric_rule("rating_critic", *op, value))
         }
         R::ParentalRating { op, value } => {
             let negated = *op == NumericOp::NotEq;
@@ -10781,8 +10781,68 @@ fn filter_rule_to_sql(
                 NumericOp::Lt => format!(
                     "COALESCE(certification_age, (SELECT p.certification_age FROM media p WHERE p.id = COALESCE(media.grandparent_id, media.parent_id))) <= {value}"
                 ),
+                NumericOp::Gte | NumericOp::Lte => format!(
+                    "COALESCE(certification_age, (SELECT p.certification_age FROM media p WHERE p.id = COALESCE(media.grandparent_id, media.parent_id))) {} {value}",
+                    numeric_op_sql(*op)
+                ),
             };
             Some((sql, negated))
+        }
+        // Stored in seconds; compared in whole minutes.
+        R::Runtime { op, value } => {
+            Some(numeric_rule("(media.runtime / 60)", *op, value))
+        }
+        // One row per item in `media_metrics`; the range is served by the
+        // partial `idx_media_metrics_popularity_all_time` index. Not-equal is
+        // matched as `<>` inside the subquery rather than negated outside it:
+        // `NOT IN` would match every item without a metrics row.
+        R::Popularity { op, value } => {
+            let cmp = match op {
+                NumericOp::NotEq => format!("popularity_all_time <> {value}"),
+                op => numeric_rule("popularity_all_time", *op, value).0,
+            };
+            Some((
+                format!("media.id IN (SELECT media_id FROM media_metrics WHERE {cmp})"),
+                false,
+            ))
+        }
+        R::DateAdded { op, value } => {
+            // "Added fewer than N days ago" is "added after the moment N days
+            // ago", so the comparison flips. Written against
+            // DATE_CREATED_ORDER_EXPR so `idx_media_created_at_sort` serves it.
+            let since = format!("datetime('now', '-{} days')", value.max(&0));
+            let negated = *op == NumericOp::NotEq;
+            let sql = match op {
+                NumericOp::Eq | NumericOp::NotEq => format!(
+                    "date({DATE_CREATED_ORDER_EXPR}) = date('now', '-{} days')",
+                    value.max(&0)
+                ),
+                NumericOp::Lt => format!("{DATE_CREATED_ORDER_EXPR} > {since}"),
+                NumericOp::Lte => format!("{DATE_CREATED_ORDER_EXPR} >= {since}"),
+                NumericOp::Gt => format!("{DATE_CREATED_ORDER_EXPR} < {since}"),
+                NumericOp::Gte => format!("{DATE_CREATED_ORDER_EXPR} <= {since}"),
+            };
+            Some((sql, negated))
+        }
+        R::SeriesStatus { op, values } => {
+            let list = in_list(values)?;
+            let negated = matches!(op, SetOp::IsNot | SetOp::NotIn);
+            Some((format!("lower(media.status) IN ({list})"), negated))
+        }
+        R::SeasonCount { op, value } => {
+            // CASE so the count only runs for series rows, through
+            // `idx_media_parent_kind_release`. Season 0 holds the specials.
+            // Other kinds get NULL, so a negated rule doesn't match them.
+            let (cmp, negated) = numeric_rule(
+                "(SELECT COUNT(*) FROM media s WHERE s.parent_id = media.id \
+                  AND s.kind = 'season' AND COALESCE(s.idx, 1) <> 0)",
+                *op,
+                value,
+            );
+            Some((
+                format!("CASE WHEN media.kind = 'series' THEN {cmp} ELSE NULL END"),
+                negated,
+            ))
         }
         R::Certification { op, values } => {
             let negated = matches!(op, SetOp::IsNot | SetOp::NotIn);
@@ -18787,6 +18847,377 @@ mod collection_cover_tag_tests {
             cover_tag(db, collection.id).await,
             aged,
             "deleting a member's item changes the tag"
+        );
+    }
+}
+
+#[cfg(test)]
+mod metadata_rule_tests {
+    use super::*;
+    use remux_sdks::remux::{
+        CollectionFilter, FilterGroup, FilterMatchMode, FilterRule, NumericOp, SetOp,
+    };
+
+    async fn insert(
+        db: &sqlx::SqlitePool,
+        kind: MediaKind,
+        title: &str,
+        edit: impl FnOnce(&mut Media),
+    ) -> Media {
+        let id = Uuid::new_v4();
+        let mut media = Media {
+            id,
+            title: title.to_string(),
+            external_ids: ExternalIds {
+                imdb: NonEmptyString::try_new(format!(
+                    "tt{}",
+                    id.as_u128() % 10_000_000
+                ))
+                .ok(),
+                ..Default::default()
+            },
+            kind,
+            ..Default::default()
+        };
+        edit(&mut media);
+        media
+            .save(db)
+            .await
+            .unwrap();
+        media
+    }
+
+    async fn titles(
+        db: &sqlx::SqlitePool,
+        kind: MediaKind,
+        rules: Vec<FilterRule>,
+    ) -> Vec<String> {
+        let filter = CollectionFilter {
+            groups: vec![FilterGroup {
+                rules,
+                match_mode: FilterMatchMode::All,
+            }],
+            match_mode: FilterMatchMode::All,
+        };
+        Media::get_by_filter(
+            db,
+            &MediaFilter {
+                kind: Some(vec![kind]),
+                filter_rules: Some(filter),
+                sort_by: vec![api::ItemSortBy::SortName],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .records
+        .into_iter()
+        .map(|m| m.title)
+        .collect()
+    }
+
+    async fn plan(db: &sqlx::SqlitePool, rule: FilterRule) -> String {
+        use sqlx::Row;
+        let (sql, _) = filter_rule_to_sql(&rule, None, false).unwrap();
+        sqlx::query(&format!(
+            "EXPLAIN QUERY PLAN SELECT id FROM media WHERE {sql}"
+        ))
+        .fetch_all(db)
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.get::<String, _>(3))
+        .collect::<Vec<_>>()
+        .join(" | ")
+    }
+
+    #[tokio::test]
+    async fn runtime_rule_compares_whole_minutes() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        for (title, minutes) in [
+            ("Short", Some(85)),
+            ("Exact", Some(90)),
+            ("Long", Some(120)),
+        ] {
+            insert(db, MediaKind::Movie, title, |m| {
+                m.runtime = minutes.map(|v| v * 60)
+            })
+            .await;
+        }
+        insert(db, MediaKind::Movie, "Unknown", |_| {}).await;
+        let runtime = |op| vec![FilterRule::Runtime { op, value: 90 }];
+
+        assert_eq!(
+            titles(db, MediaKind::Movie, runtime(NumericOp::Lte)).await,
+            ["Exact", "Short"]
+        );
+        assert_eq!(
+            titles(db, MediaKind::Movie, runtime(NumericOp::Lt)).await,
+            ["Short"]
+        );
+        assert_eq!(
+            titles(db, MediaKind::Movie, runtime(NumericOp::Gte)).await,
+            ["Exact", "Long"]
+        );
+        assert_eq!(
+            titles(db, MediaKind::Movie, runtime(NumericOp::Eq)).await,
+            ["Exact"]
+        );
+        assert_eq!(
+            titles(db, MediaKind::Movie, runtime(NumericOp::NotEq)).await,
+            ["Long", "Short"],
+            "an item without a runtime never matches"
+        );
+    }
+
+    #[tokio::test]
+    async fn rating_rules_take_inclusive_bounds() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        insert(db, MediaKind::Movie, "Below", |m| {
+            m.rating_audience = Some(6.9)
+        })
+        .await;
+        insert(db, MediaKind::Movie, "AtSeven", |m| {
+            m.rating_audience = Some(7.0)
+        })
+        .await;
+        let rating = |op| vec![FilterRule::RatingAudience { op, value: 7.0 }];
+
+        assert_eq!(
+            titles(db, MediaKind::Movie, rating(NumericOp::Gte)).await,
+            ["AtSeven"]
+        );
+        assert!(
+            titles(db, MediaKind::Movie, rating(NumericOp::Gt))
+                .await
+                .is_empty()
+        );
+        assert_eq!(
+            titles(db, MediaKind::Movie, rating(NumericOp::Lte)).await,
+            ["AtSeven", "Below"]
+        );
+    }
+
+    #[tokio::test]
+    async fn popularity_rule_reads_the_stored_score() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        for (title, score) in [("Niche", 10.0), ("Middle", 50.0), ("Hit", 80.0)] {
+            let item = insert(db, MediaKind::Movie, title, |_| {}).await;
+            sqlx::query(
+                "INSERT INTO media_metrics (media_id, popularity_all_time, synced_at) \
+                 VALUES (?1, ?2, '2026-01-01T00:00:00Z')",
+            )
+            .bind(item.id)
+            .bind(score)
+            .execute(db)
+            .await
+            .unwrap();
+        }
+        insert(db, MediaKind::Movie, "Unscored", |_| {}).await;
+        let popularity = |op| vec![FilterRule::Popularity { op, value: 50.0 }];
+
+        assert_eq!(
+            titles(db, MediaKind::Movie, popularity(NumericOp::Gte)).await,
+            ["Hit", "Middle"]
+        );
+        assert_eq!(
+            titles(db, MediaKind::Movie, popularity(NumericOp::Lt)).await,
+            ["Niche"],
+            "an item without a score never matches"
+        );
+        assert_eq!(
+            titles(db, MediaKind::Movie, popularity(NumericOp::NotEq)).await,
+            ["Hit", "Niche"],
+            "an item without a score doesn't match a negated rule either"
+        );
+    }
+
+    #[tokio::test]
+    async fn date_added_rule_counts_days_since_the_item_was_added() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        for (title, days) in [("Fresh", 2), ("Old", 40)] {
+            let item = insert(db, MediaKind::Movie, title, |_| {}).await;
+            sqlx::query(
+                "UPDATE media SET created_at = datetime('now', ?2) WHERE id = ?1",
+            )
+            .bind(item.id)
+            .bind(format!("-{days} days"))
+            .execute(db)
+            .await
+            .unwrap();
+        }
+        let added = |op| vec![FilterRule::DateAdded { op, value: 30 }];
+
+        assert_eq!(
+            titles(db, MediaKind::Movie, added(NumericOp::Lt)).await,
+            ["Fresh"]
+        );
+        assert_eq!(
+            titles(db, MediaKind::Movie, added(NumericOp::Gt)).await,
+            ["Old"]
+        );
+        assert_eq!(
+            titles(
+                db,
+                MediaKind::Movie,
+                vec![FilterRule::DateAdded {
+                    op: NumericOp::Eq,
+                    value: 2,
+                }]
+            )
+            .await,
+            ["Fresh"]
+        );
+    }
+
+    #[tokio::test]
+    async fn series_status_and_season_count_find_finished_miniseries() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        let mini = insert(db, MediaKind::Series, "Mini", |m| {
+            m.status = Some(MediaStatus::Ended)
+        })
+        .await;
+        let long = insert(db, MediaKind::Series, "Long", |m| {
+            m.status = Some(MediaStatus::Ended)
+        })
+        .await;
+        let running = insert(db, MediaKind::Series, "Running", |m| {
+            m.status = Some(MediaStatus::Continuing)
+        })
+        .await;
+        insert(db, MediaKind::Series, "Unknown", |_| {}).await;
+        // Specials (season 0) don't count as a season.
+        for (series, seasons) in
+            [(&mini, &[0, 1][..]), (&long, &[1, 2, 3]), (&running, &[1])]
+        {
+            for n in seasons {
+                insert(
+                    db,
+                    MediaKind::Season,
+                    &format!("{} S{n}", series.title),
+                    |m| {
+                        m.parent_id = Some(series.id);
+                        m.grandparent_id = Some(series.id);
+                        m.idx = Some(*n);
+                    },
+                )
+                .await;
+            }
+        }
+        let status = |op, value: &str| FilterRule::SeriesStatus {
+            op,
+            values: vec![value.to_string()],
+        };
+        let seasons = |op, value| FilterRule::SeasonCount { op, value };
+
+        assert_eq!(
+            titles(db, MediaKind::Series, vec![status(SetOp::Is, "Ended")]).await,
+            ["Long", "Mini"]
+        );
+        assert_eq!(
+            titles(db, MediaKind::Series, vec![status(SetOp::IsNot, "ended")]).await,
+            ["Running"],
+            "a series without a status never matches"
+        );
+        assert_eq!(
+            titles(db, MediaKind::Series, vec![seasons(NumericOp::Gt, 1)]).await,
+            ["Long"]
+        );
+        assert_eq!(
+            titles(
+                db,
+                MediaKind::Series,
+                vec![status(SetOp::Is, "ended"), seasons(NumericOp::Eq, 1)]
+            )
+            .await,
+            ["Mini"]
+        );
+        insert(db, MediaKind::Movie, "Film", |_| {}).await;
+        assert!(
+            titles(db, MediaKind::Movie, vec![seasons(NumericOp::Lte, 1)])
+                .await
+                .is_empty(),
+            "an item without seasons never matches"
+        );
+        assert!(
+            titles(db, MediaKind::Movie, vec![seasons(NumericOp::NotEq, 1)])
+                .await
+                .is_empty(),
+            "nor does it match a negated rule"
+        );
+        assert_eq!(
+            titles(db, MediaKind::Series, vec![seasons(NumericOp::NotEq, 1)]).await,
+            ["Long", "Unknown"]
+        );
+    }
+
+    /// The date and popularity rules seek their index instead of computing a
+    /// value for every media row.
+    #[tokio::test]
+    async fn date_added_and_popularity_rules_use_their_indexes() {
+        let db = crate::db::connect("sqlite::memory:", 10_000)
+            .await
+            .unwrap();
+        crate::db::migrate(&db)
+            .await
+            .unwrap();
+        let added = plan(
+            &db,
+            FilterRule::DateAdded {
+                op: NumericOp::Lt,
+                value: 7,
+            },
+        )
+        .await;
+        assert!(added.contains("idx_media_created_at_sort"), "{added}");
+        let popular = plan(
+            &db,
+            FilterRule::Popularity {
+                op: NumericOp::Gte,
+                value: 50.0,
+            },
+        )
+        .await;
+        assert!(
+            popular.contains("idx_media_metrics_popularity_all_time"),
+            "{popular}"
+        );
+        let seasons = plan(
+            &db,
+            FilterRule::SeasonCount {
+                op: NumericOp::Eq,
+                value: 1,
+            },
+        )
+        .await;
+        assert!(
+            seasons.contains("USING COVERING INDEX idx_media_parent"),
+            "{seasons}"
         );
     }
 }

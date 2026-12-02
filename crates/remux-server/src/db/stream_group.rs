@@ -496,6 +496,8 @@ impl StreamGroup {
                         NumericOp::NotEq => s != *value,
                         NumericOp::Gt => s > *value,
                         NumericOp::Lt => s < *value,
+                        NumericOp::Gte => s >= *value,
+                        NumericOp::Lte => s <= *value,
                     }),
                 },
                 // Unknown addon (None) passes through, consistent with Size/
@@ -554,6 +556,8 @@ impl StreamGroup {
                             NumericOp::NotEq => b != *value,
                             NumericOp::Gt => b > *value,
                             NumericOp::Lt => b < *value,
+                            NumericOp::Gte => b >= *value,
+                            NumericOp::Lte => b <= *value,
                         }),
                     }
                 }
