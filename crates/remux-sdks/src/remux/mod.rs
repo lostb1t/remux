@@ -4688,27 +4688,33 @@ pub enum FilterRule {
     },
     /// Recommends titles for the requesting user from what they played
     /// lately (their play history, including history a media tracker
-    /// imported; an episode counts as its series). Their recent plays give a
-    /// weight to each attribute of `dimension` they carry: newer plays count
-    /// more, and an attribute counts more the fewer titles share it (the
-    /// rarity weight Similar uses). Attributes most of the library has are
-    /// dropped and only the strongest are kept. A title of the same kind as
-    /// one of those plays matches when it shares enough of them, the user
-    /// may see it and hasn't played it; the best `limit` matches are kept.
-    /// The collection lists them best first unless it or the client picks
-    /// another sort. Every field has a default, so
+    /// imported; an episode counts as its series) and their favorites. Those
+    /// titles give a weight to each attribute of `dimension` they carry: a
+    /// title counts by how much the user liked it (their own rating, else
+    /// its rating; ignored titles not at all), double as a favorite, more
+    /// when newer, and a series by how much of it was played; an attribute
+    /// counts more the fewer titles share it (the rarity weight Similar
+    /// uses). Attributes most of the library has are dropped and only the
+    /// strongest are kept. A title of the same kind as one of those plays
+    /// matches when it shares enough of them (in `genre` mode, also a person
+    /// in common), the user may see it and hasn't played it; its rating,
+    /// weighted by its vote count, scales its score. The best `limit`
+    /// matches are kept. The collection lists them best first unless it or
+    /// the client picks another sort. Every field has a default, so
     /// `{"field": "for_you", "dimension": "director"}` is a full rule.
     /// Without a requesting user nothing matches.
     ForYou {
         #[serde(default)]
         dimension: ForYouDimension,
-        /// How many of the most recent distinct plays to start from.
+        /// How many of the most recent distinct plays to start from
+        /// (default 50), plus up to as many favorites.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         seeds: Option<u32>,
         /// Ignore plays older than this many days.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         window_days: Option<u32>,
-        /// How many of the strongest attributes to keep.
+        /// How many of the strongest attributes to keep (default 12, 4 for
+        /// genres).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         top_attributes: Option<u32>,
         /// Drop attributes carried by more than this share (0-1) of the
