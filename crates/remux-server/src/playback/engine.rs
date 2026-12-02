@@ -2106,7 +2106,6 @@ pub fn generate_variant_playlist(
     let runtime_ticks = session.runtime_ticks;
     let segment_length = session.segment_length;
     let play_session_id = &session.id;
-    let start_time_secs = session.start_time_secs;
     let use_fmp4 = session.use_fmp4();
     // fMP4 segments require HLS version 7; standard TS segments need version 6.
     let version = if use_fmp4 { 7u32 } else { 6u32 };
@@ -2162,17 +2161,12 @@ pub fn generate_variant_playlist(
     buf.push_str(&format!("#EXT-X-VERSION:{}\n", version));
     buf.push_str(&format!("#EXT-X-TARGETDURATION:{}\n", target_duration));
     buf.push_str("#EXT-X-MEDIA-SEQUENCE:0\n");
-    // EXT-X-START is only useful for TS segments: for fMP4 the synthetic playlist
-    // always starts at segment_00000 (no -start_number offset) and the Jellyfin
-    // Web client drives seeking via video.currentTime. Emitting EXT-X-START for
-    // fMP4 causes hls.js to attempt an in-buffer MSE seek on the very first
-    // segment, which triggers a decode error in browsers playing HEVC 10-bit.
-    if start_time_secs > 0 && !use_fmp4 {
-        buf.push_str(&format!(
-            "#EXT-X-START:TIME-OFFSET={:.6},PRECISE=YES\n",
-            start_time_secs as f64
-        ));
-    }
+    // No EXT-X-START: this playlist always describes the whole title from
+    // segment 0, and the client seeks by requesting the segment at its resume
+    // position (that request starts ffmpeg there). A start offset in the
+    // playlist makes a client that honours it request a segment that does not
+    // exist yet, and one that ignores it request segment 0 first and then seek
+    // — restarting the transcode twice.
     if use_fmp4 {
         buf.push_str(&format!(
             "#EXT-X-MAP:URI=\"init.mp4?PlaySessionId={}\"\n",
@@ -3369,7 +3363,7 @@ mod tests {
     }
 
     #[test]
-    fn resumed_vod_playlist_advertises_start_offset_and_full_seek_map() {
+    fn a_resumed_vod_playlist_is_still_the_full_one_from_zero() {
         let session = TranscodeSession {
             id: "play-session".into(),
             user_id: Uuid::nil(),
@@ -3416,7 +3410,7 @@ mod tests {
 
         let playlist = generate_variant_playlist(&session, "");
 
-        assert!(playlist.contains("#EXT-X-START:TIME-OFFSET=30.000000,PRECISE=YES"));
+        assert!(!playlist.contains("#EXT-X-START"));
         assert!(playlist.contains("segment_00000.ts?PlaySessionId=play-session&runtimeTicks=0&actualSegmentLengthTicks=60000000"));
         assert!(playlist.contains("segment_00005.ts?PlaySessionId=play-session&runtimeTicks=300000000&actualSegmentLengthTicks=60000000"));
     }
