@@ -750,6 +750,45 @@ impl ImageService {
         Self::delete_image(data_dir, id, ImageKind::Primary, db).await
     }
 
+    /// Drop a generated cover that is older than the collection's last
+    /// change, so the next request redraws it from the current members.
+    /// Membership changes move `updated_at` (the image tag derives from it),
+    /// while the cover itself is a file written once; its modification time
+    /// against `updated_at` is the whole check, one `stat` per request and
+    /// one redraw per change however many requests follow. Uploads and
+    /// remote covers are never touched. Returns whether a cover was dropped.
+    pub async fn drop_stale_generated_cover(
+        data_dir: &std::path::Path,
+        media: &db::Media,
+        db: &sqlx::SqlitePool,
+    ) -> anyhow::Result<bool> {
+        let Some(primary) = media
+            .images
+            .get(ImageKind::Primary)
+        else {
+            return Ok(false);
+        };
+        if !primary
+            .path
+            .contains(".generated.")
+        {
+            return Ok(false);
+        }
+        let Ok(written) = tokio::fs::metadata(&primary.path)
+            .await
+            .and_then(|meta| meta.modified())
+        else {
+            return Ok(false);
+        };
+        if chrono::DateTime::<chrono::Utc>::from(written).naive_utc()
+            >= media.updated_at
+        {
+            return Ok(false);
+        }
+        Self::invalidate_collection_image(data_dir, media.id, db).await?;
+        Ok(true)
+    }
+
     /// Keep a collection's existing cover when its first image config is
     /// saved: copy it to Backdrop, where `upload_item_image` puts a fresh
     /// upload, so `generate` draws the overlay on it instead of replacing it.
@@ -2698,6 +2737,86 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(size(&container_cover), (960, 540));
+    }
+
+    /// A generated cover is redrawn once the collection changes after it was
+    /// written (a member added or removed moves `updated_at`), and only then.
+    #[tokio::test]
+    async fn generated_cover_is_redrawn_after_the_collection_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::connect("sqlite::memory:", 10_000)
+            .await
+            .unwrap();
+        crate::db::migrate(&db)
+            .await
+            .unwrap();
+        let mut collection = db::Media {
+            title: "Picks".into(),
+            kind: db::MediaKind::Collection,
+            collection_kind: Some(db::CollectionKind::Manual),
+            collection_media_kind: Some(db::CollectionMediaKind::Movie),
+            collection_image_config: Some(CollectionImageConfig {
+                layout: CollectionPosterLayout::Duotone,
+                overlay: CollectionOverlay::Text {
+                    text: None,
+                    font_size: None,
+                    font_family: None,
+                    font_weight: None,
+                },
+                background_color: None,
+            }),
+            ..Default::default()
+        };
+        collection
+            .save(&db)
+            .await
+            .unwrap();
+        ImageService::library_image(dir.path(), collection.id, "Picks", &db)
+            .await
+            .unwrap();
+        let load = || async {
+            db::Media::get_by_id(&db, &collection.id)
+                .await
+                .unwrap()
+                .unwrap()
+        };
+
+        assert!(
+            !ImageService::drop_stale_generated_cover(dir.path(), &load().await, &db)
+                .await
+                .unwrap(),
+            "a cover newer than the collection stays"
+        );
+
+        let later = chrono::Utc::now().naive_utc() + chrono::Duration::seconds(5);
+        sqlx::query("UPDATE media SET updated_at = ? WHERE id = ?")
+            .bind(later)
+            .bind(collection.id)
+            .execute(&db)
+            .await
+            .unwrap();
+        assert!(
+            ImageService::drop_stale_generated_cover(dir.path(), &load().await, &db)
+                .await
+                .unwrap(),
+            "a collection changed after its cover drops it"
+        );
+        assert!(
+            db::MediaImage::get_for_media(&db, &collection.id)
+                .await
+                .unwrap()
+                .get(ImageKind::Primary)
+                .is_none()
+        );
+        ImageService::library_image(dir.path(), collection.id, "Picks", &db)
+            .await
+            .unwrap();
+        assert!(
+            !ImageService::drop_stale_generated_cover(dir.path(), &load().await, &db)
+                .await
+                .unwrap(),
+            "the redrawn cover is current again"
+        );
     }
 
     fn collection_with_primary(path: &str, width: i64, height: i64) -> db::Media {

@@ -181,6 +181,34 @@ async fn items_images_inner(
                 media
             };
             let is_collection = matches!(media.kind, db::MediaKind::Collection);
+            // A generated cover older than the collection's last change
+            // (members added or removed) is dropped and redrawn below.
+            let media = if is_collection
+                && matches!(image_type, api::ImageType::Primary | api::ImageType::Thumb)
+                && ImageService::drop_stale_generated_cover(
+                    &state
+                        .ctx
+                        .config
+                        .data_dir,
+                    &media,
+                    &state
+                        .ctx
+                        .db,
+                )
+                .await
+                .unwrap_or(false)
+            {
+                db::Media::get_by_id(
+                    &state
+                        .ctx
+                        .db,
+                    &id,
+                )
+                .await?
+                .unwrap_or(media)
+            } else {
+                media
+            };
             // Thumb falls back to a synthesized Backdrop+Logo composite
             // (below) when a Backdrop exists; only falls back to Primary
             // outright when there's no Backdrop to synthesize from either.
