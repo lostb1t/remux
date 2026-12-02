@@ -383,8 +383,11 @@ pub struct WatchedShow {
     pub plays: i64,
     pub last_watched_at: Option<DateTime<Utc>>,
     pub show: TraktShow,
+    /// `None` when Trakt leaves the key out, which it does for some accounts
+    /// even without `extended=noseasons`. The episodes then have to come from
+    /// [`EpisodeHistoryEndpoint`].
     #[serde(default)]
-    pub seasons: Vec<WatchedSeason>,
+    pub seasons: Option<Vec<WatchedSeason>>,
 }
 
 /// `GET /sync/watched/movies`: every movie the user has played at least once.
@@ -417,6 +420,49 @@ impl Endpoint for WatchedShowsEndpoint {
 
     fn path(&self) -> String {
         "sync/watched/shows".to_string()
+    }
+
+    fn headers(&self) -> HeaderMap {
+        bearer(&self.access_token)
+    }
+}
+
+/// One play from the user's history.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct HistoryEpisode {
+    pub watched_at: Option<DateTime<Utc>>,
+    pub episode: TraktEpisode,
+    pub show: TraktShow,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct PageParams {
+    page: u32,
+    limit: u32,
+}
+
+/// `GET /sync/history/episodes`: one page of episode plays, newest first.
+/// Trakt clamps `limit` to its own maximum (250 today).
+#[derive(Clone)]
+pub struct EpisodeHistoryEndpoint {
+    pub access_token: String,
+    /// 1-based.
+    pub page: u32,
+    pub limit: u32,
+}
+
+impl Endpoint for EpisodeHistoryEndpoint {
+    type Output = Vec<HistoryEpisode>;
+
+    fn path(&self) -> String {
+        "sync/history/episodes".to_string()
+    }
+
+    fn query_params(&self) -> impl serde::Serialize + '_ {
+        PageParams {
+            page: self.page,
+            limit: self.limit,
+        }
     }
 
     fn headers(&self) -> HeaderMap {
@@ -968,10 +1014,105 @@ mod tests {
                 .as_deref(),
             Some("tt0903747")
         );
-        assert_eq!(show.seasons[0].episodes[1].number, 2);
+        let seasons = show
+            .seasons
+            .as_ref()
+            .unwrap();
+        assert_eq!(seasons[0].episodes[1].number, 2);
         assert!(
-            show.seasons[0].episodes[1]
+            seasons[0].episodes[1]
                 .last_watched_at
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_watched_show_without_seasons_says_so() {
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(GET)
+                .path("/sync/watched/shows");
+            then.status(200)
+                .json_body(json!([{
+                    "plays": 3,
+                    "last_watched_at": "2024-03-02T20:00:00.000Z",
+                    "last_updated_at": "2024-03-02T20:00:00.000Z",
+                    "reset_at": null,
+                    "show": { "title": "Breaking Bad", "year": 2008, "ids": { "trakt": 1388 } }
+                }]));
+        });
+
+        let shows = client(&server)
+            .execute(WatchedShowsEndpoint {
+                access_token: "at".into(),
+            })
+            .await
+            .unwrap();
+
+        assert!(
+            shows[0]
+                .seasons
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn episode_history_pages_parse_the_show_and_episode() {
+        let server = MockServer::start();
+        let mock = server.mock(|when, then| {
+            when.method(GET)
+                .path("/sync/history/episodes")
+                .query_param("page", "2")
+                .query_param("limit", "250")
+                .header("authorization", "Bearer at");
+            then.status(200)
+                .json_body(json!([{
+                    "id": 1982346,
+                    "watched_at": "2024-03-02T20:00:00.000Z",
+                    "action": "scrobble",
+                    "type": "episode",
+                    "episode": {
+                        "season": 1, "number": 2, "title": "Cat's in the Bag...",
+                        "ids": { "trakt": 74, "tvdb": 349233, "imdb": "tt1054724", "tmdb": 62086 }
+                    },
+                    "show": {
+                        "title": "Breaking Bad", "year": 2008, "aired_episodes": 62,
+                        "ids": { "trakt": 1388, "slug": "breaking-bad", "tvdb": 81189, "imdb": "tt0903747", "tmdb": 1396, "plex": { "guid": null, "slug": null } }
+                    }
+                }]));
+        });
+
+        let page = client(&server)
+            .execute(EpisodeHistoryEndpoint {
+                access_token: "at".into(),
+                page: 2,
+                limit: 250,
+            })
+            .await
+            .unwrap();
+
+        mock.assert();
+        assert_eq!(
+            page[0]
+                .show
+                .ids
+                .tvdb,
+            Some(81189)
+        );
+        assert_eq!(
+            (
+                page[0]
+                    .episode
+                    .season,
+                page[0]
+                    .episode
+                    .number
+            ),
+            (1, 2)
+        );
+        assert!(
+            page[0]
+                .watched_at
                 .is_some()
         );
     }
