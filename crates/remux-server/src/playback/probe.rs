@@ -1631,6 +1631,20 @@ pub(crate) fn is_rejected_master_playlist(error: &axum_anyhow::ApiError) -> bool
 /// Probe a stream URL, retrying with the next matching candidate on failure.
 ///
 /// Returns a 500 error if all candidates fail to probe.
+/// Whether a probe found something a player can actually start on.
+///
+/// ffprobe exits 0 for an HLS playlist whose segments are gone or placeholders
+/// (it reports only data or subtitle streams, or none at all), so an empty probe
+/// must fail like any other — otherwise the next source is never tried.
+fn has_playable_stream(probed: &api::MediaSourceInfo) -> bool {
+    probed
+        .video_stream()
+        .is_some()
+        || probed
+            .audio_stream()
+            .is_some()
+}
+
 async fn probe_with_fallback<F>(
     primary: db::Media,
     primary_url: Option<String>,
@@ -1751,23 +1765,28 @@ where
                     }
                 }
 
-                if probed
-                    .video_stream()
-                    .is_some()
-                    || probed
-                        .audio_stream()
-                        .is_some()
+                if !has_playable_stream(&probed) {
+                    // ffprobe exits 0 for a playlist whose segments are gone or
+                    // placeholders, reporting no audio or video stream. Treating
+                    // that as success hands playback an empty source and skips
+                    // the fallback that could actually play.
+                    warn!(
+                        id = %stream2.id,
+                        "probe returned no audio or video stream, trying the next source"
+                    );
+                    if !is_retry {
+                        primary_error =
+                            Some(anyhow!("probe returned no audio or video stream"));
+                    }
+                    continue;
+                }
+                if !segments.is_empty() {
+                    probed.segments = Some(segments);
+                }
+                if let Err(e) =
+                    db::Media::save_probe_data(&db2, &stream2.id, &probed).await
                 {
-                    if !segments.is_empty() {
-                        probed.segments = Some(segments);
-                    }
-                    if let Err(e) =
-                        db::Media::save_probe_data(&db2, &stream2.id, &probed).await
-                    {
-                        warn!(id = %stream2.id, error = %e, "failed to save probe data");
-                    }
-                } else {
-                    warn!(id = %stream2.id, "probe returned no audio or video stream, not caching");
+                    warn!(id = %stream2.id, error = %e, "failed to save probe data");
                 }
                 if is_retry {
                     info!(
@@ -1825,6 +1844,23 @@ mod probe_tests {
         )
         .context("all probe attempts failed for 'ABC' (tried 1 of 1 streams)");
         assert!(!is_rejected_master_playlist(&api_error(unreachable)));
+    }
+
+    #[test]
+    fn a_probe_without_audio_or_video_is_not_playable() {
+        let mut probed = api::MediaSourceInfo::default();
+        assert!(!has_playable_stream(&probed));
+        // A playlist of placeholders still reports its data stream.
+        probed.media_streams = vec![api::MediaStream {
+            type_: api::MediaStreamType::Data,
+            ..Default::default()
+        }];
+        assert!(!has_playable_stream(&probed));
+        probed.media_streams = vec![api::MediaStream {
+            type_: api::MediaStreamType::Audio,
+            ..Default::default()
+        }];
+        assert!(has_playable_stream(&probed));
     }
 
     #[test]
@@ -2364,6 +2400,21 @@ mod probe_tests {
         ))
     }
 
+    /// The result ffprobe gives for a playlist whose segments are gone: it
+    /// exits 0 with no audio or video stream, and maybe a data stream.
+    fn empty_probe() -> anyhow::Result<(api::MediaSourceInfo, MediaSegments)> {
+        Ok((
+            api::MediaSourceInfo {
+                media_streams: vec![MediaStream {
+                    type_: MediaStreamType::Data,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            Default::default(),
+        ))
+    }
+
     fn queued_probe(
         results: Vec<anyhow::Result<(api::MediaSourceInfo, MediaSegments)>>,
     ) -> impl Fn(
@@ -2577,6 +2628,40 @@ mod probe_tests {
                 .is_some()
         );
         assert_eq!(effective.id, primary_id);
+    }
+
+    /// An empty probe is not a success: a source whose segments are gone would
+    /// otherwise be handed to playback, which starts a transcode that produces
+    /// no stream instead of trying the next source.
+    #[tokio::test]
+    async fn a_probe_with_no_streams_falls_back_to_the_next_source() {
+        let db = test_db().await;
+        let sources = vec![
+            http_media("http://dead.example.com"),
+            http_media("http://live.example.com"),
+        ];
+        let primary = sources[0].clone();
+        let fallback_id = sources[1].id;
+        let result = probe_with_fallback(
+            primary,
+            Some("http://dead.example.com".to_string()),
+            10,
+            true,
+            1,
+            &sources,
+            false,
+            3000,
+            &db,
+            queued_probe(vec![empty_probe(), video_probe()]),
+        )
+        .await;
+        let (probed, effective) = result.unwrap();
+        assert!(
+            probed
+                .video_stream()
+                .is_some()
+        );
+        assert_eq!(effective.id, fallback_id);
     }
 
     #[tokio::test]
