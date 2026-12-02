@@ -821,7 +821,7 @@ fn significant_tokens(input: &str) -> Vec<String> {
         .collect()
 }
 
-fn normalize_for_match(input: &str) -> String {
+pub(crate) fn normalize_for_match(input: &str) -> String {
     input
         .chars()
         .map(|c| {
