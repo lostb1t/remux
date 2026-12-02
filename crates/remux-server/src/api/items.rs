@@ -1217,13 +1217,6 @@ pub async fn get_items(
             let (mut remote, titles) =
                 remote_person_credits(&state, &session, &q, &server_config, person_id)
                     .await;
-            // Opt-in: the most popular of them become library titles.
-            crate::services::resolve::MediaResolveService::import_person_credits(
-                &state.ctx,
-                person_id,
-                &remote,
-                server_config.person_credits_import_limit(),
-            );
             // Newest first, undated (announced) titles last.
             remote.sort_by(|a, b| {
                 b.released_at
@@ -1337,6 +1330,9 @@ fn person_filmography_query(q: &api::GetItemsQuery) -> Option<Uuid> {
         .ok()
 }
 
+/// A person page lists at most this many remote titles, the most popular ones.
+const MAX_PERSON_CREDITS: usize = 200;
+
 /// The person's credited titles that aren't stored, of the kinds `q` asks
 /// for, when the user and server allow remote search for those kinds, most
 /// popular first, with their titles in the reader's language.
@@ -1405,7 +1401,14 @@ async fn remote_person_credits(
             language.as_ref(),
         )
         .await;
+    // Opt-in: they become library titles, whichever kinds this page lists.
+    if let Some(import) = cfg.person_credits_import() {
+        crate::services::resolve::MediaResolveService::import_person_credits(
+            &state.ctx, person_id, &credits, import,
+        );
+    }
     credits.retain(|m| wanted(&m.kind));
+    credits.truncate(MAX_PERSON_CREDITS);
     titles.retain(|id, _| {
         credits
             .iter()
@@ -11045,6 +11048,7 @@ mod tests {
         let auth = HeaderValue::from_str(&auth_header_with_token(&token)).unwrap();
         let ctx = &guard.0;
         let mut config = db::Settings::get_config_or_default(&ctx.db).await;
+        config.person_credits_import = Some(true);
         config.person_credits_import_limit = Some(2);
         db::Settings::set_config(&ctx.db, &config)
             .await
@@ -11159,6 +11163,127 @@ mod tests {
         );
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         assert_eq!(big.hits() + splash.hits(), calls, "nothing imported again");
+        credits.assert_hits(1);
+    }
+
+    /// With no limit (0) and series on, opening a person's page adds their
+    /// whole released filmography, series too, even when the page only lists
+    /// their movies; unreleased titles stay stubs.
+    #[tokio::test]
+    async fn person_page_imports_their_whole_filmography_with_series() {
+        let tmdb = httpmock::MockServer::start_async().await;
+        let credits = tmdb.mock(|when, then| {
+            when.path("/person/35/combined_credits");
+            then.status(200)
+                .json_body(serde_json::json!({
+                    "cast": [
+                        { "id": 351, "media_type": "movie", "title": "One", "release_date": "1990-01-01", "popularity": 50.0 },
+                        { "id": 352, "media_type": "movie", "title": "Two", "release_date": "1991-01-01", "popularity": 40.0 },
+                        { "id": 354, "media_type": "tv", "name": "Show", "first_air_date": "1995-01-01", "genre_ids": [18], "popularity": 35.0 },
+                        { "id": 355, "media_type": "movie", "title": "Announced", "release_date": "2999-01-01", "popularity": 90.0 }
+                    ],
+                    "crew": [
+                        { "id": 353, "media_type": "movie", "title": "Three", "release_date": "1992-01-01", "popularity": 30.0, "job": "Director" }
+                    ]
+                }));
+        });
+        let movie = |id: i64| {
+            tmdb.mock(move |when, then| {
+                when.path(format!("/movie/{id}"));
+                then.status(200)
+                    .json_body(serde_json::json!({
+                        "id": id,
+                        "title": format!("Movie {id}"),
+                        "imdb_id": format!("tt0{id}0000"),
+                        "adult": false,
+                        "original_language": "en",
+                        "release_date": "1990-01-01",
+                        "credits": { "cast": [{ "id": 35, "name": "Actor", "character": "Lead", "order": 0 }], "crew": [] }
+                    }));
+            })
+        };
+        let movies = [movie(351), movie(352), movie(353)];
+        let announced = movie(355);
+        let show = tmdb.mock(|when, then| {
+            when.path("/tv/354");
+            then.status(404);
+        });
+        let (server, guard) =
+            crate::integration_test::new_test_server_with_config(crate::Config {
+                database_url: Some("sqlite::memory:".into()),
+                torrent_http_port: None,
+                torrent_peer_port: None,
+                disable_dht: true,
+                disable_startup_tasks: true,
+                tmdb_base_url: tmdb.base_url(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let token = server
+            .post("/users/authenticatebyname")
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_static(crate::integration_test::AUTH_HEADER),
+            )
+            .json(&serde_json::json!({ "Username": "test", "Pw": "test" }))
+            .await
+            .json::<serde_json::Value>()["AccessToken"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let auth = HeaderValue::from_str(&auth_header_with_token(&token)).unwrap();
+        let ctx = &guard.0;
+        let mut config = db::Settings::get_config_or_default(&ctx.db).await;
+        config.person_credits_import = Some(true);
+        config.person_credits_import_limit = Some(0);
+        config.person_credits_import_series = Some(true);
+        db::Settings::set_config(&ctx.db, &config)
+            .await
+            .unwrap();
+        let mut person = db::Media {
+            id: crate::common::stable_media_uuid(&db::MediaKind::Person, "35"),
+            title: "Actor".into(),
+            kind: db::MediaKind::Person,
+            external_ids: db::ExternalIds {
+                tmdb: Some(35),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        person
+            .save(&ctx.db)
+            .await
+            .unwrap();
+
+        server
+            .get("/items")
+            .add_header(http::header::AUTHORIZATION, auth)
+            .add_query_param(
+                "PersonIds",
+                person
+                    .id
+                    .to_string(),
+            )
+            .add_query_param("IncludeItemTypes", "Movie")
+            .add_query_param("Recursive", "true")
+            .await
+            .assert_status_ok();
+        for _ in 0..100 {
+            if show.hits() > 0
+                && movies
+                    .iter()
+                    .all(|m| m.hits() > 0)
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        for m in &movies {
+            assert!(m.hits() > 0, "every released movie, cast or crew, is added");
+        }
+        assert!(show.hits() > 0, "the series is added too");
+        announced.assert_hits(0);
         credits.assert_hits(1);
     }
 

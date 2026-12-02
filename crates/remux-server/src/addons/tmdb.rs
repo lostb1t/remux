@@ -313,7 +313,9 @@ const NON_FILMOGRAPHY_TV_GENRES: [i64; 2] = [10767, 10763];
 const MAX_PERSON_CREDITS: usize = 200;
 
 /// A person's movies and shows, cast and crew, as stubs: one per title, the
-/// most popular ones of each kind, most popular first.
+/// most popular ones of each kind, most popular first. Crew credits count only
+/// for the jobs a title's people list records ([`crew_role`]), so each title,
+/// once stored, lists the person.
 fn person_credit_stubs(credits: &sdks::tmdb::PersonCombinedCredits) -> Vec<db::Media> {
     use sdks::tmdb::CreditMediaType;
     let mut seen = BTreeSet::new();
@@ -323,7 +325,13 @@ fn person_credit_stubs(credits: &sdks::tmdb::PersonCombinedCredits) -> Vec<db::M
         .chain(
             credits
                 .crew
-                .iter(),
+                .iter()
+                .filter(|c| {
+                    c.job
+                        .as_deref()
+                        .and_then(crew_role)
+                        .is_some()
+                }),
         )
         // Search leaves adult titles out (`include_adult=false`); so do these.
         .filter(|c| !c.adult)
@@ -1454,6 +1462,19 @@ fn series_credits(
     })
 }
 
+/// The role a crew job is listed under among a title's people, for the jobs
+/// that are listed.
+fn crew_role(job: &str) -> Option<db::RelationRole> {
+    match job {
+        "Director" => Some(db::RelationRole::Director),
+        "Writer" | "Screenplay" | "Author" => Some(db::RelationRole::Writer),
+        "Producer" | "Executive Producer" | "Co-Producer" => {
+            Some(db::RelationRole::Producer)
+        }
+        _ => None,
+    }
+}
+
 fn build_person_relations(
     left_media_id: uuid::Uuid,
     credits: &sdks::tmdb::Credits,
@@ -1508,18 +1529,7 @@ fn build_person_relations(
         .iter()
         .enumerate()
     {
-        let role = match member
-            .job
-            .as_str()
-        {
-            "Director" => Some(db::RelationRole::Director),
-            "Writer" | "Screenplay" | "Author" => Some(db::RelationRole::Writer),
-            "Producer" | "Executive Producer" | "Co-Producer" => {
-                Some(db::RelationRole::Producer)
-            }
-            _ => None,
-        };
-        if let Some(role) = role {
+        if let Some(role) = crew_role(&member.job) {
             let name = &member.name;
             let person_id = common::stable_media_uuid(
                 &db::MediaKind::Person,
@@ -4688,7 +4698,7 @@ mod tests {
     // The SDK's HTTP cache is process-wide and keyed on the url, and httpmock
     // pools its servers (so a port, and with it a url, is reused from test to
     // test). Each test that mocks person credits therefore uses its own
-    // person id (31, 32 here and 33, 34 in api::items) so no two share a url.
+    // person id (31, 32 here and 33 to 35 in api::items) so no two share a url.
     #[tokio::test]
     async fn person_credits_list_unstored_titles_once_most_popular_first() {
         let tmdb = httpmock::MockServer::start();
@@ -4705,7 +4715,9 @@ mod tests {
                         { "id": 77, "media_type": "movie", "title": "Adult", "adult": true, "release_date": "2010-01-01", "popularity": 60.0 }
                     ],
                     "crew": [
-                        { "id": 13, "media_type": "movie", "title": "Forrest Gump", "release_date": "1994-06-23", "popularity": 50.0 }
+                        { "id": 13, "media_type": "movie", "title": "Forrest Gump", "release_date": "1994-06-23", "popularity": 50.0, "job": "Producer" },
+                        { "id": 14, "media_type": "movie", "title": "Directed", "release_date": "1999-01-01", "popularity": 45.0, "job": "Director" },
+                        { "id": 15, "media_type": "movie", "title": "Edited", "release_date": "1999-01-01", "popularity": 44.0, "job": "Editor" }
                     ]
                 }));
         });
@@ -4748,15 +4760,15 @@ mod tests {
             .0;
         assert_eq!(
             titles(first),
-            vec!["Forrest Gump", "Band of Brothers", "Announced"],
-            "stored titles, talk shows and adult titles are left out"
+            vec!["Forrest Gump", "Directed", "Band of Brothers", "Announced"],
+            "stored titles, talk shows, adult titles and crew jobs a title's people don't list are left out"
         );
         let again = ctx
             .addons
             .person_credits(&person, ctx, None, None)
             .await
             .0;
-        assert_eq!(again.len(), 3);
+        assert_eq!(again.len(), 4);
         credits.assert_hits(1);
 
         let unknown = db::Media {

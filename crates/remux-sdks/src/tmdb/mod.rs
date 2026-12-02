@@ -550,6 +550,9 @@ pub struct PersonCredit {
     pub genre_ids: Vec<i64>,
     #[serde(default)]
     pub adult: bool,
+    /// A crew credit's job, such as "Director".
+    #[serde(default)]
+    pub job: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]

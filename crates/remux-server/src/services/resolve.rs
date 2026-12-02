@@ -1269,24 +1269,23 @@ impl MediaResolveService {
         Box::pin(Self::persist_from_store(id, ctx)).await
     }
 
-    /// Adds up to `limit` of a person's titles that aren't stored yet
-    /// (`credits`, most popular first) to the library in the background, each
-    /// persisted the same way as opening it from their page. Only released
-    /// movies: a show brings its whole episode tree, and an unreleased title
-    /// has nothing to play yet. At most once a day per person, and one title
-    /// at a time across the server, so several person pages opened together
-    /// queue up instead of fanning out. Returns the task, which yields how many
-    /// titles it added, when there is anything to add.
+    /// Adds a person's titles that aren't stored yet (`credits`, most popular
+    /// first) to the library in the background, each persisted the same way as
+    /// opening it from their page: up to `import.limit` of them (all when
+    /// `None`), released movies, and released series too when `import.series`
+    /// (a series brings its seasons and episodes). An unreleased title has
+    /// nothing to play yet and stays a stub. At most once a day per person,
+    /// and one title at a time across the server, so several person pages
+    /// opened together, or one long filmography, queue up instead of fanning
+    /// out. Returns the task, which yields how many titles it added, when
+    /// there is anything to add.
     pub(crate) fn import_person_credits(
         ctx: &AppContext,
         person_id: Uuid,
         credits: &[db::Media],
-        limit: usize,
+        import: remux_sdks::remux::PersonCreditsImport,
     ) -> Option<tokio::task::JoinHandle<usize>> {
         static IMPORTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-        if limit == 0 {
-            return None;
-        }
         let key = format!("person-credits-imported:{person_id}");
         if ctx
             .store
@@ -1301,17 +1300,21 @@ impl MediaResolveService {
         let picked: Vec<db::Media> = credits
             .iter()
             .filter(|m| {
-                m.kind == db::MediaKind::Movie
+                (m.kind == db::MediaKind::Movie
+                    || (import.series && m.kind == db::MediaKind::Series))
                     && m.released_at
                         .is_some_and(|r| r <= now)
             })
-            .take(limit)
+            .take(
+                import
+                    .limit
+                    .unwrap_or(usize::MAX),
+            )
             .cloned()
             .collect();
         if picked.is_empty() {
             return None;
         }
-        crate::addons::stash_remote_stubs(ctx, &picked);
         let ctx = ctx.clone();
         Some(tokio::spawn(async move {
             let mut added = 0;
@@ -1319,6 +1322,8 @@ impl MediaResolveService {
                 let _one = IMPORTING
                     .lock()
                     .await;
+                // Stashed just before, as a long queue can outlast a stash.
+                crate::addons::stash_remote_stubs(&ctx, std::slice::from_ref(&stub));
                 match Self::resolve_item(stub.id, &ctx).await {
                     Ok(Some(_)) => added += 1,
                     Ok(None) => {}
