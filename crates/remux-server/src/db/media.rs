@@ -17867,6 +17867,7 @@ mod played_filter_plan_tests {
         ("media", "idx_media_released_year", "1292783 52"),
         ("media", "idx_media_id_kind_gp", "1933995 1 1 1"),
         ("media", "idx_media_kind_lower_title", "1933995 401 1"),
+        ("media", "idx_media_kind_title_avail", "1933995 401 1 1 1"),
         ("media", "idx_media_kind_grandparent", "1933995 401 59"),
         ("media", "idx_media_kind_enabled", "1933995 401 401"),
         ("media", "idx_media_live_end", "1933995 8"),
@@ -17995,6 +17996,55 @@ mod played_filter_plan_tests {
             .to_string();
         let plan = plan_with_sampled_stats(&sql, Some(&user_id)).await;
         assert_rollup_starts_from_play_state(&plan);
+    }
+
+    /// A library listing for one kind: the availability filter the listing
+    /// applies, as `get_by_filter` builds it.
+    fn library_listing_sql(select: &str, order: &str) -> String {
+        let kinds = vec![MediaKind::Movie];
+        let mut qb = sqlx::QueryBuilder::new(format!(
+            "EXPLAIN QUERY PLAN {select} FROM media WHERE 1=1"
+        ));
+        qb.push_in("kind", &kinds);
+        push_release_date_filter(
+            &mut qb,
+            "media",
+            chrono::Utc::now().naive_utc(),
+            false,
+        );
+        qb.push(order);
+        qb.sql()
+            .to_string()
+    }
+
+    /// Every kind shares the media table, so a library count that reads each
+    /// matching row to check its dates touches pages all over the table (one
+    /// Movies count read ~170k pages on a large library). The count must be
+    /// answered from an index alone.
+    #[tokio::test]
+    async fn library_count_is_answered_from_the_index() {
+        let sql = library_listing_sql("SELECT COUNT(*) as count", "");
+        let plan = plan_with_sampled_stats(&sql, None).await;
+        assert!(
+            plan.contains("USING COVERING INDEX idx_media_kind_title_avail (kind=?)"),
+            "the library count must not read media rows; plan: {plan}"
+        );
+    }
+
+    /// A name-sorted library page walks the index in name order and reads only
+    /// the rows it returns, instead of reading and sorting every row of the kind.
+    #[tokio::test]
+    async fn library_page_by_name_walks_the_index_in_order() {
+        let sql = library_listing_sql(
+            "SELECT *",
+            " ORDER BY title COLLATE NOCASE ASC LIMIT 50 OFFSET 0",
+        );
+        let plan = plan_with_sampled_stats(&sql, None).await;
+        assert!(
+            plan.contains("USING INDEX idx_media_kind_title_avail (kind=?)")
+                && !plan.contains("TEMP B-TREE FOR ORDER BY"),
+            "a name-sorted page must not sort every row of the kind; plan: {plan}"
+        );
     }
 
     /// The played filter still returns series through their played episodes,
