@@ -1020,6 +1020,13 @@ pub trait CatalogAddon: Send + Sync {
         Ok(0)
     }
 
+    /// Rebuild what this source's stream lookups read from, e.g. an IPTV
+    /// provider's VOD list, so lookups never download it. Run by Refresh
+    /// IPTV; returns how many entries it stored.
+    async fn refresh_stream_index(&self, _ctx: &AppContext) -> Result<usize> {
+        Ok(0)
+    }
+
     async fn catalog_stream(
         &self,
         ctx: &AppContext,

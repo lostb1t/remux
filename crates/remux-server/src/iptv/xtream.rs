@@ -279,6 +279,10 @@ struct XtreamVodStream {
     pub releasedate: Option<String>,
     pub rating: Option<serde_json::Value>,
     pub container_extension: Option<String>,
+    /// TMDB id: number or string, may be empty. Some panels name it `tmdb_id`.
+    pub tmdb: Option<serde_json::Value>,
+    pub tmdb_id: Option<serde_json::Value>,
+    pub year: Option<serde_json::Value>,
 }
 
 /// Fetch VOD streams and convert them to `db::Media` items (kind=Movie).
@@ -294,73 +298,90 @@ pub async fn fetch_vod_streams(
     let base = server
         .trim_end_matches('/')
         .to_owned();
-    let url = format!(
-        "{}/player_api.php?username={}&password={}&action=get_vod_streams",
-        base, username, password
-    );
-    let username = username.to_owned();
-    let password = password.to_owned();
+    let (user, pass) = (username.to_owned(), password.to_owned());
     let source_id = source_id.to_owned();
     let categories = categories.clone();
+    fetch_list(
+        client,
+        server,
+        username,
+        password,
+        "get_vod_streams",
+        move |vod| {
+            vod_to_media(vod, &base, &user, &pass, addon_id, &source_id, &categories)
+        },
+    )
+    .await
+}
+
+/// Read a `player_api.php` list one entry at a time, keeping what `map`
+/// returns, so the whole JSON is never held in memory.
+async fn fetch_list<R, T, F>(
+    client: &reqwest::Client,
+    server: &str,
+    username: &str,
+    password: &str,
+    action: &str,
+    map: F,
+) -> Result<Vec<T>>
+where
+    R: serde::de::DeserializeOwned,
+    T: Send + 'static,
+    F: Fn(R) -> Option<T> + Send + 'static,
+{
+    let url = format!(
+        "{}/player_api.php?username={}&password={}&action={}",
+        server.trim_end_matches('/'),
+        username,
+        password,
+        action
+    );
 
     let resp = client
         .get(&url)
         .send()
-        .await?;
+        .await?
+        .error_for_status()?;
     let byte_stream = resp
         .bytes_stream()
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e));
     let async_reader = StreamReader::new(byte_stream);
     let handle = tokio::runtime::Handle::current();
 
-    tokio::task::spawn_blocking(move || -> Result<Vec<db::Media>> {
+    tokio::task::spawn_blocking(move || -> Result<Vec<T>> {
         let sync_reader = SyncIoBridge::new_with_handle(async_reader, handle);
         let buf_reader = std::io::BufReader::with_capacity(256 * 1024, sync_reader);
         let mut de = serde_json::Deserializer::from_reader(buf_reader);
 
-        struct VodCollector {
-            base: String,
-            username: String,
-            password: String,
-            addon_id: Uuid,
-            source_id: String,
-            categories: HashMap<String, Category>,
+        struct ListCollector<R, T, F> {
+            map: F,
+            _item: std::marker::PhantomData<(R, T)>,
         }
 
-        impl<'de> Visitor<'de> for VodCollector {
-            type Value = Vec<db::Media>;
+        impl<'de, R, T, F> Visitor<'de> for ListCollector<R, T, F>
+        where
+            R: serde::de::DeserializeOwned,
+            F: Fn(R) -> Option<T>,
+        {
+            type Value = Vec<T>;
             fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                write!(f, "an array of Xtream VOD objects")
+                write!(f, "an array of Xtream objects")
             }
             fn visit_seq<A: SeqAccess<'de>>(
                 self,
                 mut seq: A,
-            ) -> Result<Vec<db::Media>, A::Error> {
+            ) -> Result<Vec<T>, A::Error> {
                 let mut items = Vec::new();
-                while let Some(vod) = seq.next_element::<XtreamVodStream>()? {
-                    if let Some(m) = vod_to_media(
-                        vod,
-                        &self.base,
-                        &self.username,
-                        &self.password,
-                        self.addon_id,
-                        &self.source_id,
-                        &self.categories,
-                    ) {
-                        items.push(m);
-                    }
+                while let Some(item) = seq.next_element::<R>()? {
+                    items.extend((self.map)(item));
                 }
                 Ok(items)
             }
         }
 
-        de.deserialize_seq(VodCollector {
-            base,
-            username,
-            password,
-            addon_id,
-            source_id,
-            categories,
+        de.deserialize_seq(ListCollector {
+            map,
+            _item: std::marker::PhantomData,
         })
         .map_err(anyhow::Error::from)
     })
@@ -376,19 +397,10 @@ fn vod_to_media(
     source_id: &str,
     categories: &HashMap<String, Category>,
 ) -> Option<db::Media> {
+    let (stream_id, stream_url) = vod_stream_url(&v, base, username, password)?;
     let name = v
         .name
         .filter(|n| !n.is_empty())?;
-    let stream_id = stream_id_to_string(&v.stream_id?)?;
-    let ext = v
-        .container_extension
-        .as_deref()
-        .unwrap_or("mp4");
-    // Xtream serves VOD under `/movie/`; the bare path is the live one.
-    let stream_url = format!(
-        "{}/movie/{}/{}/{}.{}",
-        base, username, password, stream_id, ext
-    );
 
     let released_at = v
         .releasedate
@@ -433,6 +445,136 @@ fn vod_to_media(
         media.set_image(db::ImageKind::Primary, url);
     }
     Some(media)
+}
+
+/// A VOD's stream id and the URL it plays from.
+fn vod_stream_url(
+    v: &XtreamVodStream,
+    base: &str,
+    username: &str,
+    password: &str,
+) -> Option<(String, String)> {
+    let stream_id = stream_id_to_string(
+        v.stream_id
+            .as_ref()?,
+    )?;
+    let ext = v
+        .container_extension
+        .as_deref()
+        .unwrap_or("mp4");
+    // Xtream serves VOD under `/movie/`; the bare path is the live one.
+    let url = format!("{base}/movie/{username}/{password}/{stream_id}.{ext}");
+    Some((stream_id, url))
+}
+
+// ---------------------------------------------------------------------------
+// VOD as stream versions of library movies
+// ---------------------------------------------------------------------------
+
+/// A VOD movie, reduced to what matching it to a library movie needs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VodEntry {
+    /// The provider's name for it, shown as the version's name.
+    pub name: String,
+    pub url: String,
+    pub tmdb: Option<i64>,
+    pub year: Option<i32>,
+}
+
+/// The title key for matching: torznab's normalizer, so "Spider-Man: No Way
+/// Home" and "Spider Man No Way Home" compare equal. `None` when nothing is
+/// left (e.g. a title in a non-Latin script), so such titles never collide.
+pub fn title_key(title: &str) -> Option<String> {
+    Some(crate::addons::torznab::normalize_for_match(title)).filter(|k| !k.is_empty())
+}
+
+/// Split a trailing "(2021)" off a provider name.
+pub fn split_title_year(name: &str) -> (&str, Option<i32>) {
+    let trimmed = name.trim_end();
+    if let Some(rest) = trimmed.strip_suffix(')')
+        && let Some((title, year)) = rest.rsplit_once('(')
+        && year.len() == 4
+        && let Ok(year) = year.parse::<i32>()
+    {
+        return (title.trim_end(), Some(year));
+    }
+    (trimmed, None)
+}
+
+fn json_i64(v: &serde_json::Value) -> Option<i64> {
+    json_value_to_string(v).and_then(|s| {
+        s.trim()
+            .parse()
+            .ok()
+    })
+}
+
+/// A TMDB id from the `tmdb` or `tmdb_id` field; empty, zero or junk is none.
+fn tmdb_field(
+    tmdb: Option<&serde_json::Value>,
+    tmdb_id: Option<&serde_json::Value>,
+) -> Option<i64> {
+    tmdb.or(tmdb_id)
+        .and_then(json_i64)
+        .filter(|&id| id > 0)
+}
+
+fn vod_to_entry(
+    v: XtreamVodStream,
+    base: &str,
+    username: &str,
+    password: &str,
+) -> Option<VodEntry> {
+    let name = v
+        .name
+        .clone()
+        .filter(|n| !n.is_empty())?;
+    let (_, url) = vod_stream_url(&v, base, username, password)?;
+    let year = v
+        .year
+        .as_ref()
+        .and_then(json_i64)
+        .and_then(|y| i32::try_from(y).ok())
+        .or_else(|| {
+            v.releasedate
+                .as_deref()
+                .and_then(parse_year_or_date)
+                .map(|d| chrono::Datelike::year(&d))
+        })
+        .or_else(|| split_title_year(&name).1);
+    Some(VodEntry {
+        tmdb: tmdb_field(
+            v.tmdb
+                .as_ref(),
+            v.tmdb_id
+                .as_ref(),
+        ),
+        name,
+        url,
+        year,
+    })
+}
+
+/// Fetch the provider's VOD list for matching library movies to it.
+pub async fn fetch_vod_entries(
+    client: &reqwest::Client,
+    server: &str,
+    username: &str,
+    password: &str,
+) -> Result<Vec<VodEntry>> {
+    let base = server
+        .trim_end_matches('/')
+        .to_owned();
+    let (user, pass) = (username.to_owned(), password.to_owned());
+    fetch_list(
+        client,
+        server,
+        username,
+        password,
+        "get_vod_streams",
+        move |vod| vod_to_entry(vod, &base, &user, &pass),
+    )
+    .await
 }
 
 // ---------------------------------------------------------------------------
@@ -768,5 +910,27 @@ mod tests {
 
         let channel = stream(r#"{"name": "Ch 2", "stream_id": 2}"#);
         assert_eq!(channel.group, None);
+    }
+
+    #[test]
+    fn a_vod_entry_reads_the_tmdb_id_and_year_the_provider_sends() {
+        let vod = |v: serde_json::Value| {
+            vod_to_entry(serde_json::from_value(v).unwrap(), "http://p", "u", "p")
+        };
+        let e = vod(serde_json::json!({
+            "name": "Heat (1995)", "stream_id": 7, "tmdb": "949",
+            "container_extension": "mkv",
+        }))
+        .unwrap();
+        assert_eq!(e.url, "http://p/movie/u/p/7.mkv");
+        assert_eq!((e.tmdb, e.year), (Some(949), Some(1995)));
+
+        let e = vod(serde_json::json!({
+            "name": "Heat", "stream_id": "8", "tmdb": "", "tmdb_id": 0,
+            "releasedate": "1995-12-15",
+        }))
+        .unwrap();
+        assert_eq!(e.url, "http://p/movie/u/p/8.mp4");
+        assert_eq!((e.tmdb, e.year), (None, Some(1995)));
     }
 }

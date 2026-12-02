@@ -167,6 +167,30 @@ impl Task for RefreshIptvTask {
             );
         }
 
+        // Provider lists the stream lookups read (e.g. VOD offered as movie
+        // versions), built here so no lookup downloads them.
+        for (runtime, _) in &iptv_runtimes {
+            let Some(source) = &runtime.catalog else {
+                continue;
+            };
+            let addon_id = runtime
+                .row
+                .id;
+            match source
+                .refresh_stream_index(&ctx)
+                .await
+            {
+                Ok(0) => (),
+                Ok(count) => {
+                    info!(addon = %addon_id, entries = count, "refreshed IPTV stream index")
+                }
+                Err(e) => {
+                    let error = crate::playback::probe::redact_urls_in(&e.to_string());
+                    warn!(addon = %addon_id, error = %error, "failed to refresh IPTV stream index");
+                }
+            }
+        }
+
         let epg_progress = progress.scaled(50.0, 100.0);
         let client = &*EPG_CLIENT;
 
@@ -458,5 +482,200 @@ mod tests {
         .unwrap();
         assert_eq!(tvg_id.as_deref(), Some("wrong.id"));
         assert_eq!(guide_id.as_deref(), Some("ch1"));
+    }
+
+    async fn add_xtream(
+        server: &axum_test::TestServer,
+        token: &str,
+        provider: &httpmock::MockServer,
+        extra: serde_json::Value,
+    ) {
+        let mut config = json!({
+            "server_url": provider.base_url(),
+            "username": "user",
+            "password": "pass",
+        });
+        config
+            .as_object_mut()
+            .unwrap()
+            .extend(
+                extra
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            );
+        server
+            .post("/addons")
+            .add_header(
+                AUTHORIZATION,
+                HeaderValue::from_str(&auth_header_with_token(token)).unwrap(),
+            )
+            .json(&json!({
+                "preset": { "kind": "iptv-xtream", "config": config },
+                "name": "Xtream",
+                "resources": ["catalog", "stream"],
+            }))
+            .await
+            .assert_status(http::StatusCode::CREATED);
+    }
+
+    fn mock_live(provider: &httpmock::MockServer) {
+        for action in ["get_live_categories", "get_live_streams"] {
+            provider.mock(|when, then| {
+                when.path("/player_api.php")
+                    .query_param("action", action);
+                then.status(200)
+                    .json_body(json!([]));
+            });
+        }
+    }
+
+    async fn refresh(ctx: &AppContext) {
+        let tasks = Arc::new(
+            TaskService::new(ctx.clone())
+                .await
+                .unwrap(),
+        );
+        RefreshIptvTask
+            .run(
+                ctx.clone(),
+                tasks,
+                ProgressReporter::new(Default::default()),
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn xtream_streams(ctx: &AppContext) -> Arc<dyn crate::addons::StreamAddon> {
+        ctx.addons
+            .catalogs_for_kinds(ctx, &[db::MediaKind::TvChannel])
+            .await
+            .into_iter()
+            .find_map(|(runtime, _)| {
+                runtime
+                    .stream
+                    .clone()
+            })
+            .unwrap()
+    }
+
+    fn movie(title: &str, tmdb: Option<i64>, year: i32) -> db::Media {
+        db::Media {
+            kind: db::MediaKind::Movie,
+            title: title.into(),
+            released_at: chrono::NaiveDate::from_ymd_opt(year, 6, 1)
+                .and_then(|d| d.and_hms_opt(0, 0, 0)),
+            external_ids: db::ExternalIds {
+                tmdb,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    fn urls(streams: Vec<crate::stream::StreamInfo>) -> Vec<(String, String)> {
+        streams
+            .into_iter()
+            .map(|s| match s.descriptor {
+                crate::stream::StreamDescriptor::Http { url, .. } => (
+                    s.name
+                        .unwrap_or_default(),
+                    url,
+                ),
+                other => panic!("not an HTTP stream: {other:?}"),
+            })
+            .collect()
+    }
+
+    /// Refresh IPTV stores the VOD list; a movie lookup reads the table and
+    /// never asks the provider.
+    #[tokio::test]
+    async fn refresh_stores_the_vod_list_and_lookups_stay_offline() {
+        let (server, guard, token) = authenticated_server().await;
+        let ctx = guard
+            .0
+            .clone();
+        let provider = httpmock::MockServer::start();
+        mock_live(&provider);
+        let vod_list = provider.mock(|when, then| {
+            when.path("/player_api.php")
+                .query_param("action", "get_vod_streams");
+            then.status(200)
+                .json_body(json!([
+                    { "name": "Heat (1995)", "stream_id": 7, "tmdb": "949", "container_extension": "mkv" },
+                    { "name": "Dune", "stream_id": 8, "tmdb": "", "releasedate": "2021-09-15" },
+                    { "name": "Other", "stream_id": 9, "tmdb": 1 },
+                ]));
+        });
+        add_xtream(
+            &server,
+            &token,
+            &provider,
+            json!({ "vod_as_streams": true }),
+        )
+        .await;
+
+        refresh(&ctx).await;
+        vod_list.assert_hits(1);
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM iptv_vod")
+            .fetch_one(&ctx.db)
+            .await
+            .unwrap();
+        assert_eq!(rows, 3);
+
+        let addon = xtream_streams(&ctx).await;
+        let heat = movie("Heat", Some(949), 1995);
+        assert!(addon.supports(&heat));
+        let base = provider.base_url();
+        assert_eq!(
+            urls(
+                addon
+                    .get_streams(&heat, &ctx, None)
+                    .await
+                    .unwrap()
+            ),
+            [(
+                "Heat (1995)".to_string(),
+                format!("{base}/movie/user/pass/7.mkv")
+            )]
+        );
+        // No TMDB id on the VOD side: exact title and year.
+        assert_eq!(
+            urls(
+                addon
+                    .get_streams(&movie("Dune", Some(438631), 2021), &ctx, None)
+                    .await
+                    .unwrap()
+            ),
+            [("Dune".to_string(), format!("{base}/movie/user/pass/8.mp4"))]
+        );
+        // The lookups made no provider call.
+        vod_list.assert_hits(1);
+    }
+
+    /// Off (the default): movies are not asked about and nothing is stored.
+    #[tokio::test]
+    async fn vod_as_streams_is_off_by_default() {
+        let (server, guard, token) = authenticated_server().await;
+        let ctx = guard
+            .0
+            .clone();
+        let provider = httpmock::MockServer::start();
+        mock_live(&provider);
+        let vod_list = provider.mock(|when, then| {
+            when.path("/player_api.php")
+                .query_param("action", "get_vod_streams");
+            then.status(200)
+                .json_body(json!([{ "name": "Heat", "stream_id": 7, "tmdb": 949 }]));
+        });
+        add_xtream(&server, &token, &provider, json!({})).await;
+
+        refresh(&ctx).await;
+        vod_list.assert_hits(0);
+        assert!(
+            !xtream_streams(&ctx)
+                .await
+                .supports(&movie("Heat", Some(949), 1995))
+        );
     }
 }
