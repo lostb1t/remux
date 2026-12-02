@@ -8171,6 +8171,13 @@ impl Media {
         STREAM_FETCHES.insert(media_id, Arc::new(fetches));
     }
 
+    /// Forgets every recorded stream fetch, so the next request for any item
+    /// asks its addons again whatever the stream TTL. Stored rows are then
+    /// served by each addon's newest rows, as after a restart.
+    pub fn forget_all_stream_fetches() {
+        STREAM_FETCHES.invalidate_all();
+    }
+
     /// Expires item `media_id`'s stream cache, for every addon, so the next
     /// request fetches its streams again.
     pub async fn invalidate_streams(db: &SqlitePool, media_id: Uuid) -> Result<()> {
