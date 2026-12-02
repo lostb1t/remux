@@ -482,6 +482,19 @@ impl FfprobeBool {
     }
 }
 
+/// A video stream's bit depth: its `BitDepth`, or else derived from its
+/// `PixelFormat` (remote probe data often carries only the latter).
+pub(crate) fn stream_bit_depth(stream: &remux_sdks::remux::MediaStream) -> Option<i64> {
+    stream
+        .bit_depth
+        .or_else(|| {
+            stream
+                .pixel_format
+                .as_deref()
+                .and_then(bit_depth_from_pix_fmt)
+        })
+}
+
 /// Derive bit depth from a pixel format string (e.g. "yuv420p10le" → 10, "yuv420p" → 8).
 pub(crate) fn bit_depth_from_pix_fmt(pix_fmt: &str) -> Option<i64> {
     // Check for explicit bit-depth suffixes: 9, 10, 12, 14, 16

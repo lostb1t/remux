@@ -1658,14 +1658,7 @@ impl MediaSourceCapabilityExt for MediaSourceInfo {
         // An absent video-range tag is not evidence of quality below SDR.
         // Treat it as the SDR baseline for ordering, without claiming the
         // source was actually probed as SDR.
-        let known_bit_depth = video.and_then(|s| {
-            s.bit_depth
-                .or_else(|| {
-                    s.pixel_format
-                        .as_deref()
-                        .and_then(crate::playback::probe::bit_depth_from_pix_fmt)
-                })
-        });
+        let known_bit_depth = video.and_then(crate::playback::probe::stream_bit_depth);
         // HDR10, HLG and Dolby Vision are 10-bit or deeper. An 8-bit stream
         // tagged with one (bad remote probe data) is SDR, or it outranks
         // every genuine SDR source on `hdr_class`.

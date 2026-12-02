@@ -300,6 +300,19 @@ pub async fn init_app(
             crate::playback::engine::detect_opencl_tonemap(device, &driver).await;
         tracing::info!(opencl_tonemap = opencl, "OpenCL tone mapping probed");
         crate::playback::hw_accel::set_opencl_tonemap_available(opencl);
+        if matches!(
+            enc_opts.hardware_acceleration_type,
+            Some(
+                remux_sdks::remux::HardwareAccelerationType::Qsv
+                    | remux_sdks::remux::HardwareAccelerationType::Vaapi
+            )
+        ) {
+            let hevc_10bit =
+                crate::playback::engine::detect_hevc_10bit_hw_decode(device, &driver)
+                    .await;
+            tracing::info!(hevc_10bit, "HEVC Main 10 hardware decode probed");
+            crate::playback::hw_accel::set_hevc_10bit_hw_decode(hevc_10bit);
+        }
         enc_opts.vaapi_driver = Some(driver);
         db::Settings::set_encoding_config(&conn, &enc_opts).await?;
     }

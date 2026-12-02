@@ -608,6 +608,9 @@ async fn create_hls_session(
                 s.profile
                     .clone()
             });
+        let source_video_bit_depth = source_video_stream
+            .as_ref()
+            .and_then(|s| crate::playback::probe::stream_bit_depth(s));
         let source_video_level = source_video_stream
             .as_ref()
             .and_then(|s| s.level);
@@ -703,6 +706,7 @@ async fn create_hls_session(
             session.source_audio_index = source_audio.map(|s| s.index as i32);
             session.hevc_in_ts = hevc_in_ts;
             session.input_is_hls = resolved_media.probes_as_hls();
+            session.source_video_bit_depth = source_video_bit_depth;
         }
         if !state
             .ctx
@@ -774,7 +778,15 @@ async fn create_hls_session(
                 .clone(),
             hevc_in_ts,
             source_frame_rate,
-            accelerator: hw_accel::from_encoding_opts(&encoding_opts),
+            accelerator: hw_accel::for_source(
+                &encoding_opts,
+                session
+                    .read()
+                    .await
+                    .source_video_codec
+                    .as_deref(),
+                source_video_bit_depth,
+            ),
             source_video_range_type,
             enable_tonemapping: encoding_opts
                 .enable_tonemapping
@@ -1898,7 +1910,17 @@ async fn hls_segment_inner(
                             .read()
                             .await
                             .source_frame_rate,
-                        accelerator: hw_accel::from_encoding_opts(&encoding_opts),
+                        accelerator: {
+                            let s = session
+                                .read()
+                                .await;
+                            hw_accel::for_source(
+                                &encoding_opts,
+                                s.source_video_codec
+                                    .as_deref(),
+                                s.source_video_bit_depth,
+                            )
+                        },
                         source_video_range_type: session
                             .read()
                             .await
