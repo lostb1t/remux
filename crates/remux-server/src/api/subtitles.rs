@@ -1231,6 +1231,15 @@ pub(crate) fn push_local_sidecars(
         let index = start + offset as i64;
         let mut stream = crate::conversions::subtitle_to_media_stream(sub);
         stream.index = index;
+        // Only a file next to the video belongs to it; subtitles an addon
+        // attached to the stream rank after the file's own tracks.
+        stream.from_addon = !matches!(
+            sub.url,
+            Some(
+                crate::stream::StreamDescriptor::Local(_)
+                    | crate::stream::StreamDescriptor::Opendal { .. }
+            )
+        );
         // Clients without PlaybackInfo's DeliveryUrl tell the format by it.
         stream.path = sub
             .filename
@@ -2071,6 +2080,12 @@ pub(crate) fn append_external_subtitles(
             // then the addon's own order), and the user's subtitle mode picks
             // from it in `resolve_default_streams_remembering`. A subtitle
             // named for another episode stays listed but is never picked.
+            // A sidecar belongs to the file like its own tracks; everything
+            // else an addon offers ranks after the file's own subtitles.
+            stream.from_addon = !crate::subtitle_selection::is_local_sidecar(
+                sub,
+                source_filename.as_deref(),
+            );
             stream.skip_default_selection =
                 crate::subtitle_selection::release_fit(sub, source_filename.as_deref())
                     == crate::subtitle_selection::ReleaseFit::OtherEpisode;

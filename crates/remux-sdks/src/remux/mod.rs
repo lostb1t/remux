@@ -3325,10 +3325,13 @@ impl MediaSourceInfo {
     }
 
     /// The subtitle Jellyfin's `GetDefaultSubtitleStreamIndex` picks for
-    /// `mode`. Streams are ordered external first (a file next to the video,
-    /// or an addon subtitle ranked for this release), then the file's default
-    /// flag, then the preferred languages; equal streams keep their order, so
-    /// the external ranking (release match, then the addon's own order) holds.
+    /// `mode`. Streams are ordered as Jellyfin does (a file next to the video
+    /// first, then the file's default flag, then the preferred languages),
+    /// except that addon subtitles ([`MediaStream::from_addon`]) come after the
+    /// file's own tracks: those are always in sync. Addon subtitles still
+    /// count as external, so "Default" mode turns one on when the file has no
+    /// default or forced track. Equal streams keep their order, so the addon
+    /// ranking (release match, then the addon's own order) holds.
     /// Streams marked [`MediaStream::skip_default_selection`] are never picked.
     fn subtitle_for_mode(
         &self,
@@ -3379,6 +3382,7 @@ impl MediaSourceInfo {
             .collect();
         sorted.sort_by_key(|s| {
             (
+                s.from_addon,
                 !s.is_external,
                 !s.is_default,
                 !(!s.is_forced && matches_preferred(s)),
@@ -4072,6 +4076,10 @@ pub struct MediaStream {
     /// default subtitle, e.g. an addon subtitle named for another episode.
     #[serde(skip)]
     pub skip_default_selection: bool,
+    /// Server-side only: a subtitle an addon offers, not a file that belongs
+    /// to the video. It ranks after the file's own tracks.
+    #[serde(skip)]
+    pub from_addon: bool,
     #[serde(default)]
     pub is_forced: bool,
     #[serde(default)]
@@ -10344,6 +10352,39 @@ mod tests {
             .retain(|s| !s.is_external);
         src.resolve_default_streams(&cfg, None, None, None, None, None, None);
         assert_eq!(src.default_subtitle_stream_index, None);
+    }
+
+    /// The file's own subtitles come before addon ones: a default-flagged
+    /// embedded track wins in "Default", an embedded track in the preferred
+    /// language wins in "Always".
+    #[test]
+    fn embedded_subtitles_outrank_addon_subtitles() {
+        let mut cfg = user_cfg();
+        cfg.subtitle_language_preference = Some("eng".to_string());
+        let addon = |src: &mut MediaSourceInfo| {
+            for s in &mut src.media_streams {
+                s.from_addon = s.is_external;
+            }
+        };
+
+        let mut src = source_with_addon_subs();
+        addon(&mut src);
+        src.media_streams[1].is_default = true;
+        src.resolve_default_streams(&cfg, None, None, None, None, None, None);
+        assert_eq!(src.default_subtitle_stream_index, Some(2));
+
+        cfg.subtitle_mode = SubtitleMode::Always;
+        let mut src = source_with_addon_subs();
+        addon(&mut src);
+        src.resolve_default_streams(&cfg, None, None, None, None, None, None);
+        assert_eq!(src.default_subtitle_stream_index, Some(2));
+
+        // Nothing of the file's own flagged: "Default" turns on the addon one.
+        cfg.subtitle_mode = SubtitleMode::Default;
+        let mut src = source_with_addon_subs();
+        addon(&mut src);
+        src.resolve_default_streams(&cfg, None, None, None, None, None, None);
+        assert_eq!(src.default_subtitle_stream_index, Some(4));
     }
 
     /// A subtitle marked `skip_default_selection` (named for another episode)
