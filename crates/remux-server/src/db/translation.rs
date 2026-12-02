@@ -201,7 +201,14 @@ impl MediaTranslation {
                    description = CASE WHEN excluded.description IS NULL \
                                       OR (media_translations.source = 'manual' AND media_translations.description IS NOT NULL) \
                                  THEN media_translations.description ELSE excluded.description END, \
-                   updated_at = excluded.updated_at",
+                   updated_at = excluded.updated_at \
+                 WHERE (media_translations.title, media_translations.description) IS NOT ( \
+                   CASE WHEN excluded.title IS NULL \
+                             OR (media_translations.source = 'manual' AND media_translations.title IS NOT NULL) \
+                        THEN media_translations.title ELSE excluded.title END, \
+                   CASE WHEN excluded.description IS NULL \
+                             OR (media_translations.source = 'manual' AND media_translations.description IS NOT NULL) \
+                        THEN media_translations.description ELSE excluded.description END)",
             )
             .bind(media_id)
             .bind(
