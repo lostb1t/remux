@@ -682,4 +682,127 @@ mod tests {
                 .supports(&movie("Heat", Some(949), 1995))
         );
     }
+
+    /// Refresh IPTV reads episodes only for provider series that match the
+    /// library, and again only when `last_modified` changes; an episode
+    /// lookup reads the table and never asks the provider.
+    #[tokio::test]
+    async fn refresh_stores_matching_series_episodes_and_lookups_stay_offline() {
+        let (server, guard, token) = authenticated_server().await;
+        let ctx = guard
+            .0
+            .clone();
+        let provider = httpmock::MockServer::start();
+        mock_live(&provider);
+        provider.mock(|when, then| {
+            when.path("/player_api.php")
+                .query_param("action", "get_vod_streams");
+            then.status(200)
+                .json_body(json!([]));
+        });
+        provider.mock(|when, then| {
+            when.path("/player_api.php")
+                .query_param("action", "get_series");
+            then.status(200)
+                .json_body(json!([
+                    { "name": "The Office (US)", "series_id": 1, "tmdb": "2316", "last_modified": "100" },
+                    { "name": "Dark (2017)", "series_id": 2, "tmdb": "", "last_modified": "200" },
+                    { "name": "Not In The Library", "series_id": 3, "tmdb": 999, "last_modified": "300" },
+                ]));
+        });
+        let info = |id: &str, eps: serde_json::Value| {
+            provider.mock(|when, then| {
+                when.path("/player_api.php")
+                    .query_param("action", "get_series_info")
+                    .query_param("series_id", id);
+                then.status(200)
+                    .json_body(json!({ "episodes": eps }));
+            })
+        };
+        let office = info(
+            "1",
+            json!({ "1": [{ "id": "11", "season": 1, "episode_num": 1, "title": "Pilot", "container_extension": "mkv" }] }),
+        );
+        let dark = info("2", json!({ "1": [{ "id": "21", "episode_num": 2 }] }));
+        let other = info("3", json!({ "1": [{ "id": "31", "episode_num": 1 }] }));
+        add_xtream(
+            &server,
+            &token,
+            &provider,
+            json!({ "vod_as_streams": true }),
+        )
+        .await;
+
+        let series = |title: &str, tmdb: i64, year: i32| db::Media {
+            id: Uuid::new_v4(),
+            kind: db::MediaKind::Series,
+            title: title.into(),
+            released_at: chrono::NaiveDate::from_ymd_opt(year, 3, 24)
+                .and_then(|d| d.and_hms_opt(0, 0, 0)),
+            external_ids: db::ExternalIds {
+                tmdb: Some(tmdb),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let the_office = series("The Office", 2316, 2005);
+        let dark_series = series("Dark", 70523, 2017);
+        db::Media::insert(&ctx.db, &[the_office.clone(), dark_series.clone()])
+            .await
+            .unwrap();
+
+        refresh(&ctx).await;
+        office.assert_hits(1);
+        dark.assert_hits(1);
+        other.assert_hits(0);
+
+        let addon = xtream_streams(&ctx).await;
+        let episode = |series: &db::Media, season: i64, number: i64| db::Media {
+            kind: db::MediaKind::Episode,
+            parent_idx: Some(season),
+            idx: Some(number),
+            grandparent_id: Some(series.id),
+            ..Default::default()
+        };
+        assert!(addon.supports(&episode(&the_office, 1, 1)));
+        let base = provider.base_url();
+        assert_eq!(
+            urls(
+                addon
+                    .get_streams(&episode(&the_office, 1, 1), &ctx, None)
+                    .await
+                    .unwrap()
+            ),
+            [(
+                "Pilot".to_string(),
+                format!("{base}/series/user/pass/11.mkv")
+            )]
+        );
+        // The provider series has no TMDB id: title and year.
+        assert_eq!(
+            urls(
+                addon
+                    .get_streams(&episode(&dark_series, 1, 2), &ctx, None)
+                    .await
+                    .unwrap()
+            ),
+            [(
+                "S01E02".to_string(),
+                format!("{base}/series/user/pass/21.mp4")
+            )]
+        );
+        assert!(
+            addon
+                .get_streams(&episode(&the_office, 2, 1), &ctx, None)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Unchanged `last_modified`: the next refresh asks for no episodes,
+        // and the lookups above made no provider call either.
+        refresh(&ctx).await;
+        office.assert_hits(1);
+        dark.assert_hits(1);
+    }
 }
