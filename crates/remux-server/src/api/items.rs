@@ -479,9 +479,12 @@ pub async fn get_items(
                 && p.promoted
                 && !p.is_group_container()
                 && q.recursive
+                // Only a BoxSet-only request (the Collections tab). One that
+                // also asks for other types (`Movie,BoxSet`) keeps the
+                // library's normal browse, which returns those types too.
                 && q.include_item_types
-                    .as_ref()
-                    .is_some_and(|types| types.contains(&api::MediaType::BoxSet))
+                    .as_deref()
+                    .is_some_and(|types| types == [api::MediaType::BoxSet])
         })
         .and_then(|p| match p.collection_media_kind {
             Some(db::CollectionMediaKind::Movie) => Some(vec![
@@ -710,7 +713,9 @@ pub async fn get_items(
                     Some(&server_config),
                     None,
                     None,
-                    None,
+                    // A search in a library's Collections tab keeps to the
+                    // library's kind of BoxSets.
+                    library_boxset_collection_media_kinds.as_deref(),
                 )
                 .await
                 {
@@ -6885,6 +6890,63 @@ mod tests {
             .collect();
 
         assert_eq!(names, vec!["Manual Library Movie BoxSet"]);
+    }
+
+    // A request for other types next to BoxSet (`Movie,BoxSet`) is not the
+    // Collections tab: it keeps the library's normal browse, so the library's
+    // movies are still returned.
+    #[tokio::test]
+    async fn items_movie_and_boxset_request_keeps_the_library_members() {
+        let (server, guard, token) = authenticated_server().await;
+        let auth = auth_header_with_token(&token);
+        let db = &guard
+            .0
+            .db;
+        let library = insert_library(
+            db,
+            "Test Mixed Type Browse Movies",
+            Some(db::CollectionMediaKind::Movie),
+            db::CollectionKind::Smart,
+        )
+        .await;
+        let mut movie = insert_media(
+            db,
+            "Movie in mixed type browse",
+            db::MediaKind::Movie,
+            "tt2000009",
+        )
+        .await;
+        // Older than the "released within a year" cutoff for movies.
+        movie.released_at = Some(Utc::now().naive_utc() - chrono::Duration::days(800));
+        movie
+            .save(db)
+            .await
+            .unwrap();
+
+        let response: serde_json::Value = server
+            .get("/items")
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth).unwrap(),
+            )
+            .add_query_param(
+                "ParentId",
+                library
+                    .id
+                    .to_string(),
+            )
+            .add_query_param("Recursive", "true")
+            .add_query_param("IncludeItemTypes", "Movie,BoxSet")
+            .await
+            .json();
+        let names: Vec<&str> = response["Items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|item| item["Name"].as_str())
+            .collect();
+
+        assert!(names.contains(&"Movie in mixed type browse"), "{response}");
     }
 
     // A promoted library whose declared kind can't hold BoxSets (music,
