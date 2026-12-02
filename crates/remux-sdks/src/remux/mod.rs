@@ -3051,14 +3051,22 @@ impl MediaSourceInfo {
                     .as_deref()
                     == Some(target)
         };
-        // Full subtitles before a forced-only track, text before image, then
-        // the file's own order.
+        // The file's own tracks before addon subtitles (as in
+        // `subtitle_for_mode`, so a second pass with addon subtitles appended
+        // keeps the choice the playback plan was built on), then full
+        // subtitles before a forced-only track, text before image, then the
+        // file's own order.
         self.media_streams
             .iter()
             .filter(matches_lang)
             .enumerate()
             .min_by_key(|(position, s)| {
-                (s.is_forced, !s.is_text_subtitle_stream(), *position)
+                (
+                    s.from_addon,
+                    s.is_forced,
+                    !s.is_text_subtitle_stream(),
+                    *position,
+                )
             })
             .map(|(_, s)| s)
     }
@@ -3219,7 +3227,17 @@ impl MediaSourceInfo {
             && remember_subtitles
         {
             if let Some(idx) = remembered_subtitle {
-                if self.stream_exists(idx, MediaStreamType::Subtitle) {
+                // A saved index may now name a subtitle for another episode
+                // (addon results change); only an explicit request picks one.
+                let selectable = self
+                    .media_streams
+                    .iter()
+                    .any(|s| {
+                        s.index == idx
+                            && matches!(s.type_, MediaStreamType::Subtitle)
+                            && !s.skip_default_selection
+                    });
+                if selectable {
                     self.default_subtitle_stream_index = Some(idx);
                     subtitle_decided = true;
                 }
@@ -10385,6 +10403,37 @@ mod tests {
         addon(&mut src);
         src.resolve_default_streams(&cfg, None, None, None, None, None, None);
         assert_eq!(src.default_subtitle_stream_index, Some(4));
+    }
+
+    /// A remembered index that now names a subtitle for another episode is
+    /// not picked automatically; an explicit request still is.
+    #[test]
+    fn a_remembered_index_skips_a_subtitle_marked_skip() {
+        let mut cfg = user_cfg();
+        cfg.subtitle_mode = SubtitleMode::OnlyForced;
+        cfg.remember_subtitle_selections = true;
+        let mut src = source_with_addon_subs();
+        src.media_streams[2].skip_default_selection = true;
+        src.resolve_default_streams(&cfg, None, None, None, None, None, Some(3));
+        assert_eq!(src.default_subtitle_stream_index, None);
+
+        let mut src = source_with_addon_subs();
+        src.media_streams[2].skip_default_selection = true;
+        src.resolve_default_streams(&cfg, None, None, None, Some(3), None, None);
+        assert_eq!(src.default_subtitle_stream_index, Some(3));
+    }
+
+    /// A remembered language keeps the file's own track over an addon one,
+    /// even when the addon one is text and the file's is an image.
+    #[test]
+    fn a_remembered_language_keeps_the_files_own_track() {
+        let mut src = source_with_addon_subs();
+        src.media_streams[1].codec = Some("pgssub".to_string());
+        src.media_streams[3].from_addon = true;
+        let stream = src
+            .best_subtitle_for_language("en")
+            .map(|s| s.index);
+        assert_eq!(stream, Some(2));
     }
 
     /// A subtitle marked `skip_default_selection` (named for another episode)

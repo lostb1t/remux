@@ -1240,6 +1240,11 @@ pub(crate) fn push_local_sidecars(
                     | crate::stream::StreamDescriptor::Opendal { .. }
             )
         );
+        // Like appended addon subtitles: one named for another episode stays
+        // listed but is never picked automatically.
+        stream.skip_default_selection = stream.from_addon
+            && crate::subtitle_selection::release_fit(sub, provider_filename(source))
+                == crate::subtitle_selection::ReleaseFit::OtherEpisode;
         // Clients without PlaybackInfo's DeliveryUrl tell the format by it.
         stream.path = sub
             .filename

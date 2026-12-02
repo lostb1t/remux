@@ -181,11 +181,16 @@ fn release_fit_for(sub: &SubtitleInfo, video: Option<&ParsedVideo>) -> ReleaseFi
     ) else {
         return ReleaseFit::Unknown;
     };
-    let stem = filename_stem(subtitle);
-    if !stem.is_empty() && stem.eq_ignore_ascii_case(video.stem) {
+    // The video's own name, with or without language and flag tags
+    // (`Movie.WEB-DL.en.srt` for `Movie.WEB-DL.mkv`), also without a group.
+    let stem = release_stem(subtitle);
+    if !stem.is_empty()
+        && (stem.eq_ignore_ascii_case(video.stem)
+            || filename_stem(subtitle).eq_ignore_ascii_case(video.stem))
+    {
         return ReleaseFit::Match;
     }
-    release_fit_parsed(&hunch::hunch(release_stem(subtitle)), &video.parsed)
+    release_fit_parsed(&hunch::hunch(stem), &video.parsed)
 }
 
 fn release_fit_parsed(
@@ -205,6 +210,7 @@ fn release_fit_parsed(
     }
     if conflicts(subtitle.release_group(), video.release_group())
         || conflicts(subtitle.source(), video.source())
+        || conflicts(subtitle.edition(), video.edition())
     {
         return ReleaseFit::OtherRelease;
     }
@@ -632,6 +638,32 @@ mod tests {
         assert_eq!(
             release_fit(&sub("s", "x.srt", "eng"), None),
             ReleaseFit::Unknown
+        );
+    }
+
+    #[test]
+    fn the_video_name_with_language_tags_matches_without_a_group() {
+        let video = Some("Movie.2026.1080p.WEB-DL.mkv");
+        for name in [
+            "Movie.2026.1080p.WEB-DL.en.srt",
+            "Movie.2026.1080p.WEB-DL.eng.forced.srt",
+        ] {
+            assert_eq!(
+                release_fit(&sub("s", name, "eng"), video),
+                ReleaseFit::Match,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_conflicting_edition_is_another_release_even_without_a_group() {
+        assert_eq!(
+            release_fit(
+                &sub("s", "Movie.2026.Extended.1080p.BluRay.srt", "eng"),
+                Some("Movie.2026.IMAX.1080p.BluRay.mkv")
+            ),
+            ReleaseFit::OtherRelease
         );
     }
 
