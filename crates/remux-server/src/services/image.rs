@@ -6,6 +6,7 @@ use image::{DynamicImage, ImageFormat, Rgb, RgbImage, Rgba, RgbaImage};
 use imageproc::drawing::draw_text_mut;
 use uuid::Uuid;
 
+use super::duotone_cover;
 use crate::{
     api::image::detect_content_type,
     db,
@@ -392,21 +393,29 @@ impl ImageService {
         }
 
         let bytes = Self::generate(id, name, db, None, None, None).await?;
+        // A Duotone cover for a group container's member is portrait.
+        let (width, height) = image::ImageReader::new(Cursor::new(&bytes))
+            .with_guessed_format()?
+            .into_dimensions()?;
         let ct = detect_content_type(&bytes);
         let ext = ext_for_content_type(ct);
         // The `.generated` name marks the row as ours, so `existing_cover`
         // can tell it from an upload of the same size.
         let path = Self::image_path(data_dir, id, GENERATED_PRIMARY, ext);
         Self::write_image_to_disk(&path, &bytes).await?;
-        // INSERT OR IGNORE — don't replace if already exists (stable UUID for cache)
+        // INSERT OR IGNORE — don't replace if already exists (stable UUID for cache).
+        // `created_at` comes from the same clock, and has the same precision,
+        // as the collection's `updated_at`, which `drop_stale_generated_cover`
+        // compares it with.
         sqlx::query(
-            "INSERT OR IGNORE INTO media_images (id, media_id, image_type, image_index, path, width, height) VALUES (?, ?, 'primary', 0, ?, ?, ?)"
+            "INSERT OR IGNORE INTO media_images (id, media_id, image_type, image_index, path, width, height, created_at) VALUES (?, ?, 'primary', 0, ?, ?, ?, ?)"
         )
         .bind(Uuid::new_v4())
         .bind(id)
         .bind(path.to_string_lossy().as_ref())
-        .bind(OUT_W as i64)
-        .bind(OUT_H as i64)
+        .bind(width as i64)
+        .bind(height as i64)
+        .bind(chrono::Utc::now().naive_utc())
         .execute(db)
         .await?;
 
@@ -745,6 +754,45 @@ impl ImageService {
         Self::delete_image(data_dir, id, ImageKind::Primary, db).await
     }
 
+    /// Drop a generated cover that is older than the collection's last
+    /// change, so the next request redraws it from the current members.
+    /// Membership changes move `updated_at` (the image tag derives from it),
+    /// while the cover is drawn once; its `media_images` row's `created_at`
+    /// against `updated_at` is the whole check. Both are Remux timestamps in
+    /// the DB, so a data folder on a share whose clock differs cannot make a
+    /// fresh cover look stale. One indexed lookup per request for a generated
+    /// cover, and one redraw per change however many requests follow.
+    /// Uploads and remote covers are never touched. Returns whether a cover
+    /// was dropped.
+    pub async fn drop_stale_generated_cover(
+        data_dir: &std::path::Path,
+        media: &db::Media,
+        db: &sqlx::SqlitePool,
+    ) -> anyhow::Result<bool> {
+        let Some(primary) = media
+            .images
+            .get(ImageKind::Primary)
+        else {
+            return Ok(false);
+        };
+        if !primary
+            .path
+            .contains(".generated.")
+        {
+            return Ok(false);
+        }
+        let Some(drawn) =
+            db::MediaImage::created_at(db, media.id, ImageKind::Primary).await?
+        else {
+            return Ok(false);
+        };
+        if drawn >= media.updated_at {
+            return Ok(false);
+        }
+        Self::invalidate_collection_image(data_dir, media.id, db).await?;
+        Ok(true)
+    }
+
     /// Keep a collection's existing cover when its first image config is
     /// saved: copy it to Backdrop, where `upload_item_image` puts a fresh
     /// upload, so `generate` draws the overlay on it instead of replacing it.
@@ -807,7 +855,18 @@ impl ImageService {
             .as_ref()
             .map(|c| c.layout)
             .unwrap_or_default();
-        let background_color = config
+        let brand_color = config
+            .as_ref()
+            .and_then(|config| match &config.overlay {
+                CollectionOverlay::StreamingLogo { provider_name, .. } => provider_name
+                    .as_deref()
+                    .and_then(
+                        crate::services::stream_provider::StreamProvider::brand_color,
+                    )
+                    .and_then(parse_hex_color),
+                _ => None,
+            });
+        let configured_color = config
             .as_ref()
             .and_then(|config| {
                 config
@@ -815,20 +874,15 @@ impl ImageService {
                     .as_ref()
                     .and_then(|color| parse_hex_color(color.as_ref()))
             })
-            .or_else(|| {
-                config
-                    .as_ref()
-                    .and_then(|config| match &config.overlay {
-                        CollectionOverlay::StreamingLogo { provider_name, .. } => {
-                            provider_name
-                                .as_deref()
-                                .and_then(crate::services::stream_provider::StreamProvider::brand_color)
-                        }
-                        _ => None,
-                    })
-                    .and_then(parse_hex_color)
-            })
-            .unwrap_or([0, 0, 0]);
+            .or(brand_color);
+        let background_color = configured_color.unwrap_or([0, 0, 0]);
+        let duotone = layout == CollectionPosterLayout::Duotone;
+        let aspect = if duotone && is_group_member(&collection, db).await {
+            duotone_cover::Aspect::Portrait
+        } else {
+            duotone_cover::Aspect::Landscape
+        };
+        let (out_w, out_h) = aspect.size();
 
         // Resolve a custom background before looking up the poster grid. It is
         // the entire composition when present, so poster downloads would be
@@ -868,24 +922,32 @@ impl ImageService {
             }
         };
 
-        let poster_limit = if layout == CollectionPosterLayout::Grid {
-            GRID_SOURCE_POSTER_LIMIT as u32
-        } else {
-            4u32
+        let poster_limit = match layout {
+            CollectionPosterLayout::Grid => GRID_SOURCE_POSTER_LIMIT as u32,
+            CollectionPosterLayout::Duotone => aspect.slices() as u32,
+            _ => 4u32,
         };
-        let poster_urls =
-            if custom_background.is_none() && layout != CollectionPosterLayout::None {
-                collect_poster_urls(
-                    id,
-                    &collection,
-                    db,
-                    poster_limit,
-                    smart_filter_override,
-                )
-                .await
-            } else {
-                Vec::new()
-            };
+        let poster_urls = if custom_background.is_none()
+            && duotone
+            && collection.collection_media_kind
+                == Some(db::CollectionMediaKind::Collection)
+        {
+            // A container's own members are generated covers; slice the
+            // posters inside them instead.
+            container_poster_urls(&collection, db, poster_limit).await
+        } else if custom_background.is_none() && layout != CollectionPosterLayout::None
+        {
+            collect_poster_urls(
+                id,
+                &collection,
+                db,
+                poster_limit,
+                smart_filter_override,
+            )
+            .await
+        } else {
+            Vec::new()
+        };
 
         if poster_urls.is_empty() && config.is_none() {
             // Fallback: single backdrop with label (original behaviour).
@@ -934,17 +996,25 @@ impl ImageService {
         let config_owned = config;
         let bytes = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
             let has_custom_background = custom_background.is_some();
+            let seed = configured_color
+                .unwrap_or_else(|| duotone_cover::seed_color(&posters, &name_owned));
             let mut canvas = custom_background
                 .map(|image| {
                     DynamicImage::ImageRgba8(image)
                         .resize_to_fill(
-                            OUT_W,
-                            OUT_H,
+                            out_w,
+                            out_h,
                             image::imageops::FilterType::Lanczos3,
                         )
                         .into_rgba8()
                 })
-                .unwrap_or_else(|| gradient_background(background_color));
+                .unwrap_or_else(|| {
+                    if duotone {
+                        duotone_cover::render(&posters, seed, &name_owned, aspect)
+                    } else {
+                        gradient_background(background_color)
+                    }
+                });
 
             let max_n = if layout == CollectionPosterLayout::Grid {
                 GRID_POSTER_LIMIT
@@ -954,7 +1024,10 @@ impl ImageService {
             let n = posters
                 .len()
                 .min(max_n);
-            if layout != CollectionPosterLayout::None && n > 0 && !has_custom_background
+            if layout != CollectionPosterLayout::None
+                && !duotone
+                && n > 0
+                && !has_custom_background
             {
                 if layout == CollectionPosterLayout::Grid {
                     stamp_grid(&mut canvas, &posters[..n]);
@@ -982,7 +1055,11 @@ impl ImageService {
                 overlay,
                 &name_owned,
                 logo_image,
-                layout == CollectionPosterLayout::None,
+                if duotone {
+                    OverlayArea::duotone(aspect, Some(brand_color.unwrap_or(seed)))
+                } else {
+                    OverlayArea::standard(layout == CollectionPosterLayout::None)
+                },
             )?;
 
             encode_jpeg_rgba(canvas)
@@ -1182,6 +1259,74 @@ async fn collect_poster_urls(
         .collect()
 }
 
+/// Whether `collection` is a member of a group container ("collection of
+/// collections"), which shows its members as portrait posters.
+async fn is_group_member(collection: &db::Media, db: &sqlx::SqlitePool) -> bool {
+    let Some(parent_id) = collection.parent_id else {
+        return false;
+    };
+    matches!(
+        db::Media::get_by_id(db, &parent_id).await,
+        Ok(Some(parent)) if parent.kind == db::MediaKind::Collection
+            && parent.collection_media_kind == Some(db::CollectionMediaKind::Collection)
+    )
+}
+
+/// Posters for a group container: the first poster of each member
+/// collection's own items, skipping one already picked from an earlier
+/// member.
+async fn container_poster_urls(
+    container: &db::Media,
+    db: &sqlx::SqlitePool,
+    limit: u32,
+) -> Vec<String> {
+    let Ok(members) =
+        db::Media::get_by_filter(db, &collection_item_filter(container, None)).await
+    else {
+        return Vec::new();
+    };
+    let mut seen = HashSet::new();
+    let mut urls = Vec::new();
+    for member in members
+        .records
+        .iter()
+        .filter(|member| {
+            member.collection_media_kind != Some(db::CollectionMediaKind::Collection)
+                && !is_per_user(member, None)
+        })
+    {
+        if urls.len() >= limit as usize {
+            break;
+        }
+        // A few candidates, in case two members share the same top title.
+        let filter = db::MediaFilter {
+            limit: Some(5),
+            ..collection_item_filter(member, None)
+        };
+        let Ok(items) = db::Media::get_by_filter(db, &filter).await else {
+            continue;
+        };
+        if let Some(path) = items
+            .records
+            .iter()
+            .filter_map(|item| {
+                item.images
+                    .get(ImageKind::Primary)
+            })
+            .map(|image| {
+                image
+                    .path
+                    .clone()
+            })
+            .find(|path| !seen.contains(path))
+        {
+            seen.insert(path.clone());
+            urls.push(path);
+        }
+    }
+    urls
+}
+
 /// Find a backdrop or poster URL from collection items (for the legacy single-image path).
 async fn find_backdrop_url_from_collection(
     collection: &db::Media,
@@ -1231,9 +1376,12 @@ async fn find_backdrop_url_from_collection(
 /// Poster positions (canvas center_x, center_y, clockwise angle°) for a given layout and n posters.
 fn layout_positions(layout: CollectionPosterLayout, n: usize) -> Vec<(i64, i64, f32)> {
     let positions = match layout {
-        // No posters are stamped for either layout — None skips them entirely,
-        // and Grid is rendered as one transformed 3×3 plane by `stamp_grid`.
-        CollectionPosterLayout::None | CollectionPosterLayout::Grid => Vec::new(),
+        // No posters are stamped for these layouts — None skips them entirely,
+        // Grid is rendered as one transformed 3×3 plane by `stamp_grid`, and
+        // Duotone slices them into its background.
+        CollectionPosterLayout::None
+        | CollectionPosterLayout::Grid
+        | CollectionPosterLayout::Duotone => Vec::new(),
         // Clean horizontal shelf, barely overlapping.
         CollectionPosterLayout::Row => match n {
             1 => vec![(720, 270, 0.0)],
@@ -1485,18 +1633,79 @@ fn rotate_and_stamp(
     image::imageops::overlay(canvas, &rotated, stamp_x, stamp_y);
 }
 
+/// Where [`apply_overlay_sync`] draws the title or logo.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct OverlayArea {
+    /// Centre the overlay horizontally instead of starting it at `left`.
+    centered: bool,
+    left: i32,
+    text_max_w: f32,
+    /// Top of the text block; centred vertically when `None`.
+    text_top: Option<i32>,
+    logo_max_w: u32,
+    logo_max_h: u32,
+    /// Vertical centre of the logo; the canvas centre when `None`.
+    logo_center_y: Option<i32>,
+    /// Brand color bloomed behind a streaming logo.
+    glow: Option<[u8; 3]>,
+}
+
+impl OverlayArea {
+    /// The poster layouts' area: centred for [`CollectionPosterLayout::None`],
+    /// where no posters reserve space on one side, otherwise the text box on
+    /// the left.
+    fn standard(centered: bool) -> Self {
+        Self {
+            centered,
+            left: TEXT_LEFT_MARGIN,
+            text_max_w: if centered {
+                OUT_W as f32 * 0.85
+            } else {
+                TEXT_AREA_END as f32 - TEXT_LEFT_MARGIN as f32
+            },
+            text_top: None,
+            logo_max_w: if centered {
+                (OUT_W as f32 * 0.7) as u32
+            } else {
+                (OUT_W as f32 * 0.34) as u32
+            },
+            logo_max_h: if centered {
+                OUT_H * 9 / 25
+            } else {
+                OUT_H * 3 / 10
+            },
+            logo_center_y: None,
+            glow: None,
+        }
+    }
+
+    /// The Duotone layout's area: upper left, over the dark title pool.
+    fn duotone(aspect: duotone_cover::Aspect, glow: Option<[u8; 3]>) -> Self {
+        let title = aspect.title_box();
+        Self {
+            centered: false,
+            left: title.left,
+            text_max_w: title.text_max_w,
+            text_top: Some(title.top),
+            logo_max_w: title.logo_max_w,
+            logo_max_h: title.logo_max_h,
+            logo_center_y: Some(title.top + title.logo_max_h as i32 / 2),
+            glow,
+        }
+    }
+}
+
 /// Sync overlay renderer — called from inside `spawn_blocking`.
-/// `logo_image` is the already-downloaded streaming logo (if any). `centered`
-/// is set for [`CollectionPosterLayout::None`], where there is no poster grid
-/// reserving space on one side, so the overlay is centered on the full canvas
-/// instead of left-aligned in the text box next to it.
+/// `logo_image` is the already-downloaded streaming logo (if any).
 fn apply_overlay_sync(
     canvas: &mut RgbaImage,
     overlay: &CollectionOverlay,
     fallback_name: &str,
     logo_image: Option<RgbaImage>,
-    centered: bool,
+    area: OverlayArea,
 ) -> anyhow::Result<()> {
+    let (canvas_w, canvas_h) = canvas.dimensions();
+    let centered = area.centered;
     match overlay {
         CollectionOverlay::None => {}
         CollectionOverlay::Text {
@@ -1520,11 +1729,7 @@ fn apply_overlay_sync(
             let _ = font.set_variation(b"wght", weight);
             let fallbacks = fallback_fonts(weight);
 
-            let max_w = if centered {
-                OUT_W as f32 * 0.85
-            } else {
-                TEXT_AREA_END as f32 - TEXT_LEFT_MARGIN as f32
-            };
+            let max_w = area.text_max_w;
             let scale = PxScale::from(size);
 
             let lines = wrap_words(&font, scale, label, max_w);
@@ -1534,7 +1739,9 @@ fn apply_overlay_sync(
             let line_gap = line_h * 0.18;
             let step = line_h + line_gap;
             let total_h = step * lines.len() as f32 - line_gap;
-            let start_y = ((OUT_H as f32 - total_h) / 2.0) as i32;
+            let start_y = area
+                .text_top
+                .unwrap_or(((canvas_h as f32 - total_h) / 2.0) as i32);
 
             for (i, line) in lines
                 .iter()
@@ -1542,10 +1749,10 @@ fn apply_overlay_sync(
             {
                 let y = start_y + (i as f32 * step) as i32;
                 let x = if centered {
-                    ((OUT_W as f32 - measure_text_width(&font, scale, line)) / 2.0)
+                    ((canvas_w as f32 - measure_text_width(&font, scale, line)) / 2.0)
                         as i32
                 } else {
-                    TEXT_LEFT_MARGIN
+                    area.left
                 };
                 draw_text_with_fallback(
                     canvas,
@@ -1561,16 +1768,8 @@ fn apply_overlay_sync(
         }
         CollectionOverlay::StreamingLogo { .. } => {
             if let Some(logo) = logo_image {
-                let max_logo_h = if centered {
-                    OUT_H * 9 / 25
-                } else {
-                    OUT_H * 3 / 10
-                };
-                let max_logo_w = if centered {
-                    (OUT_W as f32 * 0.7) as u32
-                } else {
-                    (OUT_W as f32 * 0.34) as u32
-                };
+                let max_logo_h = area.logo_max_h;
+                let max_logo_w = area.logo_max_w;
                 let scale = (max_logo_h as f32 / logo.height() as f32)
                     .min(max_logo_w as f32 / logo.width() as f32);
                 let lw = (logo.width() as f32 * scale) as u32;
@@ -1582,11 +1781,24 @@ fn apply_overlay_sync(
                     image::imageops::FilterType::Lanczos3,
                 );
                 let lx = if centered {
-                    (OUT_W.saturating_sub(lw) / 2) as i64
+                    (canvas_w.saturating_sub(lw) / 2) as i64
                 } else {
-                    TEXT_LEFT_MARGIN as i64
+                    area.left as i64
                 };
-                let ly = (OUT_H.saturating_sub(lh) / 2) as i64;
+                let ly = area
+                    .logo_center_y
+                    .map_or((canvas_h.saturating_sub(lh) / 2) as i64, |cy| {
+                        (cy - lh as i32 / 2).max(0) as i64
+                    });
+                if let Some(color) = area.glow {
+                    duotone_cover::glow(
+                        canvas,
+                        lx as f32 + lw as f32 / 2.0,
+                        ly as f32 + lh as f32 / 2.0,
+                        lw.max(lh) as f32 * 0.8,
+                        color,
+                    );
+                }
                 let mut shadow = scaled.clone();
                 for pixel in shadow.pixels_mut() {
                     if pixel[3] > 0 {
@@ -2153,7 +2365,7 @@ mod tests {
             },
             "Collection",
             None,
-            false,
+            OverlayArea::standard(false),
         )
         .unwrap();
 
@@ -2308,6 +2520,361 @@ mod tests {
         .unwrap();
 
         assert_ne!(first_key, second_key);
+    }
+
+    fn duotone_backdrop(aspect: duotone_cover::Aspect) -> RgbaImage {
+        duotone_cover::render(&[], [40, 110, 220], "Mesh", aspect)
+    }
+
+    #[test]
+    fn duotone_draws_the_title_in_its_upper_left_box_at_both_aspects() {
+        for aspect in [
+            duotone_cover::Aspect::Landscape,
+            duotone_cover::Aspect::Portrait,
+        ] {
+            let background = duotone_backdrop(aspect);
+            let mut canvas = background.clone();
+            apply_overlay_sync(
+                &mut canvas,
+                &CollectionOverlay::Text {
+                    text: Some("Drama".into()),
+                    font_size: None,
+                    font_family: None,
+                    font_weight: None,
+                },
+                "Collection",
+                None,
+                OverlayArea::duotone(aspect, None),
+            )
+            .unwrap();
+            assert_eq!(canvas.dimensions(), aspect.size());
+            let title = aspect.title_box();
+            let changed = |x0: u32, y0: u32, x1: u32, y1: u32| {
+                (y0..y1)
+                    .flat_map(|y| (x0..x1).map(move |x| (x, y)))
+                    .filter(|&(x, y)| {
+                        canvas.get_pixel(x, y) != background.get_pixel(x, y)
+                    })
+                    .count()
+            };
+            let (left, top) = (title.left as u32, title.top as u32);
+            assert!(changed(left, top, left + 200, top + 110) > 500);
+            // Nothing is drawn in the lower half.
+            let (w, h) = aspect.size();
+            assert_eq!(changed(0, h / 2, w, h), 0);
+        }
+    }
+
+    #[test]
+    fn duotone_blooms_the_brand_color_behind_a_streaming_logo() {
+        let aspect = duotone_cover::Aspect::Landscape;
+        let logo = provider_wordmark(Some("Netflix")).unwrap();
+        let overlay = CollectionOverlay::StreamingLogo {
+            provider_id: 8,
+            provider_name: Some("Netflix".into()),
+            logo_path: None,
+        };
+        let draw = |glow| {
+            let mut canvas = duotone_backdrop(aspect);
+            apply_overlay_sync(
+                &mut canvas,
+                &overlay,
+                "Netflix",
+                Some(logo.clone()),
+                OverlayArea::duotone(aspect, glow),
+            )
+            .unwrap();
+            canvas
+        };
+        let plain = draw(None);
+        let glowing = draw(Some([229, 9, 20]));
+        assert_ne!(plain, glowing);
+        // Just right of the logo the glow is red.
+        let title = aspect.title_box();
+        let probe = |img: &RgbaImage| {
+            *img.get_pixel(
+                (title.left + title.logo_max_w as i32 + 8) as u32,
+                (title.top + title.logo_max_h as i32 / 2) as u32,
+            )
+        };
+        let (before, after) = (probe(&plain), probe(&glowing));
+        assert!(after[0] > before[0] + 20, "{before:?} -> {after:?}");
+    }
+
+    /// A group container's member gets a portrait cover; the container gets a
+    /// landscape one sliced from the posters inside its members.
+    #[tokio::test]
+    async fn duotone_cover_shape_and_posters_follow_the_collection_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::connect("sqlite::memory:", 10_000)
+            .await
+            .unwrap();
+        crate::db::migrate(&db)
+            .await
+            .unwrap();
+        let duotone = Some(CollectionImageConfig {
+            layout: CollectionPosterLayout::Duotone,
+            overlay: CollectionOverlay::Text {
+                text: None,
+                font_size: None,
+                font_family: None,
+                font_weight: None,
+            },
+            background_color: None,
+        });
+        let mut container = db::Media {
+            title: "Genres".into(),
+            kind: db::MediaKind::Collection,
+            collection_kind: Some(db::CollectionKind::Manual),
+            collection_media_kind: Some(db::CollectionMediaKind::Collection),
+            collection_image_config: duotone.clone(),
+            ..Default::default()
+        };
+        container
+            .save(&db)
+            .await
+            .unwrap();
+        let mut poster_paths = Vec::new();
+        let mut members = Vec::new();
+        for (i, genre) in ["Action", "Comedy"]
+            .into_iter()
+            .enumerate()
+        {
+            let mut member = db::Media {
+                title: genre.into(),
+                kind: db::MediaKind::Collection,
+                parent_id: Some(container.id),
+                collection_kind: Some(db::CollectionKind::Manual),
+                collection_media_kind: Some(db::CollectionMediaKind::Movie),
+                collection_image_config: duotone.clone(),
+                ..Default::default()
+            };
+            member
+                .save(&db)
+                .await
+                .unwrap();
+            let mut movies = Vec::new();
+            for j in 0..2u8 {
+                let path = dir
+                    .path()
+                    .join(format!("{genre}-{j}.png"));
+                RgbaImage::from_pixel(200, 300, Rgba([60 * i as u8, 40 * j, 200, 255]))
+                    .save(&path)
+                    .unwrap();
+                let external_ids = db::ExternalIds {
+                    imdb: db::NonEmptyString::try_new(format!("tt9{i}{j}")).ok(),
+                    ..Default::default()
+                };
+                let mut movie = db::Media {
+                    id: Uuid::from(&db::MediaIdRaw {
+                        kind: db::MediaKind::Movie,
+                        external_ids: external_ids.clone(),
+                        season: None,
+                        episode: None,
+                    }),
+                    title: format!("{genre} {j}"),
+                    kind: db::MediaKind::Movie,
+                    external_ids,
+                    ..Default::default()
+                };
+                movie
+                    .images
+                    .primary
+                    .push(db::MediaImage {
+                        id: Uuid::new_v4(),
+                        media_id: movie.id,
+                        image_type: "primary".into(),
+                        image_index: 0,
+                        path: path
+                            .to_string_lossy()
+                            .into_owned(),
+                        width: Some(200),
+                        height: Some(300),
+                    });
+                poster_paths.push(
+                    path.to_string_lossy()
+                        .into_owned(),
+                );
+                movies.push(movie);
+            }
+            db::Media::upsert(&db, &movies)
+                .await
+                .unwrap();
+            let ids: Vec<Uuid> = movies
+                .iter()
+                .map(|m| m.id)
+                .collect();
+            db::MediaRelation::add_collection_items(&db, &member.id, &ids)
+                .await
+                .unwrap();
+            members.push(member);
+        }
+
+        assert!(is_group_member(&members[0], &db).await);
+        assert!(!is_group_member(&container, &db).await);
+        let sampled = container_poster_urls(&container, &db, 5).await;
+        assert_eq!(sampled.len(), 2, "one poster per member: {sampled:?}");
+        assert!(
+            sampled
+                .iter()
+                .all(|path| poster_paths.contains(path))
+        );
+
+        let size = |bytes: &[u8]| {
+            let image = image::load_from_memory(bytes).unwrap();
+            (image.width(), image.height())
+        };
+        let member_cover =
+            ImageService::library_image(dir.path(), members[0].id, "Action", &db)
+                .await
+                .unwrap();
+        assert_eq!(size(&member_cover), (600, 900));
+        let stored = db::MediaImage::get_for_media(&db, &members[0].id)
+            .await
+            .unwrap();
+        let primary = stored
+            .get(ImageKind::Primary)
+            .unwrap();
+        assert_eq!((primary.width, primary.height), (Some(600), Some(900)));
+        let container_cover =
+            ImageService::library_image(dir.path(), container.id, "Genres", &db)
+                .await
+                .unwrap();
+        assert_eq!(size(&container_cover), (960, 540));
+    }
+
+    /// A generated cover is redrawn once the collection changes after it was
+    /// written (a member added or removed moves `updated_at`), and only then.
+    #[tokio::test]
+    async fn generated_cover_is_redrawn_after_the_collection_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::connect("sqlite::memory:", 10_000)
+            .await
+            .unwrap();
+        crate::db::migrate(&db)
+            .await
+            .unwrap();
+        let mut collection = db::Media {
+            title: "Picks".into(),
+            kind: db::MediaKind::Collection,
+            collection_kind: Some(db::CollectionKind::Manual),
+            collection_media_kind: Some(db::CollectionMediaKind::Movie),
+            collection_image_config: Some(CollectionImageConfig {
+                layout: CollectionPosterLayout::Duotone,
+                overlay: CollectionOverlay::Text {
+                    text: None,
+                    font_size: None,
+                    font_family: None,
+                    font_weight: None,
+                },
+                background_color: None,
+            }),
+            ..Default::default()
+        };
+        collection
+            .save(&db)
+            .await
+            .unwrap();
+        ImageService::library_image(dir.path(), collection.id, "Picks", &db)
+            .await
+            .unwrap();
+        let load = || async {
+            db::Media::get_by_id(&db, &collection.id)
+                .await
+                .unwrap()
+                .unwrap()
+        };
+
+        assert!(
+            !ImageService::drop_stale_generated_cover(dir.path(), &load().await, &db)
+                .await
+                .unwrap(),
+            "a cover newer than the collection stays"
+        );
+
+        let later = chrono::Utc::now().naive_utc() + chrono::Duration::seconds(5);
+        sqlx::query("UPDATE media SET updated_at = ? WHERE id = ?")
+            .bind(later)
+            .bind(collection.id)
+            .execute(&db)
+            .await
+            .unwrap();
+        assert!(
+            ImageService::drop_stale_generated_cover(dir.path(), &load().await, &db)
+                .await
+                .unwrap(),
+            "a collection changed after its cover drops it"
+        );
+        assert!(
+            db::MediaImage::get_for_media(&db, &collection.id)
+                .await
+                .unwrap()
+                .get(ImageKind::Primary)
+                .is_none()
+        );
+        ImageService::library_image(dir.path(), collection.id, "Picks", &db)
+            .await
+            .unwrap();
+        assert!(
+            !ImageService::drop_stale_generated_cover(dir.path(), &load().await, &db)
+                .await
+                .unwrap(),
+            "the redrawn cover is current again"
+        );
+    }
+
+    /// The staleness check reads Remux's own timestamps, never the cover
+    /// file's: on a data folder whose clock runs behind (a network share), a
+    /// cover drawn after the collection's last change is kept.
+    #[tokio::test]
+    async fn fresh_cover_stays_when_the_data_folder_clock_runs_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::connect("sqlite::memory:", 10_000)
+            .await
+            .unwrap();
+        crate::db::migrate(&db)
+            .await
+            .unwrap();
+        let mut collection = db::Media {
+            title: "Picks".into(),
+            kind: db::MediaKind::Collection,
+            collection_kind: Some(db::CollectionKind::Manual),
+            collection_media_kind: Some(db::CollectionMediaKind::Movie),
+            ..Default::default()
+        };
+        collection
+            .save(&db)
+            .await
+            .unwrap();
+        ImageService::library_image(dir.path(), collection.id, "Picks", &db)
+            .await
+            .unwrap();
+        let media = db::Media::get_by_id(&db, &collection.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let cover = media
+            .images
+            .get(ImageKind::Primary)
+            .unwrap()
+            .path
+            .clone();
+        std::fs::File::options()
+            .write(true)
+            .open(&cover)
+            .unwrap()
+            .set_modified(
+                std::time::SystemTime::now() - std::time::Duration::from_secs(3600),
+            )
+            .unwrap();
+
+        assert!(
+            !ImageService::drop_stale_generated_cover(dir.path(), &media, &db)
+                .await
+                .unwrap(),
+            "a cover drawn after the last change stays, whatever its file's mtime"
+        );
+        assert!(std::path::Path::new(&cover).exists());
     }
 
     fn collection_with_primary(path: &str, width: i64, height: i64) -> db::Media {

@@ -144,6 +144,23 @@ impl MediaImage {
         Ok(())
     }
 
+    /// When the default `kind` image (index 0) was stored, if there is one.
+    pub async fn created_at(
+        db: &SqlitePool,
+        media_id: Uuid,
+        kind: ImageKind,
+    ) -> Result<Option<chrono::NaiveDateTime>, sqlx::Error> {
+        sqlx::query_scalar(
+            "SELECT created_at FROM media_images \
+             WHERE media_id = ? AND image_type = ? AND image_index = 0 \
+               AND language IS NULL",
+        )
+        .bind(media_id)
+        .bind(kind.to_string())
+        .fetch_optional(db)
+        .await
+    }
+
     /// User-upload save: INSERT OR REPLACE with a fresh UUID (busts image cache).
     /// Provider images of `kind` in other languages are dropped so the upload
     /// shows for every reader without an upload of their own.
