@@ -337,6 +337,17 @@ impl ImageProcessOptions {
 #[derive(Clone)]
 pub struct ImageService;
 
+/// Width and height of an uploaded image, read from the header only (no pixel
+/// decode). `None` when the format is unknown or the header is unreadable.
+fn upload_dimensions(bytes: &[u8]) -> Option<(i64, i64)> {
+    image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?
+        .into_dimensions()
+        .ok()
+        .map(|(w, h)| (w as i64, h as i64))
+}
+
 impl ImageService {
     /// Returns the directory for a library item's local images.
     pub fn image_dir(data_dir: &std::path::Path, id: Uuid) -> PathBuf {
@@ -535,10 +546,7 @@ impl ImageService {
                 .await;
             }
         }
-        let (img_w, img_h) = image::load_from_memory(bytes)
-            .map(|img| (img.width() as i64, img.height() as i64))
-            .ok()
-            .unzip();
+        let (img_w, img_h) = upload_dimensions(bytes).unzip();
         db::MediaImage::save(
             db,
             id,
@@ -2023,6 +2031,35 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn upload_dimensions_reads_header_only() {
+        let mut png = Vec::new();
+        RgbImage::new(7, 3)
+            .write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
+            .unwrap();
+        assert_eq!(upload_dimensions(&png), Some((7, 3)));
+        // A truncated file has a readable header but cannot be fully decoded.
+        let mut big = Vec::new();
+        RgbImage::from_fn(64, 64, |x, y| {
+            Rgb([(x * 4) as u8, (y * 4) as u8, (x ^ y) as u8])
+        })
+        .write_to(&mut Cursor::new(&mut big), ImageFormat::Png)
+        .unwrap();
+        let cut = &big[..big.len() / 2];
+        assert!(image::load_from_memory(cut).is_err());
+        assert_eq!(upload_dimensions(cut), Some((64, 64)));
+
+        let mut jpeg = Vec::new();
+        RgbImage::new(11, 5)
+            .write_to(&mut Cursor::new(&mut jpeg), ImageFormat::Jpeg)
+            .unwrap();
+        assert_eq!(upload_dimensions(&jpeg), Some((11, 5)));
+
+        assert_eq!(upload_dimensions(b""), None);
+        assert_eq!(upload_dimensions(b"not an image at all"), None);
+        assert_eq!(upload_dimensions(&png[..4]), None);
+    }
 
     #[test]
     fn grid_is_four_by_four_with_gutters() {
