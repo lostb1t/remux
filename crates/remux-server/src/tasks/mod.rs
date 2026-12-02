@@ -48,7 +48,9 @@ use purge_music::PurgeMusicTask;
 use purge_shows::PurgeShowsTask;
 pub(crate) use refresh_all_meta::RefreshAllMetaTask;
 use refresh_iptv::RefreshIptvTask;
-use refresh_library::{RefreshCatalogsTask, RefreshIndexesTask, RefreshLibraryTask};
+use refresh_library::{
+    RefreshCatalogsTask, RefreshIndexesTask, RefreshLibraryTask, RefreshMetadataTask,
+};
 use refresh_popularity::RefreshPopularityTask;
 
 // --- Task category ---
@@ -375,6 +377,9 @@ impl TaskService {
             .register_task(Arc::new(RefreshIndexesTask))
             .await?;
         service
+            .register_task(Arc::new(RefreshMetadataTask))
+            .await?;
+        service
             .register_task(Arc::new(RefreshAllMetaTask))
             .await?;
         service
@@ -666,6 +671,7 @@ mod tests {
             ("refreshlibrary", "Refresh Library"),
             ("refreshcatalogs", "Refresh Catalogs"),
             ("refreshindexes", "Refresh File Indexes"),
+            ("refreshmetadata", "Refresh Metadata"),
         ] {
             let view = handlers
                 .get(key)
@@ -703,7 +709,7 @@ mod tests {
                     t.task_id
                         .to_lowercase()
                         .as_str(),
-                    "refreshcatalogs" | "refreshindexes"
+                    "refreshcatalogs" | "refreshindexes" | "refreshmetadata"
                 ))
         );
     }
