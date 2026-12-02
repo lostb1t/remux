@@ -7387,6 +7387,124 @@ mod tests {
         );
     }
 
+    /// A collection or folder promoted to a view takes its name from the
+    /// reader's metadata language, in /UserViews and the bare /Items root,
+    /// once an admin has saved a name for that language.
+    #[tokio::test]
+    async fn userviews_show_names_in_the_readers_language() {
+        let (server, guard, token) = authenticated_server().await;
+        let auth = HeaderValue::from_str(&auth_header_with_token(&token)).unwrap();
+        let db = &guard
+            .0
+            .db;
+        let user_id = get_user_id(
+            &server,
+            auth.to_str()
+                .unwrap(),
+        )
+        .await;
+        add_reader(db, "es").await;
+
+        let mut ids = Vec::new();
+        for (title, kind, media_kind) in [
+            (
+                "Group",
+                db::MediaKind::Collection,
+                db::CollectionMediaKind::Collection,
+            ),
+            (
+                "Plain Folder",
+                db::MediaKind::Folder,
+                db::CollectionMediaKind::Collection,
+            ),
+        ] {
+            let mut m = db::Media {
+                title: title.to_string(),
+                kind,
+                collection_kind: Some(db::CollectionKind::Manual),
+                collection_media_kind: Some(media_kind),
+                promoted: true,
+                ..Default::default()
+            };
+            m.save(db)
+                .await
+                .unwrap();
+            server
+                .post(&format!("/items/{}?RemuxMetadataLanguage=es", m.id))
+                .add_header(http::header::AUTHORIZATION, auth.clone())
+                .json(&serde_json::json!({ "Name": format!("{title} ES") }))
+                .await
+                .assert_status(http::StatusCode::NO_CONTENT);
+            ids.push(
+                m.id.to_string()
+                    .replace('-', ""),
+            );
+        }
+
+        let names = |body: &serde_json::Value| -> Vec<(String, String)> {
+            body["Items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|i| {
+                    ids.contains(
+                        &i["Id"]
+                            .as_str()
+                            .unwrap()
+                            .to_string(),
+                    )
+                })
+                .map(|i| {
+                    (
+                        i["Id"]
+                            .as_str()
+                            .unwrap()
+                            .to_string(),
+                        i["Name"]
+                            .as_str()
+                            .unwrap()
+                            .to_string(),
+                    )
+                })
+                .collect()
+        };
+        let get = |path: &'static str| {
+            let server = &server;
+            let auth = auth.clone();
+            async move {
+                server
+                    .get(path)
+                    .add_header(http::header::AUTHORIZATION, auth)
+                    .await
+                    .json::<serde_json::Value>()
+            }
+        };
+        for path in ["/userviews", "/items"] {
+            let shown = names(&get(path).await);
+            assert_eq!(shown.len(), 2, "{path}: {shown:?}");
+            assert!(
+                shown
+                    .iter()
+                    .all(|(_, n)| !n.ends_with(" ES")),
+                "{path} before choosing a language: {shown:?}"
+            );
+        }
+
+        server
+            .post(&format!("/users/{user_id}/configuration"))
+            .add_header(http::header::AUTHORIZATION, auth.clone())
+            .json(&serde_json::json!({ "remux": { "metadata_language": "es" } }))
+            .await;
+        for path in ["/userviews", "/items"] {
+            let mut shown: Vec<String> = names(&get(path).await)
+                .into_iter()
+                .map(|(_, n)| n)
+                .collect();
+            shown.sort();
+            assert_eq!(shown, ["Group ES", "Plain Folder ES"], "{path}");
+        }
+    }
+
     // Like Jellyfin, a bare /Items lists the root (the user's views), not the library.
     #[tokio::test]
     async fn bare_items_lists_user_views_unless_recursive() {

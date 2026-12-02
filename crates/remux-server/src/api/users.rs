@@ -1843,9 +1843,18 @@ pub async fn userviews(
         }
     }
 
+    // Library, collection and folder names in the reader's metadata language.
+    let translations = session
+        .translations(
+            &state
+                .ctx
+                .db,
+            &libraries,
+        )
+        .await;
     let mut items = libraries
         .into_iter()
-        .map(|m| api::db_media_to_item(m, false, &db::Translations::none()))
+        .map(|m| api::db_media_to_item(m, false, &translations))
         .collect::<Vec<api::BaseItemDto>>();
 
     // Inject a synthetic Live TV view if any enabled channels exist
