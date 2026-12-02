@@ -8675,6 +8675,52 @@ mod tests {
             .assert_status(http::StatusCode::NO_CONTENT);
     }
 
+    /// Jellyfin always sends `LibraryOptions.PathInfos`, empty when a library
+    /// has no folders, and clients such as Tunarr reject a library without it
+    /// (#840).
+    #[tokio::test]
+    async fn virtual_folders_always_list_path_infos() {
+        let (server, guard, token) = authenticated_server().await;
+        let now = Utc::now().naive_utc();
+        let mut library = db::Media {
+            title: "Movies".to_string(),
+            kind: db::MediaKind::Collection,
+            collection_kind: Some(db::CollectionKind::Smart),
+            promoted: true,
+            created_at: now,
+            updated_at: now,
+            ..Default::default()
+        };
+        library
+            .save(
+                &guard
+                    .0
+                    .db,
+            )
+            .await
+            .unwrap();
+
+        let folders: serde_json::Value = server
+            .get("/library/virtualfolders")
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth_header_with_token(&token)).unwrap(),
+            )
+            .await
+            .json();
+        let folders = folders
+            .as_array()
+            .unwrap();
+        assert!(!folders.is_empty(), "{folders:?}");
+        for folder in folders {
+            assert_eq!(
+                folder["LibraryOptions"]["PathInfos"],
+                serde_json::json!([]),
+                "{folder}"
+            );
+        }
+    }
+
     // update_virtual_folder must reject collection_type=collections when collection_kind is absent.
     #[tokio::test]
     async fn update_virtual_folder_rejects_group_container_without_valid_kind() {

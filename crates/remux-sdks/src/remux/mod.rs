@@ -1600,6 +1600,16 @@ pub struct LibraryOptions {
     pub enable_internet_providers: Option<bool>,
     pub enable_automatic_series_grouping: Option<bool>,
     pub save_local_metadata: Option<bool>,
+    /// The library's folders. Jellyfin always sends this, as an empty list
+    /// when there are none, and clients such as Tunarr require it. Remux
+    /// libraries have no folders on disk, so it stays empty.
+    pub path_infos: Vec<MediaPathInfo>,
+}
+
+/// One folder of a library (`LibraryOptions.PathInfos`).
+#[dto]
+pub struct MediaPathInfo {
+    pub path: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
