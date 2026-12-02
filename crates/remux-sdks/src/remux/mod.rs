@@ -4431,6 +4431,8 @@ pub enum NumericOp {
     NotEq,
     Gt,
     Lt,
+    Gte,
+    Lte,
 }
 
 /// Operators for text/set fields (Genre, Tag, Studio, etc.).
@@ -4466,6 +4468,36 @@ pub enum FilterRule {
         value: f64,
     },
     ParentalRating {
+        op: NumericOp,
+        value: i64,
+    },
+    /// Matches items by their own runtime, in whole minutes. Items without a
+    /// runtime never match.
+    Runtime {
+        op: NumericOp,
+        value: i64,
+    },
+    /// Matches items by their all-time popularity score from RemuxDB (0-100).
+    /// Items without a score never match.
+    Popularity {
+        op: NumericOp,
+        value: f64,
+    },
+    /// Matches items by how many days ago they were added to the library:
+    /// `lt 30` lists what was added in the last 30 days.
+    DateAdded {
+        op: NumericOp,
+        value: i64,
+    },
+    /// Matches series whose status ("continuing" or "ended") is (or is not)
+    /// in the given set.
+    SeriesStatus {
+        op: SetOp,
+        values: Vec<String>,
+    },
+    /// Matches series by their number of seasons, specials not counted. Other
+    /// items have no seasons and never match.
+    SeasonCount {
         op: NumericOp,
         value: i64,
     },
@@ -7995,6 +8027,8 @@ pub fn format_bitrate_rule(op: NumericOp, value: i64) -> String {
         NumericOp::NotEq => "≠",
         NumericOp::Gt => ">",
         NumericOp::Lt => "<",
+        NumericOp::Gte => "≥",
+        NumericOp::Lte => "≤",
     };
     format!("{sym} {:.2} Mbps", value as f64 / 1_000_000.0)
 }
@@ -8006,6 +8040,8 @@ pub fn format_size_rule(op: NumericOp, value: i64) -> String {
         NumericOp::NotEq => "≠",
         NumericOp::Gt => ">",
         NumericOp::Lt => "<",
+        NumericOp::Gte => "≥",
+        NumericOp::Lte => "≤",
     };
     const GIB: u64 = 1024 * 1024 * 1024;
     const MIB: u64 = 1024 * 1024;
@@ -10382,6 +10418,53 @@ mod tests {
 
     fn id(n: u128) -> Uuid {
         Uuid::from_u128(n)
+    }
+
+    #[test]
+    fn metadata_rules_round_trip_as_snake_case_fields() {
+        for (json, rule) in [
+            (
+                serde_json::json!({"field": "runtime", "op": "lte", "value": 100}),
+                FilterRule::Runtime {
+                    op: NumericOp::Lte,
+                    value: 100,
+                },
+            ),
+            (
+                serde_json::json!({"field": "popularity", "op": "gte", "value": 40.0}),
+                FilterRule::Popularity {
+                    op: NumericOp::Gte,
+                    value: 40.0,
+                },
+            ),
+            (
+                serde_json::json!({"field": "date_added", "op": "lt", "value": 7}),
+                FilterRule::DateAdded {
+                    op: NumericOp::Lt,
+                    value: 7,
+                },
+            ),
+            (
+                serde_json::json!({"field": "series_status", "op": "is", "values": ["ended"]}),
+                FilterRule::SeriesStatus {
+                    op: SetOp::Is,
+                    values: vec!["ended".into()],
+                },
+            ),
+            (
+                serde_json::json!({"field": "season_count", "op": "eq", "value": 1}),
+                FilterRule::SeasonCount {
+                    op: NumericOp::Eq,
+                    value: 1,
+                },
+            ),
+        ] {
+            assert_eq!(
+                serde_json::from_value::<FilterRule>(json.clone()).unwrap(),
+                rule
+            );
+            assert_eq!(serde_json::to_value(&rule).unwrap(), json);
+        }
     }
 
     #[test]
