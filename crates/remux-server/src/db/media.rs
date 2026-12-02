@@ -4,10 +4,10 @@ pub const CHUNK_SIZE: usize = 250;
 pub(crate) const SQLITE_VAR_LIMIT: usize = 999;
 
 /// ORDER BY expression for `ItemSortBy::DateCreated`. Served by the
-/// `idx_media_created_at_sort` expression index (migration
-/// 202609240001); the two must stay textually identical or SQLite falls back
-/// to scanning and sorting the whole media table.
-pub(crate) const DATE_CREATED_ORDER_EXPR: &str = "datetime(created_at)";
+/// `idx_media_created_epoch` and `idx_media_kind_created_epoch` expression
+/// indexes (migration 202612030051); they must stay textually identical or
+/// SQLite falls back to reading and sorting every matching row.
+pub(crate) const DATE_CREATED_ORDER_EXPR: &str = "unixepoch(created_at)";
 
 static DB_WRITE_SEMAPHORE: std::sync::LazyLock<tokio::sync::Semaphore> =
     std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(1));
@@ -10809,12 +10809,12 @@ fn filter_rule_to_sql(
         R::DateAdded { op, value } => {
             // "Added fewer than N days ago" is "added after the moment N days
             // ago", so the comparison flips. Written against
-            // DATE_CREATED_ORDER_EXPR so `idx_media_created_at_sort` serves it.
-            let since = format!("datetime('now', '-{} days')", value.max(&0));
+            // DATE_CREATED_ORDER_EXPR so `idx_media_created_epoch` serves it.
+            let since = format!("unixepoch('now', '-{} days')", value.max(&0));
             let negated = *op == NumericOp::NotEq;
             let sql = match op {
                 NumericOp::Eq | NumericOp::NotEq => format!(
-                    "date({DATE_CREATED_ORDER_EXPR}) = date('now', '-{} days')",
+                    "date({DATE_CREATED_ORDER_EXPR}, 'unixepoch') = date('now', '-{} days')",
                     value.max(&0)
                 ),
                 NumericOp::Lt => format!("{DATE_CREATED_ORDER_EXPR} > {since}"),
@@ -13801,7 +13801,7 @@ mod tests {
     /// table by DateCreated. Without an index on the exact ORDER BY expression
     /// SQLite scans and sorts every row (all kinds) to return LIMIT rows, which
     /// makes the endpoint scale with library size (~0.5 s at 1.7M rows).
-    /// The plan must walk `idx_media_created_at_sort` and skip the temp sort.
+    /// The plan must walk `idx_media_created_epoch` and skip the temp sort.
     #[tokio::test]
     async fn date_created_sort_uses_index_not_full_sort() {
         let db = crate::db::connect("sqlite::memory:", 10_000)
@@ -13823,8 +13823,8 @@ mod tests {
             .collect::<Vec<_>>()
             .join(" | ");
         assert!(
-            plan.contains("idx_media_created_at_sort"),
-            "DateCreated sort must use idx_media_created_at_sort; plan: {plan}"
+            plan.contains("idx_media_created_epoch"),
+            "DateCreated sort must use idx_media_created_epoch; plan: {plan}"
         );
         assert!(
             !plan.contains("TEMP B-TREE"),
@@ -17840,7 +17840,8 @@ mod played_filter_plan_tests {
             "sqlite_autoindex_user_media_state_1",
             "2458 2001 1",
         ),
-        ("media", "idx_media_created_at_sort", "1933995 401"),
+        ("media", "idx_media_created_epoch", "1933995 401"),
+        ("media", "idx_media_kind_created_epoch", "1933995 401 7"),
         ("media", "idx_media_kind_released_at", "1933995 401 36"),
         ("media", "idx_media_ext_stremio_id", "0 0"),
         ("media", "idx_media_ext_kitsu", "0 0"),
@@ -18250,6 +18251,46 @@ mod played_filter_plan_tests {
                 .await
                 .unwrap();
             assert_eq!(rows.len(), expected, "{label}");
+        }
+    }
+
+    /// A library page of one kind sorted by date added (the "recently added"
+    /// rows), with the availability filter `get_by_filter` applies.
+    fn date_added_page_sql(kind: MediaKind, dir: &str) -> String {
+        let kinds = vec![kind];
+        let mut qb =
+            sqlx::QueryBuilder::new("EXPLAIN QUERY PLAN SELECT * FROM media WHERE 1=1");
+        qb.push_in("kind", &kinds);
+        push_release_date_filter(
+            &mut qb,
+            "media",
+            chrono::Utc::now().naive_utc(),
+            false,
+        );
+        qb.push(format!(
+            " ORDER BY {DATE_CREATED_ORDER_EXPR} {dir} LIMIT 16 OFFSET 0"
+        ));
+        qb.sql()
+            .to_string()
+    }
+
+    /// Every kind shares the media table, so a date-added page that reads and
+    /// sorts every row of the kind touches pages all over the table (~177k for
+    /// Movies on a large library). It must walk the kind's rows in date order
+    /// and stop after LIMIT rows.
+    #[tokio::test]
+    async fn date_added_page_walks_the_kind_index_in_order() {
+        for kind in [MediaKind::Movie, MediaKind::Series] {
+            for dir in ["DESC", "ASC"] {
+                let sql = date_added_page_sql(kind.clone(), dir);
+                let plan = plan_with_sampled_stats(&sql, None).await;
+                assert!(
+                    plan.contains("USING INDEX idx_media_kind_created_epoch (kind=?)")
+                        && !plan.contains("TEMP B-TREE FOR ORDER BY"),
+                    "a {kind} page by date added {dir} must not sort every row of \
+                     the kind; plan: {plan}"
+                );
+            }
         }
     }
 }
@@ -19261,7 +19302,7 @@ mod metadata_rule_tests {
             },
         )
         .await;
-        assert!(added.contains("idx_media_created_at_sort"), "{added}");
+        assert!(added.contains("idx_media_created_epoch"), "{added}");
         let popular = plan(
             &db,
             FilterRule::Popularity {
