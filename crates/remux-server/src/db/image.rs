@@ -209,9 +209,9 @@ impl MediaImage {
         Ok(())
     }
 
-    /// Delete `kind`'s provider images in every non-default language, so an
-    /// admin's upload or removal applies to every reader. Images an admin
-    /// uploaded for one language are kept.
+    /// Delete `kind`'s provider images and generated collection covers in
+    /// every non-default language, so an admin's upload or removal applies to
+    /// every reader. Images an admin uploaded for one language are kept.
     async fn delete_translated(
         db: &SqlitePool,
         media_id: Uuid,
@@ -220,7 +220,7 @@ impl MediaImage {
         sqlx::query(
             "DELETE FROM media_images \
              WHERE media_id = ? AND image_type = ? AND language IS NOT NULL \
-               AND path LIKE 'http%'",
+               AND (path LIKE 'http%' OR path LIKE '%.generated.%')",
         )
         .bind(media_id)
         .bind(kind.to_string())
@@ -307,6 +307,27 @@ impl MediaImage {
         sqlx::query_scalar(
             "DELETE FROM media_images \
              WHERE media_id = ? AND image_type = ? AND image_index = 0 AND language = ? \
+             RETURNING path",
+        )
+        .bind(media_id)
+        .bind(kind.to_string())
+        .bind(language.as_str())
+        .fetch_optional(db)
+        .await
+    }
+
+    /// Delete `kind`'s generated collection cover for readers of exactly
+    /// `language`, returning its path. An admin's upload is kept.
+    pub async fn delete_generated_for_language(
+        db: &SqlitePool,
+        media_id: Uuid,
+        kind: ImageKind,
+        language: &remux_sdks::remux::MetadataLanguage,
+    ) -> Result<Option<String>, sqlx::Error> {
+        sqlx::query_scalar(
+            "DELETE FROM media_images \
+             WHERE media_id = ? AND image_type = ? AND image_index = 0 AND language = ? \
+               AND path LIKE '%.generated.%' \
              RETURNING path",
         )
         .bind(media_id)

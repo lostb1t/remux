@@ -22,6 +22,12 @@ use crate::{
 const OUT_W: u32 = 960;
 const OUT_H: u32 = 540;
 
+/// Marks a generated per-language collection cover's file name
+/// (`primary.<language>.generated.jpg`), so it is replaced with the default
+/// cover while an admin's upload for that language is kept (see
+/// `MediaImage::delete_translated`).
+const GENERATED_SUFFIX: &str = ".generated";
+
 /// Black overlay opacity — matches Jellyfin's `0x78` (≈ 47%).
 const OVERLAY_ALPHA: f32 = 0x78 as f32 / 255.0;
 
@@ -374,7 +380,11 @@ impl ImageService {
     }
 
     /// Generate the library placeholder image, write it to disk, save the path
-    /// to `media_images` in the DB, and return the bytes.
+    /// to `media_images` in the DB, and return the bytes. When the cover shows
+    /// the collection's name, one is also saved for each language with a
+    /// translated title and no Primary image of its own, so readers of that
+    /// language see their title. An existing file is served as is: language
+    /// covers are drawn with the default one, or when a title is saved.
     pub async fn library_image(
         data_dir: &std::path::Path,
         id: Uuid,
@@ -392,11 +402,12 @@ impl ImageService {
             }
         }
 
-        let bytes = Self::generate(id, name, db, None, None, None).await?;
+        let translated = Self::titles_to_draw(db, id).await;
+        let (bytes, localized) =
+            Self::generate_localized(id, name, &translated, db, None, None, None)
+                .await?;
         // A Duotone cover for a group container's member is portrait.
-        let (width, height) = image::ImageReader::new(Cursor::new(&bytes))
-            .with_guessed_format()?
-            .into_dimensions()?;
+        let (width, height) = image_dimensions(&bytes)?;
         let ct = detect_content_type(&bytes);
         let ext = ext_for_content_type(ct);
         // The `.generated` name marks the row as ours, so `existing_cover`
@@ -419,7 +430,132 @@ impl ImageService {
         .execute(db)
         .await?;
 
+        Self::save_language_covers(data_dir, id, localized, db).await?;
         Ok(bytes)
+    }
+
+    /// Draw the per-language covers missing next to an existing generated
+    /// cover, such as for a title added after it was made. A cover that
+    /// doesn't show the collection's name has none, so nothing is loaded or
+    /// drawn for it.
+    async fn fill_language_covers(
+        data_dir: &std::path::Path,
+        collection: &db::Media,
+        db: &sqlx::SqlitePool,
+    ) -> anyhow::Result<()> {
+        if !draws_name(collection, db).await {
+            return Ok(());
+        }
+        let translated = Self::titles_to_draw(db, collection.id).await;
+        if translated.is_empty() {
+            return Ok(());
+        }
+        let (_, localized) = Self::generate_localized(
+            collection.id,
+            &collection.title,
+            &translated,
+            db,
+            None,
+            None,
+            None,
+        )
+        .await?;
+        Self::save_language_covers(data_dir, collection.id, localized, db).await
+    }
+
+    /// Update a collection's generated per-language covers after its title
+    /// in `language` changed: only that language's generated cover is
+    /// dropped and drawn again. Nothing is drawn when the default cover was
+    /// not generated (an upload or a provider image), and an admin's upload
+    /// for `language` is kept.
+    pub async fn retitle_language_cover(
+        data_dir: &std::path::Path,
+        media: &db::Media,
+        language: &MetadataLanguage,
+        db: &sqlx::SqlitePool,
+    ) -> anyhow::Result<()> {
+        if let Some(path) = db::MediaImage::delete_generated_for_language(
+            db,
+            media.id,
+            ImageKind::Primary,
+            language,
+        )
+        .await?
+        {
+            let _ = tokio::fs::remove_file(path).await;
+        }
+        let generated = media
+            .images
+            .get(ImageKind::Primary)
+            .is_some_and(is_generated_primary);
+        if generated {
+            Self::fill_language_covers(data_dir, media, db).await?;
+        }
+        Ok(())
+    }
+
+    /// Translated titles to draw a cover for: those of languages with no
+    /// Primary image of their own.
+    async fn titles_to_draw(
+        db: &sqlx::SqlitePool,
+        id: Uuid,
+    ) -> Vec<(MetadataLanguage, String)> {
+        db::MediaTranslation::titles_without_primary(db, id)
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!(id = %id, error = %e, "loading translated titles failed");
+                Vec::new()
+            })
+    }
+
+    async fn save_language_covers(
+        data_dir: &std::path::Path,
+        id: Uuid,
+        localized: Vec<(MetadataLanguage, Vec<u8>)>,
+        db: &sqlx::SqlitePool,
+    ) -> anyhow::Result<()> {
+        for (language, cover) in localized {
+            let path = Self::image_path(
+                data_dir,
+                id,
+                &format!("primary.{language}{GENERATED_SUFFIX}"),
+                "jpg",
+            );
+            Self::write_image_to_disk(&path, &cover).await?;
+            let (width, height) = image_dimensions(&cover)?;
+            db::MediaImage::save_translated(
+                db,
+                id,
+                ImageKind::Primary,
+                &language,
+                path.to_string_lossy()
+                    .as_ref(),
+                Some(width as i64),
+                Some(height as i64),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Remove the generated covers' files: the default one and each
+    /// language's. The per-language rows go with the default Primary's (see
+    /// `MediaImage::delete_translated`).
+    async fn remove_generated_covers(data_dir: &std::path::Path, id: Uuid) {
+        let Ok(mut entries) = tokio::fs::read_dir(Self::image_dir(data_dir, id)).await
+        else {
+            return;
+        };
+        while let Ok(Some(entry)) = entries
+            .next_entry()
+            .await
+        {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with("primary.") && name.contains(GENERATED_SUFFIX) {
+                let _ = tokio::fs::remove_file(entry.path()).await;
+            }
+        }
     }
 
     /// Render a collection image from draft, unsaved state — no disk write, no
@@ -545,16 +681,8 @@ impl ImageService {
         let path = Self::image_path(data_dir, id, &kind.to_string(), ext);
         Self::write_image_to_disk(&path, bytes).await?;
         if kind == ImageKind::Primary {
-            // The upload replaces the generated cover's row; drop its file too.
-            for ext in ["jpg", "png"] {
-                let _ = tokio::fs::remove_file(Self::image_path(
-                    data_dir,
-                    id,
-                    GENERATED_PRIMARY,
-                    ext,
-                ))
-                .await;
-            }
+            // The upload replaces the generated covers; drop their files too.
+            Self::remove_generated_covers(data_dir, id).await;
         }
         let (img_w, img_h) = upload_dimensions(bytes).unzip();
         db::MediaImage::save(
@@ -656,6 +784,9 @@ impl ImageService {
                     tokio::fs::remove_file(Self::image_path(data_dir, id, stem, ext))
                         .await;
             }
+        }
+        if kind == ImageKind::Primary {
+            Self::remove_generated_covers(data_dir, id).await;
         }
         db::MediaImage::delete_for_type(db, id, kind)
             .await
@@ -841,6 +972,31 @@ impl ImageService {
         smart_filter_override: Option<&CollectionFilter>,
         background_override: Option<Vec<u8>>,
     ) -> anyhow::Result<Vec<u8>> {
+        Self::generate_localized(
+            id,
+            name,
+            &[],
+            db,
+            config_override,
+            smart_filter_override,
+            background_override,
+        )
+        .await
+        .map(|(bytes, _)| bytes)
+    }
+
+    /// [`Self::generate`], plus the same cover with each of `translated`'s
+    /// titles in place of `name`, from one set of poster loads. Covers whose
+    /// overlay doesn't show the name come back with no translated variants.
+    async fn generate_localized(
+        id: Uuid,
+        name: &str,
+        translated: &[(MetadataLanguage, String)],
+        db: &sqlx::SqlitePool,
+        config_override: Option<&CollectionImageConfig>,
+        smart_filter_override: Option<&CollectionFilter>,
+        background_override: Option<Vec<u8>>,
+    ) -> anyhow::Result<(Vec<u8>, Vec<(MetadataLanguage, Vec<u8>)>)> {
         let collection = db::Media::get_by_id(db, &id)
             .await?
             .ok_or_else(|| anyhow::anyhow!("collection {id} not found"))?;
@@ -973,8 +1129,17 @@ impl ImageService {
                 }
                 Err(_) => solid_background(),
             };
+            let localized = translated
+                .iter()
+                .map(|(language, title)| {
+                    Ok((
+                        language.clone(),
+                        encode_jpeg(draw_label(bg.clone(), title)?)?,
+                    ))
+                })
+                .collect::<anyhow::Result<Vec<_>>>()?;
             let img = draw_label(bg, name)?;
-            return encode_jpeg(img);
+            return Ok((encode_jpeg(img)?, localized));
         }
 
         let posters =
@@ -993,8 +1158,9 @@ impl ImageService {
 
         // CPU-bound fan composition + PNG encode runs on the blocking pool.
         let name_owned = name.to_string();
+        let translated_owned = translated.to_vec();
         let config_owned = config;
-        let bytes = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
+        let covers = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
             let has_custom_background = custom_background.is_some();
             let seed = configured_color
                 .unwrap_or_else(|| duotone_cover::seed_color(&posters, &name_owned));
@@ -1050,23 +1216,35 @@ impl ImageService {
                 .as_ref()
                 .map(|c| &c.overlay)
                 .unwrap_or(&CollectionOverlay::None);
-            apply_overlay_sync(
-                &mut canvas,
-                overlay,
-                &name_owned,
-                logo_image,
-                if duotone {
-                    OverlayArea::duotone(aspect, Some(brand_color.unwrap_or(seed)))
-                } else {
-                    OverlayArea::standard(layout == CollectionPosterLayout::None)
-                },
-            )?;
-
-            encode_jpeg_rgba(canvas)
+            let area = if duotone {
+                OverlayArea::duotone(aspect, Some(brand_color.unwrap_or(seed)))
+            } else {
+                OverlayArea::standard(layout == CollectionPosterLayout::None)
+            };
+            let render = |name: &str| -> anyhow::Result<Vec<u8>> {
+                let mut cover = canvas.clone();
+                apply_overlay_sync(
+                    &mut cover,
+                    overlay,
+                    name,
+                    logo_image.clone(),
+                    area,
+                )?;
+                encode_jpeg_rgba(cover)
+            };
+            let localized = if shows_name(overlay) {
+                translated_owned
+                    .into_iter()
+                    .map(|(language, title)| Ok((language, render(&title)?)))
+                    .collect::<anyhow::Result<Vec<_>>>()?
+            } else {
+                Vec::new()
+            };
+            Ok((render(&name_owned)?, localized))
         })
         .await??;
 
-        Ok(bytes)
+        Ok(covers)
     }
 
     async fn load_poster_images(urls: &[String], limit: usize) -> Vec<RgbaImage> {
@@ -1216,6 +1394,31 @@ fn is_per_user(
 }
 
 /// Collect distinct poster image paths/URLs from collection items.
+/// Whether `overlay` draws the collection's name: a Text overlay without
+/// custom text.
+fn shows_name(overlay: &CollectionOverlay) -> bool {
+    matches!(overlay, CollectionOverlay::Text { text: None, .. })
+}
+
+/// Whether `collection`'s generated cover draws its name: through its
+/// overlay, or, with no image config, as the label of the backdrop fallback
+/// used when it has no posters.
+async fn draws_name(collection: &db::Media, db: &sqlx::SqlitePool) -> bool {
+    match &collection.collection_image_config {
+        Some(config) => shows_name(&config.overlay),
+        // Same lookup as `generate_localized`: no config means a grid.
+        None => collect_poster_urls(
+            collection.id,
+            collection,
+            db,
+            GRID_SOURCE_POSTER_LIMIT as u32,
+            None,
+        )
+        .await
+        .is_empty(),
+    }
+}
+
 async fn collect_poster_urls(
     _id: Uuid,
     collection: &db::Media,
@@ -2089,6 +2292,13 @@ pub enum ExistingCover<'a> {
     Source(&'a db::MediaImage),
     /// A GIF, served as-is to keep its animation, so it gets no config.
     Gif,
+}
+
+/// Pixel size of an encoded image, read from its header.
+fn image_dimensions(bytes: &[u8]) -> anyhow::Result<(u32, u32)> {
+    Ok(image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()?
+        .into_dimensions()?)
 }
 
 /// File stem `library_image` saves the generated fallback cover under.
