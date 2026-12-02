@@ -410,8 +410,8 @@ impl MediaTranslation {
     }
 
     /// Delete provider text and images for languages no user reads any
-    /// more, keeping each kept language's fallback tags. Manual rows are
-    /// kept.
+    /// more, keeping each kept language's fallback tags. Manual rows and
+    /// uploaded images are kept.
     pub async fn prune_provider_rows(
         db: &SqlitePool,
         keep: &BTreeSet<MetadataLanguage>,
@@ -423,7 +423,7 @@ impl MediaTranslation {
         let mut deleted = 0;
         for delete in [
             "DELETE FROM media_translations WHERE source = 'provider'",
-            "DELETE FROM media_images WHERE language IS NOT NULL",
+            "DELETE FROM media_images WHERE language IS NOT NULL AND path LIKE 'http%'",
         ] {
             let mut qb = sqlx::QueryBuilder::new(delete);
             if !tags.is_empty() {
@@ -838,6 +838,122 @@ mod tests {
             .await
             .unwrap()
             .remove(&m.id)
+    }
+
+    /// An admin's poster for one language survives provider refreshes, a new
+    /// default upload and pruning, until it is deleted.
+    #[tokio::test]
+    async fn uploaded_poster_for_a_language_is_kept() {
+        let db = test_db().await;
+        let mut m = insert_movie(&db, "The Matrix").await;
+        m.set_image(ImageKind::Primary, "https://img/server.jpg".into());
+        MediaImage::sync_from_media(&db, m.id, &m.images)
+            .await
+            .unwrap();
+        let provider = [(m.id, poster("es", "https://img/es.jpg"))];
+        let refresh = || MediaTranslation::upsert_provider(&db, &provider);
+        refresh()
+            .await
+            .unwrap();
+        MediaImage::save_translated(
+            &db,
+            m.id,
+            ImageKind::Primary,
+            &lang("es"),
+            "/data/primary.es.jpg",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let uploaded = translated_primary(&db, &m, "es")
+            .await
+            .unwrap();
+        assert_eq!(uploaded.path, "/data/primary.es.jpg");
+
+        refresh()
+            .await
+            .unwrap();
+        MediaImage::save(
+            &db,
+            m.id,
+            ImageKind::Primary,
+            "/data/primary.jpg",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        MediaTranslation::prune_provider_rows(&db, &BTreeSet::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            translated_primary(&db, &m, "es")
+                .await
+                .map(|i| i.id),
+            Some(uploaded.id),
+            "refresh, default upload and prune keep it"
+        );
+
+        let deleted =
+            MediaImage::delete_for_language(&db, m.id, ImageKind::Primary, &lang("es"))
+                .await
+                .unwrap();
+        assert_eq!(deleted.as_deref(), Some("/data/primary.es.jpg"));
+        assert!(
+            translated_primary(&db, &m, "es")
+                .await
+                .is_none()
+        );
+    }
+
+    /// A default upload still replaces provider posters in other languages.
+    #[tokio::test]
+    async fn default_upload_drops_provider_posters_only() {
+        let db = test_db().await;
+        let m = insert_movie(&db, "The Matrix").await;
+        MediaTranslation::upsert_provider(
+            &db,
+            &[
+                (m.id, poster("es", "https://img/es.jpg")),
+                (m.id, poster("de", "https://img/de.jpg")),
+            ],
+        )
+        .await
+        .unwrap();
+        MediaImage::save_translated(
+            &db,
+            m.id,
+            ImageKind::Primary,
+            &lang("de"),
+            "/data/primary.de.jpg",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        MediaImage::save(
+            &db,
+            m.id,
+            ImageKind::Primary,
+            "/data/primary.jpg",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            translated_primary(&db, &m, "es")
+                .await
+                .is_none()
+        );
+        assert_eq!(
+            translated_primary(&db, &m, "de")
+                .await
+                .unwrap()
+                .path,
+            "/data/primary.de.jpg"
+        );
     }
 
     #[tokio::test]

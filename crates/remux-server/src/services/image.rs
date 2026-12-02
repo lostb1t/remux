@@ -13,6 +13,7 @@ use crate::{
     sdks::remux::{
         CollectionFilter, CollectionFontFamily, CollectionFontWeight,
         CollectionImageConfig, CollectionOverlay, CollectionPosterLayout,
+        MetadataLanguage,
     },
 };
 
@@ -558,6 +559,58 @@ impl ImageService {
         )
         .await
         .map_err(anyhow::Error::from)?;
+        Ok(())
+    }
+
+    /// Save an uploaded image of `kind` for readers of `language` as
+    /// `<kind>.<language>.<ext>`, replacing an earlier upload for it.
+    pub async fn save_translated_image(
+        data_dir: &std::path::Path,
+        id: Uuid,
+        kind: ImageKind,
+        language: &MetadataLanguage,
+        bytes: &[u8],
+        db: &sqlx::SqlitePool,
+    ) -> anyhow::Result<()> {
+        Self::delete_translated_image(data_dir, id, kind, language, db).await?;
+        let ext = ext_for_content_type(detect_content_type(bytes));
+        let path = Self::image_path(data_dir, id, &format!("{kind}.{language}"), ext);
+        Self::write_image_to_disk(&path, bytes).await?;
+        let (img_w, img_h) = image::load_from_memory(bytes)
+            .map(|img| (img.width() as i64, img.height() as i64))
+            .ok()
+            .unzip();
+        db::MediaImage::save_translated(
+            db,
+            id,
+            kind,
+            language,
+            path.to_string_lossy()
+                .as_ref(),
+            img_w,
+            img_h,
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Delete the image of `kind` for readers of `language`, and its file
+    /// when it was uploaded.
+    pub async fn delete_translated_image(
+        data_dir: &std::path::Path,
+        id: Uuid,
+        kind: ImageKind,
+        language: &MetadataLanguage,
+        db: &sqlx::SqlitePool,
+    ) -> anyhow::Result<()> {
+        let path = db::MediaImage::delete_for_language(db, id, kind, language).await?;
+        // Only a file this server wrote; a provider image is a URL.
+        if let Some(path) = path
+            .map(PathBuf::from)
+            .filter(|p| p.starts_with(Self::image_dir(data_dir, id)))
+        {
+            let _ = tokio::fs::remove_file(path).await;
+        }
         Ok(())
     }
 

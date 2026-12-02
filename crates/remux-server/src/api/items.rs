@@ -4274,11 +4274,20 @@ pub struct UpdateItemRequest {
     lock_data: Option<bool>,
 }
 
+/// Remux extension: the metadata language an item edit's Name and Overview
+/// are saved in, instead of the admin's own.
+#[query]
+#[derive(Debug)]
+pub struct EditLanguageQuery {
+    remux_metadata_language: Option<remux_sdks::remux::MetadataLanguage>,
+}
+
 #[post("/items/{id}")]
 pub async fn update_item(
     State(state): State<AppState>,
     session: auth::AdminSession,
     PlayableItemId { id, .. }: PlayableItemId,
+    Query(edit): Query<EditLanguageQuery>,
     Json(payload): Json<UpdateItemRequest>,
 ) -> Result<StatusCode> {
     let mut media = db::Media::get_by_id(
@@ -4289,12 +4298,14 @@ pub async fn update_item(
     )
     .await?
     .context_not_found("Item not found")?;
-    // Name and Overview are edited in the admin's own metadata language.
+    // Name and Overview are edited in the requested language, or else the
+    // admin's own metadata language.
     let editor_language = session
-        .metadata_language(
+        .editing_language(
             &state
                 .ctx
                 .db,
+            edit.remux_metadata_language,
         )
         .await;
 
@@ -7374,6 +7385,124 @@ mod tests {
                 .any(|item| item["Id"].as_str() == Some(group_id.as_str())),
             "a group container with no sub-collections yet must still appear in /UserViews; got: {body}"
         );
+    }
+
+    /// A collection or folder promoted to a view takes its name from the
+    /// reader's metadata language, in /UserViews and the bare /Items root,
+    /// once an admin has saved a name for that language.
+    #[tokio::test]
+    async fn userviews_show_names_in_the_readers_language() {
+        let (server, guard, token) = authenticated_server().await;
+        let auth = HeaderValue::from_str(&auth_header_with_token(&token)).unwrap();
+        let db = &guard
+            .0
+            .db;
+        let user_id = get_user_id(
+            &server,
+            auth.to_str()
+                .unwrap(),
+        )
+        .await;
+        add_reader(db, "es").await;
+
+        let mut ids = Vec::new();
+        for (title, kind, media_kind) in [
+            (
+                "Group",
+                db::MediaKind::Collection,
+                db::CollectionMediaKind::Collection,
+            ),
+            (
+                "Plain Folder",
+                db::MediaKind::Folder,
+                db::CollectionMediaKind::Collection,
+            ),
+        ] {
+            let mut m = db::Media {
+                title: title.to_string(),
+                kind,
+                collection_kind: Some(db::CollectionKind::Manual),
+                collection_media_kind: Some(media_kind),
+                promoted: true,
+                ..Default::default()
+            };
+            m.save(db)
+                .await
+                .unwrap();
+            server
+                .post(&format!("/items/{}?RemuxMetadataLanguage=es", m.id))
+                .add_header(http::header::AUTHORIZATION, auth.clone())
+                .json(&serde_json::json!({ "Name": format!("{title} ES") }))
+                .await
+                .assert_status(http::StatusCode::NO_CONTENT);
+            ids.push(
+                m.id.to_string()
+                    .replace('-', ""),
+            );
+        }
+
+        let names = |body: &serde_json::Value| -> Vec<(String, String)> {
+            body["Items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|i| {
+                    ids.contains(
+                        &i["Id"]
+                            .as_str()
+                            .unwrap()
+                            .to_string(),
+                    )
+                })
+                .map(|i| {
+                    (
+                        i["Id"]
+                            .as_str()
+                            .unwrap()
+                            .to_string(),
+                        i["Name"]
+                            .as_str()
+                            .unwrap()
+                            .to_string(),
+                    )
+                })
+                .collect()
+        };
+        let get = |path: &'static str| {
+            let server = &server;
+            let auth = auth.clone();
+            async move {
+                server
+                    .get(path)
+                    .add_header(http::header::AUTHORIZATION, auth)
+                    .await
+                    .json::<serde_json::Value>()
+            }
+        };
+        for path in ["/userviews", "/items"] {
+            let shown = names(&get(path).await);
+            assert_eq!(shown.len(), 2, "{path}: {shown:?}");
+            assert!(
+                shown
+                    .iter()
+                    .all(|(_, n)| !n.ends_with(" ES")),
+                "{path} before choosing a language: {shown:?}"
+            );
+        }
+
+        server
+            .post(&format!("/users/{user_id}/configuration"))
+            .add_header(http::header::AUTHORIZATION, auth.clone())
+            .json(&serde_json::json!({ "remux": { "metadata_language": "es" } }))
+            .await;
+        for path in ["/userviews", "/items"] {
+            let mut shown: Vec<String> = names(&get(path).await)
+                .into_iter()
+                .map(|(_, n)| n)
+                .collect();
+            shown.sort();
+            assert_eq!(shown, ["Group ES", "Plain Folder ES"], "{path}");
+        }
     }
 
     // Like Jellyfin, a bare /Items lists the root (the user's views), not the library.
@@ -10658,6 +10787,65 @@ mod tests {
             .await
             .assert_status(http::StatusCode::NO_CONTENT);
         assert_eq!(description().await, None);
+    }
+
+    /// `?RemuxMetadataLanguage=` saves Name and Overview for that language's
+    /// readers and leaves the server-language row alone.
+    #[tokio::test]
+    async fn update_item_saves_name_in_the_requested_language() {
+        let (server, guard, token) = authenticated_server().await;
+        let db = &guard
+            .0
+            .db;
+        let auth = auth_header_with_token(&token);
+        let movie =
+            insert_media(db, "Server Title", db::MediaKind::Movie, "tt1000907").await;
+        let update = |query: &str| {
+            server
+                .post(&format!("/items/{}{query}", movie.id))
+                .add_header(
+                    http::header::AUTHORIZATION,
+                    HeaderValue::from_str(&auth).unwrap(),
+                )
+                .json(&serde_json::json!({ "Name": "Titulo", "Overview": "Trama." }))
+        };
+
+        update("?RemuxMetadataLanguage=es")
+            .await
+            .assert_status(http::StatusCode::NO_CONTENT);
+        let stored = db::Media::get_by_id(db, &movie.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.title, "Server Title");
+        assert_eq!(stored.description, None);
+        let es = db::MediaTranslation::get_for_media_ids(
+            db,
+            &[movie.id],
+            &"es"
+                .parse()
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .remove(&movie.id)
+        .unwrap();
+        assert_eq!(
+            es.title
+                .as_deref(),
+            Some("Titulo")
+        );
+        assert_eq!(
+            es.description
+                .as_deref(),
+            Some("Trama.")
+        );
+        assert_eq!(es.source, db::TranslationSource::Manual);
+
+        update("?RemuxMetadataLanguage=english")
+            .expect_failure()
+            .await
+            .assert_status(http::StatusCode::BAD_REQUEST);
     }
 
     async fn set_policy_filter(db: &sqlx::SqlitePool, filter: CollectionFilter) {

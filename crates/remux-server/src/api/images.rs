@@ -5,7 +5,7 @@ use axum::{
     response::IntoResponse,
 };
 use axum_extra::extract::Query;
-use remux_macros::{delete, get, post};
+use remux_macros::{delete, get, post, query};
 use serde::Deserialize;
 use tracing::warn;
 use uuid::Uuid;
@@ -700,24 +700,101 @@ async fn upload_item_image_inner(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Remux extension: the metadata language an uploaded or deleted image is
+/// for. Without it, or in the server language, the change is to the image
+/// every reader sees.
+#[query]
+#[derive(Debug)]
+pub struct ImageLanguageQuery {
+    remux_metadata_language: Option<sdks::remux::MetadataLanguage>,
+}
+
+/// The non-default language `q` targets. Only Primary images are stored per
+/// language.
+async fn image_language(
+    state: &AppState,
+    session: &auth::AdminSession,
+    kind: ImageKind,
+    q: ImageLanguageQuery,
+) -> Result<Option<sdks::remux::MetadataLanguage>> {
+    let Some(requested) = q.remux_metadata_language else {
+        return Ok(None);
+    };
+    let language = session
+        .editing_language(
+            &state
+                .ctx
+                .db,
+            Some(requested),
+        )
+        .await;
+    if language.is_some() && kind != ImageKind::Primary {
+        return None.context_bad_request("only Primary images can be set per language");
+    }
+    Ok(language)
+}
+
+async fn upload_item_image_for(
+    state: AppState,
+    session: auth::AdminSession,
+    id: Uuid,
+    kind: ImageKind,
+    q: ImageLanguageQuery,
+    image: api::image::JellyfinImage,
+) -> Result<axum::response::Response> {
+    let Some(language) = image_language(&state, &session, kind, q).await? else {
+        return Ok(upload_item_image_inner(state, id, kind, image)
+            .await?
+            .into_response());
+    };
+    db::Media::get_by_id(
+        &state
+            .ctx
+            .db,
+        &id,
+    )
+    .await?
+    .context_not_found("item not found")?;
+    ImageService::save_translated_image(
+        &state
+            .ctx
+            .config
+            .data_dir,
+        id,
+        kind,
+        &language,
+        &image.bytes,
+        &state
+            .ctx
+            .db,
+    )
+    .await
+    .context_internal("failed to save image")?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
 #[post("/items/{id}/images/{image_type}")]
 pub async fn upload_item_image(
     State(state): State<AppState>,
-    _session: auth::AdminSession,
+    session: auth::AdminSession,
     Path((id, image_type)): Path<(Uuid, String)>,
+    Query(q): Query<ImageLanguageQuery>,
     image: api::image::JellyfinImage,
 ) -> Result<impl IntoResponse> {
-    upload_item_image_inner(state, id, parse_image_kind(&image_type), image).await
+    upload_item_image_for(state, session, id, parse_image_kind(&image_type), q, image)
+        .await
 }
 
 #[post("/items/{id}/images/{image_type}/{index}")]
 pub async fn upload_item_image_indexed(
     State(state): State<AppState>,
-    _session: auth::AdminSession,
+    session: auth::AdminSession,
     Path((id, image_type, _index)): Path<(Uuid, String, usize)>,
+    Query(q): Query<ImageLanguageQuery>,
     image: api::image::JellyfinImage,
 ) -> Result<impl IntoResponse> {
-    upload_item_image_inner(state, id, parse_image_kind(&image_type), image).await
+    upload_item_image_for(state, session, id, parse_image_kind(&image_type), q, image)
+        .await
 }
 
 // --- DELETE ---
@@ -778,22 +855,53 @@ async fn delete_item_image_inner(
     Ok(StatusCode::NO_CONTENT)
 }
 
+async fn delete_item_image_for(
+    state: AppState,
+    session: auth::AdminSession,
+    id: Uuid,
+    kind: ImageKind,
+    q: ImageLanguageQuery,
+) -> Result<axum::response::Response> {
+    let Some(language) = image_language(&state, &session, kind, q).await? else {
+        return Ok(delete_item_image_inner(state, id, kind)
+            .await?
+            .into_response());
+    };
+    ImageService::delete_translated_image(
+        &state
+            .ctx
+            .config
+            .data_dir,
+        id,
+        kind,
+        &language,
+        &state
+            .ctx
+            .db,
+    )
+    .await
+    .context_internal("failed to delete image")?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
 #[delete("/items/{id}/images/{image_type}")]
 pub async fn delete_item_image(
     State(state): State<AppState>,
-    _session: auth::AdminSession,
+    session: auth::AdminSession,
     Path((id, image_type)): Path<(Uuid, String)>,
+    Query(q): Query<ImageLanguageQuery>,
 ) -> Result<impl IntoResponse> {
-    delete_item_image_inner(state, id, parse_image_kind(&image_type)).await
+    delete_item_image_for(state, session, id, parse_image_kind(&image_type), q).await
 }
 
 #[delete("/items/{id}/images/{image_type}/{index}")]
 pub async fn delete_item_image_indexed(
     State(state): State<AppState>,
-    _session: auth::AdminSession,
+    session: auth::AdminSession,
     Path((id, image_type, _index)): Path<(Uuid, String, usize)>,
+    Query(q): Query<ImageLanguageQuery>,
 ) -> Result<impl IntoResponse> {
-    delete_item_image_inner(state, id, parse_image_kind(&image_type)).await
+    delete_item_image_for(state, session, id, parse_image_kind(&image_type), q).await
 }
 
 #[derive(Deserialize)]
@@ -1398,5 +1506,120 @@ mod tests {
             );
             assert_eq!(image_content_type(declared, PAGE.as_bytes()), None);
         }
+    }
+
+    /// `?RemuxMetadataLanguage=` uploads and deletes a Primary image for that
+    /// language's readers, without touching the one everyone else sees.
+    #[tokio::test]
+    async fn admin_sets_a_poster_per_language() {
+        let (server, guard, admin_token) = authenticated_server().await;
+        let ctx = &guard.0;
+        let admin = auth_header_with_token(&admin_token);
+        let mut movie = db::Media {
+            title: "Movie".into(),
+            kind: db::MediaKind::Movie,
+            external_ids: db::ExternalIds {
+                imdb: Some(
+                    db::NonEmptyString::try_new("tt0000002".to_string()).unwrap(),
+                ),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        movie
+            .save(&ctx.db)
+            .await
+            .unwrap();
+        db::MediaImage::save(
+            &ctx.db,
+            movie.id,
+            db::ImageKind::Primary,
+            "/poster.png",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let es = "es"
+            .parse()
+            .unwrap();
+        let spanish = || async {
+            db::MediaImage::get_translated(
+                &ctx.db,
+                &[movie.id],
+                &es,
+                db::ImageKind::Primary,
+            )
+            .await
+            .unwrap()
+            .remove(&movie.id)
+        };
+        let auth = HeaderValue::from_str(&admin).unwrap();
+
+        server
+            .post(&format!(
+                "/items/{}/images/primary?RemuxMetadataLanguage=es",
+                movie.id
+            ))
+            .add_header(AUTHORIZATION, auth.clone())
+            .text("aGVsbG8=")
+            .await
+            .assert_status(StatusCode::NO_CONTENT);
+        let uploaded = spanish()
+            .await
+            .expect("the Spanish poster is stored");
+        assert!(
+            std::path::Path::new(&uploaded.path).exists(),
+            "{}",
+            uploaded.path
+        );
+        let default = || async {
+            db::MediaImage::get_for_media(&ctx.db, &movie.id)
+                .await
+                .unwrap()
+                .get(db::ImageKind::Primary)
+                .map(|i| {
+                    i.path
+                        .clone()
+                })
+        };
+        assert_eq!(
+            default()
+                .await
+                .as_deref(),
+            Some("/poster.png")
+        );
+
+        server
+            .post(&format!(
+                "/items/{}/images/backdrop?RemuxMetadataLanguage=es",
+                movie.id
+            ))
+            .add_header(AUTHORIZATION, auth.clone())
+            .text("aGVsbG8=")
+            .expect_failure()
+            .await
+            .assert_status(StatusCode::BAD_REQUEST);
+
+        server
+            .delete(&format!(
+                "/items/{}/images/primary?RemuxMetadataLanguage=es",
+                movie.id
+            ))
+            .add_header(AUTHORIZATION, auth.clone())
+            .await
+            .assert_status(StatusCode::NO_CONTENT);
+        assert!(
+            spanish()
+                .await
+                .is_none()
+        );
+        assert!(!std::path::Path::new(&uploaded.path).exists());
+        assert_eq!(
+            default()
+                .await
+                .as_deref(),
+            Some("/poster.png")
+        );
     }
 }
