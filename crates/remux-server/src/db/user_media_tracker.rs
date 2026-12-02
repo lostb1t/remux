@@ -8,6 +8,29 @@ use crate::addons::media_tracker::{
     MediaTrackerCredentials, MediaTrackerError, MediaTrackerEventKind,
 };
 
+/// One item an import found watched on a tracker, named the way the tracker
+/// names it rather than by the local item it matched, so an item that fails
+/// to match the library on some import is not taken for one un-watched there.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct TrackedItem {
+    /// The tracker's own id for the movie or series, else its imdb, tmdb or
+    /// tvdb id; plus season and episode for an episode.
+    pub item: String,
+    /// The ids it came with, to find the local item once it is gone.
+    pub imdb: Option<String>,
+    pub tmdb: Option<i64>,
+    pub tvdb: Option<i64>,
+    pub season: Option<i64>,
+    pub episode: Option<i64>,
+}
+
+impl TrackedItem {
+    pub fn is_episode(&self) -> bool {
+        self.episode
+            .is_some()
+    }
+}
+
 /// Health of one user's connection to a media tracker, as shown on their
 /// connected services page.
 #[derive(
@@ -87,13 +110,16 @@ pub struct UserMediaTracker {
     pub activity_marker: Option<String>,
     /// When the history was last read in full.
     pub imported_at: Option<NaiveDateTime>,
+    /// Un-play an item the tracker no longer has as watched, when an earlier
+    /// import found it there. Off unless the user turns it on.
+    pub mirror_unwatched: bool,
     pub created_at: NaiveDateTime,
     pub updated_at: NaiveDateTime,
 }
 
 const COLS: &str = "id, addon_id, user_id, status, credentials, event_filters, \
      last_success_at, last_error_at, last_error, last_error_kind, activity_marker, \
-     imported_at, created_at, updated_at";
+     imported_at, mirror_unwatched, created_at, updated_at";
 
 impl UserMediaTracker {
     pub fn new(
@@ -116,6 +142,7 @@ impl UserMediaTracker {
             last_error_kind: None,
             activity_marker: None,
             imported_at: None,
+            mirror_unwatched: false,
             created_at: now,
             updated_at: now,
         }
@@ -201,6 +228,19 @@ impl UserMediaTracker {
     /// connection. Reconnecting keeps the row so its id stays stable for
     /// anything referencing it.
     pub async fn upsert(&self, db: &SqlitePool) -> Result<()> {
+        let mut tx = db
+            .begin()
+            .await?;
+        // A sign-in may be to another account: what the old one had watched
+        // says nothing about the new one, so un-plays start from scratch.
+        sqlx::query(
+            "DELETE FROM user_media_tracker_imports WHERE tracker_id IN \
+             (SELECT id FROM user_media_trackers WHERE addon_id = ?1 AND user_id = ?2)",
+        )
+        .bind(self.addon_id)
+        .bind(self.user_id)
+        .execute(&mut *tx)
+        .await?;
         sqlx::query(
             "INSERT INTO user_media_trackers \
              (id, addon_id, user_id, status, credentials, event_filters, \
@@ -226,8 +266,10 @@ impl UserMediaTracker {
         .bind(self.last_error_kind)
         .bind(self.created_at)
         .bind(self.updated_at)
-        .execute(db)
+        .execute(&mut *tx)
         .await?;
+        tx.commit()
+            .await?;
         Ok(())
     }
 
@@ -247,6 +289,85 @@ impl UserMediaTracker {
         .bind(Utc::now().naive_utc())
         .execute(db)
         .await?;
+        Ok(())
+    }
+
+    /// Turn mirroring of un-watched items on or off. Turning it off drops the
+    /// record of what was imported, so turning it on again starts from the
+    /// next import rather than from a stale list.
+    pub async fn set_mirror_unwatched(
+        db: &SqlitePool,
+        id: Uuid,
+        on: bool,
+    ) -> Result<()> {
+        let mut tx = db
+            .begin()
+            .await?;
+        sqlx::query(
+            "UPDATE user_media_trackers SET mirror_unwatched = ?2, updated_at = ?3 \
+             WHERE id = ?1",
+        )
+        .bind(id)
+        .bind(on)
+        .bind(Utc::now().naive_utc())
+        .execute(&mut *tx)
+        .await?;
+        if !on {
+            sqlx::query("DELETE FROM user_media_tracker_imports WHERE tracker_id = ?1")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit()
+            .await?;
+        Ok(())
+    }
+
+    /// What the last import found watched on the tracker.
+    pub async fn imported_items(db: &SqlitePool, id: Uuid) -> Result<Vec<TrackedItem>> {
+        Ok(sqlx::query_as(
+            "SELECT item, imdb, tmdb, tvdb, season, episode \
+             FROM user_media_tracker_imports WHERE tracker_id = ?1",
+        )
+        .bind(id)
+        .fetch_all(db)
+        .await?)
+    }
+
+    /// Replace the record of what the tracker has watched with `items`.
+    pub async fn set_imported_items(
+        db: &SqlitePool,
+        id: Uuid,
+        items: &[TrackedItem],
+    ) -> Result<()> {
+        let mut tx = db
+            .begin()
+            .await?;
+        sqlx::query("DELETE FROM user_media_tracker_imports WHERE tracker_id = ?1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        // 7 binds a row, well under SQLite's 32766.
+        for chunk in items.chunks(500) {
+            let mut q = sqlx::QueryBuilder::new(
+                "INSERT OR IGNORE INTO user_media_tracker_imports \
+                 (tracker_id, item, imdb, tmdb, tvdb, season, episode) ",
+            );
+            q.push_values(chunk, |mut row, item| {
+                row.push_bind(id)
+                    .push_bind(&item.item)
+                    .push_bind(&item.imdb)
+                    .push_bind(item.tmdb)
+                    .push_bind(item.tvdb)
+                    .push_bind(item.season)
+                    .push_bind(item.episode);
+            });
+            q.build()
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit()
+            .await?;
         Ok(())
     }
 

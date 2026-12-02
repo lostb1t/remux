@@ -45,12 +45,19 @@ pub struct MediaTrackerConnectionDto {
     /// What this connection is sent. Empty turns pushing off. Before a
     /// connection exists, what a new one would be sent.
     pub event_filters: Vec<MediaTrackerEventKind>,
+    /// Whether an item no longer watched on the tracker is un-played here,
+    /// when an earlier import found it watched there. Off by default.
+    pub mirror_unwatched: bool,
 }
 
+/// Fields left out are left as they are.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateTrackerRequest {
-    pub event_filters: Vec<MediaTrackerEventKind>,
+    #[serde(default)]
+    pub event_filters: Option<Vec<MediaTrackerEventKind>>,
+    #[serde(default)]
+    pub mirror_unwatched: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -128,6 +135,7 @@ fn connection_dto(
             },
         ),
         supported_events: caps.supported_events,
+        mirror_unwatched: tracker.is_some_and(|t| t.mirror_unwatched),
     }
 }
 
@@ -334,7 +342,8 @@ pub async fn poll_tracker_device_auth(
 }
 
 /// Chooses what a connection is sent, e.g. `[]` to stop pushing while still
-/// importing. Only events the tracker supports are accepted.
+/// importing, and whether un-watched items are mirrored on import. Only events
+/// the tracker supports are accepted.
 #[put("/remux/users/{user_id}/trackers/{addon_id}")]
 pub async fn update_tracker(
     State(state): State<AppState>,
@@ -347,6 +356,7 @@ pub async fn update_tracker(
     if let Some(kind) = req
         .event_filters
         .iter()
+        .flatten()
         .find(|k| !caps.supports(**k))
     {
         let detail = format!("{kind} is not supported by this tracker");
@@ -361,24 +371,38 @@ pub async fn update_tracker(
     )
     .await?
     .context_not_found("tracker is not connected")?;
-    let mut filters = Vec::new();
-    for kind in req.event_filters {
-        if !filters.contains(&kind) {
-            filters.push(kind);
+    let mut tracker = tracker;
+    if let Some(kinds) = req.event_filters {
+        let mut filters = Vec::new();
+        for kind in kinds {
+            if !filters.contains(&kind) {
+                filters.push(kind);
+            }
         }
+        UserMediaTracker::set_event_filters(
+            &state
+                .ctx
+                .db,
+            tracker.id,
+            &filters,
+        )
+        .await?;
+        tracker.event_filters = filters;
     }
-    UserMediaTracker::set_event_filters(
-        &state
-            .ctx
-            .db,
-        tracker.id,
-        &filters,
-    )
-    .await?;
-    let tracker = UserMediaTracker {
-        event_filters: filters,
-        ..tracker
-    };
+    if let Some(on) = req
+        .mirror_unwatched
+        .filter(|on| *on != tracker.mirror_unwatched)
+    {
+        UserMediaTracker::set_mirror_unwatched(
+            &state
+                .ctx
+                .db,
+            tracker.id,
+            on,
+        )
+        .await?;
+        tracker.mirror_unwatched = on;
+    }
     Ok(Json(connection_dto(
         addon_id,
         &name,
@@ -840,6 +864,74 @@ mod tests {
                 .credentials
                 .get_str("access_token"),
             Some("at2")
+        );
+    }
+
+    #[tokio::test]
+    async fn mirroring_unwatched_is_off_until_turned_on_and_leaves_pushing_alone() {
+        let (server, guard, token) = authenticated_server().await;
+        let ctx = &guard.0;
+        let trakt_api = MockServer::start();
+        let addon_id = trakt(ctx, &trakt_api).await;
+        let uid = user_id(ctx).await;
+        let (h, v) = auth(&token);
+        let row = UserMediaTracker::new(
+            uid,
+            addon_id,
+            Default::default(),
+            vec![MediaTrackerEventKind::MarkPlayed],
+        );
+        row.upsert(&ctx.db)
+            .await
+            .unwrap();
+
+        let list: Vec<MediaTrackerConnectionDto> = server
+            .get(&format!("/remux/users/{uid}/trackers"))
+            .add_header(h.clone(), v.clone())
+            .await
+            .json();
+        assert!(!list[0].mirror_unwatched);
+
+        let dto: MediaTrackerConnectionDto = server
+            .put(&format!("/remux/users/{uid}/trackers/{addon_id}"))
+            .add_header(h.clone(), v.clone())
+            .json(&json!({ "mirrorUnwatched": true }))
+            .await
+            .json();
+        assert!(dto.mirror_unwatched);
+        assert_eq!(dto.event_filters, vec![MediaTrackerEventKind::MarkPlayed]);
+
+        // Turning it off forgets what was imported.
+        UserMediaTracker::set_imported_items(
+            &ctx.db,
+            row.id,
+            &[crate::db::TrackedItem {
+                item: "movie:1".into(),
+                imdb: None,
+                tmdb: Some(1),
+                tvdb: None,
+                season: None,
+                episode: None,
+            }],
+        )
+        .await
+        .unwrap();
+        server
+            .put(&format!("/remux/users/{uid}/trackers/{addon_id}"))
+            .add_header(h, v)
+            .json(&json!({ "mirrorUnwatched": false }))
+            .await
+            .assert_status_ok();
+        let stored = UserMediaTracker::get(&ctx.db, row.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!stored.mirror_unwatched);
+        assert!(
+            UserMediaTracker::imported_items(&ctx.db, row.id)
+                .await
+                .unwrap()
+                .is_empty()
         );
     }
 }

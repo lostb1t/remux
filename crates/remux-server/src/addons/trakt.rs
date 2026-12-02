@@ -23,7 +23,8 @@ use super::{
         AuthFlow, DeviceAuthPoll, DeviceAuthStart, MediaTrackerAddon,
         MediaTrackerCapabilities, MediaTrackerCredentials, MediaTrackerCtx,
         MediaTrackerError, MediaTrackerEvent, MediaTrackerEventKind,
-        MediaTrackerResult, MediaTrackerTarget, RemoteWatch, SyncDirection,
+        MediaTrackerResult, MediaTrackerTarget, RemoteHistory, RemoteWatch,
+        SyncDirection,
     },
 };
 use crate::db;
@@ -396,18 +397,25 @@ fn ext_ids(ids: &trakt::TraktItemIds) -> db::ExternalIds {
     }
 }
 
+/// Trakt's own id, which stays put when an item's other ids change.
+fn provider_id(ids: &trakt::TraktItemIds) -> Option<String> {
+    ids.trakt
+        .map(|id| id.to_string())
+}
+
 fn naive(at: Option<chrono::DateTime<chrono::Utc>>) -> Option<chrono::NaiveDateTime> {
     at.map(|t| t.naive_utc())
 }
 
 fn watched(
-    ids: db::ExternalIds,
+    ids: &trakt::TraktItemIds,
     season: Option<i64>,
     episode: Option<i64>,
     watched_at: Option<chrono::NaiveDateTime>,
 ) -> RemoteWatch {
     RemoteWatch {
-        ids,
+        ids: ext_ids(ids),
+        provider_id: provider_id(ids),
         season,
         episode,
         watched: true,
@@ -432,12 +440,10 @@ fn paused(item: &trakt::PlaybackItem) -> Option<RemoteWatch> {
     let position_ticks = Some(position_ticks(item)?);
     let (ids, season, episode) = match item.kind {
         trakt::PlaybackKind::Movie => (
-            ext_ids(
-                &item
-                    .movie
-                    .as_ref()?
-                    .ids,
-            ),
+            &item
+                .movie
+                .as_ref()?
+                .ids,
             None,
             None,
         ),
@@ -446,19 +452,18 @@ fn paused(item: &trakt::PlaybackItem) -> Option<RemoteWatch> {
                 .episode
                 .as_ref()?;
             (
-                ext_ids(
-                    &item
-                        .show
-                        .as_ref()?
-                        .ids,
-                ),
+                &item
+                    .show
+                    .as_ref()?
+                    .ids,
                 Some(episode.season),
                 Some(episode.number),
             )
         }
     };
     Some(RemoteWatch {
-        ids,
+        ids: ext_ids(ids),
+        provider_id: provider_id(ids),
         season,
         episode,
         watched: false,
@@ -734,7 +739,7 @@ impl MediaTrackerAddon for TraktAddon {
         &self,
         creds: &MediaTrackerCredentials,
         _ctx: &MediaTrackerCtx,
-    ) -> MediaTrackerResult<Vec<RemoteWatch>> {
+    ) -> MediaTrackerResult<RemoteHistory> {
         let access_token = TraktCredentials::parse(creds)?.access_token;
         let movies = self
             .client
@@ -764,8 +769,8 @@ impl MediaTrackerAddon for TraktAddon {
                     .trakt
             })
             .collect();
-        let history = if seasonless.is_empty() {
-            Vec::new()
+        let (history, complete) = if seasonless.is_empty() {
+            (Vec::new(), true)
         } else {
             self.episode_history(&access_token)
                 .await?
@@ -782,21 +787,17 @@ impl MediaTrackerAddon for TraktAddon {
             .filter(|m| m.plays > 0)
         {
             out.push(watched(
-                ext_ids(
-                    &m.movie
-                        .ids,
-                ),
+                &m.movie
+                    .ids,
                 None,
                 None,
                 naive(m.last_watched_at),
             ));
         }
         for show in &shows {
-            let ids = ext_ids(
-                &show
-                    .show
-                    .ids,
-            );
+            let ids = &show
+                .show
+                .ids;
             for season in show
                 .seasons
                 .iter()
@@ -808,7 +809,7 @@ impl MediaTrackerAddon for TraktAddon {
                     .filter(|e| e.plays > 0)
                 {
                     out.push(watched(
-                        ids.clone(),
+                        ids,
                         Some(season.number),
                         Some(ep.number),
                         naive(ep.last_watched_at),
@@ -848,29 +849,28 @@ impl MediaTrackerAddon for TraktAddon {
                 ));
         }
         for ((_, season, episode), (ids, at)) in played {
-            out.push(watched(
-                ext_ids(ids),
-                Some(season),
-                Some(episode),
-                naive(at),
-            ));
+            out.push(watched(ids, Some(season), Some(episode), naive(at)));
         }
         out.extend(
             playback
                 .iter()
                 .filter_map(paused),
         );
-        Ok(out)
+        Ok(RemoteHistory {
+            watches: out,
+            complete,
+        })
     }
 }
 
 impl TraktAddon {
-    /// Every episode play, page by page. A page shorter than the first one is
-    /// the last; the first one shows how many Trakt really puts on a page.
+    /// Every episode play, page by page, and whether that was all of them. A
+    /// page shorter than the first one is the last; the first one shows how
+    /// many Trakt really puts on a page.
     async fn episode_history(
         &self,
         access_token: &str,
-    ) -> MediaTrackerResult<Vec<trakt::HistoryEpisode>> {
+    ) -> MediaTrackerResult<(Vec<trakt::HistoryEpisode>, bool)> {
         let mut out = Vec::new();
         let mut page_size = None;
         for page in 1..=MAX_HISTORY_PAGES {
@@ -886,14 +886,14 @@ impl TraktAddon {
             let len = items.len();
             out.extend(items);
             if len == 0 || len < *page_size.get_or_insert(len) {
-                return Ok(out);
+                return Ok((out, true));
             }
         }
         tracing::warn!(
             pages = MAX_HISTORY_PAGES,
             "Trakt episode history is longer than the import reads; older plays were skipped"
         );
-        Ok(out)
+        Ok((out, false))
     }
 }
 
@@ -1215,19 +1215,28 @@ mod tests {
                 }]));
         });
 
-        let history = server.mock(|when, then| {
+        let episode_history = server.mock(|when, then| {
             when.path("/sync/history/episodes");
             then.status(200)
                 .json_body(json!([]));
         });
 
-        let watches = addon(&server)
+        let history = addon(&server)
             .import_history(&creds(far_future()), &ctx())
             .await
             .unwrap();
+        assert!(history.complete);
+        let watches = history.watches;
 
-        history.assert_hits(0);
+        episode_history.assert_hits(0);
         assert_eq!(watches.len(), 4);
+        assert_eq!(
+            watches[2]
+                .provider_id
+                .as_deref(),
+            None,
+            "no trakt id was sent"
+        );
         let movie = &watches[0];
         assert!(
             movie.watched
@@ -1340,10 +1349,12 @@ mod tests {
                 .json_body(json!([]));
         });
 
-        let watches = addon(&server)
+        let history = addon(&server)
             .import_history(&creds(far_future()), &ctx())
             .await
             .unwrap();
+        assert!(history.complete);
+        let watches = history.watches;
 
         page1.assert();
         page2.assert();
@@ -1391,6 +1402,55 @@ mod tests {
                     at("2024-02-02 00:00:00")
                 ),
             ]
+        );
+    }
+
+    /// A history longer than the import reads is reported as cut short, so
+    /// core never reads the plays past the cap as un-watched.
+    #[tokio::test]
+    async fn an_episode_history_past_the_page_cap_is_reported_incomplete() {
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.path("/sync/watched/movies");
+            then.status(200)
+                .json_body(json!([]));
+        });
+        server.mock(|when, then| {
+            when.path("/sync/watched/shows");
+            then.status(200)
+                .json_body(json!([{
+                    "plays": 1, "last_watched_at": "2024-02-03T00:00:00.000Z",
+                    "show": { "title": "Breaking Bad", "year": 2008, "ids": { "trakt": 1388, "tvdb": 81189 } }
+                }]));
+        });
+        // Every page is full, so the history never ends within the cap.
+        let pages = server.mock(|when, then| {
+            when.path("/sync/history/episodes");
+            then.status(200)
+                .json_body(json!([{
+                    "id": 1, "watched_at": "2024-02-03T00:00:00.000Z", "action": "scrobble", "type": "episode",
+                    "episode": { "season": 1, "number": 1, "title": null, "ids": {} },
+                    "show": { "title": null, "year": null, "ids": { "trakt": 1388, "tvdb": 81189 } }
+                }]));
+        });
+        server.mock(|when, then| {
+            when.path("/sync/playback");
+            then.status(200)
+                .json_body(json!([]));
+        });
+
+        let history = addon(&server)
+            .import_history(&creds(far_future()), &ctx())
+            .await
+            .unwrap();
+
+        pages.assert_hits(MAX_HISTORY_PAGES as usize);
+        assert!(!history.complete);
+        assert_eq!(
+            history.watches[0]
+                .provider_id
+                .as_deref(),
+            Some("1388")
         );
     }
 
