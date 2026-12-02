@@ -17873,8 +17873,6 @@ mod played_filter_plan_tests {
         ("media", "idx_media_digital_released_at", "1933995 4"),
         ("media", "idx_media_released_at", "1933995 4"),
         ("media", "idx_media_title", "1933995 1"),
-        ("media", "idx_media_grandparent_id", "1933995 106"),
-        ("media", "idx_media_parent_id", "1933995 37"),
         ("media", "idx_media_idx", "1933995 2001"),
         ("media", "sqlite_autoindex_media_1", "1933995 1"),
     ];
@@ -18138,6 +18136,75 @@ mod played_filter_plan_tests {
                 !plan.contains("SCAN mt"),
                 "the tag lookup must not scan media_tags; plan: {plan}"
             );
+        }
+    }
+
+    /// `idx_media_parent_id` and `idx_media_grandparent_id` are dropped as
+    /// redundant: parent and grandparent lookups must still SEARCH one of the
+    /// composite indexes that start with the same column.
+    #[tokio::test]
+    async fn parent_lookups_search_composite_indexes_without_single_column_ones() {
+        let db = crate::db::connect("sqlite::memory:", 10_000)
+            .await
+            .unwrap();
+        crate::db::migrate(&db)
+            .await
+            .unwrap();
+        let left: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN \
+             ('idx_media_parent_id', 'idx_media_grandparent_id')",
+        )
+        .fetch_all(&db)
+        .await
+        .unwrap();
+        assert!(left.is_empty(), "redundant indexes still exist: {left:?}");
+
+        for (sql, index) in [
+            (
+                "SELECT id FROM media WHERE parent_id = ?",
+                "idx_media_parent_kind_",
+            ),
+            (
+                "SELECT id FROM media WHERE parent_id IN (?, ?)",
+                "idx_media_parent_kind_",
+            ),
+            (
+                "SELECT id FROM media WHERE parent_id = ? ORDER BY idx",
+                "idx_media_parent_kind_",
+            ),
+            (
+                "DELETE FROM media WHERE parent_id = ?",
+                "idx_media_parent_kind_",
+            ),
+            (
+                "SELECT id FROM media WHERE parent_id IS NULL",
+                "idx_media_parent_kind_release",
+            ),
+            (
+                "SELECT id FROM media WHERE grandparent_id = ?",
+                "idx_media_grandparent_kind_idx",
+            ),
+            (
+                "SELECT id FROM media WHERE grandparent_id IN (?, ?)",
+                "idx_media_grandparent_kind_idx",
+            ),
+            (
+                "SELECT id FROM media WHERE grandparent_id IS NULL",
+                "idx_media_kind_grandparent",
+            ),
+            (
+                "SELECT COUNT(*) FROM media WHERE kind = 'episode' AND grandparent_id = ?",
+                "idx_media_kind_grandparent",
+            ),
+        ] {
+            let plan =
+                plan_with_sampled_stats(&format!("EXPLAIN QUERY PLAN {sql}"), None)
+                    .await;
+            assert!(
+                plan.starts_with("SEARCH media USING") && plan.contains(index),
+                "{sql} must search {index}; plan: {plan}"
+            );
+            assert!(!plan.contains("SCAN"), "{sql} must not scan; plan: {plan}");
         }
     }
 
