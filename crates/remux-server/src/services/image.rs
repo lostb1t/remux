@@ -487,12 +487,7 @@ impl ImageService {
         let generated = media
             .images
             .get(ImageKind::Primary)
-            .is_some_and(|primary| {
-                !primary
-                    .path
-                    .contains("://")
-                    && is_generated_primary(primary)
-            });
+            .is_some_and(is_generated_primary);
         if generated {
             Self::fill_language_covers(data_dir, media, db).await?;
         }
