@@ -262,12 +262,51 @@ impl IptvVod {
          WHERE addon_id = ?1 AND title_key = ?3 AND year = ?4 \
          AND (?2 IS NULL OR tmdb_id IS NOT ?2)";
 
-    /// Replace an add-on's VOD movies with `entries`.
+    /// `settings` key prefix of the hash of each add-on's stored list.
+    const HASH_KEY_PREFIX: &str = "iptv_vod_hash:";
+
+    fn hash_key(addon_id: Uuid) -> String {
+        format!("{}{}", Self::HASH_KEY_PREFIX, addon_id.simple())
+    }
+
+    /// A hash of what `replace` stores from `entries`, in order.
+    fn list_hash(entries: &[crate::iptv::VodEntry]) -> String {
+        use sha2::Digest;
+        let mut hasher = sha2::Sha256::new();
+        for e in entries {
+            hasher.update(
+                e.tmdb
+                    .unwrap_or(0)
+                    .to_le_bytes(),
+            );
+            hasher.update(
+                e.year
+                    .map_or(i64::MIN, i64::from)
+                    .to_le_bytes(),
+            );
+            for field in [&e.name, &e.url] {
+                hasher.update((field.len() as u64).to_le_bytes());
+                hasher.update(field.as_bytes());
+            }
+        }
+        format!("{:x}", hasher.finalize())
+    }
+
+    /// Replace an add-on's VOD movies with `entries`. Writes nothing and
+    /// returns `false` when the list is the one already stored.
     pub async fn replace(
         db: &SqlitePool,
         addon_id: Uuid,
         entries: &[crate::iptv::VodEntry],
-    ) -> Result<()> {
+    ) -> Result<bool> {
+        let key = Self::hash_key(addon_id);
+        let hash = Self::list_hash(entries);
+        if crate::db::Settings::get(db, &key)
+            .await?
+            .is_some_and(|stored| stored == hash)
+        {
+            return Ok(false);
+        }
         let mut tx = db
             .begin()
             .await?;
@@ -293,17 +332,46 @@ impl IptvVod {
                 .execute(&mut *tx)
                 .await?;
         }
+        sqlx::query(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2) \
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        )
+        .bind(&key)
+        .bind(&hash)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit()
+            .await?;
+        Ok(true)
+    }
+
+    pub async fn clear(db: &SqlitePool, addon_id: Uuid) -> Result<()> {
+        let mut tx = db
+            .begin()
+            .await?;
+        sqlx::query("DELETE FROM iptv_vod WHERE addon_id = ?1")
+            .bind(addon_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM settings WHERE key = ?1")
+            .bind(Self::hash_key(addon_id))
+            .execute(&mut *tx)
+            .await?;
         tx.commit()
             .await?;
         Ok(())
     }
 
-    pub async fn clear(db: &SqlitePool, addon_id: Uuid) -> Result<()> {
-        sqlx::query("DELETE FROM iptv_vod WHERE addon_id = ?1")
-            .bind(addon_id)
-            .execute(db)
-            .await?;
-        Ok(())
+    /// Drop the list hashes of add-ons that no longer exist (their rows went
+    /// with them).
+    pub async fn prune_hashes(db: &SqlitePool) -> Result<u64> {
+        let removed = sqlx::query(
+            "DELETE FROM settings WHERE key LIKE 'iptv_vod_hash:%' \
+             AND substr(key, 15) NOT IN (SELECT lower(hex(id)) FROM addons)",
+        )
+        .execute(db)
+        .await?;
+        Ok(removed.rows_affected())
     }
 
     /// The add-on's VOD copies of a library movie: matched by TMDB id, else
@@ -452,6 +520,105 @@ mod tests {
         assert_eq!(
             names(&db, addon, Some(949), "Heat", Some(1995)).await,
             ["Heat"]
+        );
+    }
+
+    /// An unchanged list is not written again; its hash lives in `settings`
+    /// and goes with the list.
+    #[tokio::test]
+    async fn an_unchanged_vod_list_is_not_rewritten() {
+        let db = migrated("sqlite::memory:").await;
+        let addon = some_addon(&db).await;
+        let list = [
+            vod("Heat", Some(949), Some(1995)),
+            vod("Dune", None, Some(1984)),
+        ];
+        let key = IptvVod::hash_key(addon);
+        let marker = || async {
+            sqlx::query(
+                "UPDATE iptv_vod SET name = 'marker' WHERE url = 'http://vod/Heat'",
+            )
+            .execute(&db)
+            .await
+            .unwrap();
+        };
+        assert!(
+            IptvVod::replace(&db, addon, &list)
+                .await
+                .unwrap()
+        );
+        assert!(
+            crate::db::Settings::get(&db, &key)
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        // Same list: nothing written, so the marker survives.
+        marker().await;
+        assert!(
+            !IptvVod::replace(&db, addon, &list)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            names(&db, addon, Some(949), "Heat", Some(1995)).await,
+            ["marker"]
+        );
+
+        // A changed list replaces the rows.
+        let changed = [vod("Heat", Some(949), Some(1995))];
+        assert!(
+            IptvVod::replace(&db, addon, &changed)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            names(&db, addon, Some(949), "Heat", Some(1995)).await,
+            ["Heat"]
+        );
+        assert!(
+            names(&db, addon, None, "Dune", Some(1984))
+                .await
+                .is_empty()
+        );
+
+        // Clearing drops the hash too; a gone add-on's hash is pruned.
+        IptvVod::clear(&db, addon)
+            .await
+            .unwrap();
+        assert!(
+            crate::db::Settings::get(&db, &key)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            IptvVod::replace(&db, addon, &changed)
+                .await
+                .unwrap()
+        );
+        let gone = IptvVod::hash_key(Uuid::new_v4());
+        crate::db::Settings::set(&db, &gone, "x")
+            .await
+            .unwrap();
+        assert_eq!(
+            IptvVod::prune_hashes(&db)
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(
+            crate::db::Settings::get(&db, &gone)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            crate::db::Settings::get(&db, &key)
+                .await
+                .unwrap()
+                .is_some()
         );
     }
 

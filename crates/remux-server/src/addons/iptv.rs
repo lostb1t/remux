@@ -567,8 +567,9 @@ impl CatalogAddon for IptvAddon {
         // On a failed fetch the previous list stays in place.
         let entries =
             iptv::fetch_vod_entries(&IPTV_CLIENT, &self.m3u_url, user, pass).await?;
-        db::IptvVod::replace(&ctx.db, self.addon_id, &entries).await?;
-        Ok(entries.len())
+        // An unchanged list is not written again.
+        let changed = db::IptvVod::replace(&ctx.db, self.addon_id, &entries).await?;
+        Ok(if changed { entries.len() } else { 0 })
     }
 
     async fn catalog_list(&self, _ctx: &AppContext) -> Result<Vec<CatalogInfo>> {

@@ -191,6 +191,10 @@ impl Task for RefreshIptvTask {
             }
         }
 
+        if let Err(e) = db::IptvVod::prune_hashes(&ctx.db).await {
+            warn!(error = %e, "failed to prune IPTV VOD list hashes");
+        }
+
         let epg_progress = progress.scaled(50.0, 100.0);
         let client = &*EPG_CLIENT;
 
