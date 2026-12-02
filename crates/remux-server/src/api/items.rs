@@ -2547,6 +2547,9 @@ async fn item_for_user(
                         .user
                         .id,
                 ),
+                // A detail request can show the previous source list while the
+                // addons are asked again.
+                true,
             )
             .await
             .log_err("failed to refresh sources");

@@ -311,7 +311,7 @@ impl StreamService {
                 let _ = self
                     .ctx
                     .addons
-                    .refresh_streams(&mut parent, &self.ctx, self.user_id)
+                    .refresh_streams(&mut parent, &self.ctx, self.user_id, true)
                     .await
                     .inspect_err(|e| tracing::error!("refresh_streams failed: {e:#}"));
             }
@@ -332,7 +332,7 @@ impl StreamService {
         let _ = self
             .ctx
             .addons
-            .refresh_streams(&mut root, &self.ctx, self.user_id)
+            .refresh_streams(&mut root, &self.ctx, self.user_id, true)
             .await
             .inspect_err(|e| tracing::error!("refresh_streams failed: {e:#}"));
 
@@ -587,7 +587,7 @@ impl StreamService {
                 let media_id = media.id;
                 let _ = ctx
                     .addons
-                    .refresh_streams(&mut media, ctx, user_id)
+                    .refresh_streams(&mut media, ctx, user_id, true)
                     .await
                     .inspect_err(|e| tracing::error!("refresh_streams failed: {e:#}"));
                 let mut sources = media
