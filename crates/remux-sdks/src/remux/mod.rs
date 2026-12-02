@@ -4807,6 +4807,10 @@ pub enum CollectionPosterLayout {
     Row,
     /// Wide artistic scatter with bold angles.
     Scatter,
+    /// Member posters as full-height slices recoloured into the background
+    /// color's palette over a soft color mesh. Portrait for a member of a
+    /// collection of collections, landscape otherwise.
+    Duotone,
 }
 
 /// Stored in `media.collection_image_config` (JSON).
@@ -8943,6 +8947,24 @@ impl Endpoint for RegenerateCollectionImage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duotone_layout_round_trips() {
+        let config: CollectionImageConfig = serde_json::from_str(
+            r##"{"layout":"duotone","background_color":"#1f6feb"}"##,
+        )
+        .unwrap();
+        assert_eq!(config.layout, CollectionPosterLayout::Duotone);
+        assert_eq!(
+            serde_json::to_value(&config).unwrap()["layout"],
+            serde_json::json!("duotone")
+        );
+        assert_eq!(
+            "duotone".parse::<CollectionPosterLayout>(),
+            Ok(CollectionPosterLayout::Duotone)
+        );
+        assert_eq!(CollectionPosterLayout::Duotone.to_string(), "duotone");
+    }
 
     #[test]
     fn only_the_word_forced_in_a_title_marks_it_forced() {

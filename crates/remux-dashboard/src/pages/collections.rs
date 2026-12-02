@@ -638,6 +638,7 @@ pub fn CollectionForm(
                 CollectionPosterLayout::Grid => "grid",
                 CollectionPosterLayout::Row => "row",
                 CollectionPosterLayout::Scatter => "scatter",
+                CollectionPosterLayout::Duotone => "duotone",
             }
             .to_string()
         })
@@ -1400,13 +1401,20 @@ pub fn CollectionForm(
                             option { value: "grid", selected: *poster_layout.read() == "grid", "Grid" }
                             option { value: "row", selected: *poster_layout.read() == "row", "Row" }
                             option { value: "scatter", selected: *poster_layout.read() == "scatter", "Scatter" }
+                            option { value: "duotone", selected: *poster_layout.read() == "duotone", "Duotone" }
                         }
                     }
                 }
                 if !*has_custom_image_source.read() {
                     div { class: "field",
                         label { class: "field-label", r#for: "collection-background-color", "Background color" }
-                        p { class: "field-hint", "Used as the base color for a bottom-to-top gradient behind the posters." }
+                        p { class: "field-hint",
+                            if *poster_layout.read() == "duotone" {
+                                "Seeds the Duotone palette. Left empty, it is taken from the posters."
+                            } else {
+                                "Used as the base color for a bottom-to-top gradient behind the posters."
+                            }
+                        }
                         input {
                             id: "collection-background-color",
                             r#type: "text",
