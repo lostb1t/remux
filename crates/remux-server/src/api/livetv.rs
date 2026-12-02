@@ -1095,6 +1095,8 @@ pub struct PatchChannelBody {
     pub enabled: Option<bool>,
     pub sort_order: Option<i64>,
     pub custom_name: Option<String>,
+    /// XMLTV channel id to take the guide from instead of the `tvg_id`.
+    pub guide_id: Option<String>,
 }
 
 #[patch("/remux/iptv/channels/{id}")]
@@ -1105,20 +1107,22 @@ pub async fn remux_patch_channel(
     Json(body): Json<PatchChannelBody>,
 ) -> Result<impl IntoResponse> {
     // Build a targeted UPDATE — only touch what was provided.
-    // An empty custom_name clears it. We always update updated_at.
+    // An empty custom_name or guide_id clears it. We always update updated_at.
     sqlx::query(
         r#"
         UPDATE media SET
             enabled    = COALESCE($1, enabled),
             sort_order = COALESCE($2, sort_order),
             custom_name = CASE WHEN $3 IS NULL THEN custom_name ELSE NULLIF($3, '') END,
+            guide_id   = CASE WHEN $4 IS NULL THEN guide_id ELSE NULLIF(trim($4), '') END,
             updated_at = datetime('now')
-        WHERE id = $4 AND kind = 'tv_channel'
+        WHERE id = $5 AND kind = 'tv_channel'
         "#,
     )
     .bind(body.enabled)
     .bind(body.sort_order)
     .bind(body.custom_name)
+    .bind(body.guide_id)
     .bind(id)
     .execute(
         &state
@@ -1158,6 +1162,7 @@ pub struct ChannelEditorDto {
     pub id: String,
     pub name: String,
     pub custom_name: Option<String>,
+    pub guide_id: Option<String>,
     pub channel_number: Option<i64>,
     pub sort_order: Option<i64>,
     pub enabled: bool,
@@ -1177,6 +1182,9 @@ fn channel_to_editor_dto(m: &db::Media) -> ChannelEditorDto {
             .clone(),
         custom_name: m
             .custom_name
+            .clone(),
+        guide_id: m
+            .guide_id
             .clone(),
         channel_number: m.channel_number,
         sort_order: m.sort_order,
@@ -1800,5 +1808,58 @@ mod tests {
 
         set_policy(|p| p.allowed_tags = vec!["News".to_string()]).await;
         assert_eq!(channels("").await, vec!["Channel 1"]);
+    }
+
+    /// The guide id is set, trimmed and cleared like the custom name, and a
+    /// patch without it keeps it.
+    #[tokio::test]
+    async fn channel_patch_pins_and_clears_the_guide_id() {
+        let (server, guard, token) = authenticated_server().await;
+        let db = &guard
+            .0
+            .db;
+        let auth = HeaderValue::from_str(&auth_header_with_token(&token)).unwrap();
+        let channel = insert_channel(db, "Test Channel A", 1).await;
+        let path = format!("/remux/iptv/channels/{}", channel.id);
+        let guide_id = || async {
+            sqlx::query_scalar::<_, Option<String>>(
+                "SELECT guide_id FROM media WHERE id = ?",
+            )
+            .bind(channel.id)
+            .fetch_one(db)
+            .await
+            .unwrap()
+        };
+        let patch = |body: serde_json::Value| {
+            server
+                .patch(&path)
+                .add_header(http::header::AUTHORIZATION, auth.clone())
+                .json(&body)
+        };
+
+        patch(serde_json::json!({ "guide_id": " cnn.us " }))
+            .await
+            .assert_status(http::StatusCode::NO_CONTENT);
+        assert_eq!(
+            guide_id()
+                .await
+                .as_deref(),
+            Some("cnn.us")
+        );
+
+        patch(serde_json::json!({ "enabled": false, "custom_name": null, "guide_id": null }))
+            .await
+            .assert_status(http::StatusCode::NO_CONTENT);
+        assert_eq!(
+            guide_id()
+                .await
+                .as_deref(),
+            Some("cnn.us")
+        );
+
+        patch(serde_json::json!({ "guide_id": "" }))
+            .await
+            .assert_status(http::StatusCode::NO_CONTENT);
+        assert_eq!(guide_id().await, None);
     }
 }
