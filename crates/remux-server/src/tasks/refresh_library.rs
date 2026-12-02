@@ -303,6 +303,14 @@ struct TmdbChangesPlan {
     retry: TmdbRetry,
 }
 
+/// The listed titles a capped pass left for a later run, by TMDB id. They
+/// stay on the retry list without counting as a failed try.
+#[derive(Debug, Default)]
+struct Deferred {
+    movies: std::collections::BTreeSet<i64>,
+    series: std::collections::BTreeSet<i64>,
+}
+
 /// The ids TMDB lists as changed on the days `start..=end`. Empty when the
 /// range is longer than TMDB's changes window or there is no TMDB client;
 /// the age rules still cover those days.
@@ -477,17 +485,22 @@ async fn plan_tmdb_changes(
 /// After the pass: saves the processed day, and keeps the changed titles
 /// whose refresh failed for the next runs, up to
 /// `TMDB_CHANGES_MAX_ATTEMPTS` runs each.
-async fn finish_tmdb_changes(ctx: &AppContext, plan: &TmdbChangesPlan) -> Result<()> {
+async fn finish_tmdb_changes(
+    ctx: &AppContext,
+    plan: &TmdbChangesPlan,
+    deferred: &Deferred,
+) -> Result<()> {
     let mut next = TmdbRetry::default();
     if let Some(changes) = &plan.changes {
         let (movies, series) =
             db::Media::changed_not_refreshed(&ctx.db, changes).await?;
-        for (failed, tried, out) in [
+        for (failed, tried, left, out) in [
             (
                 movies,
                 &plan
                     .retry
                     .movies,
+                &deferred.movies,
                 &mut next.movies,
             ),
             (
@@ -495,15 +508,17 @@ async fn finish_tmdb_changes(ctx: &AppContext, plan: &TmdbChangesPlan) -> Result
                 &plan
                     .retry
                     .series,
+                &deferred.series,
                 &mut next.series,
             ),
         ] {
             for id in failed {
+                // A title the pass did not reach was not tried.
                 let attempts = tried
                     .get(&id)
                     .copied()
                     .unwrap_or(0)
-                    + 1;
+                    + u32::from(!left.contains(&id));
                 if attempts < TMDB_CHANGES_MAX_ATTEMPTS {
                     out.insert(id, attempts);
                 } else {
@@ -564,7 +579,22 @@ async fn refresh_metadata(
     meta_base: usize,
     refreshable_estimate: usize,
     changed: Option<&db::TmdbChanges>,
-) -> Result<LibraryChange> {
+) -> Result<(LibraryChange, Deferred)> {
+    let max_items = db::Settings::get_config_or_default(&ctx.db)
+        .await
+        .metadata_refresh_max_items
+        .unwrap_or(0);
+    if max_items > 0 {
+        return refresh_metadata_capped(
+            ctx,
+            item_progress,
+            meta_base,
+            refreshable_estimate,
+            changed,
+            u32::try_from(max_items).unwrap_or(u32::MAX),
+        )
+        .await;
+    }
     const CHUNK_SIZE: u32 = 100;
     let mut total: Option<u32> = None;
     let mut processed = 0u32;
@@ -637,7 +667,88 @@ async fn refresh_metadata(
         mp.set(100.0);
     }
     info!(elapsed = ?meta_start.elapsed(), processed, "metadata refresh pass complete");
-    Ok((processed > 0).into())
+    Ok(((processed > 0).into(), Deferred::default()))
+}
+
+/// The metadata pass with `metadata_refresh_max_items` set: refreshes at
+/// most `max_items` of the titles `refresh_metadata` would, the ones TMDB
+/// listed first, then the longest unrefreshed. The rest stay refreshable
+/// and come first on a later run, so a daily run refreshes a bounded share
+/// instead of every title that fell due on the same day.
+async fn refresh_metadata_capped(
+    ctx: &AppContext,
+    item_progress: &ItemProgress,
+    meta_base: usize,
+    refreshable_estimate: usize,
+    changed: Option<&db::TmdbChanges>,
+    max_items: u32,
+) -> Result<(LibraryChange, Deferred)> {
+    const CHUNK_SIZE: usize = 100;
+    info!(max_items, "starting metadata refresh pass, stalest first");
+    let meta_start = std::time::Instant::now();
+    let ids =
+        db::Media::refreshable_ids_stalest_first(&ctx.db, changed, max_items).await?;
+    let total = ids.len();
+    info!(total, "refreshable items picked");
+    item_progress.adjust_total(total as i64 - refreshable_estimate as i64);
+    let meta_progress = item_progress.child(meta_base, total.max(1));
+    let mut reached = Deferred::default();
+    for (n, chunk) in ids
+        .chunks(CHUNK_SIZE)
+        .enumerate()
+    {
+        let batch = db::Media::get_refreshable_rows(&ctx.db, chunk).await?;
+        if let Some(c) = changed {
+            for m in batch
+                .iter()
+                .filter(|m| c.contains(m))
+            {
+                if let Some(id) = m
+                    .external_ids
+                    .tmdb
+                {
+                    match m.kind {
+                        db::MediaKind::Movie => reached
+                            .movies
+                            .insert(id),
+                        _ => reached
+                            .series
+                            .insert(id),
+                    };
+                }
+            }
+        }
+        for (items, force) in split_changed(batch, changed) {
+            if !items.is_empty() {
+                ctx.addons
+                    .process_meta_batch(items, ctx, force, None)
+                    .await?;
+            }
+        }
+        meta_progress.report((n * CHUNK_SIZE + chunk.len()).min(total), total);
+    }
+    meta_progress.set(100.0);
+    let deferred = changed
+        .map(|c| Deferred {
+            movies: c
+                .movies
+                .difference(&reached.movies)
+                .copied()
+                .collect(),
+            series: c
+                .series
+                .difference(&reached.series)
+                .copied()
+                .collect(),
+        })
+        .unwrap_or_default();
+    info!(
+        elapsed = ?meta_start.elapsed(),
+        processed = total,
+        changed_left = deferred.movies.len() + deferred.series.len(),
+        "metadata refresh pass complete"
+    );
+    Ok(((total > 0).into(), deferred))
 }
 
 /// Held from planning a metadata pass to saving its TMDB changes marker, so
@@ -721,7 +832,7 @@ impl Task for RefreshLibraryTask {
 
         // `imported`, not `plan.total_items`, holds the real post-correction
         // count now that each catalog's estimate has been reconciled.
-        let meta_change = refresh_metadata(
+        let (meta_change, deferred) = refresh_metadata(
             &ctx,
             &item_progress,
             index_actual + imported,
@@ -729,7 +840,7 @@ impl Task for RefreshLibraryTask {
             changed,
         )
         .await?;
-        finish_tmdb_changes(&ctx, &tmdb_plan).await?;
+        finish_tmdb_changes(&ctx, &tmdb_plan, &deferred).await?;
 
         // Bust the generated poster cache for all collections so the grid
         // reflects any newly imported items on the next request.
@@ -879,9 +990,9 @@ impl Task for RefreshMetadataTask {
             db::Media::get_refreshable(&ctx.db, 0, None, true, changed).await?;
         let estimate = count.unwrap_or(0) as usize;
         let item_progress = ItemProgress::new(progress, estimate.max(1));
-        let change =
+        let (change, deferred) =
             refresh_metadata(&ctx, &item_progress, 0, estimate, changed).await?;
-        finish_tmdb_changes(&ctx, &tmdb_plan).await?;
+        finish_tmdb_changes(&ctx, &tmdb_plan, &deferred).await?;
         if change.is_changed() {
             invalidate_collection_images(&ctx).await;
         }
@@ -1152,7 +1263,7 @@ mod tests {
         let plan = plan_tmdb_changes(ctx, now).await;
         assert_eq!(picked(ctx, &plan).await, [changed].into());
         mark_refreshed(ctx, changed).await;
-        finish_tmdb_changes(ctx, &plan)
+        finish_tmdb_changes(ctx, &plan, &Deferred::default())
             .await
             .unwrap();
         assert_eq!(through(ctx).await, Some(yesterday(now).to_string()));
@@ -1165,7 +1276,7 @@ mod tests {
                 .await
                 .is_empty()
         );
-        finish_tmdb_changes(ctx, &plan)
+        finish_tmdb_changes(ctx, &plan, &Deferred::default())
             .await
             .unwrap();
         assert_eq!(movies.hits(), 1);
@@ -1242,7 +1353,7 @@ mod tests {
                 [failing].into(),
                 "attempt {attempt}"
             );
-            finish_tmdb_changes(ctx, &plan)
+            finish_tmdb_changes(ctx, &plan, &Deferred::default())
                 .await
                 .unwrap();
             // The day is saved even though the title failed.
@@ -1256,6 +1367,116 @@ mod tests {
         );
         // Only the first run read the list; the retries came from settings.
         assert_eq!(movies.hits(), 1);
+    }
+
+    /// A listed title a capped pass did not reach stays on the retry list
+    /// for as long as it takes, since it was never tried.
+    #[tokio::test]
+    async fn tmdb_changes_title_a_capped_pass_left_is_kept_without_a_try() {
+        let now = chrono::Utc::now();
+        let tmdb = httpmock::MockServer::start_async().await;
+        let guard = ctx_with_tmdb(&tmdb).await;
+        let ctx = &guard.0;
+        changes_page(&tmdb, "/movie/changes", 1, 1, &[42]);
+        changes_page(&tmdb, "/tv/changes", 1, 1, &[]);
+        let left = save_movie(ctx, 42, 3).await;
+        set_through(ctx, yesterday(now) - chrono::Duration::days(1)).await;
+        let deferred = Deferred {
+            movies: [42].into(),
+            ..Default::default()
+        };
+
+        for run in 1..=TMDB_CHANGES_MAX_ATTEMPTS + 2 {
+            let plan = plan_tmdb_changes(ctx, now).await;
+            assert_eq!(picked(ctx, &plan).await, [left].into(), "run {run}");
+            finish_tmdb_changes(ctx, &plan, &deferred)
+                .await
+                .unwrap();
+        }
+    }
+
+    /// Runs the metadata pass alone, as `RefreshLibrary` does after its
+    /// other phases.
+    async fn run_metadata_pass(ctx: &AppContext, plan: &TmdbChangesPlan) -> Deferred {
+        let progress = ItemProgress::new(
+            ProgressReporter::new(Arc::new(std::sync::atomic::AtomicU64::new(0))),
+            1,
+        );
+        let (_, deferred) = refresh_metadata(
+            ctx,
+            &progress,
+            0,
+            1,
+            plan.changes
+                .as_ref(),
+        )
+        .await
+        .unwrap();
+        finish_tmdb_changes(ctx, plan, &deferred)
+            .await
+            .unwrap();
+        deferred
+    }
+
+    fn mock_movie<'a>(tmdb: &'a httpmock::MockServer, id: i64) -> httpmock::Mock<'a> {
+        tmdb.mock(move |when, then| {
+            when.path(format!("/movie/{id}"));
+            then.status(200)
+                .json_body(serde_json::json!({
+                    "id": id,
+                    "title": format!("movie {id}"),
+                    "adult": false,
+                    "original_language": "en",
+                }));
+        })
+    }
+
+    #[tokio::test]
+    async fn metadata_refresh_limit_caps_a_pass_and_carries_the_rest() {
+        let now = chrono::Utc::now();
+        let tmdb = httpmock::MockServer::start_async().await;
+        let guard = ctx_with_tmdb(&tmdb).await;
+        let ctx = &guard.0;
+        changes_page(&tmdb, "/movie/changes", 1, 1, &[41, 42, 43]);
+        changes_page(&tmdb, "/tv/changes", 1, 1, &[]);
+        let fetches = [41, 42, 43].map(|id| mock_movie(&tmdb, id));
+        // Refreshed 5, 4 and 3 days ago: the stalest goes first.
+        for (id, days) in [(41, 5), (42, 4), (43, 3)] {
+            save_movie(ctx, id, days).await;
+        }
+        set_through(ctx, yesterday(now) - chrono::Duration::days(1)).await;
+        let mut cfg = db::Settings::get_config_or_default(&ctx.db).await;
+        cfg.metadata_refresh_max_items = Some(2);
+        db::Settings::set_config(&ctx.db, &cfg)
+            .await
+            .unwrap();
+
+        let plan = plan_tmdb_changes(ctx, now).await;
+        let deferred = run_metadata_pass(ctx, &plan).await;
+        assert_eq!(
+            fetches
+                .each_ref()
+                .map(|m| m.hits()),
+            [1, 1, 0]
+        );
+        assert_eq!(deferred.movies, [43].into());
+
+        // The next run takes the title the first one left, without reading
+        // the lists again.
+        let plan = plan_tmdb_changes(ctx, now).await;
+        run_metadata_pass(ctx, &plan).await;
+        assert_eq!(
+            fetches
+                .each_ref()
+                .map(|m| m.hits()),
+            [1, 1, 1]
+        );
+        let plan = plan_tmdb_changes(ctx, now).await;
+        assert!(
+            picked(ctx, &plan)
+                .await
+                .is_empty()
+        );
     }
 
     #[tokio::test]
@@ -1290,7 +1511,7 @@ mod tests {
             plan.changes
                 .is_none()
         );
-        finish_tmdb_changes(ctx, &plan)
+        finish_tmdb_changes(ctx, &plan, &Deferred::default())
             .await
             .unwrap();
         assert_eq!(through(ctx).await, Some(yesterday(now).to_string()));
@@ -1300,7 +1521,7 @@ mod tests {
         let plan = plan_tmdb_changes(ctx, now).await;
         assert_eq!(picked(ctx, &plan).await, [changed].into());
         mark_refreshed(ctx, changed).await;
-        finish_tmdb_changes(ctx, &plan)
+        finish_tmdb_changes(ctx, &plan, &Deferred::default())
             .await
             .unwrap();
         assert_eq!(through(ctx).await, Some(yesterday(now).to_string()));

@@ -31,6 +31,7 @@ pub fn ServerSettingsCard(app_state: AppState) -> Element {
         use_signal(|| ServerConfiguration::DEFAULT_SERIES_CAST_LIMIT);
     let mut filter_digital_release = use_signal(|| true);
     let mut digital_release_buffer = use_signal(|| 0_i64);
+    let mut metadata_refresh_max_items = use_signal(|| 0_i64);
     let mut subtitle_languages = use_signal(String::new);
     let mut quick_connect_enabled = use_signal(|| true);
     let mut enable_next_up_in_continue_watching = use_signal(|| false);
@@ -84,6 +85,10 @@ pub fn ServerSettingsCard(app_state: AppState) -> Element {
                     );
                     filter_digital_release.set(cfg.filter_by_digital_release_date);
                     digital_release_buffer.set(cfg.digital_release_buffer_days);
+                    metadata_refresh_max_items.set(
+                        cfg.metadata_refresh_max_items
+                            .unwrap_or(0),
+                    );
                     subtitle_languages.set(
                         cfg.subtitle_languages
                             .as_deref()
@@ -142,6 +147,7 @@ pub fn ServerSettingsCard(app_state: AppState) -> Element {
         let cast_limit = *series_cast_limit.peek();
         let filter_dr = *filter_digital_release.peek();
         let dr_buffer = *digital_release_buffer.peek();
+        let refresh_max = *metadata_refresh_max_items.peek();
         let sub_langs_str = subtitle_languages
             .peek()
             .clone();
@@ -167,6 +173,7 @@ pub fn ServerSettingsCard(app_state: AppState) -> Element {
         cfg.series_cast_limit = Some(cast_limit.max(0));
         cfg.filter_by_digital_release_date = filter_dr;
         cfg.digital_release_buffer_days = dr_buffer;
+        cfg.metadata_refresh_max_items = Some(refresh_max.max(0));
         cfg.subtitle_languages = Some(
             sub_langs_str
                 .split(',')
@@ -312,6 +319,25 @@ pub fn ServerSettingsCard(app_state: AppState) -> Element {
                             }
                             p { class: "field-hint",
                                 "Number of items to enrich with metadata concurrently during library import. Higher values are faster but increase memory usage and may trigger rate limits on metadata sources. Default: 12."
+                            }
+                        }
+
+                        div { class: "field",
+                            label { class: "field-label", r#for: "s-refresh-max", "Metadata Refresh Limit" }
+                            input {
+                                id: "s-refresh-max",
+                                r#type: "number",
+                                class: "field-input",
+                                min: "0",
+                                value: "{metadata_refresh_max_items}",
+                                oninput: move |e| {
+                                    if let Ok(n) = e.value().parse::<i64>() {
+                                        metadata_refresh_max_items.set(n);
+                                    }
+                                },
+                            }
+                            p { class: "field-hint",
+                                "Most titles one Refresh Library run updates. Titles TMDB lists as changed go first, then the ones refreshed longest ago; the rest wait for the next run, so a daily run spreads the work over several days. 0 refreshes every title that is due. Default: 0."
                             }
                         }
 
