@@ -178,6 +178,7 @@ jobs:
         run: |
           VERSION="${{ needs.version.outputs.version }}"
           gh release create nightly \
+            --target "$GITHUB_SHA" \
             --title "Nightly ${VERSION}" \
             --notes-file release-notes.md \
             --prerelease \
