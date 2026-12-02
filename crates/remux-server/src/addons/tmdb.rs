@@ -21,6 +21,8 @@ use crate::{
     services::MediaResolveService,
 };
 
+pub mod discover;
+
 pub struct TmdbPreset;
 
 impl AddonPreset for TmdbPreset {
@@ -55,23 +57,37 @@ impl AddonPreset for TmdbPreset {
                 MediaKind::Episode,
                 MediaKind::Person,
             ],
-            options: vec![],
+            options: vec![super::AddonOption {
+                id: discover::CFG_KEY.to_string(),
+                name: "Discover catalogs".to_string(),
+                description: Some(
+                    "JSON array of catalogs built from TMDB discover queries, e.g. \
+                     [{\"id\": \"christmas\", \"name\": \"Christmas\", \"kind\": \"movie\", \
+                     \"with_keywords\": \"207317\", \"library_only\": true, \
+                     \"window\": {\"from\": \"12-01\", \"to\": \"12-26\"}}]"
+                        .to_string(),
+                ),
+                required: false,
+                default: None,
+                kind: super::AddonOptionType::Textarea,
+            }],
         }
     }
 
     fn from_cfg(
         &self,
         _addon_id: Uuid,
-        _cfg: &serde_json::Value,
+        cfg: &serde_json::Value,
         _config: &crate::Config,
     ) -> Result<AddonCapabilities> {
+        let discover = discover::parse_cfg(cfg)?;
         let addon = Arc::new(TmdbAddon);
         Ok(AddonCapabilities {
             kind: Some(addon.clone()),
             meta: Some(addon.clone()),
             search: Some(addon.clone()),
             tree: Some(addon.clone()),
-            catalog: Some(addon.clone()),
+            catalog: Some(Arc::new(TmdbCatalogs { discover })),
             ..Default::default()
         })
     }
@@ -447,9 +463,19 @@ const TMDB_CATALOGS: &[CatalogDef] = &[
     },
 ];
 
+/// The TMDB addon's catalogs: the built-in charts plus the admin's
+/// discover catalogs (`discover_catalogs` option).
+pub struct TmdbCatalogs {
+    discover: Vec<discover::DiscoverCatalog>,
+}
+
 #[async_trait]
-impl CatalogAddon for TmdbAddon {
+impl CatalogAddon for TmdbCatalogs {
     async fn catalog_list(&self, _ctx: &AppContext) -> Result<Vec<CatalogInfo>> {
+        let defined = self
+            .discover
+            .iter()
+            .map(discover::DiscoverCatalog::catalog_info);
         Ok(TMDB_CATALOGS
             .iter()
             .map(|c| CatalogInfo {
@@ -465,7 +491,35 @@ impl CatalogAddon for TmdbAddon {
                 default_max_items: Some(100),
                 ..CatalogInfo::new(c.id, c.name)
             })
+            .chain(defined)
             .collect())
+    }
+
+    async fn catalog_stream_tracked(
+        &self,
+        ctx: &AppContext,
+        local_id: &str,
+    ) -> Result<Option<super::CatalogStream>> {
+        let Some(def) = discover::find(&self.discover, local_id) else {
+            return Ok(self
+                .catalog_stream(ctx, local_id)
+                .await?
+                .map(super::CatalogStream::from));
+        };
+        let config = crate::db::Settings::get_config(&ctx.db).await?;
+        let client = tmdb_client(
+            config.get_tmdb_key(),
+            &ctx.config
+                .tmdb_base_url,
+        )?;
+        Ok(Some(
+            def.stream(
+                client,
+                ctx.db
+                    .clone(),
+                chrono::Local::now().date_naive(),
+            ),
+        ))
     }
 
     async fn catalog_stream(
@@ -473,6 +527,12 @@ impl CatalogAddon for TmdbAddon {
         ctx: &AppContext,
         local_id: &str,
     ) -> Result<Option<Pin<Box<dyn Stream<Item = db::Media> + Send>>>> {
+        if discover::find(&self.discover, local_id).is_some() {
+            return Ok(self
+                .catalog_stream_tracked(ctx, local_id)
+                .await?
+                .map(super::CatalogStream::into_boxed));
+        }
         let config = crate::db::Settings::get_config(&ctx.db).await?;
         let client = tmdb_client(
             config.get_tmdb_key(),
@@ -481,30 +541,34 @@ impl CatalogAddon for TmdbAddon {
         )?;
 
         let stream: Pin<Box<dyn Stream<Item = db::Media> + Send>> = match local_id {
-            "popular_movies" => Box::pin(discover_movie_stream(
+            "popular_movies" => Box::pin(builtin_discover(
                 client,
+                discover::DiscoverKind::Movie,
                 sdks::tmdb::DiscoverQuery {
                     sort_by: Some("popularity.desc".into()),
                     ..Default::default()
                 },
             )),
-            "popular_tv" => Box::pin(discover_tv_stream(
+            "popular_tv" => Box::pin(builtin_discover(
                 client,
+                discover::DiscoverKind::Series,
                 sdks::tmdb::DiscoverQuery {
                     sort_by: Some("popularity.desc".into()),
                     ..Default::default()
                 },
             )),
-            "top_rated_movies" => Box::pin(discover_movie_stream(
+            "top_rated_movies" => Box::pin(builtin_discover(
                 client,
+                discover::DiscoverKind::Movie,
                 sdks::tmdb::DiscoverQuery {
                     sort_by: Some("vote_average.desc".into()),
                     vote_count_gte: Some(300),
                     ..Default::default()
                 },
             )),
-            "top_rated_tv" => Box::pin(discover_tv_stream(
+            "top_rated_tv" => Box::pin(builtin_discover(
                 client,
+                discover::DiscoverKind::Series,
                 sdks::tmdb::DiscoverQuery {
                     sort_by: Some("vote_average.desc".into()),
                     vote_count_gte: Some(300),
@@ -577,72 +641,20 @@ fn series_result_to_stub(s: sdks::tmdb::SeriesSearchResult) -> db::Media {
     media
 }
 
-fn discover_movie_stream(
+/// A built-in chart: every page TMDB serves, until the import's cap.
+fn builtin_discover(
     client: sdks::RestClient<sdks::BearerAuth>,
+    kind: discover::DiscoverKind,
     query: sdks::tmdb::DiscoverQuery,
 ) -> impl Stream<Item = db::Media> + Send {
-    futures::stream::unfold(
-        (client, query, Some(1u32)),
-        |(client, query, maybe_page)| async move {
-            let page = maybe_page?;
-            let page_query = sdks::tmdb::DiscoverQuery {
-                page: Some(page),
-                ..query.clone()
-            };
-            let resp = client
-                .execute(sdks::tmdb::DiscoverMovieEndpoint { query: page_query })
-                .await
-                .ok()?;
-            if resp
-                .results
-                .is_empty()
-            {
-                return None;
-            }
-            let items: Vec<db::Media> = resp
-                .results
-                .into_iter()
-                .map(movie_result_to_stub)
-                .collect();
-            let next = (page < resp.total_pages).then_some(page + 1);
-            Some((futures::stream::iter(items), (client, query, next)))
-        },
+    discover::discover_pages(
+        client,
+        kind,
+        query,
+        discover::TMDB_LAST_PAGE,
+        Default::default(),
     )
-    .flatten()
-}
-
-fn discover_tv_stream(
-    client: sdks::RestClient<sdks::BearerAuth>,
-    query: sdks::tmdb::DiscoverQuery,
-) -> impl Stream<Item = db::Media> + Send {
-    futures::stream::unfold(
-        (client, query, Some(1u32)),
-        |(client, query, maybe_page)| async move {
-            let page = maybe_page?;
-            let page_query = sdks::tmdb::DiscoverQuery {
-                page: Some(page),
-                ..query.clone()
-            };
-            let resp = client
-                .execute(sdks::tmdb::DiscoverTvEndpoint { query: page_query })
-                .await
-                .ok()?;
-            if resp
-                .results
-                .is_empty()
-            {
-                return None;
-            }
-            let items: Vec<db::Media> = resp
-                .results
-                .into_iter()
-                .map(series_result_to_stub)
-                .collect();
-            let next = (page < resp.total_pages).then_some(page + 1);
-            Some((futures::stream::iter(items), (client, query, next)))
-        },
-    )
-    .flatten()
+    .flat_map(futures::stream::iter)
 }
 
 fn trending_movie_stream(
