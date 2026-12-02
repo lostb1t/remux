@@ -4731,6 +4731,13 @@ mod tests {
             },
             ..Default::default()
         };
+        // Linked to the person, so their page lists it from the library.
+        link_person(
+            ctx,
+            &person,
+            common::stable_media_uuid(&db::MediaKind::Movie, "tmdb:129"),
+        )
+        .await;
 
         let titles = |credits: Vec<db::Media>| -> Vec<String> {
             credits
@@ -4822,6 +4829,110 @@ mod tests {
             HashMap::from([(band, "Hermanos de sangre".to_string())])
         );
         translated.assert_hits(1);
+    }
+
+    async fn link_person(ctx: &AppContext, person: &db::Media, title_id: Uuid) {
+        // A bare row: the relation only needs the person to exist.
+        sqlx::query("INSERT OR IGNORE INTO media (id, title, kind, created_at, updated_at) VALUES (?, ?, ?, datetime(), datetime())")
+            .bind(person.id)
+            .bind(&person.title)
+            .bind(&person.kind)
+            .execute(&ctx.db)
+            .await
+            .unwrap();
+        db::MediaRelation::upsert(
+            &ctx.db,
+            &[db::MediaRelation {
+                left_media_id: title_id,
+                right_media_id: person.id,
+                ..Default::default()
+            }],
+        )
+        .await
+        .unwrap();
+    }
+
+    /// Only the stored titles linked to the person are listed from the
+    /// library. A show they only guested on is linked through its episode,
+    /// so the page lists the show itself here, as the stored row.
+    #[tokio::test]
+    async fn person_credits_keep_stored_titles_the_person_isnt_linked_to() {
+        let tmdb = httpmock::MockServer::start();
+        tmdb.mock(|when, then| {
+            when.path("/person/36/combined_credits");
+            then.status(200)
+                .json_body(serde_json::json!({ "cast": [
+                    { "id": 3601, "media_type": "movie", "title": "Starring Role", "release_date": "2000-01-01", "popularity": 50.0 },
+                    { "id": 3602, "media_type": "tv", "name": "Guest Show", "first_air_date": "2010-01-01", "popularity": 40.0 },
+                    { "id": 3603, "media_type": "movie", "title": "Not Stored", "release_date": "2005-01-01", "popularity": 30.0 }
+                ]}));
+        });
+        let guard = ctx_with_tmdb(&tmdb).await;
+        let ctx = &guard.0;
+        let stored = |kind: db::MediaKind, tmdb: i64, title: &str| db::Media {
+            id: common::stable_media_uuid(&kind, &format!("tmdb:{tmdb}")),
+            title: title.into(),
+            kind,
+            external_ids: db::ExternalIds {
+                tmdb: Some(tmdb),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let movie = stored(db::MediaKind::Movie, 3601, "Starring Role");
+        let show = stored(db::MediaKind::Series, 3602, "Guest Show (library)");
+        let episode = db::Media {
+            id: Uuid::new_v4(),
+            title: "Pilot".into(),
+            kind: db::MediaKind::Episode,
+            parent_id: Some(show.id),
+            grandparent_id: Some(show.id),
+            idx: Some(1),
+            parent_idx: Some(1),
+            ..Default::default()
+        };
+        db::Media::upsert(&ctx.db, &[movie.clone(), show.clone(), episode.clone()])
+            .await
+            .unwrap();
+        let person = db::Media {
+            id: Uuid::new_v4(),
+            title: "Guest Star".into(),
+            kind: db::MediaKind::Person,
+            external_ids: db::ExternalIds {
+                tmdb: Some(36),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        link_person(ctx, &person, movie.id).await;
+        link_person(ctx, &person, episode.id).await;
+
+        let credits = ctx
+            .addons
+            .person_credits(&person, ctx, None, None)
+            .await
+            .0;
+        let listed: Vec<(Uuid, &str)> = credits
+            .iter()
+            .map(|m| {
+                (
+                    m.id,
+                    m.title
+                        .as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            listed,
+            vec![
+                (show.id, "Guest Show (library)"),
+                (
+                    common::stable_media_uuid(&db::MediaKind::Movie, "tmdb:3603"),
+                    "Not Stored"
+                ),
+            ],
+            "the linked movie is left out, the guest show is the stored row"
+        );
     }
 
     /// The actors a patch credits, as (TMDB id, character), in weight order.
