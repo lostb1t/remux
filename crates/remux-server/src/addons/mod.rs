@@ -3444,7 +3444,7 @@ impl AddonService {
     }
 
     /// The titles `person` is credited on that aren't stored yet, as remote
-    /// stubs. The caller stashes the ones it lists (`stash_remote_stubs`), so
+    /// stubs, most popular first. The caller stashes the ones it lists (`stash_remote_stubs`), so
     /// opening one imports it, the same as a remote search result.
     /// Also returns their titles in `language` where they differ. Asks the
     /// person addons the user may search with; nothing is fetched for anyone

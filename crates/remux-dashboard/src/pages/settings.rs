@@ -1335,6 +1335,7 @@ pub fn SearchSettingsCard(app_state: AppState) -> Element {
     let mut tracks_remote = use_signal(|| true);
     let mut albums_remote = use_signal(|| true);
     let mut artists_remote = use_signal(|| true);
+    let mut person_import_limit = use_signal(|| 0_i64);
     let mut loading = use_signal(|| true);
     let mut saving = use_signal(|| false);
     let mut error = use_signal(|| Option::<String>::None);
@@ -1359,6 +1360,7 @@ pub fn SearchSettingsCard(app_state: AppState) -> Element {
                     tracks_remote.set(all || list.contains(&"track".to_string()));
                     albums_remote.set(all || list.contains(&"album".to_string()));
                     artists_remote.set(all || list.contains(&"artist".to_string()));
+                    person_import_limit.set(cfg.person_credits_import_limit() as i64);
                     base_cfg.set(Some(cfg));
                 }
                 Err(e) => error.set(Some(format!("Failed to load settings: {e}"))),
@@ -1391,6 +1393,7 @@ pub fn SearchSettingsCard(app_state: AppState) -> Element {
             remote_enabled.push("artist".to_string());
         }
         cfg.search_remote_enabled = Some(remote_enabled);
+        cfg.person_credits_import_limit = Some(*person_import_limit.peek());
         saving.set(true);
         error.set(None);
         saved.set(false);
@@ -1445,6 +1448,25 @@ pub fn SearchSettingsCard(app_state: AppState) -> Element {
                             label: "Artists",
                             checked: *artists_remote.read(),
                             on_change: move |v| artists_remote.set(v),
+                        }
+                    }
+                    div { class: "field",
+                        label { class: "field-label", r#for: "s-person-import", "Add a Person's Movies to the Library" }
+                        input {
+                            id: "s-person-import",
+                            r#type: "number",
+                            class: "field-input",
+                            min: "0",
+                            max: "{ServerConfiguration::MAX_PERSON_CREDITS_IMPORT}",
+                            value: "{person_import_limit}",
+                            oninput: move |e| {
+                                if let Ok(n) = e.value().parse::<i64>() {
+                                    person_import_limit.set(n);
+                                }
+                            },
+                        }
+                        p { class: "field-hint",
+                            "When a person's page is opened, add up to this many of their most popular released movies to the library, at most once a day per person. 0 turns it off. Default: 0."
                         }
                     }
 

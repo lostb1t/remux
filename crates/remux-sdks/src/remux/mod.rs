@@ -783,6 +783,12 @@ pub struct ServerConfiguration {
     /// Kinds that use remote (addon) search. None = all remote-capable kinds enabled.
     /// Values are snake_case MediaKind strings: "movie", "series", "track", "album", "artist", "person".
     pub search_remote_enabled: Option<Vec<String>>,
+    /// When a person's page is opened, add up to this many of their other
+    /// released movies to the library, most popular first (default 0: off).
+    /// Read it through [`ServerConfiguration::person_credits_import_limit`],
+    /// which keeps it in bounds.
+    #[default(Some(0))]
+    pub person_credits_import_limit: Option<i64>,
     /// Probe timeout in seconds for HTTP/local streams (default: 20).
     #[default(Some(20_i64))]
     pub probe_timeout_secs: Option<i64>,
@@ -1146,6 +1152,19 @@ impl ServerConfiguration {
     }
 
     const DEFAULT_TMDB_KEY: &'static str = "eyJhbGciOiJIUzI1NiJ9.eyJhdWQiOiIwZDczZTBjYjkxZjM5ZTY3MGIwZWZhNjkxM2FmYmQ1OCIsIm5iZiI6MTUzMjkzOTA3My41MzcsInN1YiI6IjViNWVjYjQxMGUwYTI2MmU5MDA0NjNjMCIsInNjb3BlcyI6WyJhcGlfcmVhZCJdLCJ2ZXJzaW9uIjoxfQ.vfOGe8_35CxhjjZXdnR2iAwdOMIY0VFYMBQrLWuRqn8";
+
+    /// The most `person_credits_import_limit` may be: a person page lists
+    /// at most 200 remote titles.
+    pub const MAX_PERSON_CREDITS_IMPORT: i64 = 200;
+
+    /// How many of a person's movies opening their page adds to the library,
+    /// from `person_credits_import_limit` (default 0, off), at most
+    /// [`Self::MAX_PERSON_CREDITS_IMPORT`].
+    pub fn person_credits_import_limit(&self) -> usize {
+        self.person_credits_import_limit
+            .unwrap_or(0)
+            .clamp(0, Self::MAX_PERSON_CREDITS_IMPORT) as usize
+    }
 
     /// Cap on a single addon call, from `addon_fetch_timeout_secs` (default 5 s, at least 1 s).
     pub fn addon_fetch_timeout(&self) -> std::time::Duration {

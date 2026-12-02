@@ -313,7 +313,7 @@ const NON_FILMOGRAPHY_TV_GENRES: [i64; 2] = [10767, 10763];
 const MAX_PERSON_CREDITS: usize = 200;
 
 /// A person's movies and shows, cast and crew, as stubs: one per title, the
-/// most popular ones of each kind, newest first.
+/// most popular ones of each kind, most popular first.
 fn person_credit_stubs(credits: &sdks::tmdb::PersonCombinedCredits) -> Vec<db::Media> {
     use sdks::tmdb::CreditMediaType;
     let mut seen = BTreeSet::new();
@@ -353,7 +353,7 @@ fn person_credit_stubs(credits: &sdks::tmdb::PersonCombinedCredits) -> Vec<db::M
         *n += 1;
         *n <= MAX_PERSON_CREDITS
     });
-    let mut stubs: Vec<db::Media> = picked
+    picked
         .into_iter()
         .filter_map(|c| match c.media_type {
             CreditMediaType::Movie => {
@@ -388,13 +388,7 @@ fn person_credit_stubs(credits: &sdks::tmdb::PersonCombinedCredits) -> Vec<db::M
             }
             CreditMediaType::Other => None,
         })
-        .collect();
-    // Undated (announced) titles last.
-    stubs.sort_by(|a, b| {
-        b.released_at
-            .cmp(&a.released_at)
-    });
-    stubs
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -4694,9 +4688,9 @@ mod tests {
     // The SDK's HTTP cache is process-wide and keyed on the url, and httpmock
     // pools its servers (so a port, and with it a url, is reused from test to
     // test). Each test that mocks person credits therefore uses its own
-    // person id (31, 32 here and 33 in api::items) so no two share a url.
+    // person id (31, 32 here and 33, 34 in api::items) so no two share a url.
     #[tokio::test]
-    async fn person_credits_list_unstored_titles_once_newest_first() {
+    async fn person_credits_list_unstored_titles_once_most_popular_first() {
         let tmdb = httpmock::MockServer::start();
         let credits = tmdb.mock(|when, then| {
             when.path("/person/31/combined_credits");
@@ -4754,7 +4748,7 @@ mod tests {
             .0;
         assert_eq!(
             titles(first),
-            vec!["Band of Brothers", "Forrest Gump", "Announced"],
+            vec!["Forrest Gump", "Band of Brothers", "Announced"],
             "stored titles, talk shows and adult titles are left out"
         );
         let again = ctx

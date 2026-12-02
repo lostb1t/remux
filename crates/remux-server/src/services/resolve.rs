@@ -1269,6 +1269,69 @@ impl MediaResolveService {
         Box::pin(Self::persist_from_store(id, ctx)).await
     }
 
+    /// Adds up to `limit` of a person's titles that aren't stored yet
+    /// (`credits`, most popular first) to the library in the background, each
+    /// persisted the same way as opening it from their page. Only released
+    /// movies: a show brings its whole episode tree, and an unreleased title
+    /// has nothing to play yet. At most once a day per person, and one title
+    /// at a time across the server, so several person pages opened together
+    /// queue up instead of fanning out. Returns the task, which yields how many
+    /// titles it added, when there is anything to add.
+    pub(crate) fn import_person_credits(
+        ctx: &AppContext,
+        person_id: Uuid,
+        credits: &[db::Media],
+        limit: usize,
+    ) -> Option<tokio::task::JoinHandle<usize>> {
+        static IMPORTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        if limit == 0 {
+            return None;
+        }
+        let key = format!("person-credits-imported:{person_id}");
+        if ctx
+            .store
+            .get::<()>(key.clone())
+            .is_some()
+        {
+            return None;
+        }
+        ctx.store
+            .save(key, (), Duration::from_secs(24 * 3600));
+        let now = chrono::Utc::now().naive_utc();
+        let picked: Vec<db::Media> = credits
+            .iter()
+            .filter(|m| {
+                m.kind == db::MediaKind::Movie
+                    && m.released_at
+                        .is_some_and(|r| r <= now)
+            })
+            .take(limit)
+            .cloned()
+            .collect();
+        if picked.is_empty() {
+            return None;
+        }
+        crate::addons::stash_remote_stubs(ctx, &picked);
+        let ctx = ctx.clone();
+        Some(tokio::spawn(async move {
+            let mut added = 0;
+            for stub in picked {
+                let _one = IMPORTING
+                    .lock()
+                    .await;
+                match Self::resolve_item(stub.id, &ctx).await {
+                    Ok(Some(_)) => added += 1,
+                    Ok(None) => {}
+                    Err(error) => {
+                        warn!(title = %stub.title, %error, "importing a person's title failed")
+                    }
+                }
+            }
+            debug!(%person_id, added, "person's titles imported");
+            added
+        }))
+    }
+
     /// The item a version belongs to. A client that picked a version (Android TV
     /// refetches the item by its source id and plays that) holds the version's
     /// id (a stream id, or a group's `VersionId`) as the item id, but watch state, favorites and ratings belong to the

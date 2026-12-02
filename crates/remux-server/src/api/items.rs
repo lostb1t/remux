@@ -1214,9 +1214,21 @@ pub async fn get_items(
             None
         };
         if let Some(local_total) = local_total {
-            let (remote, titles) =
+            let (mut remote, titles) =
                 remote_person_credits(&state, &session, &q, &server_config, person_id)
                     .await;
+            // Opt-in: the most popular of them become library titles.
+            crate::services::resolve::MediaResolveService::import_person_credits(
+                &state.ctx,
+                person_id,
+                &remote,
+                server_config.person_credits_import_limit(),
+            );
+            // Newest first, undated (announced) titles last.
+            remote.sort_by(|a, b| {
+                b.released_at
+                    .cmp(&a.released_at)
+            });
             remote_titles = titles;
             result.total_count += remote.len();
             let page: Vec<db::Media> =
@@ -1326,8 +1338,8 @@ fn person_filmography_query(q: &api::GetItemsQuery) -> Option<Uuid> {
 }
 
 /// The person's credited titles that aren't stored, of the kinds `q` asks
-/// for, when the user and server allow remote search for those kinds, with
-/// their titles in the reader's language.
+/// for, when the user and server allow remote search for those kinds, most
+/// popular first, with their titles in the reader's language.
 async fn remote_person_credits(
     state: &AppState,
     session: &auth::AuthSession,
@@ -10963,6 +10975,191 @@ mod tests {
         assert_eq!(second["Items"][0]["Name"], "Forrest Gump");
         assert_eq!(second["TotalRecordCount"], 2);
         assert!(held("tmdb:13"));
+    }
+
+    /// With `PersonCreditsImportLimit` set, opening a person's page adds their
+    /// most popular released movies to the library, up to the limit, once:
+    /// opening it again adds nothing and asks TMDB nothing.
+    #[tokio::test]
+    async fn person_page_imports_their_most_popular_released_movies_once() {
+        let tmdb = httpmock::MockServer::start_async().await;
+        let credits = tmdb.mock(|when, then| {
+            when.path("/person/34/combined_credits");
+            then.status(200)
+                .json_body(serde_json::json!({
+                    "cast": [
+                        { "id": 341, "media_type": "movie", "title": "Big", "release_date": "1988-06-03", "popularity": 50.0 },
+                        { "id": 342, "media_type": "movie", "title": "Splash", "release_date": "1984-03-09", "popularity": 40.0 },
+                        { "id": 343, "media_type": "movie", "title": "Dragnet", "release_date": "1987-06-26", "popularity": 30.0 },
+                        { "id": 344, "media_type": "movie", "title": "Announced", "release_date": "2999-01-01", "popularity": 90.0 },
+                        { "id": 345, "media_type": "tv", "name": "Bosom Buddies", "first_air_date": "1980-11-27", "genre_ids": [35], "popularity": 80.0 }
+                    ],
+                    "crew": []
+                }));
+        });
+        let movie = |id: i64, title: &'static str, imdb: &'static str| {
+            tmdb.mock(move |when, then| {
+                when.path(format!("/movie/{id}"));
+                then.status(200)
+                    .json_body(serde_json::json!({
+                        "id": id,
+                        "title": title,
+                        "imdb_id": imdb,
+                        "adult": false,
+                        "original_language": "en",
+                        "release_date": "1988-06-03",
+                        "credits": {
+                            "cast": [{ "id": 34, "name": "Tom Hanks", "character": "Lead", "order": 0 }],
+                            "crew": []
+                        }
+                    }));
+            })
+        };
+        let big = movie(341, "Big", "tt0094737");
+        let splash = movie(342, "Splash", "tt0088161");
+        let dragnet = movie(343, "Dragnet", "tt0092925");
+        let (server, guard) =
+            crate::integration_test::new_test_server_with_config(crate::Config {
+                database_url: Some("sqlite::memory:".into()),
+                torrent_http_port: None,
+                torrent_peer_port: None,
+                disable_dht: true,
+                disable_startup_tasks: true,
+                tmdb_base_url: tmdb.base_url(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let token = server
+            .post("/users/authenticatebyname")
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_static(crate::integration_test::AUTH_HEADER),
+            )
+            .json(&serde_json::json!({ "Username": "test", "Pw": "test" }))
+            .await
+            .json::<serde_json::Value>()["AccessToken"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let auth = HeaderValue::from_str(&auth_header_with_token(&token)).unwrap();
+        let ctx = &guard.0;
+        let mut config = db::Settings::get_config_or_default(&ctx.db).await;
+        config.person_credits_import_limit = Some(2);
+        db::Settings::set_config(&ctx.db, &config)
+            .await
+            .unwrap();
+        let external_ids = db::ExternalIds {
+            tmdb: Some(34),
+            ..Default::default()
+        };
+        let mut person = db::Media {
+            id: crate::common::stable_media_uuid(&db::MediaKind::Person, "34"),
+            title: "Tom Hanks".into(),
+            kind: db::MediaKind::Person,
+            external_ids,
+            ..Default::default()
+        };
+        person
+            .save(&ctx.db)
+            .await
+            .unwrap();
+        let stored = |tmdb: i64, kind: db::MediaKind| {
+            let id = crate::common::stable_media_uuid(&kind, &format!("tmdb:{tmdb}"));
+            async move {
+                db::Media::find_existing_id_by_ext(
+                    &ctx.db,
+                    &db::Media {
+                        id,
+                        kind,
+                        external_ids: db::ExternalIds {
+                            tmdb: Some(tmdb),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                )
+                .await
+                .is_some()
+                    || db::Media::get_by_id(&ctx.db, &id)
+                        .await
+                        .unwrap()
+                        .is_some()
+            }
+        };
+        let open = || {
+            server
+                .get("/items")
+                .add_header(http::header::AUTHORIZATION, auth.clone())
+                .add_query_param(
+                    "PersonIds",
+                    person
+                        .id
+                        .to_string(),
+                )
+                .add_query_param("Recursive", "true")
+        };
+
+        let first: serde_json::Value = open()
+            .await
+            .json();
+        let names: Vec<&str> = first["Items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|i| i["Name"].as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["Announced", "Big", "Dragnet", "Splash", "Bosom Buddies"],
+            "the page still lists the remote titles newest first"
+        );
+        for _ in 0..100 {
+            if stored(341, db::MediaKind::Movie).await
+                && stored(342, db::MediaKind::Movie).await
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(
+            stored(341, db::MediaKind::Movie).await,
+            "most popular movie"
+        );
+        assert!(
+            stored(342, db::MediaKind::Movie).await,
+            "second most popular"
+        );
+        assert!(!stored(343, db::MediaKind::Movie).await, "over the limit");
+        assert!(!stored(344, db::MediaKind::Movie).await, "not released");
+        assert!(
+            !stored(345, db::MediaKind::Series).await,
+            "shows aren't imported"
+        );
+        dragnet.assert_hits(0);
+        let calls = big.hits() + splash.hits();
+
+        let again: serde_json::Value = open()
+            .await
+            .json();
+        let names: Vec<&str> = again["Items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|i| i["Name"].as_str())
+            .collect();
+        assert!(
+            names.contains(&"Big"),
+            "an imported title stays on the page"
+        );
+        assert_eq!(
+            names.len(),
+            5,
+            "each title is listed once, from the library or remote"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(big.hits() + splash.hits(), calls, "nothing imported again");
+        credits.assert_hits(1);
     }
 
     /// Dropping POST /items/{id} part-way (the client disconnects or times
