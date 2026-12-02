@@ -11176,7 +11176,10 @@ fn filter_rule_to_sql(
 ///
 /// Both halves start from the user's own state rows (`idx_ums_user_play_state`);
 /// only the series they started are checked for an unplayed episode, through
-/// `idx_media_kind_grandparent`.
+/// `idx_media_kind_grandparent`. The unary `+` keeps the air date out of index
+/// selection: with the sampled stats `PRAGMA optimize` writes, the planner
+/// otherwise picks `idx_media_kind_released_at` and walks every aired episode
+/// in the library once per started series.
 fn in_progress_sql(user_id: &Uuid) -> String {
     format!(
         "media.id IN (\
@@ -11193,7 +11196,7 @@ fn in_progress_sql(user_id: &Uuid) -> String {
             WHERE unplayed.kind = 'episode' \
               AND unplayed.grandparent_id = started.series_id \
               AND COALESCE(unplayed.parent_idx, 1) <> 0 \
-              AND unplayed.released_at <= datetime('now') \
+              AND +unplayed.released_at <= datetime('now') \
               AND NOT EXISTS (SELECT 1 FROM user_media_state seen \
                 WHERE seen.user_id = X'{0}' AND seen.media_id = unplayed.id \
                   AND seen.play_count > 0)))",
@@ -18504,6 +18507,10 @@ mod in_progress_rule_tests {
 
     /// The rule starts from the user's own state rows and only looks up
     /// episodes of the series they started, never scanning every episode.
+    /// The statistics are the sampled ones `PRAGMA optimize` writes for a
+    /// library where dated episodes dominate (`analysis_limit` 400): with
+    /// them the planner prefers `idx_media_kind_released_at` for the
+    /// unplayed check unless the air date is kept out of index selection.
     #[tokio::test]
     async fn in_progress_rule_starts_from_the_users_state() {
         use sqlx::Row;
@@ -18511,6 +18518,34 @@ mod in_progress_rule_tests {
             .await
             .unwrap();
         crate::db::migrate(&db)
+            .await
+            .unwrap();
+        // 200 series of 100 aired episodes each.
+        sqlx::query(
+            "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 199) \
+             INSERT INTO media (id, title, kind, created_at, updated_at) \
+             SELECT 's' || i, 'S' || i, 'series', '2020-01-01', '2020-01-01' FROM n",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 19999) \
+             INSERT INTO media (id, title, kind, created_at, updated_at, grandparent_id, \
+               parent_id, parent_idx, idx, released_at) \
+             SELECT 'e' || i, 'E' || i, 'episode', '2020-01-01', '2020-01-01', \
+               's' || (i / 100), 's' || (i / 100), 1 + (i % 100) / 10, i % 10, \
+               datetime('2000-01-01', '+' || ((i * 7919) % 9000) || ' days') FROM n",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        sqlx::query("PRAGMA analysis_limit = 400")
+            .execute(&db)
+            .await
+            .unwrap();
+        sqlx::query("ANALYZE")
+            .execute(&db)
             .await
             .unwrap();
         let sql = in_progress_sql(&Uuid::new_v4());
@@ -18526,6 +18561,7 @@ mod in_progress_rule_tests {
         .join("\n");
         assert!(plan.contains("idx_ums_user_play_state"), "{plan}");
         assert!(plan.contains("idx_media_kind_grandparent"), "{plan}");
+        assert!(!plan.contains("idx_media_kind_released_at"), "{plan}");
         assert!(
             !plan
                 .lines()
