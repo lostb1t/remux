@@ -591,6 +591,18 @@ mod tests {
             .collect()
     }
 
+    /// Titles of the streams the server routes to `media` from every add-on,
+    /// the path a movie or episode page takes.
+    async fn routed(ctx: &AppContext, media: &db::Media) -> Vec<String> {
+        ctx.addons
+            .get_streams(media, ctx, None)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|m| m.title)
+            .collect()
+    }
+
     /// Refresh IPTV stores the VOD list; a movie lookup reads the table and
     /// never asks the provider.
     #[tokio::test]
@@ -653,6 +665,23 @@ mod tests {
             ),
             [("Dune".to_string(), format!("{base}/movie/user/pass/8.mp4"))]
         );
+        // The server asks the add-on for the movie, and the live TV catalog
+        // stays out of the library catalog import.
+        assert_eq!(routed(&ctx, &heat).await, ["Heat (1995)"]);
+        assert!(
+            ctx.addons
+                .catalogs_for_kinds(
+                    &ctx,
+                    &[db::MediaKind::Movie, db::MediaKind::Series]
+                )
+                .await
+                .iter()
+                .all(|(runtime, _)| runtime
+                    .row
+                    .preset
+                    .kind
+                    != "iptv-xtream")
+        );
         // The lookups made no provider call.
         vod_list.assert_hits(1);
     }
@@ -676,10 +705,16 @@ mod tests {
 
         refresh(&ctx).await;
         vod_list.assert_hits(0);
+        let heat = movie("Heat", Some(949), 1995);
         assert!(
             !xtream_streams(&ctx)
                 .await
-                .supports(&movie("Heat", Some(949), 1995))
+                .supports(&heat)
+        );
+        assert!(
+            routed(&ctx, &heat)
+                .await
+                .is_empty()
         );
     }
 
@@ -791,6 +826,7 @@ mod tests {
                 format!("{base}/series/user/pass/21.mp4")
             )]
         );
+        assert_eq!(routed(&ctx, &episode(&the_office, 1, 1)).await, ["Pilot"]);
         assert!(
             addon
                 .get_streams(&episode(&the_office, 2, 1), &ctx, None)

@@ -679,12 +679,18 @@ impl AddonKind for IptvAddon {
             types: vec![],
             id_prefixes: None,
         };
+        let mut types = vec![StremioMediaType::Tv];
+        if self.is_xtream && self.vod_as_streams {
+            // Stream requests are routed by these types, so VOD versions of
+            // movies and episodes ("series" covers episodes) need them too.
+            types.extend([StremioMediaType::Movie, StremioMediaType::Series]);
+        }
         Ok(Some((
             vec![
                 make_ref(ResourceType::Stream),
                 make_ref(ResourceType::Catalog),
             ],
-            vec![StremioMediaType::Tv],
+            types,
         )))
     }
 }

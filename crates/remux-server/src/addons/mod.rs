@@ -2130,6 +2130,16 @@ impl AddonService {
                     continue;
                 }
             };
+            // An addon serving several kinds (live TV channels and movie
+            // streams) only contributes the catalogs of the asked-for kinds.
+            let resolved: Vec<_> = resolved
+                .into_iter()
+                .filter(|c| {
+                    c.media_kind
+                        .as_ref()
+                        .is_none_or(|k| kind_in_type_list(k, kinds))
+                })
+                .collect();
             if resolved.is_empty() {
                 continue;
             }
