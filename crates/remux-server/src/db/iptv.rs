@@ -398,10 +398,251 @@ impl IptvVod {
     }
 }
 
+/// A provider episode row: the series' match keys, and the episode when the
+/// series has it.
+#[derive(sqlx::FromRow)]
+struct EpisodeRow {
+    name: Option<String>,
+    url: Option<String>,
+    #[sqlx(flatten)]
+    keys: MatchKeys,
+}
+
+impl AsRef<MatchKeys> for EpisodeRow {
+    fn as_ref(&self) -> &MatchKeys {
+        &self.keys
+    }
+}
+
+/// The library's series, reduced to what deciding which provider series to
+/// read episodes for needs.
+#[derive(Debug, Default)]
+pub struct LibrarySeries {
+    tmdb: std::collections::HashSet<i64>,
+    /// (title key, year) -> whether any such series has no TMDB id.
+    titles: std::collections::HashMap<(String, i64), bool>,
+}
+
+impl LibrarySeries {
+    /// Whether a provider series can match a library series under the
+    /// lookup's rules: same TMDB id, or same title and year where one side
+    /// has no TMDB id.
+    pub fn wants(&self, series: &crate::iptv::SeriesEntry) -> bool {
+        if series
+            .tmdb
+            .is_some_and(|id| {
+                self.tmdb
+                    .contains(&id)
+            })
+        {
+            return true;
+        }
+        let (title, _) = crate::iptv::xtream::split_title_year(&series.name);
+        let (Some(key), Some(year)) =
+            (crate::iptv::xtream::title_key(title), series.year)
+        else {
+            return false;
+        };
+        self.titles
+            .get(&(key, i64::from(year)))
+            .is_some_and(|&untagged| {
+                untagged
+                    || series
+                        .tmdb
+                        .is_none()
+            })
+    }
+}
+
+/// An Xtream add-on's series episodes, filled by Refresh IPTV for the
+/// series that match the library.
+pub struct IptvSeries;
+
+impl IptvSeries {
+    /// One query per rule, like [`IptvVod::FIND_SQL`]; a matched series
+    /// without the episode still comes back (episode columns NULL) so it
+    /// keeps its precedence.
+    const FIND_SQL: &str = "SELECT e.name, e.url, s.tmdb_id, s.year FROM iptv_series s \
+         LEFT JOIN iptv_episodes e ON e.addon_id = s.addon_id AND e.series_id = s.series_id \
+         AND e.season = ?5 AND e.episode = ?6 \
+         WHERE s.addon_id = ?1 AND s.tmdb_id = ?2 \
+         UNION ALL \
+         SELECT e.name, e.url, s.tmdb_id, s.year FROM iptv_series s \
+         LEFT JOIN iptv_episodes e ON e.addon_id = s.addon_id AND e.series_id = s.series_id \
+         AND e.season = ?5 AND e.episode = ?6 \
+         WHERE s.addon_id = ?1 AND s.title_key = ?3 AND s.year = ?4 \
+         AND (?2 IS NULL OR s.tmdb_id IS NOT ?2)";
+
+    pub async fn library(db: &SqlitePool) -> Result<LibrarySeries> {
+        let rows: Vec<(String, Option<i64>, Option<i64>)> = sqlx::query_as(
+            "SELECT title, json_extract(external_ids, '$.tmdb'), \
+             CAST(strftime('%Y', released_at) AS INTEGER) FROM media WHERE kind = 'series'",
+        )
+        .fetch_all(db)
+        .await?;
+        let mut library = LibrarySeries::default();
+        for (title, tmdb, year) in rows {
+            if let Some(id) = tmdb {
+                library
+                    .tmdb
+                    .insert(id);
+            }
+            if let (Some(key), Some(year)) =
+                (crate::iptv::xtream::title_key(&title), year)
+            {
+                *library
+                    .titles
+                    .entry((key, year))
+                    .or_default() |= tmdb.is_none();
+            }
+        }
+        Ok(library)
+    }
+
+    /// The stored series of an add-on, with the `last_modified` their
+    /// episodes were read at.
+    pub async fn stored(
+        db: &SqlitePool,
+        addon_id: Uuid,
+    ) -> Result<std::collections::HashMap<String, Option<String>>> {
+        let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+            "SELECT series_id, last_modified FROM iptv_series WHERE addon_id = ?1",
+        )
+        .bind(addon_id)
+        .fetch_all(db)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .collect())
+    }
+
+    /// Store a series and replace its episodes.
+    pub async fn save(
+        db: &SqlitePool,
+        addon_id: Uuid,
+        series: &crate::iptv::SeriesEntry,
+        episodes: &[crate::iptv::EpisodeEntry],
+    ) -> Result<()> {
+        let (title, _) = crate::iptv::xtream::split_title_year(&series.name);
+        let mut tx = db
+            .begin()
+            .await?;
+        sqlx::query(
+            "INSERT INTO iptv_series (addon_id, series_id, tmdb_id, title_key, year, last_modified) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+             ON CONFLICT (addon_id, series_id) DO UPDATE SET tmdb_id = excluded.tmdb_id, \
+             title_key = excluded.title_key, year = excluded.year, \
+             last_modified = excluded.last_modified",
+        )
+        .bind(addon_id)
+        .bind(&series.series_id)
+        .bind(series.tmdb)
+        .bind(crate::iptv::xtream::title_key(title))
+        .bind(series.year)
+        .bind(&series.last_modified)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("DELETE FROM iptv_episodes WHERE addon_id = ?1 AND series_id = ?2")
+            .bind(addon_id)
+            .bind(&series.series_id)
+            .execute(&mut *tx)
+            .await?;
+        for chunk in episodes.chunks(500) {
+            let mut query = sqlx::QueryBuilder::new(
+                "INSERT INTO iptv_episodes (addon_id, series_id, season, episode, name, url) ",
+            );
+            query.push_values(chunk, |mut b, e| {
+                b.push_bind(addon_id)
+                    .push_bind(&series.series_id)
+                    .push_bind(e.season)
+                    .push_bind(e.episode)
+                    .push_bind(&e.name)
+                    .push_bind(&e.url);
+            });
+            query
+                .build()
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit()
+            .await?;
+        Ok(())
+    }
+
+    /// Drop stored series (and their episodes).
+    pub async fn remove(
+        db: &SqlitePool,
+        addon_id: Uuid,
+        series_ids: &[String],
+    ) -> Result<()> {
+        for chunk in series_ids.chunks(500) {
+            let mut query =
+                sqlx::QueryBuilder::new("DELETE FROM iptv_series WHERE addon_id = ");
+            query
+                .push_bind(addon_id)
+                .push(" AND series_id IN (");
+            let mut ids = query.separated(", ");
+            for id in chunk {
+                ids.push_bind(id);
+            }
+            query.push(")");
+            query
+                .build()
+                .execute(db)
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub async fn clear(db: &SqlitePool, addon_id: Uuid) -> Result<()> {
+        sqlx::query("DELETE FROM iptv_series WHERE addon_id = ?1")
+            .bind(addon_id)
+            .execute(db)
+            .await?;
+        Ok(())
+    }
+
+    /// The add-on's copies of a library episode: its series matched like a
+    /// VOD movie, then the episode by season and episode number. One query.
+    pub async fn find_episode(
+        db: &SqlitePool,
+        addon_id: Uuid,
+        series_tmdb: Option<i64>,
+        series_title: &str,
+        series_year: Option<i32>,
+        season: i64,
+        episode: i64,
+    ) -> Result<Vec<IptvVersion>> {
+        let key = series_year.and(crate::iptv::xtream::title_key(series_title));
+        if series_tmdb.is_none() && key.is_none() {
+            return Ok(vec![]);
+        }
+        let rows = sqlx::query_as::<_, EpisodeRow>(Self::FIND_SQL)
+            .bind(addon_id)
+            .bind(series_tmdb)
+            .bind(key)
+            .bind(series_year)
+            .bind(season)
+            .bind(episode)
+            .fetch_all(db)
+            .await?;
+        Ok(matching(rows, series_tmdb, series_year)
+            .into_iter()
+            .filter_map(|r| {
+                Some(IptvVersion {
+                    name: r.name?,
+                    url: r.url?,
+                    keys: r.keys,
+                })
+            })
+            .collect())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::iptv::VodEntry;
+    use crate::iptv::{EpisodeEntry, SeriesEntry, VodEntry};
 
     async fn migrated(url: &str) -> SqlitePool {
         let db = crate::db::connect(url, 10_000)
@@ -645,7 +886,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_vod_list_survives_a_restart() {
+    async fn the_provider_lists_survive_a_restart() {
         let dir = tempfile::tempdir().unwrap();
         let url = format!(
             "sqlite://{}?mode=rwc",
@@ -658,6 +899,14 @@ mod tests {
         IptvVod::replace(&db, addon, &[vod("Heat", Some(949), Some(1995))])
             .await
             .unwrap();
+        IptvSeries::save(
+            &db,
+            addon,
+            &series("1", "Dark", None, Some(2017)),
+            &[ep(1, 1, "Secrets")],
+        )
+        .await
+        .unwrap();
         db.close()
             .await;
 
@@ -666,5 +915,189 @@ mod tests {
             names(&db, addon, Some(949), "Heat", Some(1995)).await,
             ["Heat"]
         );
+        assert_eq!(
+            episode_names(&db, addon, None, "Dark", Some(2017), (1, 1)).await,
+            ["Secrets"]
+        );
+    }
+
+    fn series(
+        id: &str,
+        name: &str,
+        tmdb: Option<i64>,
+        year: Option<i32>,
+    ) -> SeriesEntry {
+        SeriesEntry {
+            series_id: id.into(),
+            name: name.into(),
+            tmdb,
+            year,
+            last_modified: Some("1".into()),
+        }
+    }
+
+    fn ep(season: i64, episode: i64, name: &str) -> EpisodeEntry {
+        EpisodeEntry {
+            season,
+            episode,
+            name: name.into(),
+            url: format!("http://ep/{name}"),
+        }
+    }
+
+    async fn episode_names(
+        db: &SqlitePool,
+        addon: Uuid,
+        tmdb: Option<i64>,
+        title: &str,
+        year: Option<i32>,
+        number: (i64, i64),
+    ) -> Vec<String> {
+        IptvSeries::find_episode(db, addon, tmdb, title, year, number.0, number.1)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|v| v.name)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_series_episode_matches_like_a_vod_movie() {
+        let db = migrated("sqlite::memory:").await;
+        let addon = some_addon(&db).await;
+        let save = |s: SeriesEntry, eps: Vec<EpisodeEntry>| {
+            let db = db.clone();
+            async move {
+                IptvSeries::save(&db, addon, &s, &eps)
+                    .await
+                    .unwrap()
+            }
+        };
+        save(
+            series("1", "The Office", Some(2316), Some(2005)),
+            vec![ep(1, 1, "Pilot")],
+        )
+        .await;
+        save(
+            series("2", "The Office (2005)", None, Some(2005)),
+            vec![ep(1, 1, "Pilot EN"), ep(1, 2, "Diversity Day")],
+        )
+        .await;
+        save(
+            series("3", "The Office", Some(2996), Some(2001)),
+            vec![ep(1, 1, "UK Pilot")],
+        )
+        .await;
+        save(
+            series("4", "Dark", None, Some(2017)),
+            vec![ep(1, 1, "Secrets")],
+        )
+        .await;
+
+        // A provider series with the TMDB id wins, even without the episode.
+        assert_eq!(
+            episode_names(&db, addon, Some(2316), "The Office", Some(2005), (1, 1))
+                .await,
+            ["Pilot"]
+        );
+        assert!(
+            episode_names(&db, addon, Some(2316), "The Office", Some(2005), (1, 2))
+                .await
+                .is_empty()
+        );
+        // No series with the id: title and year, never one with another id.
+        assert_eq!(
+            episode_names(&db, addon, Some(1), "The Office", Some(2005), (1, 2)).await,
+            ["Diversity Day"]
+        );
+        assert!(
+            episode_names(&db, addon, Some(1), "The Office", Some(2001), (1, 1))
+                .await
+                .is_empty()
+        );
+        assert_eq!(
+            episode_names(&db, addon, Some(70523), "Dark", Some(2017), (1, 1)).await,
+            ["Secrets"]
+        );
+        assert!(
+            episode_names(&db, addon, None, "Dark", None, (1, 1))
+                .await
+                .is_empty()
+        );
+
+        // Saving a series again replaces its episodes; removing drops them.
+        save(
+            series("4", "Dark", None, Some(2017)),
+            vec![ep(1, 1, "Secrets v2")],
+        )
+        .await;
+        assert_eq!(
+            episode_names(&db, addon, None, "Dark", Some(2017), (1, 1)).await,
+            ["Secrets v2"]
+        );
+        IptvSeries::remove(&db, addon, &["4".to_string()])
+            .await
+            .unwrap();
+        assert!(
+            episode_names(&db, addon, None, "Dark", Some(2017), (1, 1))
+                .await
+                .is_empty()
+        );
+        let left: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM iptv_episodes WHERE series_id = '4'",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(left, 0);
+    }
+
+    #[tokio::test]
+    async fn an_episode_lookup_uses_the_indexes() {
+        use sqlx::Row;
+        let db = migrated("sqlite::memory:").await;
+        let plan = sqlx::query(&format!("EXPLAIN QUERY PLAN {}", IptvSeries::FIND_SQL))
+            .bind(Uuid::nil())
+            .bind(2316_i64)
+            .bind("the office")
+            .bind(2005_i64)
+            .bind(1_i64)
+            .bind(1_i64)
+            .fetch_all(&db)
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.get::<String, _>(3))
+            .collect::<Vec<_>>()
+            .join(" | ");
+        for index in [
+            "idx_iptv_series_tmdb",
+            "idx_iptv_series_title",
+            "idx_iptv_episodes_number",
+        ] {
+            assert!(plan.contains(index), "{index} missing; plan: {plan}");
+        }
+        assert!(!plan.contains("SCAN"), "plan: {plan}");
+    }
+
+    #[test]
+    fn only_provider_series_that_can_match_the_library_are_read() {
+        let mut library = LibrarySeries::default();
+        library
+            .tmdb
+            .insert(2316);
+        library
+            .titles
+            .insert(("the office".into(), 2005), false);
+        library
+            .titles
+            .insert(("dark".into(), 2017), true);
+
+        assert!(library.wants(&series("1", "Anything", Some(2316), None)));
+        // Same title and year: only when one side has no TMDB id.
+        assert!(library.wants(&series("2", "The Office (2005)", None, Some(2005))));
+        assert!(!library.wants(&series("3", "The Office", Some(2996), Some(2005))));
+        assert!(library.wants(&series("4", "Dark", Some(70523), Some(2017))));
+        assert!(!library.wants(&series("5", "Dark", None, Some(2018))));
     }
 }

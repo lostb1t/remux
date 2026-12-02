@@ -591,6 +591,13 @@ struct XtreamSeriesItem {
     pub plot: Option<String>,
     pub releasedate: Option<String>,
     pub rating: Option<serde_json::Value>,
+    pub tmdb: Option<serde_json::Value>,
+    pub tmdb_id: Option<serde_json::Value>,
+    pub year: Option<serde_json::Value>,
+    #[serde(alias = "releaseDate")]
+    pub release_date: Option<String>,
+    /// Unix time of the panel's last change to the series or its episodes.
+    pub last_modified: Option<serde_json::Value>,
 }
 
 /// Fetch the series list and convert to `db::Media` items (kind=Series).
@@ -719,6 +726,199 @@ fn series_to_media(
         media.set_image(db::ImageKind::Primary, url);
     }
     Some(media)
+}
+
+// ---------------------------------------------------------------------------
+// Series episodes as stream versions of library episodes
+// ---------------------------------------------------------------------------
+
+/// A series in the provider's list, reduced to what matching it to a library
+/// series needs. Its episodes come from a separate `get_series_info` call.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SeriesEntry {
+    pub series_id: String,
+    pub name: String,
+    pub tmdb: Option<i64>,
+    pub year: Option<i32>,
+    /// Changes when the panel edits the series or its episodes, so unchanged
+    /// series are not asked for their episodes again.
+    pub last_modified: Option<String>,
+}
+
+fn series_to_entry(s: XtreamSeriesItem) -> Option<SeriesEntry> {
+    let name = s
+        .name
+        .filter(|n| !n.is_empty())?;
+    let series_id = stream_id_to_string(&s.series_id?)?;
+    let year = s
+        .year
+        .as_ref()
+        .and_then(json_i64)
+        .and_then(|y| i32::try_from(y).ok())
+        .or_else(|| {
+            s.release_date
+                .as_deref()
+                .filter(|d| !d.is_empty())
+                .or(s
+                    .releasedate
+                    .as_deref())
+                .and_then(parse_year_or_date)
+                .map(|d| chrono::Datelike::year(&d))
+        })
+        .or_else(|| split_title_year(&name).1);
+    Some(SeriesEntry {
+        series_id,
+        tmdb: tmdb_field(
+            s.tmdb
+                .as_ref(),
+            s.tmdb_id
+                .as_ref(),
+        ),
+        name,
+        year,
+        last_modified: s
+            .last_modified
+            .as_ref()
+            .and_then(json_value_to_string),
+    })
+}
+
+/// Fetch the provider's series list for matching library series to it.
+pub async fn fetch_series_entries(
+    client: &reqwest::Client,
+    server: &str,
+    username: &str,
+    password: &str,
+) -> Result<Vec<SeriesEntry>> {
+    fetch_list(
+        client,
+        server,
+        username,
+        password,
+        "get_series",
+        series_to_entry,
+    )
+    .await
+}
+
+/// One episode of a provider series.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EpisodeEntry {
+    pub season: i64,
+    pub episode: i64,
+    /// The provider's title for it, shown as the version's name.
+    pub name: String,
+    pub url: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct XtreamSeriesInfo {
+    /// Usually an object of season number to episodes; some panels send an
+    /// array of seasons, and an empty series may be `[]`.
+    #[serde(default)]
+    episodes: serde_json::Value,
+}
+
+#[derive(Debug, Deserialize)]
+struct XtreamEpisode {
+    id: Option<serde_json::Value>,
+    episode_num: Option<serde_json::Value>,
+    season: Option<serde_json::Value>,
+    title: Option<String>,
+    container_extension: Option<String>,
+}
+
+fn series_info_to_episodes(
+    info: XtreamSeriesInfo,
+    base: &str,
+    username: &str,
+    password: &str,
+) -> Vec<EpisodeEntry> {
+    // (season from the grouping key, episode JSON)
+    let mut raw: Vec<(Option<i64>, serde_json::Value)> = Vec::new();
+    let mut push_season = |season: Option<i64>, v: serde_json::Value| match v {
+        serde_json::Value::Array(eps) => raw.extend(
+            eps.into_iter()
+                .map(|e| (season, e)),
+        ),
+        ep @ serde_json::Value::Object(_) => raw.push((season, ep)),
+        _ => {}
+    };
+    match info.episodes {
+        serde_json::Value::Object(seasons) => {
+            for (key, v) in seasons {
+                push_season(
+                    key.trim()
+                        .parse()
+                        .ok(),
+                    v,
+                );
+            }
+        }
+        serde_json::Value::Array(seasons) => {
+            for v in seasons {
+                push_season(None, v);
+            }
+        }
+        _ => {}
+    }
+
+    raw.into_iter()
+        .filter_map(|(key_season, v)| {
+            let ep = serde_json::from_value::<XtreamEpisode>(v).ok()?;
+            let id = ep
+                .id
+                .as_ref()
+                .and_then(stream_id_to_string)?;
+            let season = ep
+                .season
+                .as_ref()
+                .and_then(json_i64)
+                .or(key_season)?;
+            let episode = ep
+                .episode_num
+                .as_ref()
+                .and_then(json_i64)?;
+            let ext = ep
+                .container_extension
+                .as_deref()
+                .filter(|e| !e.is_empty())
+                .unwrap_or("mp4");
+            // Xtream serves series episodes under `/series/`.
+            let url = format!("{base}/series/{username}/{password}/{id}.{ext}");
+            let name = ep
+                .title
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| format!("S{season:02}E{episode:02}"));
+            Some(EpisodeEntry {
+                season,
+                episode,
+                name,
+                url,
+            })
+        })
+        .collect()
+}
+
+/// Fetch one series' episodes (`get_series_info`).
+pub async fn fetch_series_episodes(
+    client: &reqwest::Client,
+    server: &str,
+    username: &str,
+    password: &str,
+    series_id: &str,
+) -> Result<Vec<EpisodeEntry>> {
+    let base = server.trim_end_matches('/');
+    let info = client
+        .get(format!(
+            "{base}/player_api.php?username={username}&password={password}&action=get_series_info&series_id={series_id}"
+        ))
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<XtreamSeriesInfo>()
+        .await?;
+    Ok(series_info_to_episodes(info, base, username, password))
 }
 
 // ---------------------------------------------------------------------------
@@ -932,5 +1132,80 @@ mod tests {
         .unwrap();
         assert_eq!(e.url, "http://p/movie/u/p/8.mp4");
         assert_eq!((e.tmdb, e.year), (None, Some(1995)));
+    }
+
+    #[test]
+    fn a_series_entry_reads_the_tmdb_id_year_and_change_time() {
+        let entry =
+            |v: serde_json::Value| series_to_entry(serde_json::from_value(v).unwrap());
+        let e = entry(serde_json::json!({
+            "name": "The Office (2005)", "series_id": 12, "tmdb": "2316",
+            "last_modified": "1700000000",
+        }))
+        .unwrap();
+        assert_eq!(e.series_id, "12");
+        assert_eq!((e.tmdb, e.year), (Some(2316), Some(2005)));
+        assert_eq!(
+            e.last_modified
+                .as_deref(),
+            Some("1700000000")
+        );
+
+        let e = entry(serde_json::json!({
+            "name": "The Office", "series_id": "13", "tmdb": "", "releaseDate": "",
+            "releasedate": "2001-07-09",
+        }))
+        .unwrap();
+        assert_eq!((e.tmdb, e.year, e.last_modified), (None, Some(2001), None));
+    }
+
+    #[test]
+    fn series_episodes_are_read_by_season_and_episode_number() {
+        let info: XtreamSeriesInfo = serde_json::from_value(serde_json::json!({
+            "episodes": {
+                "1": [
+                    { "id": "101", "episode_num": 1, "season": 1, "title": "Pilot", "container_extension": "mkv" },
+                    { "id": 102, "episode_num": "2", "title": "" },
+                    { "episode_num": 3, "title": "no id" },
+                ],
+                "2": [{ "id": "201", "episode_num": 1 }],
+            }
+        }))
+        .unwrap();
+        let mut eps = series_info_to_episodes(info, "http://p", "u", "p");
+        eps.sort_by_key(|e| (e.season, e.episode));
+        let got: Vec<_> = eps
+            .iter()
+            .map(|e| {
+                (
+                    e.season,
+                    e.episode,
+                    e.name
+                        .as_str(),
+                    e.url
+                        .as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (1, 1, "Pilot", "http://p/series/u/p/101.mkv"),
+                (1, 2, "S01E02", "http://p/series/u/p/102.mp4"),
+                (2, 1, "S02E01", "http://p/series/u/p/201.mp4"),
+            ]
+        );
+        // An array of seasons, and an empty series.
+        let info: XtreamSeriesInfo = serde_json::from_value(serde_json::json!({
+            "episodes": [[{ "id": 5, "season": 3, "episode_num": 4 }]]
+        }))
+        .unwrap();
+        assert_eq!(
+            series_info_to_episodes(info, "http://p", "u", "p")[0].season,
+            3
+        );
+        let info: XtreamSeriesInfo =
+            serde_json::from_value(serde_json::json!({ "episodes": [] })).unwrap();
+        assert!(series_info_to_episodes(info, "http://p", "u", "p").is_empty());
     }
 }
