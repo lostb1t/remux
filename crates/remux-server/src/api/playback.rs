@@ -1654,36 +1654,24 @@ async fn videos_stream_inner(
             return Ok(axum::response::Redirect::temporary(url).into_response());
         }
         // If the producing addon has http_redirect_stream enabled, issue a 302
-        // directly to the stream URL instead of proxying bytes through remux —
-        // unless the URL's host is only reachable from remux's own network, in
-        // which case a client redirected there would just fail to connect.
-        if let (Some(addon_id), crate::stream::StreamDescriptor::Http { url, .. }) =
-            (si.addon_id, &descriptor)
-        {
-            // Fail closed: a URL we can't parse, or one with no host, is not
-            // confirmed reachable by the client either — treat it as internal
-            // rather than defaulting to allowing the redirect.
-            let host_is_internal = url::Url::parse(url)
-                .ok()
-                .and_then(|u| {
-                    u.host_str()
-                        .map(crate::stream::is_internal_host)
+        // directly to the stream URL instead of proxying bytes through remux.
+        // Only a URL the client can open itself qualifies: `client_reachable_url`
+        // returns None for a host only remux can reach, for a stream carrying
+        // `notWebReady`, and for one whose request headers only remux would
+        // send. A client redirected to any of those either fails to connect or
+        // is rejected by the origin.
+        if let (Some(addon_id), Some(url)) = (si.addon_id, si.client_reachable_url())
+            && state
+                .ctx
+                .addons
+                .get(addon_id)
+                .map(|a| {
+                    a.row
+                        .http_redirect_stream
                 })
-                .unwrap_or(true);
-            if !host_is_internal
-                && !si.not_web_ready
-                && state
-                    .ctx
-                    .addons
-                    .get(addon_id)
-                    .map(|a| {
-                        a.row
-                            .http_redirect_stream
-                    })
-                    .unwrap_or(false)
-            {
-                return Ok(axum::response::Redirect::temporary(url).into_response());
-            }
+                .unwrap_or(false)
+        {
+            return Ok(axum::response::Redirect::temporary(url).into_response());
         }
 
         let resp = if let Some(addon_id) = descriptor.addon_id() {
