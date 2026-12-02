@@ -1693,6 +1693,8 @@ pub struct MediaFilter {
     pub parent_id: Option<Uuid>,
     /// Filter by multiple parent IDs (OR). Used for programs by channel.
     pub parent_ids: Option<Vec<Uuid>>,
+    /// Restrict collection rows to these declared content-library kinds.
+    pub collection_media_kinds: Option<Vec<CollectionMediaKind>>,
     pub promoted: Option<bool>,
     pub limit: Option<u32>,
     pub offset: Option<u32>,
@@ -5501,6 +5503,18 @@ impl Media {
             {
                 qb.push(" AND kind != 'trailer'");
             }
+            if let Some(kinds) = &filter.collection_media_kinds {
+                if kinds.is_empty() {
+                    qb.push(" AND 1 = 0");
+                } else {
+                    qb.push(" AND collection_media_kind IN (");
+                    let mut sep = qb.separated(", ");
+                    for kind in kinds {
+                        sep.push_bind(kind);
+                    }
+                    qb.push(")");
+                }
+            }
             if let Some(kinds) = &filter.album_kinds {
                 if !kinds.is_empty() {
                     // Only the requested release kinds; albums without a stored
@@ -7511,6 +7525,7 @@ impl Media {
         server_config: Option<&api::ServerConfiguration>,
         smart_filter: Option<&remux_sdks::remux::CollectionFilter>,
         parent: Option<&Media>,
+        collection_media_kinds: Option<&[CollectionMediaKind]>,
     ) -> Result<FilterResult<Media>> {
         let user_policy = user
             .and_then(|u| {
@@ -7949,6 +7964,8 @@ impl Media {
                     }),
                 grandparent_id: filter.series_id,
                 parent: parent.cloned(),
+                collection_media_kinds: collection_media_kinds
+                    .map(|kinds| kinds.to_vec()),
                 exclude_childless: targeting_containers
                     && !filter
                         .include_childless
@@ -15906,6 +15923,7 @@ mod tests {
                     None,
                     Some(&config),
                     Some(&smart),
+                    None,
                     None,
                 )
                 .await
