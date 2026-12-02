@@ -34,6 +34,7 @@ mod refresh_all_meta;
 mod refresh_iptv;
 mod refresh_library;
 mod refresh_popularity;
+mod remove_unused_items;
 pub use crate::common::ProgressReporter;
 use clean_cache_directory::CleanCacheDirectoryTask;
 use clean_transcode_folder::CleanTranscodeFolderTask;
@@ -52,6 +53,7 @@ use refresh_library::{
     RefreshCatalogsTask, RefreshIndexesTask, RefreshLibraryTask, RefreshMetadataTask,
 };
 use refresh_popularity::RefreshPopularityTask;
+use remove_unused_items::RemoveUnusedItemsTask;
 
 // --- Task category ---
 
@@ -396,6 +398,9 @@ impl TaskService {
             .await?;
         service
             .register_task(Arc::new(PurgeMusicTask))
+            .await?;
+        service
+            .register_task(Arc::new(RemoveUnusedItemsTask))
             .await?;
         service
             .register_task(Arc::new(JellyfinImportTask))

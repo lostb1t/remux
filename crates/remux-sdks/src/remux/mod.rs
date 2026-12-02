@@ -747,6 +747,13 @@ pub struct ServerConfiguration {
     pub transcoding_temp_path: Option<String>,
     #[default(Some(250_i64))]
     pub catalog_max_items: Option<i64>,
+    /// The Remove Unused Items task keeps a title added, played or with its
+    /// streams looked up in the last this many days (default: 30).
+    #[default(Some(30_i64))]
+    pub unused_items_keep_days: Option<i64>,
+    /// The Remove Unused Items task only logs what it would remove (default: false).
+    #[default(Some(false))]
+    pub unused_items_dry_run: Option<bool>,
     /// Number of items to process concurrently during metadata fetch (default: 14).
     #[default(14_i64)]
     pub meta_concurrency: i64,
