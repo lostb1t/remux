@@ -356,22 +356,29 @@ pub(crate) async fn next_up_candidates(
     session: &auth::AuthSession,
     q: &api::GetItemsQuery,
 ) -> Result<Vec<(db::Media, chrono::DateTime<chrono::Utc>)>> {
-    let user_id = session
-        .user
-        .id;
-    let enable_resumable = q
-        .enable_resumable
-        .unwrap_or(true);
-    let date_cutoff = q
-        .next_up_date_cutoff
-        .as_deref()
-        .unwrap_or("1970-01-01 00:00:00");
-    let server_config = db::Settings::get_config_or_default(
-        &state
-            .ctx
-            .db,
+    Ok(next_up_episodes(
+        &state.ctx,
+        session
+            .user
+            .id,
+        q.enable_resumable
+            .unwrap_or(true),
+        q.next_up_date_cutoff
+            .as_deref()
+            .unwrap_or("1970-01-01 00:00:00"),
     )
-    .await;
+    .await?)
+}
+
+/// [`next_up_candidates`] for a user id, so server-side work (the stream
+/// prefetch task) sees the same Next Up as the user's clients.
+pub(crate) async fn next_up_episodes(
+    ctx: &crate::AppContext,
+    user_id: Uuid,
+    enable_resumable: bool,
+    date_cutoff: &str,
+) -> anyhow::Result<Vec<(db::Media, chrono::DateTime<chrono::Utc>)>> {
+    let server_config = db::Settings::get_config_or_default(&ctx.db).await;
     let release_threshold = server_config.release_date_threshold();
 
     // Inner UNION selects last_played_at/played_at directly from idx_ums_user_play_state
@@ -400,8 +407,8 @@ pub(crate) async fn next_up_candidates(
     )
     .bind(user_id)
     .bind(user_id)
-    .bind(&date_cutoff)
-    .fetch_all(&state.ctx.db)
+    .bind(date_cutoff)
+    .fetch_all(&ctx.db)
     .await?;
 
     if active_series.is_empty() {
@@ -435,11 +442,7 @@ pub(crate) async fn next_up_candidates(
     );
     let all_episodes: Vec<db::Media> = ep_qb
         .build_query_as()
-        .fetch_all(
-            &state
-                .ctx
-                .db,
-        )
+        .fetch_all(&ctx.db)
         .await?;
 
     let all_ep_ids: Vec<Uuid> = all_episodes
@@ -459,11 +462,7 @@ pub(crate) async fn next_up_candidates(
         s_qb.push(")");
         let chunk_states: Vec<db::UserMediaState> = s_qb
             .build_query_as()
-            .fetch_all(
-                &state
-                    .ctx
-                    .db,
-            )
+            .fetch_all(&ctx.db)
             .await?;
         states_map.extend(
             chunk_states

@@ -35,6 +35,7 @@ pub fn ServerSettingsCard(app_state: AppState) -> Element {
     let mut quick_connect_enabled = use_signal(|| true);
     let mut enable_next_up_in_continue_watching = use_signal(|| false);
     let mut force_default_view_order = use_signal(|| false);
+    let mut prefetch_next_episode_streams = use_signal(|| false);
     let mut loading = use_signal(|| true);
     let mut saving = use_signal(|| false);
     let mut error = use_signal(|| Option::<String>::None);
@@ -102,6 +103,10 @@ pub fn ServerSettingsCard(app_state: AppState) -> Element {
                         cfg.force_default_view_order
                             .unwrap_or(false),
                     );
+                    prefetch_next_episode_streams.set(
+                        cfg.prefetch_next_episode_streams
+                            .unwrap_or(false),
+                    );
                     base_cfg.set(Some(cfg));
                 }
                 Err(e) => error.set(Some(format!("Failed to load settings: {e}"))),
@@ -148,6 +153,7 @@ pub fn ServerSettingsCard(app_state: AppState) -> Element {
         let qc_enabled = *quick_connect_enabled.peek();
         let next_up_unified = *enable_next_up_in_continue_watching.peek();
         let force_view_order = *force_default_view_order.peek();
+        let prefetch_next = *prefetch_next_episode_streams.peek();
 
         let mut cfg = base_cfg
             .peek()
@@ -160,6 +166,7 @@ pub fn ServerSettingsCard(app_state: AppState) -> Element {
         cfg.quick_connect_available = Some(qc_enabled);
         cfg.enable_next_up_in_continue_watching = Some(next_up_unified);
         cfg.force_default_view_order = Some(force_view_order);
+        cfg.prefetch_next_episode_streams = Some(prefetch_next);
         cfg.catalog_max_items = Some(max);
         cfg.meta_concurrency = concurrency;
         cfg.addon_fetch_timeout_secs = Some(addon_timeout);
@@ -437,6 +444,15 @@ pub fn ServerSettingsCard(app_state: AppState) -> Element {
                                 description: "Ignore users' own home screen ordering and show everyone the library order set in the dashboard. Users' saved orders are kept and apply again when this is off.",
                                 checked: *force_default_view_order.read(),
                                 on_change: move |v| force_default_view_order.set(v),
+                            }
+                        }
+
+                        div { class: "field",
+                            ToggleRow {
+                                label: "Prefetch next episode streams",
+                                description: "When someone finishes an episode, look up the next episode's streams for them in the background so it opens without waiting on addons. Disabled by default.",
+                                checked: *prefetch_next_episode_streams.read(),
+                                on_change: move |v| prefetch_next_episode_streams.set(v),
                             }
                         }
 
