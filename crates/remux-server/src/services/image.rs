@@ -403,15 +403,19 @@ impl ImageService {
         // can tell it from an upload of the same size.
         let path = Self::image_path(data_dir, id, GENERATED_PRIMARY, ext);
         Self::write_image_to_disk(&path, &bytes).await?;
-        // INSERT OR IGNORE — don't replace if already exists (stable UUID for cache)
+        // INSERT OR IGNORE — don't replace if already exists (stable UUID for cache).
+        // `created_at` comes from the same clock, and has the same precision,
+        // as the collection's `updated_at`, which `drop_stale_generated_cover`
+        // compares it with.
         sqlx::query(
-            "INSERT OR IGNORE INTO media_images (id, media_id, image_type, image_index, path, width, height) VALUES (?, ?, 'primary', 0, ?, ?, ?)"
+            "INSERT OR IGNORE INTO media_images (id, media_id, image_type, image_index, path, width, height, created_at) VALUES (?, ?, 'primary', 0, ?, ?, ?, ?)"
         )
         .bind(Uuid::new_v4())
         .bind(id)
         .bind(path.to_string_lossy().as_ref())
         .bind(width as i64)
         .bind(height as i64)
+        .bind(chrono::Utc::now().naive_utc())
         .execute(db)
         .await?;
 
@@ -753,10 +757,13 @@ impl ImageService {
     /// Drop a generated cover that is older than the collection's last
     /// change, so the next request redraws it from the current members.
     /// Membership changes move `updated_at` (the image tag derives from it),
-    /// while the cover itself is a file written once; its modification time
-    /// against `updated_at` is the whole check, one `stat` per request and
-    /// one redraw per change however many requests follow. Uploads and
-    /// remote covers are never touched. Returns whether a cover was dropped.
+    /// while the cover is drawn once; its `media_images` row's `created_at`
+    /// against `updated_at` is the whole check. Both are Remux timestamps in
+    /// the DB, so a data folder on a share whose clock differs cannot make a
+    /// fresh cover look stale. One indexed lookup per request for a generated
+    /// cover, and one redraw per change however many requests follow.
+    /// Uploads and remote covers are never touched. Returns whether a cover
+    /// was dropped.
     pub async fn drop_stale_generated_cover(
         data_dir: &std::path::Path,
         media: &db::Media,
@@ -774,15 +781,12 @@ impl ImageService {
         {
             return Ok(false);
         }
-        let Ok(written) = tokio::fs::metadata(&primary.path)
-            .await
-            .and_then(|meta| meta.modified())
+        let Some(drawn) =
+            db::MediaImage::created_at(db, media.id, ImageKind::Primary).await?
         else {
             return Ok(false);
         };
-        if chrono::DateTime::<chrono::Utc>::from(written).naive_utc()
-            >= media.updated_at
-        {
+        if drawn >= media.updated_at {
             return Ok(false);
         }
         Self::invalidate_collection_image(data_dir, media.id, db).await?;
@@ -2817,6 +2821,60 @@ mod tests {
                 .unwrap(),
             "the redrawn cover is current again"
         );
+    }
+
+    /// The staleness check reads Remux's own timestamps, never the cover
+    /// file's: on a data folder whose clock runs behind (a network share), a
+    /// cover drawn after the collection's last change is kept.
+    #[tokio::test]
+    async fn fresh_cover_stays_when_the_data_folder_clock_runs_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::connect("sqlite::memory:", 10_000)
+            .await
+            .unwrap();
+        crate::db::migrate(&db)
+            .await
+            .unwrap();
+        let mut collection = db::Media {
+            title: "Picks".into(),
+            kind: db::MediaKind::Collection,
+            collection_kind: Some(db::CollectionKind::Manual),
+            collection_media_kind: Some(db::CollectionMediaKind::Movie),
+            ..Default::default()
+        };
+        collection
+            .save(&db)
+            .await
+            .unwrap();
+        ImageService::library_image(dir.path(), collection.id, "Picks", &db)
+            .await
+            .unwrap();
+        let media = db::Media::get_by_id(&db, &collection.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let cover = media
+            .images
+            .get(ImageKind::Primary)
+            .unwrap()
+            .path
+            .clone();
+        std::fs::File::options()
+            .write(true)
+            .open(&cover)
+            .unwrap()
+            .set_modified(
+                std::time::SystemTime::now() - std::time::Duration::from_secs(3600),
+            )
+            .unwrap();
+
+        assert!(
+            !ImageService::drop_stale_generated_cover(dir.path(), &media, &db)
+                .await
+                .unwrap(),
+            "a cover drawn after the last change stays, whatever its file's mtime"
+        );
+        assert!(std::path::Path::new(&cover).exists());
     }
 
     fn collection_with_primary(path: &str, width: i64, height: i64) -> db::Media {
