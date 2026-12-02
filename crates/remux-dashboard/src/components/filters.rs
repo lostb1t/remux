@@ -2,7 +2,7 @@ use super::form::Switch;
 use crate::state::AppState;
 use dioxus::prelude::*;
 use remux_sdks::remux::{
-    FilterGroup, FilterMatchMode, FilterRule, GetAddonCatalogs,
+    FilterGroup, FilterMatchMode, FilterRule, ForYouDimension, GetAddonCatalogs,
     GetCertificationSuggestions, GetCountrySuggestions, GetLanguageSuggestions,
     GetLocalSuggestions, GetParentalRatings, GetTagSuggestions, ListAddons, NumericOp,
     ParentalRating, SetOp,
@@ -37,6 +37,7 @@ fn rule_values(rule: &FilterRule) -> Vec<String> {
         FilterRule::Watchlist { .. } => vec![],
         FilterRule::Played { .. } => vec![],
         FilterRule::Upcoming { .. } => vec![],
+        FilterRule::ForYou { .. } => vec![],
         _ => vec![],
     }
 }
@@ -222,6 +223,35 @@ async fn fetch_suggestions(
     }
 }
 
+/// `ForYou` dimensions as (value, label), in menu order.
+const FOR_YOU_DIMENSIONS: [(&str, &str); 5] = [
+    ("genre", "By genre"),
+    ("actor", "By actor"),
+    ("director", "By director"),
+    ("writer", "By writer"),
+    ("studio", "By studio"),
+];
+
+fn for_you_dimension_str(d: &ForYouDimension) -> &'static str {
+    match d {
+        ForYouDimension::Genre => "genre",
+        ForYouDimension::Actor => "actor",
+        ForYouDimension::Director => "director",
+        ForYouDimension::Writer => "writer",
+        ForYouDimension::Studio => "studio",
+    }
+}
+
+fn parse_for_you_dimension(s: &str) -> ForYouDimension {
+    match s {
+        "actor" => ForYouDimension::Actor,
+        "director" => ForYouDimension::Director,
+        "writer" => ForYouDimension::Writer,
+        "studio" => ForYouDimension::Studio,
+        _ => ForYouDimension::Genre,
+    }
+}
+
 fn field_label(key: &str) -> &'static str {
     match key {
         "genre" => "Genre",
@@ -250,6 +280,7 @@ fn field_label(key: &str) -> &'static str {
         "in_progress" => "In Progress",
         "played" => "Played",
         "upcoming" => "Upcoming",
+        "for_you" => "For You",
         "media_kind" => "Media Kind",
         _ => "",
     }
@@ -267,7 +298,7 @@ fn ops_for_field(field_key: &str) -> Vec<(&'static str, &'static str)> {
             ("lte", "<="),
         ],
         "parental_rating" | "has_trailer" | "favorite" | "watchlist" | "played"
-        | "upcoming" => {
+        | "upcoming" | "for_you" => {
             vec![]
         }
         _ => vec![("is", "is"), ("is_not", "is not")],
@@ -394,6 +425,11 @@ fn rule_to_raw(rule: &FilterRule) -> (String, String, String) {
         FilterRule::Upcoming { value } => {
             ("upcoming".into(), String::new(), value.to_string())
         }
+        FilterRule::ForYou { dimension, .. } => (
+            "for_you".into(),
+            String::new(),
+            for_you_dimension_str(dimension).into(),
+        ),
     }
 }
 
@@ -564,6 +600,15 @@ fn raw_to_rule(field: &str, op: &str, value_str: &str) -> FilterRule {
         },
         "upcoming" => FilterRule::Upcoming {
             value: value_str == "true",
+        },
+        "for_you" => FilterRule::ForYou {
+            dimension: parse_for_you_dimension(value_str),
+            seeds: None,
+            window_days: None,
+            top_attributes: None,
+            max_share: None,
+            min_overlap: None,
+            limit: None,
         },
         _ => FilterRule::Genre {
             op: set_op,
@@ -960,7 +1005,10 @@ pub fn FilterRuleRow(
         .into_iter()
         .find(|field| *field == field_val);
     let is_media_kind = field_val == "media_kind";
-    let hide_operator = is_trailer || is_parental_rating || boolean_field.is_some();
+    let hide_operator = is_trailer
+        || is_parental_rating
+        || boolean_field.is_some()
+        || field_val == "for_you";
 
     let fv1 = field_val.clone();
     let fv2 = field_val.clone();
@@ -1066,6 +1114,7 @@ pub fn FilterRuleRow(
                 if show_field("in_progress")     { option { value: "in_progress",      selected: field_val == "in_progress",      { field_label("in_progress") } } }
                 if show_field("played")         { option { value: "played",          selected: field_val == "played",          { field_label("played") } } }
                 if show_field("upcoming")        { option { value: "upcoming",         selected: field_val == "upcoming",         { field_label("upcoming") } } }
+                if show_field("for_you")         { option { value: "for_you",          selected: field_val == "for_you",          { field_label("for_you") } } }
                 if show_field("media_kind")      { option { value: "media_kind",       selected: field_val == "media_kind",       { field_label("media_kind") } } }
             }
             if !hide_operator {
@@ -1158,6 +1207,25 @@ pub fn FilterRuleRow(
                     idx,
                     rules,
                     value_labels: Some(collection_options),
+                }
+            } else if field_val == "for_you" {
+                select {
+                    class: "select-input",
+                    style: "flex:2 1 130px;min-width:130px",
+                    value: "{value_val}",
+                    onchange: move |e| {
+                        if let Some(row) = rules.write().get_mut(idx) {
+                            // Keep any tuning set in the rule's JSON.
+                            if let FilterRule::ForYou { dimension, .. } = row {
+                                *dimension = parse_for_you_dimension(&e.value());
+                            } else {
+                                *row = raw_to_rule("for_you", "", &e.value());
+                            }
+                        }
+                    },
+                    for (dv, dl) in FOR_YOU_DIMENSIONS {
+                        option { value: dv, selected: value_val == dv, "{dl}" }
+                    }
                 }
             } else if let Some(field) = boolean_field {
                 select {
