@@ -1391,19 +1391,19 @@ fn rating_age(label: &str, country: &str) -> Option<i32> {
         .or_else(|| crate::localization::ratings::resolve_rating_age(Some(label), None))
 }
 
-/// At most this many series cast members, the ones in the most episodes.
-/// Long-running shows list hundreds of one-episode actors in
-/// `aggregate_credits` (Friends has 701); those stay on their episodes as
-/// guest stars.
-const MAX_SERIES_CAST: usize = 50;
-
 /// A series' credits with the cast taken from `aggregate_credits`, so actors
 /// who left before the latest season are kept. Each actor gets the character
 /// they played in the most episodes. Falls back to `credits` when TMDB sent no
 /// aggregate cast. The crew always comes from `credits`.
+///
+/// Only the `limit` actors in the most episodes are kept (`None` keeps all).
+/// Long-running shows list hundreds of one-episode actors in
+/// `aggregate_credits` (Friends has 701); those stay on their episodes as
+/// guest stars.
 fn series_credits(
     credits: Option<&sdks::tmdb::Credits>,
     aggregate: Option<&sdks::tmdb::AggregateCredits>,
+    limit: Option<usize>,
 ) -> Option<sdks::tmdb::Credits> {
     let Some(aggregate) = aggregate.filter(|a| {
         !a.cast
@@ -1418,7 +1418,7 @@ fn series_credits(
     cast.sort_by_key(|m| (std::cmp::Reverse(m.total_episode_count), m.order));
     let cast = cast
         .into_iter()
-        .take(MAX_SERIES_CAST)
+        .take(limit.unwrap_or(usize::MAX))
         .enumerate()
         .map(|(i, m)| sdks::tmdb::CastMember {
             id: m.id,
@@ -2286,6 +2286,7 @@ async fn fetch_tmdb_meta(
                     tv_details
                         .aggregate_credits
                         .as_ref(),
+                    config.series_cast_limit(),
                 ) {
                     relations.extend(build_person_relations(media.id, &credits));
                 }
@@ -4849,7 +4850,7 @@ mod tests {
 
     /// A series is credited with everyone who was in it, not only the latest
     /// season's cast: the ones in the most episodes first, each with the
-    /// character they played most, at most `MAX_SERIES_CAST` of them. The crew
+    /// character they played most, at most `series_cast_limit` (50 by default) of them. The crew
     /// still comes from `credits`.
     #[tokio::test]
     async fn series_cast_comes_from_every_season() {
@@ -4920,7 +4921,7 @@ mod tests {
 
         detail.assert_hits(1);
         let actors = credited_actors(&patch);
-        assert_eq!(actors.len(), MAX_SERIES_CAST);
+        assert_eq!(actors.len(), 50);
         assert_eq!(
             actors[..3],
             [
@@ -4944,6 +4945,37 @@ mod tests {
         );
     }
 
+    /// `series_cast_limit` sets how many actors a series keeps; 0 keeps all.
+    #[test]
+    fn series_cast_limit_is_configurable() {
+        let aggregate = sdks::tmdb::AggregateCredits {
+            cast: (1..=80)
+                .map(|id| sdks::tmdb::AggregateCastMember {
+                    id,
+                    name: format!("Actor {id}"),
+                    total_episode_count: 100 - id,
+                    order: id as i32,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let count = |cfg: sdks::remux::ServerConfiguration| {
+            series_credits(None, Some(&aggregate), cfg.series_cast_limit())
+                .unwrap()
+                .cast
+                .len()
+        };
+        let with = |n| sdks::remux::ServerConfiguration {
+            series_cast_limit: n,
+            ..Default::default()
+        };
+        assert_eq!(count(Default::default()), 50);
+        assert_eq!(count(with(Some(10))), 10);
+        assert_eq!(count(with(Some(0))), 80);
+        assert_eq!(count(with(Some(500))), 80);
+    }
+
     /// Without an aggregate cast a series keeps the cast from `credits`.
     #[test]
     fn series_credits_fall_back_to_credits() {
@@ -4956,7 +4988,8 @@ mod tests {
             crew: vec![],
         };
         for aggregate in [None, Some(sdks::tmdb::AggregateCredits::default())] {
-            let got = series_credits(Some(&credits), aggregate.as_ref()).unwrap();
+            let got =
+                series_credits(Some(&credits), aggregate.as_ref(), Some(50)).unwrap();
             assert_eq!(
                 got.cast
                     .iter()
@@ -4965,7 +4998,7 @@ mod tests {
                 vec![2]
             );
         }
-        assert!(series_credits(None, None).is_none());
+        assert!(series_credits(None, None, Some(50)).is_none());
     }
 
     /// An episode is credited with its guest stars from the season answer
