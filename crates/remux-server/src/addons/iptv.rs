@@ -203,7 +203,7 @@ impl AddonPreset for IptvXstreamPreset {
                 },
                 AddonOption {
                     id: "vod_as_streams".to_string(),
-                    name: "Offer VOD as movie versions".to_string(),
+                    name: "Offer VOD as media streams".to_string(),
                     description: Some(
                         "Offer this provider's VOD movies and series episodes as extra \
                          versions of the matching library movies and episodes, matched by \
