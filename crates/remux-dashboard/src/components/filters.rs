@@ -1208,7 +1208,8 @@ pub fn FilterRuleRow(
                     },
                     option { value: "", selected: value_val.is_empty(), disabled: true, "Select status" }
                     option { value: "continuing", selected: value_val == "continuing", "Continuing" }
-                    option { value: "ended",      selected: value_val == "ended",      "Ended" }
+                    option { value: "ended", selected: value_val == "ended", "Ended" }
+                    option { value: "unreleased", selected: value_val == "unreleased", "Unreleased" }
                 }
             } else if is_set_field(&field_val) {
                 ChipInput {

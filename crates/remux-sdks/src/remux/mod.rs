@@ -4489,7 +4489,7 @@ pub enum FilterRule {
         op: NumericOp,
         value: i64,
     },
-    /// Matches series whose status ("continuing" or "ended") is (or is not)
+    /// Matches series whose status ("continuing", "ended" or "unreleased") is (or is not)
     /// in the given set.
     SeriesStatus {
         op: SetOp,

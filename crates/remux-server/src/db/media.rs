@@ -10793,12 +10793,17 @@ fn filter_rule_to_sql(
             Some(numeric_rule("(media.runtime / 60)", *op, value))
         }
         // One row per item in `media_metrics`; the range is served by the
-        // partial `idx_media_metrics_popularity_all_time` index.
+        // partial `idx_media_metrics_popularity_all_time` index. Not-equal is
+        // matched as `<>` inside the subquery rather than negated outside it:
+        // `NOT IN` would match every item without a metrics row.
         R::Popularity { op, value } => {
-            let (cmp, negated) = numeric_rule("popularity_all_time", *op, value);
+            let cmp = match op {
+                NumericOp::NotEq => format!("popularity_all_time <> {value}"),
+                op => numeric_rule("popularity_all_time", *op, value).0,
+            };
             Some((
                 format!("media.id IN (SELECT media_id FROM media_metrics WHERE {cmp})"),
-                negated,
+                false,
             ))
         }
         R::DateAdded { op, value } => {
@@ -10827,6 +10832,7 @@ fn filter_rule_to_sql(
         R::SeasonCount { op, value } => {
             // CASE so the count only runs for series rows, through
             // `idx_media_parent_kind_release`. Season 0 holds the specials.
+            // Other kinds get NULL, so a negated rule doesn't match them.
             let (cmp, negated) = numeric_rule(
                 "(SELECT COUNT(*) FROM media s WHERE s.parent_id = media.id \
                   AND s.kind = 'season' AND COALESCE(s.idx, 1) <> 0)",
@@ -10834,7 +10840,7 @@ fn filter_rule_to_sql(
                 value,
             );
             Some((
-                format!("CASE WHEN media.kind = 'series' THEN {cmp} ELSE 0 END"),
+                format!("CASE WHEN media.kind = 'series' THEN {cmp} ELSE NULL END"),
                 negated,
             ))
         }
@@ -19036,8 +19042,8 @@ mod metadata_rule_tests {
         );
         assert_eq!(
             titles(db, MediaKind::Movie, popularity(NumericOp::NotEq)).await,
-            ["Hit", "Niche", "Unscored"],
-            "NotEq negates the match, like the other numeric rules on a subquery"
+            ["Hit", "Niche"],
+            "an item without a score doesn't match a negated rule either"
         );
     }
 
@@ -19157,6 +19163,16 @@ mod metadata_rule_tests {
                 .await
                 .is_empty(),
             "an item without seasons never matches"
+        );
+        assert!(
+            titles(db, MediaKind::Movie, vec![seasons(NumericOp::NotEq, 1)])
+                .await
+                .is_empty(),
+            "nor does it match a negated rule"
+        );
+        assert_eq!(
+            titles(db, MediaKind::Series, vec![seasons(NumericOp::NotEq, 1)]).await,
+            ["Long", "Unknown"]
         );
     }
 
