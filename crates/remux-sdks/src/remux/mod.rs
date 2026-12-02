@@ -759,6 +759,11 @@ pub struct ServerConfiguration {
     /// [`ServerConfiguration::stream_ttl_secs`], which keeps it in bounds.
     #[default(Some(Self::DEFAULT_STREAM_TTL_SECS))]
     pub stream_ttl_secs: Option<i64>,
+    /// How many cast members a series keeps, the ones in the most episodes
+    /// (default: 50, 0 keeps everyone). Read it through
+    /// [`ServerConfiguration::series_cast_limit`].
+    #[default(Some(Self::DEFAULT_SERIES_CAST_LIMIT))]
+    pub series_cast_limit: Option<i64>,
     #[default(Some(true))]
     pub p2p_enabled: Option<bool>,
     #[default(Some(0_i64))]
@@ -1125,6 +1130,21 @@ pub struct JellyfinItem {
 }
 
 impl ServerConfiguration {
+    /// Default for `series_cast_limit`.
+    pub const DEFAULT_SERIES_CAST_LIMIT: i64 = 50;
+
+    /// How many cast members a series keeps, from `series_cast_limit`
+    /// (default 50). `None` means no limit: 0 is configured for that, and a
+    /// negative value is read the same way.
+    pub fn series_cast_limit(&self) -> Option<usize> {
+        let n = self
+            .series_cast_limit
+            .unwrap_or(Self::DEFAULT_SERIES_CAST_LIMIT);
+        usize::try_from(n)
+            .ok()
+            .filter(|n| *n > 0)
+    }
+
     const DEFAULT_TMDB_KEY: &'static str = "eyJhbGciOiJIUzI1NiJ9.eyJhdWQiOiIwZDczZTBjYjkxZjM5ZTY3MGIwZWZhNjkxM2FmYmQ1OCIsIm5iZiI6MTUzMjkzOTA3My41MzcsInN1YiI6IjViNWVjYjQxMGUwYTI2MmU5MDA0NjNjMCIsInNjb3BlcyI6WyJhcGlfcmVhZCJdLCJ2ZXJzaW9uIjoxfQ.vfOGe8_35CxhjjZXdnR2iAwdOMIY0VFYMBQrLWuRqn8";
 
     /// Cap on a single addon call, from `addon_fetch_timeout_secs` (default 5 s, at least 1 s).

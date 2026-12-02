@@ -27,6 +27,8 @@ pub fn ServerSettingsCard(app_state: AppState) -> Element {
     let mut addon_fetch_timeout_secs = use_signal(|| 5_i64);
     let mut stream_ttl_secs =
         use_signal(|| ServerConfiguration::DEFAULT_STREAM_TTL_SECS);
+    let mut series_cast_limit =
+        use_signal(|| ServerConfiguration::DEFAULT_SERIES_CAST_LIMIT);
     let mut filter_digital_release = use_signal(|| true);
     let mut digital_release_buffer = use_signal(|| 0_i64);
     let mut subtitle_languages = use_signal(String::new);
@@ -76,6 +78,10 @@ pub fn ServerSettingsCard(app_state: AppState) -> Element {
                             .unwrap_or(5),
                     );
                     stream_ttl_secs.set(cfg.stream_ttl_secs());
+                    series_cast_limit.set(
+                        cfg.series_cast_limit
+                            .unwrap_or(ServerConfiguration::DEFAULT_SERIES_CAST_LIMIT),
+                    );
                     filter_digital_release.set(cfg.filter_by_digital_release_date);
                     digital_release_buffer.set(cfg.digital_release_buffer_days);
                     subtitle_languages.set(
@@ -133,6 +139,7 @@ pub fn ServerSettingsCard(app_state: AppState) -> Element {
         let concurrency = *meta_concurrency.peek();
         let addon_timeout = *addon_fetch_timeout_secs.peek();
         let stream_ttl = *stream_ttl_secs.peek();
+        let cast_limit = *series_cast_limit.peek();
         let filter_dr = *filter_digital_release.peek();
         let dr_buffer = *digital_release_buffer.peek();
         let sub_langs_str = subtitle_languages
@@ -157,6 +164,7 @@ pub fn ServerSettingsCard(app_state: AppState) -> Element {
         cfg.meta_concurrency = concurrency;
         cfg.addon_fetch_timeout_secs = Some(addon_timeout);
         cfg.stream_ttl_secs = Some(stream_ttl);
+        cfg.series_cast_limit = Some(cast_limit.max(0));
         cfg.filter_by_digital_release_date = filter_dr;
         cfg.digital_release_buffer_days = dr_buffer;
         cfg.subtitle_languages = Some(
@@ -335,6 +343,25 @@ pub fn ServerSettingsCard(app_state: AppState) -> Element {
                             }
                             p { class: "field-hint",
                                 "How long an item's stream list from each addon is reused before the addon is asked again. Lower values keep lists fresher; higher values make fewer addon calls. {stream_ttl_min} to {stream_ttl_max}. Default: 60."
+                            }
+                        }
+
+                        div { class: "field",
+                            label { class: "field-label", r#for: "s-series-cast", "Series Cast Limit" }
+                            input {
+                                id: "s-series-cast",
+                                r#type: "number",
+                                class: "field-input",
+                                min: "0",
+                                value: "{series_cast_limit}",
+                                oninput: move |e| {
+                                    if let Ok(n) = e.value().parse::<i64>() {
+                                        series_cast_limit.set(n);
+                                    }
+                                },
+                            }
+                            p { class: "field-hint",
+                                "How many cast members a series keeps, the ones in the most episodes. Long-running shows list hundreds of one-episode actors, who stay on their episodes as guest stars. 0 keeps everyone. Applies on the next metadata refresh. Default: 50."
                             }
                         }
 
