@@ -18,6 +18,7 @@ pub mod media;
 pub mod settings;
 pub mod stream_group;
 pub mod task;
+pub mod title_search;
 pub mod translation;
 pub mod user;
 pub mod user_media_tracker;
