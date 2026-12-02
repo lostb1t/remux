@@ -1491,19 +1491,18 @@ pub async fn users_items_get(
     Query(q): Query<api::GetItemsQuery>,
     Query(single): Query<super::items::SingleItemQuery>,
 ) -> Result<impl IntoResponse> {
-    return Ok(Json(
-        item(
-            state,
-            session,
-            id,
-            q.fields
-                .as_deref(),
-            !single.remux_skip_sources,
-        )
-        .await?
-        .context_not_found("item not found")?,
+    let item = item(
+        state.clone(),
+        session.clone(),
+        id,
+        q.fields
+            .as_deref(),
+        !single.remux_skip_sources,
     )
-    .into_response());
+    .await?
+    .context_not_found("item not found")?;
+    super::items::title_opened(&state, &session, &item).await;
+    return Ok(Json(item).into_response());
 }
 
 #[get("/users/{user_id}/items")]

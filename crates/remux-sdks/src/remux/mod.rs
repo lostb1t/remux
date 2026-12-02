@@ -797,6 +797,18 @@ pub struct ServerConfiguration {
     /// (default off: movies only).
     #[default(Some(false))]
     pub person_credits_import_series: Option<bool>,
+    /// Also add the titles of a title's top-billed cast when that title is
+    /// opened, so their pages are ready by the time they are tapped (default
+    /// off). Needs `person_credits_import`.
+    #[default(Some(false))]
+    pub person_credits_import_on_title_open: Option<bool>,
+    /// How many of an opened title's top-billed cast members get their titles
+    /// added (default 10).
+    #[default(Some(10))]
+    pub person_credits_import_title_cast: Option<i64>,
+    /// Its directors too (default off).
+    #[default(Some(false))]
+    pub person_credits_import_title_directors: Option<bool>,
     /// Probe timeout in seconds for HTTP/local streams (default: 20).
     #[default(Some(20_i64))]
     pub probe_timeout_secs: Option<i64>,
@@ -1151,6 +1163,11 @@ pub struct PersonCreditsImport {
     pub limit: Option<usize>,
     /// Series too, not only movies.
     pub series: bool,
+    /// Opening a title does the same for this many of its top-billed cast
+    /// members (none when the option is off).
+    pub title_cast: usize,
+    /// And for its directors (off when the option is off).
+    pub title_directors: bool,
 }
 
 impl ServerConfiguration {
@@ -1189,6 +1206,22 @@ impl ServerConfiguration {
             series: self
                 .person_credits_import_series
                 .unwrap_or(false),
+            title_cast: if self
+                .person_credits_import_on_title_open
+                .unwrap_or(false)
+            {
+                self.person_credits_import_title_cast
+                    .unwrap_or(10)
+                    .max(0) as usize
+            } else {
+                0
+            },
+            title_directors: self
+                .person_credits_import_on_title_open
+                .unwrap_or(false)
+                && self
+                    .person_credits_import_title_directors
+                    .unwrap_or(false),
         })
     }
 

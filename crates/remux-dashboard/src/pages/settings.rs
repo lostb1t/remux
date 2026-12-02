@@ -1338,6 +1338,9 @@ pub fn SearchSettingsCard(app_state: AppState) -> Element {
     let mut person_import = use_signal(|| false);
     let mut person_import_limit = use_signal(|| 20_i64);
     let mut person_import_series = use_signal(|| false);
+    let mut person_import_title_open = use_signal(|| false);
+    let mut person_import_title_cast = use_signal(|| 10_i64);
+    let mut person_import_title_directors = use_signal(|| false);
     let mut loading = use_signal(|| true);
     let mut saving = use_signal(|| false);
     let mut error = use_signal(|| Option::<String>::None);
@@ -1375,6 +1378,19 @@ pub fn SearchSettingsCard(app_state: AppState) -> Element {
                         cfg.person_credits_import_series
                             .unwrap_or(false),
                     );
+                    person_import_title_open.set(
+                        cfg.person_credits_import_on_title_open
+                            .unwrap_or(false),
+                    );
+                    person_import_title_cast.set(
+                        cfg.person_credits_import_title_cast
+                            .unwrap_or(10)
+                            .max(0),
+                    );
+                    person_import_title_directors.set(
+                        cfg.person_credits_import_title_directors
+                            .unwrap_or(false),
+                    );
                     base_cfg.set(Some(cfg));
                 }
                 Err(e) => error.set(Some(format!("Failed to load settings: {e}"))),
@@ -1410,6 +1426,11 @@ pub fn SearchSettingsCard(app_state: AppState) -> Element {
         cfg.person_credits_import = Some(*person_import.peek());
         cfg.person_credits_import_limit = Some(*person_import_limit.peek());
         cfg.person_credits_import_series = Some(*person_import_series.peek());
+        cfg.person_credits_import_on_title_open =
+            Some(*person_import_title_open.peek());
+        cfg.person_credits_import_title_cast = Some(*person_import_title_cast.peek());
+        cfg.person_credits_import_title_directors =
+            Some(*person_import_title_directors.peek());
         saving.set(true);
         error.set(None);
         saved.set(false);
@@ -1503,6 +1524,46 @@ pub fn SearchSettingsCard(app_state: AppState) -> Element {
                             }
                             p { class: "field-hint",
                                 "Also add their series, each with all its seasons and episodes (many more metadata requests per title). Default: off, movies only."
+                            }
+                        }
+                        div { class: "form-field",
+                            ToggleRow {
+                                label: "Also When a Title Is Opened",
+                                checked: *person_import_title_open.read(),
+                                on_change: move |v| person_import_title_open.set(v),
+                            }
+                            p { class: "field-hint",
+                                "When a movie or series page is opened, do the same for its top-billed cast, so their pages are ready when tapped. Pages opened in quick succession don't count, and titles added this way don't trigger it again. Default: off."
+                            }
+                        }
+                        if *person_import_title_open.read() {
+                            div { class: "field",
+                                label { class: "field-label", r#for: "s-person-import-title-cast", "Cast Members per Title" }
+                                input {
+                                    id: "s-person-import-title-cast",
+                                    r#type: "number",
+                                    class: "field-input",
+                                    min: "0",
+                                    value: "{person_import_title_cast}",
+                                    oninput: move |e| {
+                                        if let Ok(n) = e.value().parse::<i64>() {
+                                            person_import_title_cast.set(n.max(0));
+                                        }
+                                    },
+                                }
+                                p { class: "field-hint",
+                                    "In billing order. Default: 10."
+                                }
+                            }
+                            div { class: "form-field",
+                                ToggleRow {
+                                    label: "Include Directors",
+                                    checked: *person_import_title_directors.read(),
+                                    on_change: move |v| person_import_title_directors.set(v),
+                                }
+                                p { class: "field-hint",
+                                    "Default: off."
+                                }
                             }
                         }
                     }

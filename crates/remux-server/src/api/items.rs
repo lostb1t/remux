@@ -3344,20 +3344,59 @@ pub async fn items_get(
     Query(q): Query<api::GetItemsQuery>,
     Query(single): Query<SingleItemQuery>,
 ) -> Result<impl IntoResponse> {
-    return Ok(Json(
-        item_for_user(
-            state,
-            session,
-            id,
-            q.fields
-                .as_deref(),
-            Some(target.id),
-            !single.remux_skip_sources,
-        )
-        .await?
-        .context_not_found("item not found")?,
+    let item = item_for_user(
+        state.clone(),
+        session.clone(),
+        id,
+        q.fields
+            .as_deref(),
+        Some(target.id),
+        !single.remux_skip_sources,
     )
-    .into_response());
+    .await?
+    .context_not_found("item not found")?;
+    title_opened(&state, &session, &item).await;
+    return Ok(Json(item).into_response());
+}
+
+/// A single-item route (`/Items/{id}`, `/Users/{u}/Items/{id}`) answered
+/// `item`, which is how a client opens a title's page: with the opt-in
+/// `PersonCreditsImportOnTitleOpen`, its top-billed cast's titles are added
+/// to the library in the background. List routes never get here, so library
+/// rows, home screens and searches don't count as opens.
+pub(crate) async fn title_opened(
+    state: &AppState,
+    session: &auth::AuthSession,
+    item: &api::BaseItemDto,
+) {
+    if !matches!(item.type_, api::MediaType::Movie | api::MediaType::Series)
+        || !session
+            .user
+            .policy
+            .as_ref()
+            .map_or(true, |p| p.enable_remote_search)
+    {
+        return;
+    }
+    let cfg = db::Settings::get_config_or_default(
+        &state
+            .ctx
+            .db,
+    )
+    .await;
+    if let Some(import) = cfg.person_credits_import() {
+        MediaResolveService::import_title_cast_credits(
+            &state.ctx,
+            &session
+                .device
+                .id,
+            session
+                .user
+                .id,
+            item.id,
+            import,
+        );
+    }
 }
 
 #[get("/items/suggestions")]
@@ -11285,6 +11324,359 @@ mod tests {
         assert!(show.hits() > 0, "the series is added too");
         announced.assert_hits(0);
         credits.assert_hits(1);
+    }
+
+    /// A test server whose TMDB is `tmdb`, with `PersonCreditsImport` on
+    /// (`limit` titles per person) and `PersonCreditsImportOnTitleOpen` on
+    /// for the top `cast` billed actors. Returns the auth header and user id.
+    async fn title_open_import_server(
+        tmdb: &httpmock::MockServer,
+        limit: i64,
+        cast: i64,
+    ) -> (
+        axum_test::TestServer,
+        crate::integration_test::TestGuard,
+        HeaderValue,
+        String,
+    ) {
+        let (server, guard) =
+            crate::integration_test::new_test_server_with_config(crate::Config {
+                database_url: Some("sqlite::memory:".into()),
+                torrent_http_port: None,
+                torrent_peer_port: None,
+                disable_dht: true,
+                disable_startup_tasks: true,
+                tmdb_base_url: tmdb.base_url(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let login: serde_json::Value = server
+            .post("/users/authenticatebyname")
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_static(crate::integration_test::AUTH_HEADER),
+            )
+            .json(&serde_json::json!({ "Username": "test", "Pw": "test" }))
+            .await
+            .json();
+        let auth = HeaderValue::from_str(&auth_header_with_token(
+            login["AccessToken"]
+                .as_str()
+                .unwrap(),
+        ))
+        .unwrap();
+        let user_id = login["User"]["Id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let ctx = &guard.0;
+        let mut config = db::Settings::get_config_or_default(&ctx.db).await;
+        config.person_credits_import = Some(true);
+        config.person_credits_import_limit = Some(limit);
+        config.person_credits_import_on_title_open = Some(true);
+        config.person_credits_import_title_cast = Some(cast);
+        db::Settings::set_config(&ctx.db, &config)
+            .await
+            .unwrap();
+        (server, guard, auth, user_id)
+    }
+
+    /// Stores a released movie with TMDB id `tmdb` and these people credited
+    /// on it, in billing order, each `(tmdb person id, role)`.
+    async fn stored_title_with_cast(
+        ctx: &crate::AppContext,
+        tmdb: i64,
+        people: &[(i64, db::RelationRole)],
+    ) -> Uuid {
+        let mut title = db::Media {
+            id: crate::common::stable_media_uuid(
+                &db::MediaKind::Movie,
+                &format!("tmdb:{tmdb}"),
+            ),
+            title: format!("Title {tmdb}"),
+            kind: db::MediaKind::Movie,
+            released_at: Some(
+                chrono::NaiveDate::from_ymd_opt(2000, 1, 1)
+                    .unwrap()
+                    .and_hms_opt(0, 0, 0)
+                    .unwrap(),
+            ),
+            external_ids: db::ExternalIds {
+                tmdb: Some(tmdb),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        title
+            .save(&ctx.db)
+            .await
+            .unwrap();
+        let mut relations = Vec::new();
+        for (order, (person_tmdb, role)) in people
+            .iter()
+            .enumerate()
+        {
+            let mut person = db::Media {
+                id: crate::common::stable_media_uuid(
+                    &db::MediaKind::Person,
+                    &person_tmdb.to_string(),
+                ),
+                title: format!("Person {person_tmdb}"),
+                kind: db::MediaKind::Person,
+                external_ids: db::ExternalIds {
+                    tmdb: Some(*person_tmdb),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            person
+                .save(&ctx.db)
+                .await
+                .unwrap();
+            relations.push(db::MediaRelation {
+                left_media_id: title.id,
+                right_media_id: person.id,
+                weight: Some(order as i64),
+                role: Some(role.clone()),
+                ..Default::default()
+            });
+        }
+        db::MediaRelation::upsert(&ctx.db, &relations)
+            .await
+            .unwrap();
+        title.id
+    }
+
+    /// TMDB mocks for a person (`/person/{id}/combined_credits`) credited on
+    /// one released movie `movie`, whose details credit `movie_cast`.
+    fn person_with_one_movie<'a>(
+        tmdb: &'a httpmock::MockServer,
+        person: i64,
+        movie: i64,
+        movie_cast: i64,
+    ) -> (httpmock::Mock<'a>, httpmock::Mock<'a>) {
+        let credits = tmdb.mock(|when, then| {
+            when.path(format!("/person/{person}/combined_credits"));
+            then.status(200)
+                .json_body(serde_json::json!({
+                    "cast": [{ "id": movie, "media_type": "movie", "title": format!("Movie {movie}"), "release_date": "1990-01-01", "popularity": 10.0 }],
+                    "crew": []
+                }));
+        });
+        let details = tmdb.mock(|when, then| {
+            when.path(format!("/movie/{movie}"));
+            then.status(200)
+                .json_body(serde_json::json!({
+                    "id": movie,
+                    "title": format!("Movie {movie}"),
+                    "imdb_id": format!("tt0{movie}000"),
+                    "adult": false,
+                    "original_language": "en",
+                    "release_date": "1990-01-01",
+                    "credits": {
+                        "cast": [{ "id": movie_cast, "name": format!("Person {movie_cast}"), "character": "Lead", "order": 0 }],
+                        "crew": []
+                    }
+                }));
+        });
+        (credits, details)
+    }
+
+    /// The movie with TMDB id `tmdb`, once it is in the library.
+    async fn library_movie(ctx: &crate::AppContext, tmdb: i64) -> Option<Uuid> {
+        db::Media::find_existing_id_by_ext(
+            &ctx.db,
+            &db::Media {
+                kind: db::MediaKind::Movie,
+                external_ids: db::ExternalIds {
+                    tmdb: Some(tmdb),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    async fn wait_for_library_movie(
+        ctx: &crate::AppContext,
+        tmdb: i64,
+    ) -> Option<Uuid> {
+        for _ in 0..100 {
+            if let Some(id) = library_movie(ctx, tmdb).await {
+                return Some(id);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        None
+    }
+
+    /// With `PersonCreditsImportOnTitleOpen`, opening a title adds the titles
+    /// of its top-billed cast (here 2), and nobody else's: the third-billed
+    /// actor and the director (directors are off by default) are not asked
+    /// for. Opening it again asks TMDB nothing more.
+    #[tokio::test]
+    async fn opening_a_title_imports_its_top_billed_casts_titles() {
+        let tmdb = httpmock::MockServer::start_async().await;
+        let (first, _) = person_with_one_movie(&tmdb, 61, 611, 61);
+        let (second, _) = person_with_one_movie(&tmdb, 62, 621, 62);
+        let (third, third_movie) = person_with_one_movie(&tmdb, 63, 631, 63);
+        let (director, _) = person_with_one_movie(&tmdb, 64, 641, 64);
+        let (server, guard, auth, _) = title_open_import_server(&tmdb, 20, 2).await;
+        let ctx = &guard.0;
+        let title = stored_title_with_cast(
+            ctx,
+            600,
+            &[
+                (64, db::RelationRole::Director),
+                (61, db::RelationRole::Actor),
+                (62, db::RelationRole::Actor),
+                (63, db::RelationRole::Actor),
+            ],
+        )
+        .await;
+
+        server
+            .get(&format!("/items/{title}"))
+            .add_header(http::header::AUTHORIZATION, auth.clone())
+            .await
+            .assert_status_ok();
+        assert!(
+            wait_for_library_movie(ctx, 611)
+                .await
+                .is_some(),
+            "top-billed actor's movie"
+        );
+        assert!(
+            wait_for_library_movie(ctx, 621)
+                .await
+                .is_some(),
+            "second-billed actor's movie"
+        );
+        assert!(
+            library_movie(ctx, 631)
+                .await
+                .is_none(),
+            "below the cast cap"
+        );
+        third.assert_hits(0);
+        third_movie.assert_hits(0);
+        director.assert_hits(0);
+
+        server
+            .get(&format!("/items/{title}"))
+            .add_header(http::header::AUTHORIZATION, auth)
+            .await
+            .assert_status_ok();
+        tokio::time::sleep(crate::services::resolve::TITLE_OPEN_WINDOW * 3).await;
+        first.assert_hits(1);
+        second.assert_hits(1);
+    }
+
+    /// A title a person import added doesn't fan out when it is opened:
+    /// opening it doesn't ask for its own cast's credits, so imports can't
+    /// feed each other.
+    #[tokio::test]
+    async fn opening_a_title_a_person_import_added_does_not_fan_out() {
+        let tmdb = httpmock::MockServer::start_async().await;
+        // 71's movie 711 credits 72, who has a movie of their own.
+        let (actor, _) = person_with_one_movie(&tmdb, 71, 711, 72);
+        let (imported_cast, imported_cast_movie) =
+            person_with_one_movie(&tmdb, 72, 721, 72);
+        let (server, guard, auth, _) = title_open_import_server(&tmdb, 20, 10).await;
+        let ctx = &guard.0;
+        let title =
+            stored_title_with_cast(ctx, 700, &[(71, db::RelationRole::Actor)]).await;
+
+        server
+            .get(&format!("/items/{title}"))
+            .add_header(http::header::AUTHORIZATION, auth.clone())
+            .await
+            .assert_status_ok();
+        let imported = wait_for_library_movie(ctx, 711)
+            .await
+            .expect("the actor's movie is imported");
+        actor.assert_hits(1);
+        let window = crate::services::resolve::TITLE_OPEN_WINDOW;
+        tokio::time::sleep(window * 2).await;
+        let imported_people: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM media_relations WHERE left_media_id = ? AND role = 'actor'",
+        )
+        .bind(imported)
+        .fetch_one(&ctx.db)
+        .await
+        .unwrap();
+        assert_eq!(
+            imported_people, 1,
+            "the imported movie has a cast to fan out to"
+        );
+
+        server
+            .get(&format!("/items/{imported}"))
+            .add_header(http::header::AUTHORIZATION, auth)
+            .await
+            .assert_status_ok();
+        tokio::time::sleep(window * 4).await;
+        imported_cast.assert_hits(0);
+        imported_cast_movie.assert_hits(0);
+    }
+
+    /// Only a title opened on its own counts: titles opened in quick
+    /// succession on one device (scrolling through details, prefetching) and
+    /// list requests (`/Items?Ids=`) don't. A lone open through
+    /// `/Users/{id}/Items/{id}` does.
+    #[tokio::test]
+    async fn only_a_lone_single_title_open_imports_its_cast() {
+        let tmdb = httpmock::MockServer::start_async().await;
+        let (one, _) = person_with_one_movie(&tmdb, 81, 811, 81);
+        let (two, _) = person_with_one_movie(&tmdb, 82, 821, 82);
+        let (three, _) = person_with_one_movie(&tmdb, 83, 831, 83);
+        let (server, guard, auth, user_id) =
+            title_open_import_server(&tmdb, 20, 10).await;
+        let ctx = &guard.0;
+        let first =
+            stored_title_with_cast(ctx, 801, &[(81, db::RelationRole::Actor)]).await;
+        let second =
+            stored_title_with_cast(ctx, 802, &[(82, db::RelationRole::Actor)]).await;
+        let third =
+            stored_title_with_cast(ctx, 803, &[(83, db::RelationRole::Actor)]).await;
+        let window = crate::services::resolve::TITLE_OPEN_WINDOW;
+
+        server
+            .get(&format!("/items/{first}"))
+            .add_header(http::header::AUTHORIZATION, auth.clone())
+            .await
+            .assert_status_ok();
+        server
+            .get(&format!("/users/{user_id}/items/{second}"))
+            .add_header(http::header::AUTHORIZATION, auth.clone())
+            .await
+            .assert_status_ok();
+        tokio::time::sleep(window * 2).await;
+        server
+            .get("/items")
+            .add_query_param("Ids", third.to_string())
+            .add_header(http::header::AUTHORIZATION, auth.clone())
+            .await
+            .assert_status_ok();
+        tokio::time::sleep(window * 3).await;
+        one.assert_hits(0);
+        two.assert_hits(0);
+        three.assert_hits(0);
+
+        server
+            .get(&format!("/users/{user_id}/items/{third}"))
+            .add_header(http::header::AUTHORIZATION, auth)
+            .await
+            .assert_status_ok();
+        assert!(
+            wait_for_library_movie(ctx, 831)
+                .await
+                .is_some(),
+            "a lone open imports its cast's titles"
+        );
+        three.assert_hits(1);
     }
 
     /// Dropping POST /items/{id} part-way (the client disconnects or times

@@ -1286,14 +1286,10 @@ impl MediaResolveService {
         import: remux_sdks::remux::PersonCreditsImport,
     ) -> Option<tokio::task::JoinHandle<usize>> {
         static IMPORTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-        let key = format!("person-credits-imported:{person_id}");
-        if ctx
-            .store
-            .get::<()>(key.clone())
-            .is_some()
-        {
+        if Self::person_credits_imported(ctx, person_id) {
             return None;
         }
+        let key = format!("person-credits-imported:{person_id}");
         ctx.store
             .save(key, (), Duration::from_secs(24 * 3600));
         let now = chrono::Utc::now().naive_utc();
@@ -1325,7 +1321,18 @@ impl MediaResolveService {
                 // Stashed just before, as a long queue can outlast a stash.
                 crate::addons::stash_remote_stubs(&ctx, std::slice::from_ref(&stub));
                 match Self::resolve_item(stub.id, &ctx).await {
-                    Ok(Some(_)) => added += 1,
+                    Ok(Some(title)) => {
+                        added += 1;
+                        // Opening it must not fan out again, see `import_title_cast_credits`.
+                        for id in [stub.id, title.id] {
+                            ctx.store
+                                .save(
+                                    format!("person-credits-added:{id}"),
+                                    (),
+                                    Duration::from_secs(24 * 3600),
+                                );
+                        }
+                    }
                     Ok(None) => {}
                     Err(error) => {
                         warn!(title = %stub.title, %error, "importing a person's title failed")
@@ -1334,6 +1341,141 @@ impl MediaResolveService {
             }
             debug!(%person_id, added, "person's titles imported");
             added
+        }))
+    }
+
+    /// Whether `person_id`'s titles were added in the last day, see
+    /// [`Self::import_person_credits`].
+    fn person_credits_imported(ctx: &AppContext, person_id: Uuid) -> bool {
+        ctx.store
+            .get::<()>(format!("person-credits-imported:{person_id}"))
+            .is_some()
+    }
+
+    /// A user opened `title_id` on their device `device_id`: when
+    /// `import.title_cast` or `import.title_directors` asks for it, adds the
+    /// titles of its top-billed cast (and directors) the same way as opening
+    /// each of their pages, so those pages are ready by the time one is tapped.
+    ///
+    /// Only an open that stands alone counts: when the device opens another
+    /// title within [`TITLE_OPEN_WINDOW`] before or after it (scrolling
+    /// through details, a client prefetching them), none of them does.
+    /// Movies and series only, and never a title a person import just
+    /// added, so imported titles can't fan out in turn. People are taken in
+    /// billing order and one at a time, each skipped before any request when
+    /// done in the last day, and at most [`MAX_TITLE_OPENS`] opens wait at
+    /// once: further ones are dropped, so the queue stays bounded.
+    /// Returns the task, which yields how many people it imported.
+    pub(crate) fn import_title_cast_credits(
+        ctx: &AppContext,
+        device_id: &str,
+        user_id: Uuid,
+        title_id: Uuid,
+        import: remux_sdks::remux::PersonCreditsImport,
+    ) -> Option<tokio::task::JoinHandle<usize>> {
+        #[derive(Clone, Copy)]
+        struct LastOpen {
+            title: Uuid,
+            at: std::time::Instant,
+            seq: u64,
+            alone: bool,
+        }
+        struct Waiting;
+        impl Drop for Waiting {
+            fn drop(&mut self) {
+                TITLE_OPENS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        static TITLE_OPENS: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        if import.title_cast == 0 && !import.title_directors {
+            return None;
+        }
+        let key = format!("title-open:{device_id}");
+        let last = ctx
+            .store
+            .get::<LastOpen>(key.clone())
+            .map(|l| *l);
+        let alone = match last {
+            // The same title fetched again (a client's second request for
+            // the full item) keeps what its first fetch was.
+            Some(l) if l.title == title_id => l.alone,
+            Some(l) => {
+                l.at.elapsed() >= TITLE_OPEN_WINDOW
+            }
+            None => true,
+        };
+        let seq = last.map_or(0, |l| l.seq + 1);
+        ctx.store
+            .save(
+                key.clone(),
+                LastOpen {
+                    title: title_id,
+                    at: std::time::Instant::now(),
+                    seq,
+                    alone,
+                },
+                TITLE_OPEN_WINDOW * 2,
+            );
+        if !alone
+            || ctx
+                .store
+                .get::<()>(format!("person-credits-added:{title_id}"))
+                .is_some()
+        {
+            return None;
+        }
+        if TITLE_OPENS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            >= MAX_TITLE_OPENS
+        {
+            TITLE_OPENS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            debug!(%title_id, "title-open import queue full, skipped");
+            return None;
+        }
+        let waiting = Waiting;
+        let ctx = ctx.clone();
+        Some(tokio::spawn(async move {
+            let _waiting = waiting;
+            tokio::time::sleep(TITLE_OPEN_WINDOW).await;
+            // Another title, or this one again (whose own task goes on), since.
+            if ctx
+                .store
+                .get::<LastOpen>(key)
+                .is_none_or(|l| l.seq != seq)
+            {
+                return 0;
+            }
+            let people = match title_cast(&ctx.db, title_id, import).await {
+                Ok(people) => people,
+                Err(error) => {
+                    warn!(%title_id, %error, "reading a title's cast failed");
+                    return 0;
+                }
+            };
+            let mut imported = 0;
+            for person_id in people {
+                if Self::person_credits_imported(&ctx, person_id) {
+                    continue;
+                }
+                let Ok(Some(person)) = db::Media::get_by_id(&ctx.db, &person_id).await
+                else {
+                    continue;
+                };
+                let (credits, _) = ctx
+                    .addons
+                    .person_credits(&person, &ctx, Some(user_id), None)
+                    .await;
+                // One person at a time: their titles queue up before the next
+                // person's, so the top-billed are ready first.
+                if let Some(task) =
+                    Self::import_person_credits(&ctx, person_id, &credits, import)
+                {
+                    let _ = task.await;
+                    imported += 1;
+                }
+            }
+            debug!(%title_id, imported, "title's cast imported");
+            imported
         }))
     }
 
@@ -1520,6 +1662,52 @@ impl FromRequestParts<AppState> for ResolvedItem {
 
         Ok(ResolvedItem(media))
     }
+}
+
+/// See [`MediaResolveService::import_title_cast_credits`].
+#[cfg(not(test))]
+const TITLE_OPEN_WINDOW: Duration = Duration::from_secs(5);
+#[cfg(test)]
+pub(crate) const TITLE_OPEN_WINDOW: Duration = Duration::from_millis(200);
+
+/// Title opens whose cast import may wait at once, see
+/// [`MediaResolveService::import_title_cast_credits`].
+const MAX_TITLE_OPENS: usize = 4;
+
+/// The people whose titles opening `title_id` imports: its top
+/// `import.title_cast` billed actors, then its directors when
+/// `import.title_directors`. Movies and series only.
+async fn title_cast(
+    db: &sqlx::SqlitePool,
+    title_id: Uuid,
+    import: remux_sdks::remux::PersonCreditsImport,
+) -> anyhow::Result<Vec<Uuid>> {
+    let mut people: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT mr.right_media_id FROM media_relations mr \
+         JOIN media t ON t.id = mr.left_media_id AND t.kind IN ('movie', 'series') \
+         WHERE mr.left_media_id = ? AND mr.role = 'actor' \
+         ORDER BY mr.weight IS NULL, mr.weight LIMIT ?",
+    )
+    .bind(title_id)
+    .bind(import.title_cast as i64)
+    .fetch_all(db)
+    .await?;
+    if import.title_directors {
+        let directors: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT mr.right_media_id FROM media_relations mr \
+             JOIN media t ON t.id = mr.left_media_id AND t.kind IN ('movie', 'series') \
+             WHERE mr.left_media_id = ? AND mr.role = 'director' ORDER BY mr.weight",
+        )
+        .bind(title_id)
+        .fetch_all(db)
+        .await?;
+        for d in directors {
+            if !people.contains(&d) {
+                people.push(d);
+            }
+        }
+    }
+    Ok(people)
 }
 
 #[cfg(test)]
