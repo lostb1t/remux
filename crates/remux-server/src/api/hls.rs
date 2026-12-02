@@ -114,9 +114,12 @@ async fn create_hls_session(
         video_codec_raw,
         &audio_codec_raw,
         false,
-        q.subtitle_method == Some(api::SubtitleDeliveryMethod::Encode)
-            && q.subtitle_stream_index
-                .is_some_and(|index| index >= 0),
+        burn_subtitle_requested(
+            video_codec_raw,
+            q.subtitle_method == Some(api::SubtitleDeliveryMethod::Encode)
+                && q.subtitle_stream_index
+                    .is_some_and(|index| index >= 0),
+        ),
     );
 
     if resolved_codecs.direct_play_only {
@@ -1289,6 +1292,19 @@ fn audio_track_changed(
     requested.is_some_and(|r| r >= 0) && session_index.or(mapped_index) != requested
 }
 
+/// Whether a subtitle should be burned into the video, which requires a video
+/// re-encode.
+///
+/// A `copy` request means copy: honouring `SubtitleMethod=Encode` there turns
+/// the original streams into a full transcode, and an AirPlay or HTML5 client
+/// that asked for the original streams has a receiver with nothing it can play.
+/// `build_hls_args` and `build_progressive_args` already ignore
+/// `burn_subtitle` for a copy video for the same reason, so only allow it when
+/// the client asked for an encode.
+pub(crate) fn burn_subtitle_requested(video_codec: &str, client_asked: bool) -> bool {
+    client_asked && !video_codec.eq_ignore_ascii_case("copy")
+}
+
 fn should_serve_ffmpeg_variant_playlist(
     is_live: bool,
     _use_fmp4: bool,
@@ -1525,7 +1541,21 @@ async fn serve_file_with_length(
     content_type: &str,
     if_none_match: Option<&str>,
 ) -> Result<Response<Body>> {
-    let file = tokio::fs::File::open(path).await?;
+    let file = match tokio::fs::File::open(path).await {
+        Ok(file) => file,
+        // A segment that is gone — not written yet, or cleaned up after a
+        // restart — is missing, not a server fault. A 500 tells the player the
+        // request is permanently broken, so it aborts the stream instead of
+        // retrying it.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(
+                anyhow::anyhow!("not found").context_not_found("segment not found")
+            );
+        }
+        Err(e) => {
+            return Err(anyhow::Error::from(e).context_internal("segment read failed"));
+        }
+    };
     let meta = file
         .metadata()
         .await?;
@@ -2013,6 +2043,19 @@ mod tests {
     use super::SegmentContainer::{Fmp4, Ts};
     use crate::playback::codec::CodecTarget;
     use remux_sdks::remux::VideoContainer;
+
+    /// A `copy` request means copy: burning a subtitle in needs a video
+    /// re-encode, so an AirPlay/HTML5 client that asked for the original
+    /// streams would be handed a full transcode its receiver cannot play.
+    #[test]
+    fn a_copy_request_is_never_reencoded_to_burn_a_subtitle_in() {
+        assert!(!super::burn_subtitle_requested("copy", true));
+        assert!(!super::burn_subtitle_requested("Copy", true));
+        assert!(!super::burn_subtitle_requested("copy", false));
+        // A client that asked for an encode still gets its subtitle burned in.
+        assert!(super::burn_subtitle_requested("h264", true));
+        assert!(!super::burn_subtitle_requested("h264", false));
+    }
 
     #[test]
     fn only_a_different_burned_in_subtitle_restarts_the_transcode() {
