@@ -841,4 +841,141 @@ mod tests {
         office.assert_hits(1);
         dark.assert_hits(1);
     }
+
+    /// A series the library gains after a refresh has its episodes read the
+    /// first time one is asked for, once; a failed read is not retried on
+    /// the next request, and a series the provider does not list costs no
+    /// provider call.
+    #[tokio::test]
+    async fn a_series_added_after_the_refresh_reads_its_episodes_on_demand() {
+        let (server, guard, token) = authenticated_server().await;
+        let ctx = guard
+            .0
+            .clone();
+        let provider = httpmock::MockServer::start();
+        mock_live(&provider);
+        provider.mock(|when, then| {
+            when.path("/player_api.php")
+                .query_param("action", "get_vod_streams");
+            then.status(200)
+                .json_body(json!([]));
+        });
+        provider.mock(|when, then| {
+            when.path("/player_api.php")
+                .query_param("action", "get_series");
+            then.status(200)
+                .json_body(json!([
+                    { "name": "The Office (US)", "series_id": 1, "tmdb": "2316", "last_modified": "100" },
+                    { "name": "Dark (2017)", "series_id": 2, "tmdb": "", "last_modified": "200" },
+                ]));
+        });
+        let office = provider.mock(|when, then| {
+            when.path("/player_api.php")
+                .query_param("action", "get_series_info")
+                .query_param("series_id", "1");
+            then.status(200)
+                .json_body(json!({ "episodes": { "1": [
+                    { "id": "11", "season": 1, "episode_num": 1, "title": "Pilot", "container_extension": "mkv" },
+                ] } }));
+        });
+        let dark = provider.mock(|when, then| {
+            when.path("/player_api.php")
+                .query_param("action", "get_series_info")
+                .query_param("series_id", "2");
+            then.status(500);
+        });
+        add_xtream(
+            &server,
+            &token,
+            &provider,
+            json!({ "vod_as_streams": true }),
+        )
+        .await;
+
+        // The library has no series yet: the refresh reads no episodes.
+        refresh(&ctx).await;
+        office.assert_hits(0);
+        dark.assert_hits(0);
+
+        let series = |title: &str, tmdb: i64, year: i32| db::Media {
+            id: Uuid::new_v4(),
+            kind: db::MediaKind::Series,
+            title: title.into(),
+            released_at: chrono::NaiveDate::from_ymd_opt(year, 3, 24)
+                .and_then(|d| d.and_hms_opt(0, 0, 0)),
+            external_ids: db::ExternalIds {
+                tmdb: Some(tmdb),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let the_office = series("The Office", 2316, 2005);
+        let dark_series = series("Dark", 70523, 2017);
+        let unlisted = series("Severance", 95396, 2022);
+        db::Media::insert(
+            &ctx.db,
+            &[the_office.clone(), dark_series.clone(), unlisted.clone()],
+        )
+        .await
+        .unwrap();
+        let addon = xtream_streams(&ctx).await;
+        let episode = |series: &db::Media, season: i64, number: i64| db::Media {
+            kind: db::MediaKind::Episode,
+            parent_idx: Some(season),
+            idx: Some(number),
+            grandparent_id: Some(series.id),
+            ..Default::default()
+        };
+        let streams = |media: db::Media| {
+            let (addon, ctx) = (addon.clone(), ctx.clone());
+            async move {
+                urls(
+                    addon
+                        .get_streams(&media, &ctx, None)
+                        .await
+                        .unwrap(),
+                )
+            }
+        };
+
+        let base = provider.base_url();
+        let pilot = [(
+            "Pilot".to_string(),
+            format!("{base}/series/user/pass/11.mkv"),
+        )];
+        assert_eq!(streams(episode(&the_office, 1, 1)).await, pilot);
+        office.assert_hits(1);
+        // Read once: later requests, for any episode, ask the provider nothing.
+        assert_eq!(streams(episode(&the_office, 1, 1)).await, pilot);
+        assert!(
+            streams(episode(&the_office, 2, 1))
+                .await
+                .is_empty()
+        );
+        office.assert_hits(1);
+
+        // A failed read answers nothing and is not repeated right away.
+        assert!(
+            streams(episode(&dark_series, 1, 1))
+                .await
+                .is_empty()
+        );
+        assert!(
+            streams(episode(&dark_series, 1, 1))
+                .await
+                .is_empty()
+        );
+        dark.assert_hits(1);
+
+        // Not on the provider's list: no provider call at all.
+        assert!(
+            streams(episode(&unlisted, 1, 1))
+                .await
+                .is_empty()
+        );
+
+        // The next refresh keeps what was read and lists the rest again.
+        refresh(&ctx).await;
+        assert_eq!(streams(episode(&the_office, 1, 1)).await, pilot);
+    }
 }

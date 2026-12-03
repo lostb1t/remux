@@ -414,6 +414,22 @@ impl AsRef<MatchKeys> for EpisodeRow {
     }
 }
 
+/// A stored provider series: its id, whether its episodes were read, and
+/// its match keys.
+#[derive(sqlx::FromRow)]
+struct SeriesRow {
+    series_id: String,
+    episodes_read: bool,
+    #[sqlx(flatten)]
+    keys: MatchKeys,
+}
+
+impl AsRef<MatchKeys> for SeriesRow {
+    fn as_ref(&self) -> &MatchKeys {
+        &self.keys
+    }
+}
+
 /// The library's series, reduced to what deciding which provider series to
 /// read episodes for needs.
 #[derive(Debug, Default)]
@@ -454,8 +470,9 @@ impl LibrarySeries {
     }
 }
 
-/// An Xtream add-on's series episodes, filled by Refresh IPTV for the
-/// series that match the library.
+/// An Xtream add-on's series and their episodes. Refresh IPTV stores every
+/// listed series and reads the episodes of those that match the library; a
+/// series that matches later has them read when first asked for.
 pub struct IptvSeries;
 
 impl IptvSeries {
@@ -528,11 +545,11 @@ impl IptvSeries {
             .begin()
             .await?;
         sqlx::query(
-            "INSERT INTO iptv_series (addon_id, series_id, tmdb_id, title_key, year, last_modified) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+            "INSERT INTO iptv_series (addon_id, series_id, tmdb_id, title_key, year, last_modified, episodes_read) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1) \
              ON CONFLICT (addon_id, series_id) DO UPDATE SET tmdb_id = excluded.tmdb_id, \
              title_key = excluded.title_key, year = excluded.year, \
-             last_modified = excluded.last_modified",
+             last_modified = excluded.last_modified, episodes_read = 1",
         )
         .bind(addon_id)
         .bind(&series.series_id)
@@ -542,23 +559,42 @@ impl IptvSeries {
         .bind(&series.last_modified)
         .execute(&mut *tx)
         .await?;
-        sqlx::query("DELETE FROM iptv_episodes WHERE addon_id = ?1 AND series_id = ?2")
-            .bind(addon_id)
-            .bind(&series.series_id)
-            .execute(&mut *tx)
+        Self::write_episodes(&mut tx, addon_id, &series.series_id, episodes).await?;
+        tx.commit()
             .await?;
-        for chunk in episodes.chunks(500) {
+        Ok(())
+    }
+
+    /// Store the provider's series list: each series' match keys, so a
+    /// library series can find its provider series without the list being
+    /// fetched again. Episodes are left as they are; unchanged rows are not
+    /// rewritten.
+    pub async fn save_list(
+        db: &SqlitePool,
+        addon_id: Uuid,
+        listed: &[crate::iptv::SeriesEntry],
+    ) -> Result<()> {
+        let mut tx = db
+            .begin()
+            .await?;
+        for chunk in listed.chunks(500) {
             let mut query = sqlx::QueryBuilder::new(
-                "INSERT INTO iptv_episodes (addon_id, series_id, season, episode, name, url) ",
+                "INSERT INTO iptv_series (addon_id, series_id, tmdb_id, title_key, year) ",
             );
-            query.push_values(chunk, |mut b, e| {
+            query.push_values(chunk, |mut b, s| {
+                let (title, _) = crate::iptv::xtream::split_title_year(&s.name);
                 b.push_bind(addon_id)
-                    .push_bind(&series.series_id)
-                    .push_bind(e.season)
-                    .push_bind(e.episode)
-                    .push_bind(&e.name)
-                    .push_bind(&e.url);
+                    .push_bind(&s.series_id)
+                    .push_bind(s.tmdb)
+                    .push_bind(crate::iptv::xtream::title_key(title))
+                    .push_bind(s.year);
             });
+            query.push(
+                " ON CONFLICT (addon_id, series_id) DO UPDATE SET tmdb_id = excluded.tmdb_id, \
+                 title_key = excluded.title_key, year = excluded.year \
+                 WHERE tmdb_id IS NOT excluded.tmdb_id OR title_key IS NOT excluded.title_key \
+                 OR year IS NOT excluded.year",
+            );
             query
                 .build()
                 .execute(&mut *tx)
@@ -566,6 +602,99 @@ impl IptvSeries {
         }
         tx.commit()
             .await?;
+        Ok(())
+    }
+
+    /// Provider series matching a library series (rules of
+    /// [`Self::find_episode`]) whose episodes were never read.
+    pub async fn unread(
+        db: &SqlitePool,
+        addon_id: Uuid,
+        series_tmdb: Option<i64>,
+        series_title: &str,
+        series_year: Option<i32>,
+    ) -> Result<Vec<String>> {
+        let key = series_year.and(crate::iptv::xtream::title_key(series_title));
+        if series_tmdb.is_none() && key.is_none() {
+            return Ok(vec![]);
+        }
+        let rows = sqlx::query_as::<_, SeriesRow>(
+            "SELECT series_id, episodes_read, tmdb_id, year FROM iptv_series \
+             WHERE addon_id = ?1 AND tmdb_id = ?2 \
+             UNION ALL \
+             SELECT series_id, episodes_read, tmdb_id, year FROM iptv_series \
+             WHERE addon_id = ?1 AND title_key = ?3 AND year = ?4 \
+             AND (?2 IS NULL OR tmdb_id IS NOT ?2)",
+        )
+        .bind(addon_id)
+        .bind(series_tmdb)
+        .bind(key)
+        .bind(series_year)
+        .fetch_all(db)
+        .await?;
+        Ok(matching(rows, series_tmdb, series_year)
+            .into_iter()
+            .filter(|r| !r.episodes_read)
+            .map(|r| r.series_id)
+            .collect())
+    }
+
+    /// Store the episodes of a listed series read on demand.
+    pub async fn save_episodes(
+        db: &SqlitePool,
+        addon_id: Uuid,
+        series_id: &str,
+        episodes: &[crate::iptv::EpisodeEntry],
+    ) -> Result<()> {
+        let mut tx = db
+            .begin()
+            .await?;
+        let listed = sqlx::query(
+            "UPDATE iptv_series SET episodes_read = 1 WHERE addon_id = ?1 AND series_id = ?2",
+        )
+        .bind(addon_id)
+        .bind(series_id)
+        .execute(&mut *tx)
+        .await?;
+        // Dropped from the list by a refresh meanwhile.
+        if listed.rows_affected() == 0 {
+            return Ok(());
+        }
+        Self::write_episodes(&mut tx, addon_id, series_id, episodes).await?;
+        tx.commit()
+            .await?;
+        Ok(())
+    }
+
+    /// Replace a series' episodes.
+    async fn write_episodes(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        addon_id: Uuid,
+        series_id: &str,
+        episodes: &[crate::iptv::EpisodeEntry],
+    ) -> Result<()> {
+        sqlx::query("DELETE FROM iptv_episodes WHERE addon_id = ?1 AND series_id = ?2")
+            .bind(addon_id)
+            .bind(series_id)
+            .execute(&mut **tx)
+            .await?;
+        for chunk in episodes.chunks(500) {
+            let mut query = sqlx::QueryBuilder::new(
+                "INSERT INTO iptv_episodes (addon_id, series_id, season, episode, name, url) ",
+            );
+            query.push_values(chunk, |mut b, e| {
+                b.push_bind(addon_id)
+                    .push_bind(series_id)
+                    .push_bind(e.season)
+                    .push_bind(e.episode)
+                    .push_bind(&e.name)
+                    .push_bind(&e.url);
+            });
+            query
+                .build()
+                .execute(&mut **tx)
+                .await?;
+        }
         Ok(())
     }
 
