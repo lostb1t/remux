@@ -1541,12 +1541,14 @@ async fn videos_stream_inner(
     let requested_audio_codec = q
         .audio_codec
         .clone();
-    let burn_subtitle_requested = q
-        .subtitle_method
-        .as_deref()
-        == Some("Encode")
-        && q.subtitle_stream_index
-            .is_some_and(|index| index >= 0);
+    let burn_subtitle_requested = crate::api::hls::burn_subtitle_requested(
+        requested_video_codec,
+        q.subtitle_method
+            .as_deref()
+            == Some("Encode")
+            && q.subtitle_stream_index
+                .is_some_and(|index| index >= 0),
+    );
     let source_audio = media
         .probe_data
         .as_ref()
