@@ -488,6 +488,144 @@ mod tests {
         assert_eq!(guide_id.as_deref(), Some("ch1"));
     }
 
+    /// Titles of the channels in the default channel list order.
+    async fn channel_titles(ctx: &AppContext) -> Vec<String> {
+        db::Media::get_by_filter(
+            &ctx.db,
+            &db::MediaFilter {
+                kind: Some(vec![db::MediaKind::TvChannel]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .records
+        .into_iter()
+        .map(|m| m.title)
+        .collect()
+    }
+
+    /// A provider whose category order and channel numbers disagree.
+    fn mock_categorised_live(provider: &httpmock::MockServer) {
+        provider.mock(|when, then| {
+            when.path("/player_api.php")
+                .query_param("action", "get_live_categories");
+            then.status(200)
+                .json_body(json!([
+                    { "category_id": "2", "category_name": "News" },
+                    { "category_id": "1", "category_name": "Sports" }
+                ]));
+        });
+        provider.mock(|when, then| {
+            when.path("/player_api.php")
+                .query_param("action", "get_live_streams");
+            then.status(200)
+                .json_body(json!([
+                    { "name": "Unlisted", "stream_id": 1, "num": 1 },
+                    { "name": "Sports 1", "stream_id": 2, "num": 2, "category_id": "1" },
+                    { "name": "News 4", "stream_id": 3, "num": 4, "category_id": "2" },
+                    { "name": "News 3", "stream_id": 4, "num": 3, "category_id": "2" }
+                ]));
+        });
+    }
+
+    /// By default channels are listed by channel number, as before.
+    #[tokio::test]
+    async fn channels_are_listed_by_number_by_default() {
+        let (server, guard, token) = authenticated_server().await;
+        let ctx = guard
+            .0
+            .clone();
+        let provider = httpmock::MockServer::start();
+        mock_categorised_live(&provider);
+        add_xtream(
+            &server,
+            &token,
+            &provider,
+            json!({ "enable_new_channels": true }),
+        )
+        .await;
+        refresh(&ctx).await;
+        assert_eq!(
+            channel_titles(&ctx).await,
+            ["Unlisted", "Sports 1", "News 3", "News 4"]
+        );
+    }
+
+    /// With Channel order Provider, an Xtream add-on lists channels by
+    /// category order, then channel number. An admin `sort_order` still wins.
+    #[tokio::test]
+    async fn xtream_provider_order_follows_categories_then_number() {
+        let (server, guard, token) = authenticated_server().await;
+        let ctx = guard
+            .0
+            .clone();
+        let provider = httpmock::MockServer::start();
+        mock_categorised_live(&provider);
+        add_xtream(
+            &server,
+            &token,
+            &provider,
+            json!({ "enable_new_channels": true, "channel_order": "provider" }),
+        )
+        .await;
+        refresh(&ctx).await;
+        assert_eq!(
+            channel_titles(&ctx).await,
+            ["News 3", "News 4", "Sports 1", "Unlisted"]
+        );
+
+        sqlx::query("UPDATE media SET sort_order = 1 WHERE title = 'Unlisted'")
+            .execute(&ctx.db)
+            .await
+            .unwrap();
+        refresh(&ctx).await;
+        assert_eq!(
+            channel_titles(&ctx).await,
+            ["Unlisted", "News 3", "News 4", "Sports 1"]
+        );
+    }
+
+    /// With Channel order Provider, an M3U add-on keeps the playlist's own
+    /// order, even where it interleaves groups.
+    #[tokio::test]
+    async fn m3u_provider_order_is_the_playlist_order() {
+        let (server, guard, token) = authenticated_server().await;
+        let ctx = guard
+            .0
+            .clone();
+        let provider = httpmock::MockServer::start();
+        provider.mock(|when, then| {
+            when.path("/list.m3u");
+            then.status(200)
+                .body(
+                    "#EXTM3U\n\
+                     #EXTINF:-1 tvg-chno=\"9\" group-title=\"News\",News 9\nhttp://s/1\n\
+                     #EXTINF:-1 tvg-chno=\"2\" group-title=\"Sports\",Sports 2\nhttp://s/2\n\
+                     #EXTINF:-1 tvg-chno=\"5\" group-title=\"News\",News 5\nhttp://s/3\n",
+                );
+        });
+        server
+            .post("/addons")
+            .add_header(
+                AUTHORIZATION,
+                HeaderValue::from_str(&auth_header_with_token(&token)).unwrap(),
+            )
+            .json(&json!({
+                "preset": { "kind": "iptv-m3u", "config": {
+                    "url": provider.url("/list.m3u"),
+                    "enable_new_channels": true,
+                    "channel_order": "provider",
+                } },
+                "name": "M3U",
+                "resources": ["catalog", "stream"],
+            }))
+            .await
+            .assert_status(http::StatusCode::CREATED);
+        refresh(&ctx).await;
+        assert_eq!(channel_titles(&ctx).await, ["News 9", "Sports 2", "News 5"]);
+    }
+
     async fn add_xtream(
         server: &axum_test::TestServer,
         token: &str,

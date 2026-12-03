@@ -32,12 +32,13 @@ pub struct XtreamCategory {
     pub category_name: Option<String>,
 }
 
-/// A category from `get_{live,vod,series}_categories`: its display name and
-/// the programme kind its name maps to, if any.
+/// A category from `get_{live,vod,series}_categories`: its display name, the
+/// programme kind its name maps to, if any, and its position in the list.
 #[derive(Debug, Clone)]
 pub struct Category {
     pub name: String,
     pub kind: Option<ProgramKind>,
+    pub rank: usize,
 }
 
 /// Fetch categories for `action` (`get_live_categories`, `get_vod_categories`
@@ -73,7 +74,8 @@ pub async fn fetch_xtream_categories(
 
 fn categories_by_id(cats: Vec<XtreamCategory>) -> HashMap<String, Category> {
     cats.into_iter()
-        .filter_map(|c| {
+        .enumerate()
+        .filter_map(|(rank, c)| {
             let id = json_value_to_string(
                 c.category_id
                     .as_ref()?,
@@ -82,7 +84,7 @@ fn categories_by_id(cats: Vec<XtreamCategory>) -> HashMap<String, Category> {
                 .category_name
                 .filter(|n| !n.is_empty())?;
             let kind = super::parse_program_kind(&name);
-            Some((id, Category { name, kind }))
+            Some((id, Category { name, kind, rank }))
         })
         .collect()
 }
@@ -92,12 +94,17 @@ fn categories_by_id(cats: Vec<XtreamCategory>) -> HashMap<String, Category> {
 ///
 /// Uses a streaming JSON visitor so only one `XtreamStream` exists in memory at
 /// a time — the full deserialized array is never materialised.
+///
+/// Channels come back in `get_live_streams` order, or with `by_category` in
+/// the provider's order: by the position of their category in `categories`
+/// (channels in no listed category last), then by `num` (unnumbered last).
 pub async fn fetch_xtream_channels(
     client: &reqwest::Client,
     server: &str,
     username: &str,
     password: &str,
     categories: &HashMap<String, Category>,
+    by_category: bool,
 ) -> Result<Vec<M3uChannel>> {
     let base = server
         .trim_end_matches('/')
@@ -135,7 +142,7 @@ pub async fn fetch_xtream_channels(
         }
 
         impl<'de> Visitor<'de> for StreamCollector {
-            type Value = Vec<M3uChannel>;
+            type Value = Vec<(Option<usize>, M3uChannel)>;
 
             fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
                 write!(f, "an array of Xtream stream objects")
@@ -144,9 +151,18 @@ pub async fn fetch_xtream_channels(
             fn visit_seq<A: SeqAccess<'de>>(
                 self,
                 mut seq: A,
-            ) -> Result<Vec<M3uChannel>, A::Error> {
+            ) -> Result<Self::Value, A::Error> {
                 let mut channels = Vec::new();
                 while let Some(stream) = seq.next_element::<XtreamStream>()? {
+                    let rank = stream
+                        .category_id
+                        .as_ref()
+                        .and_then(json_value_to_string)
+                        .and_then(|id| {
+                            self.categories
+                                .get(&id)
+                        })
+                        .map(|c| c.rank);
                     if let Some(ch) = stream_to_channel(
                         stream,
                         &self.base,
@@ -154,20 +170,35 @@ pub async fn fetch_xtream_channels(
                         &self.password,
                         &self.categories,
                     ) {
-                        channels.push(ch);
+                        channels.push((rank, ch));
                     }
                 }
                 Ok(channels)
             }
         }
 
-        de.deserialize_seq(StreamCollector {
+        let mut channels = de.deserialize_seq(StreamCollector {
             base,
             username,
             password,
             categories,
-        })
-        .map_err(anyhow::Error::from)
+        })?;
+        if by_category {
+            // Stable, so ties keep the provider's listing order.
+            channels.sort_by_key(|(rank, ch)| {
+                (
+                    rank.is_none(),
+                    *rank,
+                    ch.channel_number
+                        .is_none(),
+                    ch.channel_number,
+                )
+            });
+        }
+        Ok(channels
+            .into_iter()
+            .map(|(_, ch)| ch)
+            .collect())
     })
     .await?
 }
@@ -1075,6 +1106,7 @@ mod tests {
         assert_eq!(categories.len(), 2);
         assert_eq!(categories["7"].name, "Sports HD");
         assert_eq!(categories["12"].name, "Kids");
+        assert_eq!((categories["7"].rank, categories["12"].rank), (0, 1));
     }
 
     #[test]

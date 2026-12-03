@@ -2034,6 +2034,11 @@ pub struct Media {
     pub enabled: bool,
     /// User-defined display order for channels. Lower = earlier.
     pub sort_order: Option<i64>,
+    /// The channel's position in its provider's list, set by an IPTV import
+    /// when the add-on's Channel order is Provider; `None` otherwise. Orders
+    /// channels without a `sort_order` ahead of the channel number.
+    #[sqlx(default)]
+    pub channel_position: Option<i64>,
     /// User-defined name override; takes precedence over `title` for display.
     pub custom_name: Option<String>,
     /// Admin-pinned XMLTV channel id; the guide import uses it instead of
@@ -2961,9 +2966,9 @@ impl Media {
             collection_smart_filter, country, program_kind, collection_latest_auto_unplayed, collection_latest_sort_digital,
             collection_default_sort, collection_default_sort_order, collection_image_config,
             original_language, is_locked, locked_fields, album_kind, end_date,
-            user_id, public
+            user_id, public, channel_position
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, $51)
         ON CONFLICT (id) DO UPDATE SET
             title = excluded.title,
             kind = excluded.kind,
@@ -3006,6 +3011,7 @@ impl Media {
             live_end = excluded.live_end,
             tvg_id = excluded.tvg_id,
             channel_number = excluded.channel_number,
+            channel_position = excluded.channel_position,
             enabled = excluded.enabled,
             sort_order = excluded.sort_order,
             custom_name = excluded.custom_name,
@@ -3071,6 +3077,7 @@ impl Media {
         .bind(self.end_date)
         .bind(self.user_id)
         .bind(self.public)
+        .bind(self.channel_position)
         .execute(db)
         .await?;
 
@@ -3167,7 +3174,7 @@ impl Media {
                 id, title, kind, parent_id, idx, released_at, runtime,
                 rating_critic, rating_audience, description, trailers, stream_info, probe_data, promoted, collection_kind, collection_media_kind,
                 external_ids, external_ratings, created_at, updated_at, certification, certification_age, parent_idx,
-                live_start, live_end, tvg_id, channel_number, enabled, sort_order, custom_name, digital_released_at, status, grandparent_id, country, program_kind, collection_latest_auto_unplayed, collection_latest_sort_digital,
+                live_start, live_end, tvg_id, channel_number, channel_position, enabled, sort_order, custom_name, digital_released_at, status, grandparent_id, country, program_kind, collection_latest_auto_unplayed, collection_latest_sort_digital,
                 collection_default_sort, collection_default_sort_order,
                 original_language, is_locked, locked_fields, album_kind, end_date
             )",
@@ -3207,6 +3214,7 @@ impl Media {
                     .push_bind(&item.live_end)
                     .push_bind(&item.tvg_id)
                     .push_bind(&item.channel_number)
+                    .push_bind(&item.channel_position)
                     .push_bind(&item.enabled)
                     .push_bind(&item.sort_order)
                     .push_bind(&item.custom_name)
@@ -3288,7 +3296,7 @@ impl Media {
                 id, title, kind, parent_id, idx, released_at, runtime,
                 rating_critic, rating_audience, description, trailers, stream_info, probe_data, promoted, collection_kind, collection_media_kind,
                 external_ids, external_ratings, created_at, updated_at, certification, certification_age, parent_idx,
-                live_start, live_end, tvg_id, channel_number, enabled, sort_order, custom_name, digital_released_at, status, refreshed_at, grandparent_id, country, program_kind, collection_latest_auto_unplayed, collection_latest_sort_digital,
+                live_start, live_end, tvg_id, channel_number, channel_position, enabled, sort_order, custom_name, digital_released_at, status, refreshed_at, grandparent_id, country, program_kind, collection_latest_auto_unplayed, collection_latest_sort_digital,
                 collection_default_sort, collection_default_sort_order,
                 original_language, is_locked, locked_fields, album_kind, end_date
             )",
@@ -3326,6 +3334,7 @@ impl Media {
                     .push_bind(&item.live_end)
                     .push_bind(&item.tvg_id)
                     .push_bind(&item.channel_number)
+                    .push_bind(&item.channel_position)
                     .push_bind(&item.enabled)
                     .push_bind(&item.sort_order)
                     .push_bind(&item.custom_name)
@@ -3380,6 +3389,7 @@ impl Media {
                 live_end = excluded.live_end,
                 tvg_id = excluded.tvg_id,
                 channel_number = excluded.channel_number,
+                channel_position = excluded.channel_position,
                 status = COALESCE(excluded.status, media.status),
                 country = COALESCE(excluded.country, media.country),
                 refreshed_at = COALESCE(excluded.refreshed_at, media.refreshed_at),
@@ -6236,7 +6246,7 @@ impl Media {
                         }
                         api::ItemSortBy::Random => "RANDOM()".to_string(),
                         api::ItemSortBy::ChannelOrder => {
-                            format!("(sort_order IS NULL), COALESCE(sort_order, channel_number, 999999) {dir}, {title_sql} COLLATE NOCASE")
+                            format!("(sort_order IS NULL), COALESCE(sort_order, channel_position, channel_number, 999999) {dir}, {title_sql} COLLATE NOCASE")
                         }
                         api::ItemSortBy::DisplayOrder => {
                             format!("(sort_order IS NULL), COALESCE(sort_order, 999999) {dir}, {title_sql} COLLATE NOCASE")
@@ -6354,11 +6364,11 @@ impl Media {
             records_qb.push(" ORDER BY mr.weight ASC");
         } else if filter.sort_by_channel_order {
             records_qb.push(
-                " ORDER BY (SELECT COALESCE(c.sort_order, c.channel_number, 999999) FROM media c WHERE c.id = media.parent_id)",
+                " ORDER BY (SELECT COALESCE(c.sort_order, c.channel_position, c.channel_number, 999999) FROM media c WHERE c.id = media.parent_id)",
             );
         } else if is_channel_query {
             records_qb.push(
-                format!(" ORDER BY (sort_order IS NULL), COALESCE(sort_order, channel_number, 999999), {title_sql} COLLATE NOCASE"),
+                format!(" ORDER BY (sort_order IS NULL), COALESCE(sort_order, channel_position, channel_number, 999999), {title_sql} COLLATE NOCASE"),
             );
         } else if filter
             .title_contains
