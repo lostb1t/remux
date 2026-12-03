@@ -5848,12 +5848,24 @@ impl Media {
                                     .any(|k| matches!(k, MediaKind::Episode))
                         })
                         .unwrap_or(true);
+                    // People have no release date; in a query that mixes them with
+                    // dated kinds the filter must not drop them.
+                    let exempt_people = filter
+                        .kind
+                        .as_ref()
+                        .is_some_and(|k| k.contains(&MediaKind::Person));
+                    if exempt_people {
+                        qb.push(" AND (media.kind = 'person' OR (1 = 1");
+                    }
                     push_release_date_filter(
                         qb,
                         "media",
                         threshold,
                         needs_parent_fallback,
                     );
+                    if exempt_people {
+                        qb.push("))");
+                    }
                 }
             }
 
@@ -12920,6 +12932,86 @@ mod tests {
             titles.contains(&"Has Digital Release"),
             "movie with digital release date must be shown; got: {:?}",
             titles
+        );
+    }
+
+    /// A query mixing Movie and Person must keep people: they have no release
+    /// date, so the release-date filter would otherwise drop every one of them.
+    #[tokio::test]
+    async fn release_date_filter_keeps_people_in_mixed_kind_query() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        let now = chrono::Utc::now().naive_utc();
+
+        let ext_m = ExternalIds {
+            imdb: Some(NonEmptyString::try_new("tt9990101".to_string()).unwrap()),
+            ..Default::default()
+        };
+        let mut movie = Media {
+            id: uuid::Uuid::from(&MediaIdRaw {
+                kind: MediaKind::Movie,
+                external_ids: ext_m.clone(),
+                season: None,
+                episode: None,
+            }),
+            title: "Old Movie".to_string(),
+            kind: MediaKind::Movie,
+            external_ids: ext_m,
+            released_at: Some(now - chrono::Duration::days(730)),
+            ..Default::default()
+        };
+        movie
+            .save(db)
+            .await
+            .unwrap();
+
+        let ext_p = ExternalIds {
+            tmdb: Some(990101),
+            ..Default::default()
+        };
+        let mut person = Media {
+            id: uuid::Uuid::from(&MediaIdRaw {
+                kind: MediaKind::Person,
+                external_ids: ext_p.clone(),
+                season: None,
+                episode: None,
+            }),
+            title: "Some Person".to_string(),
+            kind: MediaKind::Person,
+            external_ids: ext_p,
+            ..Default::default()
+        };
+        person
+            .save(db)
+            .await
+            .unwrap();
+
+        let result = Media::get_by_filter(
+            db,
+            &MediaFilter {
+                kind: Some(vec![MediaKind::Movie, MediaKind::Person]),
+                digital_released_before: Some(now),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let titles: Vec<&str> = result
+            .records
+            .iter()
+            .map(|m| {
+                m.title
+                    .as_str()
+            })
+            .collect();
+        assert!(titles.contains(&"Old Movie"), "got: {titles:?}");
+        assert!(
+            titles.contains(&"Some Person"),
+            "person dropped: {titles:?}"
         );
     }
 
