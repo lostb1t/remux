@@ -1802,6 +1802,67 @@ mod tests {
         assert_eq!(channels("").await, vec!["Channel 1"]);
     }
 
+    /// A smart channel collection with a Tag rule lists the channels of that
+    /// IPTV group, in channel order, whether or not the client names the type.
+    #[tokio::test]
+    async fn a_smart_channel_collection_lists_its_group_in_channel_order() {
+        let (server, guard, token) = authenticated_server().await;
+        let db = &guard
+            .0
+            .db;
+        let auth = auth_header_with_token(&token);
+        for (number, group) in [(3, "News"), (1, "News"), (2, "Sports")] {
+            let mut channel =
+                insert_channel(db, &format!("Channel {number}"), number).await;
+            channel
+                .external_ids
+                .iptv_group = Some(group.to_string());
+            channel
+                .save(db)
+                .await
+                .unwrap();
+        }
+        let now = chrono::Utc::now().naive_utc();
+        let mut collection = db::Media {
+            title: "News".to_string(),
+            kind: db::MediaKind::Collection,
+            collection_kind: Some(db::CollectionKind::Smart),
+            collection_media_kind: Some(db::CollectionMediaKind::TvChannel),
+            collection_smart_filter: Some(CollectionFilter {
+                match_mode: FilterMatchMode::All,
+                groups: vec![FilterGroup {
+                    match_mode: FilterMatchMode::All,
+                    rules: vec![FilterRule::Tag {
+                        op: SetOp::Is,
+                        values: vec!["news".to_string()],
+                    }],
+                }],
+            }),
+            created_at: now,
+            updated_at: now,
+            ..Default::default()
+        };
+        collection
+            .save(db)
+            .await
+            .unwrap();
+
+        for types in ["", "&IncludeItemTypes=TvChannel"] {
+            let body: serde_json::Value = server
+                .get(&format!(
+                    "/Items?ParentId={}&SortBy=ChannelOrder{types}",
+                    collection.id
+                ))
+                .add_header(
+                    http::header::AUTHORIZATION,
+                    HeaderValue::from_str(&auth).unwrap(),
+                )
+                .await
+                .json();
+            assert_eq!(names(&body), vec!["Channel 1", "Channel 3"], "{types}");
+        }
+    }
+
     /// The guide id is set, trimmed and cleared like the custom name, and a
     /// patch without it keeps it.
     #[tokio::test]

@@ -220,6 +220,9 @@ pub fn db_media_kind_to_collection_type(
         db::CollectionMediaKind::Music => Some(CollectionType::Music),
         db::CollectionMediaKind::Collection => Some(CollectionType::Boxsets),
         db::CollectionMediaKind::Playlist => Some(CollectionType::Playlists),
+        // `livetv` would make clients open their Live TV page instead of
+        // listing the channels, so a channel collection gets no type.
+        db::CollectionMediaKind::TvChannel => None,
     }
 }
 
