@@ -790,7 +790,7 @@ pub struct ServerConfiguration {
     #[default(Some(false))]
     pub person_credits_import: Option<bool>,
     /// How many of the person's titles to add, most popular first; 0 adds
-    /// their whole filmography (default 20).
+    /// all of them, up to 200 per kind (default 20).
     #[default(Some(20))]
     pub person_credits_import_limit: Option<i64>,
     /// Also add the person's series, each with its seasons and episodes

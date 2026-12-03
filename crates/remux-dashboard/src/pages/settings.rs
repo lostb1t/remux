@@ -1513,7 +1513,7 @@ pub fn SearchSettingsCard(app_state: AppState) -> Element {
                                 },
                             }
                             p { class: "field-hint",
-                                "Their most popular titles first. 0 adds their whole filmography. Default: 20."
+                                "Their most popular titles first. 0 adds all of them, up to 200 movies and 200 series. Default: 20."
                             }
                         }
                         div { class: "form-field",
