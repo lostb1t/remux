@@ -200,8 +200,38 @@ pub struct IptvVersion {
     /// The provider's name for it, shown as the version's name.
     pub name: String,
     pub url: String,
+    /// Unix time the panel added it.
+    pub added: Option<i64>,
+    /// Frame width from the panel's media info (episodes only).
+    pub width: Option<i64>,
+    /// The provider's name for the series, whose tags (e.g. an audio
+    /// language) apply to each episode (episodes only).
+    pub series_name: Option<String>,
     #[sqlx(flatten)]
     keys: MatchKeys,
+}
+
+#[cfg(test)]
+impl IptvVersion {
+    pub(crate) fn for_test(
+        name: &str,
+        url: &str,
+        added: Option<i64>,
+        width: Option<i64>,
+        series_name: Option<&str>,
+    ) -> Self {
+        Self {
+            name: name.to_string(),
+            url: url.to_string(),
+            added,
+            width,
+            series_name: series_name.map(str::to_string),
+            keys: MatchKeys {
+                tmdb: None,
+                year: None,
+            },
+        }
+    }
 }
 
 impl AsRef<MatchKeys> for IptvVersion {
@@ -256,10 +286,12 @@ pub struct IptvVod;
 impl IptvVod {
     /// Two index searches, one per rule; the second skips rows the first
     /// already returned.
-    const FIND_SQL: &str = "SELECT name, url, tmdb_id, year FROM iptv_items \
+    const FIND_SQL: &str = "SELECT name, url, added, NULL AS width, NULL AS series_name, \
+         tmdb_id, year FROM iptv_items \
          WHERE addon_id = ?1 AND kind = 'movie' AND tmdb_id = ?2 \
          UNION ALL \
-         SELECT name, url, tmdb_id, year FROM iptv_items \
+         SELECT name, url, added, NULL AS width, NULL AS series_name, \
+         tmdb_id, year FROM iptv_items \
          WHERE addon_id = ?1 AND kind = 'movie' AND title_key = ?3 AND year = ?4 \
          AND (?2 IS NULL OR tmdb_id IS NOT ?2)";
 
@@ -283,6 +315,11 @@ impl IptvVod {
             hasher.update(
                 e.year
                     .map_or(i64::MIN, i64::from)
+                    .to_le_bytes(),
+            );
+            hasher.update(
+                e.added
+                    .unwrap_or(i64::MIN)
                     .to_le_bytes(),
             );
             for field in [&e.name, &e.url] {
@@ -317,7 +354,7 @@ impl IptvVod {
             .await?;
         for chunk in entries.chunks(500) {
             let mut query = sqlx::QueryBuilder::new(
-                "INSERT INTO iptv_items (addon_id, kind, tmdb_id, title_key, year, name, url) ",
+                "INSERT INTO iptv_items (addon_id, kind, tmdb_id, title_key, year, name, url, added) ",
             );
             query.push_values(chunk, |mut b, e| {
                 let (title, _) = crate::iptv::xtream::split_title_year(&e.name);
@@ -327,7 +364,8 @@ impl IptvVod {
                     .push_bind(crate::iptv::xtream::title_key(title))
                     .push_bind(e.year)
                     .push_bind(&e.name)
-                    .push_bind(&e.url);
+                    .push_bind(&e.url)
+                    .push_bind(e.added);
             });
             query
                 .build()
@@ -412,6 +450,9 @@ struct EpisodeRow {
     read_modified: Option<String>,
     name: Option<String>,
     url: Option<String>,
+    added: Option<i64>,
+    width: Option<i64>,
+    series_name: Option<String>,
     #[sqlx(flatten)]
     keys: MatchKeys,
 }
@@ -462,13 +503,15 @@ impl IptvSeries {
     /// without the episode still comes back (episode columns NULL) so it
     /// keeps its precedence, and says whether its episodes are current.
     const FIND_SQL: &str = "SELECT s.series_id, s.episodes_read, s.last_modified, s.read_modified, \
-         e.name, e.url, s.tmdb_id, s.year FROM iptv_items s \
+         e.name, e.url, e.added, e.width, s.name AS series_name, \
+         s.tmdb_id, s.year FROM iptv_items s \
          LEFT JOIN iptv_items e ON e.kind = 'episode' AND e.addon_id = s.addon_id \
          AND e.series_id = s.series_id AND e.season = ?5 AND e.episode = ?6 \
          WHERE s.addon_id = ?1 AND s.kind = 'series' AND s.tmdb_id = ?2 \
          UNION ALL \
          SELECT s.series_id, s.episodes_read, s.last_modified, s.read_modified, \
-         e.name, e.url, s.tmdb_id, s.year FROM iptv_items s \
+         e.name, e.url, e.added, e.width, s.name AS series_name, \
+         s.tmdb_id, s.year FROM iptv_items s \
          LEFT JOIN iptv_items e ON e.kind = 'episode' AND e.addon_id = s.addon_id \
          AND e.series_id = s.series_id AND e.season = ?5 AND e.episode = ?6 \
          WHERE s.addon_id = ?1 AND s.kind = 'series' AND s.title_key = ?3 AND s.year = ?4 \
@@ -489,7 +532,7 @@ impl IptvSeries {
         for chunk in listed.chunks(500) {
             let mut query = sqlx::QueryBuilder::new(
                 "INSERT INTO iptv_items \
-                 (addon_id, kind, series_id, tmdb_id, title_key, year, last_modified) ",
+                 (addon_id, kind, series_id, tmdb_id, title_key, year, last_modified, name) ",
             );
             query.push_values(chunk, |mut b, s| {
                 let (title, _) = crate::iptv::xtream::split_title_year(&s.name);
@@ -499,14 +542,17 @@ impl IptvSeries {
                     .push_bind(s.tmdb)
                     .push_bind(crate::iptv::xtream::title_key(title))
                     .push_bind(s.year)
-                    .push_bind(&s.last_modified);
+                    .push_bind(&s.last_modified)
+                    .push_bind(&s.name);
             });
             query.push(
                 " ON CONFLICT (addon_id, series_id) WHERE kind = 'series' DO UPDATE SET \
                  tmdb_id = excluded.tmdb_id, title_key = excluded.title_key, \
-                 year = excluded.year, last_modified = excluded.last_modified \
+                 year = excluded.year, last_modified = excluded.last_modified, \
+                 name = excluded.name \
                  WHERE tmdb_id IS NOT excluded.tmdb_id OR title_key IS NOT excluded.title_key \
-                 OR year IS NOT excluded.year OR last_modified IS NOT excluded.last_modified",
+                 OR year IS NOT excluded.year OR last_modified IS NOT excluded.last_modified \
+                 OR name IS NOT excluded.name",
             );
             query
                 .build()
@@ -613,7 +659,8 @@ impl IptvSeries {
         .await?;
         for chunk in episodes.chunks(500) {
             let mut query = sqlx::QueryBuilder::new(
-                "INSERT INTO iptv_items (addon_id, kind, series_id, season, episode, name, url) ",
+                "INSERT INTO iptv_items \
+                 (addon_id, kind, series_id, season, episode, name, url, added, width) ",
             );
             query.push_values(chunk, |mut b, e| {
                 b.push_bind(addon_id)
@@ -622,7 +669,9 @@ impl IptvSeries {
                     .push_bind(e.season)
                     .push_bind(e.episode)
                     .push_bind(&e.name)
-                    .push_bind(&e.url);
+                    .push_bind(&e.url)
+                    .push_bind(e.added)
+                    .push_bind(e.width);
             });
             query
                 .build()
@@ -679,6 +728,9 @@ impl IptvSeries {
                     .push(IptvVersion {
                         name,
                         url,
+                        added: row.added,
+                        width: row.width,
+                        series_name: row.series_name,
                         keys: row.keys,
                     });
             }
@@ -716,6 +768,7 @@ mod tests {
             url: format!("http://vod/{name}"),
             tmdb,
             year,
+            added: None,
         }
     }
 
@@ -996,7 +1049,62 @@ mod tests {
             episode,
             name: name.into(),
             url: format!("http://ep/{name}"),
+            added: None,
+            width: None,
         }
+    }
+
+    #[tokio::test]
+    async fn versions_come_back_with_their_added_time_width_and_series_name() {
+        let db = migrated("sqlite::memory:").await;
+        let addon = some_addon(&db).await;
+        let mut movie = vod("Coco (Lat)", Some(354912), Some(2017));
+        movie.added = Some(1_700_000_000);
+        IptvVod::replace(&db, addon, &[movie])
+            .await
+            .unwrap();
+        let found = IptvVod::find(&db, addon, Some(354912), "Coco", Some(2017))
+            .await
+            .unwrap();
+        assert_eq!(
+            (
+                found[0].added,
+                found[0].width,
+                found[0]
+                    .series_name
+                    .clone()
+            ),
+            (Some(1_700_000_000), None, None)
+        );
+
+        let mut pilot = ep(1, 1, "Pilot");
+        pilot.added = Some(5);
+        pilot.width = Some(1920);
+        IptvSeries::save_list(
+            &db,
+            addon,
+            &[series("9", "Friends (Lat)", Some(1668), None)],
+        )
+        .await
+        .unwrap();
+        IptvSeries::save_episodes(&db, addon, &at("9", "1"), &[pilot])
+            .await
+            .unwrap();
+        let found =
+            IptvSeries::find_episode(&db, addon, Some(1668), "Friends", None, 1, 1)
+                .await
+                .unwrap()
+                .versions;
+        assert_eq!(
+            (
+                found[0].added,
+                found[0].width,
+                found[0]
+                    .series_name
+                    .as_deref()
+            ),
+            (Some(5), Some(1920), Some("Friends (Lat)"))
+        );
     }
 
     async fn episode_names(
