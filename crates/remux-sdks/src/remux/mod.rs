@@ -6102,6 +6102,10 @@ pub struct SearchHintsQuery {
     pub include_media: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_option_bool_from_anything")]
     pub include_artists: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_option_bool_from_anything")]
+    pub include_genres: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_option_bool_from_anything")]
+    pub include_studios: Option<bool>,
 }
 
 #[dto]

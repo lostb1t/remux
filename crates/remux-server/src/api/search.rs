@@ -64,27 +64,55 @@ pub async fn search_hints(
     }))
 }
 
-/// The kinds a hints search covers. Explicit `IncludeItemTypes` win; otherwise
-/// Jellyfin's `IncludeMedia` / `IncludeArtists` / `IncludePeople` switches
-/// (all on by default) pick the media kinds, artists and people. `None` when
-/// every switch is off.
+/// The kinds a hints search covers, following Jellyfin's `SearchManager`.
+/// Kinds are the explicit `IncludeItemTypes`, or else the media kinds plus the
+/// genre, person, studio and artist kinds, each gated by its `Include*` switch
+/// (all on by default). `ExcludeItemTypes` and every kind whose switch is off
+/// are then removed, also from explicit types. `None` when nothing is left.
 fn hint_item_types(q: &api::SearchHintsQuery) -> Option<Vec<api::MediaType>> {
-    if let Some(types) = q
+    use api::MediaType as T;
+    let on = |switch: Option<bool>| switch != Some(false);
+    let mut switched: Vec<(bool, &[T])> = vec![
+        (
+            on(q.include_media),
+            &[
+                T::Movie,
+                T::Series,
+                T::Episode,
+                T::Audio,
+                T::MusicAlbum,
+                T::TvChannel,
+                T::TvProgram,
+            ],
+        ),
+        (on(q.include_genres), &[T::Genre, T::MusicGenre]),
+        (on(q.include_people), &[T::Person]),
+        (on(q.include_studios), &[T::Studio]),
+        (on(q.include_artists), &[T::MusicArtist]),
+    ];
+    let mut types = match q
         .include_item_types
         .clone()
         .filter(|t| !t.is_empty())
     {
-        return Some(types);
+        Some(explicit) => explicit,
+        None => switched
+            .iter()
+            .filter(|(enabled, _)| *enabled)
+            .flat_map(|(_, kinds)| {
+                kinds
+                    .iter()
+                    .cloned()
+            })
+            .collect(),
+    };
+    for (enabled, kinds) in switched.drain(..) {
+        if !enabled {
+            types.retain(|t| !kinds.contains(t));
+        }
     }
-    let mut types = api::GetItemsQuery::default().get_requested_item_types();
-    if q.include_media == Some(false) {
-        types.retain(|t| *t == api::MediaType::MusicArtist);
-    }
-    if q.include_artists == Some(false) {
-        types.retain(|t| *t != api::MediaType::MusicArtist);
-    }
-    if q.include_people != Some(false) {
-        types.push(api::MediaType::Person);
+    if let Some(exclude) = &q.exclude_item_types {
+        types.retain(|t| !exclude.contains(t));
     }
     (!types.is_empty()).then_some(types)
 }
@@ -171,32 +199,81 @@ mod tests {
     #[test]
     fn hint_item_types_follow_include_switches() {
         let all = types("searchTerm=x").unwrap();
-        assert!(all.contains(&MediaType::Person));
-        assert!(all.contains(&MediaType::Movie));
-        assert!(all.contains(&MediaType::MusicArtist));
+        for kind in [
+            MediaType::Person,
+            MediaType::Movie,
+            MediaType::MusicArtist,
+            MediaType::Genre,
+            MediaType::MusicGenre,
+            MediaType::Studio,
+        ] {
+            assert!(all.contains(&kind), "{kind:?}");
+        }
 
         let no_people = types("searchTerm=x&IncludePeople=false").unwrap();
         assert!(!no_people.contains(&MediaType::Person));
         assert!(no_people.contains(&MediaType::Movie));
 
+        let no_genres = types("searchTerm=x&IncludeGenres=false").unwrap();
+        assert!(!no_genres.contains(&MediaType::Genre));
+        assert!(!no_genres.contains(&MediaType::MusicGenre));
+        assert!(no_genres.contains(&MediaType::Studio));
+
+        let no_studios = types("searchTerm=x&IncludeStudios=false").unwrap();
+        assert!(!no_studios.contains(&MediaType::Studio));
+        assert!(no_studios.contains(&MediaType::Genre));
+
+        // Without media, only the kinds whose switch is on remain.
+        let mut only = types("searchTerm=x&IncludeMedia=false").unwrap();
+        only.sort_by_key(|t| format!("{t:?}"));
         assert_eq!(
-            types("searchTerm=x&IncludeMedia=false&IncludeArtists=false"),
-            Some(vec![MediaType::Person])
+            only,
+            vec![
+                MediaType::Genre,
+                MediaType::MusicArtist,
+                MediaType::MusicGenre,
+                MediaType::Person,
+                MediaType::Studio
+            ]
         );
         assert_eq!(
-            types("searchTerm=x&includeMedia=false&includePeople=false"),
+            types(
+                "searchTerm=x&includeMedia=false&includeGenres=false&includeStudios=false&includePeople=false"
+            ),
             Some(vec![MediaType::MusicArtist])
         );
         assert_eq!(
             types(
-                "searchTerm=x&IncludeMedia=false&IncludeArtists=false&IncludePeople=false"
+                "searchTerm=x&IncludeMedia=false&IncludeArtists=false&IncludePeople=false&IncludeGenres=false&IncludeStudios=false"
             ),
             None
         );
-        // Explicit item types win over the switches.
+
+        // Explicit item types are kept, but a switch that is off still removes
+        // its kinds, and ExcludeItemTypes applies too.
         assert_eq!(
             types("searchTerm=x&IncludeItemTypes=Movie&IncludePeople=true"),
             Some(vec![MediaType::Movie])
+        );
+        assert_eq!(
+            types("searchTerm=x&IncludeItemTypes=Person&IncludePeople=false"),
+            None
+        );
+        assert_eq!(
+            types(
+                "searchTerm=x&IncludeItemTypes=Movie,Person,Studio&IncludePeople=false"
+            ),
+            Some(vec![MediaType::Movie, MediaType::Studio])
+        );
+        assert_eq!(
+            types(
+                "searchTerm=x&IncludeItemTypes=Genre,Studio&IncludeGenres=false&IncludeStudios=false"
+            ),
+            None
+        );
+        assert_eq!(
+            types("searchTerm=x&IncludeItemTypes=Movie,Person&ExcludeItemTypes=Movie"),
+            Some(vec![MediaType::Person])
         );
     }
 
@@ -223,36 +300,70 @@ mod tests {
         .await
         .unwrap();
         let now = Utc::now().naive_utc();
-        let external_ids = ExternalIds {
-            imdb: Some(NonEmptyString::try_new("nm0001840".to_string()).unwrap()),
-            ..Default::default()
-        };
-        let mut person = db::Media {
-            id: Uuid::from(&MediaIdRaw {
-                kind: db::MediaKind::Person,
-                external_ids: external_ids.clone(),
-                season: None,
-                episode: None,
-            }),
-            title: "Hintperson Welkerton".to_string(),
-            kind: db::MediaKind::Person,
-            external_ids,
-            created_at: now,
-            updated_at: now,
-            ..Default::default()
-        };
-        person
-            .save(db)
-            .await
-            .unwrap();
+        for (kind, title, imdb) in [
+            (db::MediaKind::Person, "Hintperson Welkerton", "nm0001840"),
+            (db::MediaKind::Genre, "Hintgenre Welkerton", "gn0000001"),
+            (db::MediaKind::Studio, "Hintstudio Welkerton", "co0000001"),
+        ] {
+            let external_ids = ExternalIds {
+                imdb: Some(NonEmptyString::try_new(imdb.to_string()).unwrap()),
+                ..Default::default()
+            };
+            let mut media = db::Media {
+                id: Uuid::from(&MediaIdRaw {
+                    kind: kind.clone(),
+                    external_ids: external_ids.clone(),
+                    season: None,
+                    episode: None,
+                }),
+                title: title.to_string(),
+                kind,
+                external_ids,
+                created_at: now,
+                updated_at: now,
+                ..Default::default()
+            };
+            media
+                .save(db)
+                .await
+                .unwrap();
+        }
 
+        let all = vec![
+            "Hintgenre Welkerton",
+            "Hintperson Welkerton",
+            "Hintstudio Welkerton",
+        ];
         for (params, expected) in [
-            (vec![], vec!["Hintperson Welkerton"]),
+            (vec![], all.clone()),
+            (vec![("IncludePeople", "true")], all.clone()),
             (
-                vec![("IncludePeople", "true")],
-                vec!["Hintperson Welkerton"],
+                vec![("IncludePeople", "false")],
+                vec!["Hintgenre Welkerton", "Hintstudio Welkerton"],
             ),
-            (vec![("IncludePeople", "false")], vec![]),
+            (
+                vec![("IncludeGenres", "false")],
+                vec!["Hintperson Welkerton", "Hintstudio Welkerton"],
+            ),
+            (
+                vec![("IncludeStudios", "false")],
+                vec!["Hintgenre Welkerton", "Hintperson Welkerton"],
+            ),
+            (
+                vec![("IncludeMedia", "false"), ("IncludePeople", "false")],
+                vec!["Hintgenre Welkerton", "Hintstudio Welkerton"],
+            ),
+            (
+                vec![
+                    ("IncludeItemTypes", "Person,Studio"),
+                    ("IncludePeople", "false"),
+                ],
+                vec!["Hintstudio Welkerton"],
+            ),
+            (
+                vec![("IncludeItemTypes", "Person"), ("IncludePeople", "false")],
+                vec![],
+            ),
         ] {
             let response: serde_json::Value = server
                 .get("/search/hints")
@@ -264,14 +375,14 @@ mod tests {
                 .add_query_params(&params)
                 .await
                 .json();
-            let people: Vec<&str> = response["SearchHints"]
+            let mut names: Vec<&str> = response["SearchHints"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .filter(|h| h["Type"] == "Person")
                 .filter_map(|h| h["Name"].as_str())
                 .collect();
-            assert_eq!(people, expected, "{params:?}");
+            names.sort();
+            assert_eq!(names, expected, "{params:?}");
         }
     }
 }
