@@ -5848,24 +5848,21 @@ impl Media {
                                     .any(|k| matches!(k, MediaKind::Episode))
                         })
                         .unwrap_or(true);
-                    // People have no release date; in a query that mixes them with
-                    // dated kinds the filter must not drop them.
-                    let exempt_people = filter
-                        .kind
-                        .as_ref()
-                        .is_some_and(|k| k.contains(&MediaKind::Person));
-                    if exempt_people {
-                        qb.push(" AND (media.kind = 'person' OR (1 = 1");
-                    }
+                    // Only dated kinds carry a release date (matches
+                    // `release_date_applies` in `get_by_jellyfin_filter`); people,
+                    // collections, artists, playlists, folders, channels etc. must
+                    // not be dropped by a query that mixes them with dated kinds.
+                    qb.push(
+                        " AND (media.kind NOT IN \
+                         ('movie', 'series', 'season', 'episode') OR (1 = 1",
+                    );
                     push_release_date_filter(
                         qb,
                         "media",
                         threshold,
                         needs_parent_fallback,
                     );
-                    if exempt_people {
-                        qb.push("))");
-                    }
+                    qb.push("))");
                 }
             }
 
@@ -12935,10 +12932,10 @@ mod tests {
         );
     }
 
-    /// A query mixing Movie and Person must keep people: they have no release
-    /// date, so the release-date filter would otherwise drop every one of them.
+    /// A query mixing Movie with Person and BoxSet must keep them: they have no
+    /// release date, so the release-date filter would otherwise drop them.
     #[tokio::test]
-    async fn release_date_filter_keeps_people_in_mixed_kind_query() {
+    async fn release_date_filter_keeps_undated_kinds_in_mixed_kind_query() {
         let (_server, guard) = crate::integration_test::new_test_server()
             .await
             .unwrap();
@@ -12990,10 +12987,35 @@ mod tests {
             .await
             .unwrap();
 
+        let ext_c = ExternalIds {
+            tmdb: Some(990102),
+            ..Default::default()
+        };
+        let mut boxset = Media {
+            id: uuid::Uuid::from(&MediaIdRaw {
+                kind: MediaKind::Collection,
+                external_ids: ext_c.clone(),
+                season: None,
+                episode: None,
+            }),
+            title: "Some BoxSet".to_string(),
+            kind: MediaKind::Collection,
+            external_ids: ext_c,
+            ..Default::default()
+        };
+        boxset
+            .save(db)
+            .await
+            .unwrap();
+
         let result = Media::get_by_filter(
             db,
             &MediaFilter {
-                kind: Some(vec![MediaKind::Movie, MediaKind::Person]),
+                kind: Some(vec![
+                    MediaKind::Movie,
+                    MediaKind::Person,
+                    MediaKind::Collection,
+                ]),
                 digital_released_before: Some(now),
                 ..Default::default()
             },
@@ -13012,6 +13034,10 @@ mod tests {
         assert!(
             titles.contains(&"Some Person"),
             "person dropped: {titles:?}"
+        );
+        assert!(
+            titles.contains(&"Some BoxSet"),
+            "undated boxset dropped: {titles:?}"
         );
     }
 
