@@ -113,9 +113,6 @@ jobs:
   build-dashboard:
     name: Build dashboard
     runs-on: ubuntu-latest
-    env:
-      SCCACHE_GHA_ENABLED: "true"
-      RUSTC_WRAPPER: "sccache"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -125,9 +122,6 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
-
-      - name: Set up sccache
-        uses: mozilla-actions/sccache-action@v0.0.9
 
       - name: Cache cargo build
         uses: Swatinem/rust-cache@v2
@@ -196,8 +190,6 @@ jobs:
     name: Build server (${{ matrix.os_name }}-${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
     env:
-      SCCACHE_GHA_ENABLED: "true"
-      RUSTC_WRAPPER: "sccache"
       # Keep bundled C code (jemalloc, sqlite, ...) on baseline x86-64 so the
       # binary runs on CPUs without AVX/BMI2 (e.g. Celeron J4125).
       CFLAGS_x86_64_unknown_linux_gnu: "-march=x86-64 -mtune=generic"
@@ -224,9 +216,6 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-
-      - name: Set up sccache
-        uses: mozilla-actions/sccache-action@v0.0.9
 
       - name: Cache cargo build
         uses: Swatinem/rust-cache@v2
@@ -257,8 +246,6 @@ jobs:
     needs: [build-dashboard, build-jellyfin-web, fetch-remux-web]
     runs-on: ${{ matrix.os }}
     env:
-      SCCACHE_GHA_ENABLED: "true"
-      RUSTC_WRAPPER: "sccache"
       # Keep bundled C code (jemalloc, sqlite, ...) on baseline x86-64 so the
       # binary runs on CPUs without AVX/BMI2 (e.g. Celeron J4125).
       CFLAGS_x86_64_unknown_linux_gnu: "-march=x86-64 -mtune=generic"
@@ -303,15 +290,13 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
         with:
-          # Windows stays on 1.99 for now: with Cargo 1.100's per-unit build
-          # dirs, sccache expands Cargo's @argfile into a rustc command line
-          # past Windows' 32K limit (os error 206). Back to stable once an
-          # sccache release fixes that.
-          toolchain: ${{ matrix.os == 'windows-latest' && '1.99' || 'stable' }}
+          toolchain: stable
           targets: ${{ matrix.target }}
 
-      - name: Set up sccache
-        uses: mozilla-actions/sccache-action@v0.0.9
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: desktop-${{ matrix.target }}
 
       - name: Install cargo-binstall
         uses: cargo-bins/cargo-binstall@main
