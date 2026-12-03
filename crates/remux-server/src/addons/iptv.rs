@@ -16,28 +16,41 @@ use crate::{AppContext, db, iptv};
 
 const IPTV_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
-/// How many `get_series_info` requests a refresh keeps in flight.
+/// How many `get_series_info` requests a refresh keeps in flight, and how
+/// many provider reads one stream request starts at most.
 const SERIES_INFO_CONCURRENCY: usize = 4;
 
-/// How long an episode request waits for its series' episodes to be read.
-const EPISODES_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long a stream request waits for the provider reads it needs.
+const READ_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// How long before a series read on request is tried again, so a failing
+/// How long before a provider read on request is tried again, so a failing
 /// provider isn't asked on every request.
-const EPISODES_RETRY_AFTER: std::time::Duration =
-    std::time::Duration::from_secs(15 * 60);
+const READ_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
-/// A series' episode read on request, shared by every request that needs it:
-/// `true` when the episodes were stored.
-type EpisodeRead = futures::future::Shared<futures::future::BoxFuture<'static, bool>>;
+/// What a stream request reads from the provider when its index can't
+/// answer yet.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum ProviderRead {
+    /// A series' episodes (`get_series_info`).
+    Episodes(String),
+    /// A VOD movie's details (`get_vod_info`), for its TMDB id.
+    VodDetails(String),
+}
 
-/// (add-on, provider series) -> its read on request and when it started,
-/// kept [`EPISODES_RETRY_AFTER`]. Requests meanwhile wait on the same read,
-/// or get its result at once when it finished, so a series is read once and
-/// a failed read is not repeated before then.
-static EPISODE_READS: std::sync::LazyLock<
+/// A provider read on request, shared by every request that needs it:
+/// `true` when its answer was stored.
+type SharedRead = futures::future::Shared<futures::future::BoxFuture<'static, bool>>;
+
+/// (add-on, read) -> the read and when it started, kept
+/// [`READ_RETRY_AFTER`]. Requests meanwhile wait on the same read, or get its
+/// result at once when it finished, so each is made once and a failed read
+/// is not repeated before then.
+static PROVIDER_READS: std::sync::LazyLock<
     std::sync::Mutex<
-        std::collections::HashMap<(Uuid, String), (std::time::Instant, EpisodeRead)>,
+        std::collections::HashMap<
+            (Uuid, ProviderRead),
+            (std::time::Instant, SharedRead),
+        >,
     >,
 > = std::sync::LazyLock::new(Default::default);
 
@@ -535,38 +548,33 @@ impl IptvAddon {
         Ok(episodes)
     }
 
-    /// Read the episodes of the given provider series on request: their
-    /// episodes were never read, or the provider changed the series since.
-    /// A series already read (or being read) in the last
-    /// [`EPISODES_RETRY_AFTER`] is not read again; the request waits on that
-    /// read instead. At most [`SERIES_INFO_CONCURRENCY`] new reads start per
-    /// request, and the request waits at most [`EPISODES_WAIT`]. A slower
-    /// read still completes; if it stores anything, `media_id`'s recorded
-    /// fetch from this add-on is forgotten, so the next request asks again
-    /// instead of keeping the empty answer for the stream TTL.
-    async fn read_episodes_now(
+    /// Make the given provider reads on request, for library item
+    /// `media_id`. A read already made (or being made) in the last
+    /// [`READ_RETRY_AFTER`] is not made again; the request waits on it
+    /// instead. At most [`SERIES_INFO_CONCURRENCY`] new reads start per
+    /// request, and the request waits at most [`READ_WAIT`]. A slower read
+    /// still completes; if it stores anything, `media_id`'s recorded fetch
+    /// from this add-on is forgotten, so the next request asks again instead
+    /// of keeping the earlier answer for the stream TTL.
+    async fn read_now<T>(
         &self,
-        ctx: &AppContext,
         media_id: Uuid,
-        stale: Vec<db::SeriesRead>,
+        wanted: Vec<T>,
+        key: impl Fn(&T) -> ProviderRead,
+        start: impl Fn(T) -> SharedRead,
     ) {
         use futures::FutureExt;
         let now = std::time::Instant::now();
-        let reads: Vec<EpisodeRead> = {
-            let mut reads = EPISODE_READS
+        let reads: Vec<SharedRead> = {
+            let mut reads = PROVIDER_READS
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            reads.retain(|_, (at, _)| now.duration_since(*at) < EPISODES_RETRY_AFTER);
+            reads.retain(|_, (at, _)| now.duration_since(*at) < READ_RETRY_AFTER);
             let mut started = 0;
-            stale
+            wanted
                 .into_iter()
-                .filter_map(|series| {
-                    let key = (
-                        self.addon_id,
-                        series
-                            .series_id
-                            .clone(),
-                    );
+                .filter_map(|item| {
+                    let key = (self.addon_id, key(&item));
                     if let Some((_, read)) = reads.get(&key) {
                         return Some(read.clone());
                     }
@@ -574,7 +582,7 @@ impl IptvAddon {
                         return None;
                     }
                     started += 1;
-                    let read = self.spawn_episode_read(ctx, series);
+                    let read = start(item);
                     reads.insert(key, (now, read.clone()));
                     Some(read)
                 })
@@ -584,7 +592,7 @@ impl IptvAddon {
             return;
         }
         let all = futures::future::join_all(reads.clone());
-        if tokio::time::timeout(EPISODES_WAIT, all)
+        if tokio::time::timeout(READ_WAIT, all)
             .await
             .is_err()
         {
@@ -606,7 +614,7 @@ impl IptvAddon {
         &self,
         ctx: &AppContext,
         series: db::SeriesRead,
-    ) -> EpisodeRead {
+    ) -> SharedRead {
         use futures::FutureExt;
         let (db, addon_id) = (
             ctx.db
@@ -697,8 +705,19 @@ impl IptvAddon {
                 .stale
                 .is_empty()
         {
-            self.read_episodes_now(ctx, media.id, std::mem::take(&mut found.stale))
-                .await;
+            self.read_now(
+                media.id,
+                std::mem::take(&mut found.stale),
+                |series| {
+                    ProviderRead::Episodes(
+                        series
+                            .series_id
+                            .clone(),
+                    )
+                },
+                |series| self.spawn_episode_read(ctx, series),
+            )
+            .await;
             // Whatever was stored in time, also when another read is slower.
             found = find().await?;
         }
@@ -707,8 +726,54 @@ impl IptvAddon {
             .apply(found.versions))
     }
 
-    /// The add-on's VOD copies of a library movie, from the table Refresh
-    /// IPTV fills: one indexed query, no provider request.
+    /// Start reading one VOD movie's details in its own task, so it
+    /// completes whoever waits on it, and store the TMDB id they give (or
+    /// that they give none).
+    fn spawn_vod_details_read(&self, ctx: &AppContext, vod_id: String) -> SharedRead {
+        use futures::FutureExt;
+        let (db, addon_id) = (
+            ctx.db
+                .clone(),
+            self.addon_id,
+        );
+        let (user, pass) = self.credentials();
+        let (server, user, pass) = (
+            self.m3u_url
+                .clone(),
+            user.to_owned(),
+            pass.to_owned(),
+        );
+        let task = tokio::spawn(async move {
+            let read = async {
+                let tmdb =
+                    iptv::fetch_vod_tmdb(&IPTV_CLIENT, &server, &user, &pass, &vod_id)
+                        .await?;
+                let stored =
+                    db::IptvVod::save_details_tmdb(&db, addon_id, &vod_id, tmdb)
+                        .await?;
+                anyhow::Ok((tmdb, stored))
+            };
+            match read.await {
+                Ok((tmdb, stored)) => {
+                    debug!(addon = %addon_id, vod = %vod_id, ?tmdb, "read Xtream VOD details on request");
+                    stored
+                }
+                Err(e) => {
+                    debug!(addon = %addon_id, vod = %vod_id, error = %crate::playback::probe::redact_urls_in(&e.to_string()), "failed to read Xtream VOD details");
+                    false
+                }
+            }
+        });
+        task.map(|done| done.unwrap_or(false))
+            .boxed()
+            .shared()
+    }
+
+    /// The add-on's VOD copies of a library movie, from the index Refresh
+    /// IPTV fills: one indexed query. Only copies that match by title and
+    /// year alone, the list giving no TMDB id, have their details read from
+    /// the provider first (once per copy, ever), so a same-named film with
+    /// another id is not offered as a version.
     async fn vod_streams(
         &self,
         media: &db::Media,
@@ -717,19 +782,35 @@ impl IptvAddon {
         let year = media
             .released_at
             .map(|d| chrono::Datelike::year(&d));
-        let found = db::IptvVod::find(
-            &ctx.db,
-            self.addon_id,
-            media
-                .external_ids
-                .tmdb,
-            &media.title,
-            year,
-        )
-        .await?;
+        let find = || {
+            db::IptvVod::find(
+                &ctx.db,
+                self.addon_id,
+                media
+                    .external_ids
+                    .tmdb,
+                &media.title,
+                year,
+            )
+        };
+        let mut found = find().await?;
+        if !found
+            .unconfirmed
+            .is_empty()
+        {
+            self.read_now(
+                media.id,
+                std::mem::take(&mut found.unconfirmed),
+                |vod_id| ProviderRead::VodDetails(vod_id.clone()),
+                |vod_id| self.spawn_vod_details_read(ctx, vod_id),
+            )
+            .await;
+            // Whatever was stored in time, also when another read is slower.
+            found = find().await?;
+        }
         Ok(self
             .vod_versions
-            .apply(found))
+            .apply(found.versions))
     }
 }
 

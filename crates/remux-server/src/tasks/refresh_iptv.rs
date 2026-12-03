@@ -908,4 +908,137 @@ mod tests {
         office.assert_hits(2);
         listing.delete();
     }
+
+    /// A movie lookup that finds copies matching only by title and year, the
+    /// list giving no TMDB id, reads their details (`get_vod_info`) once:
+    /// a copy with the movie's id stays, one with another id is dropped, and
+    /// one whose details have no id either still matches by title and year.
+    /// The answers are kept on the rows across list refreshes; a failing read
+    /// is not repeated on the next request; a copy the list gives an id, or a
+    /// library movie without one, costs no read.
+    #[tokio::test]
+    async fn vod_details_confirm_a_title_and_year_match_on_request() {
+        let (server, guard, token) = authenticated_server().await;
+        let ctx = guard
+            .0
+            .clone();
+        let provider = httpmock::MockServer::start();
+        mock_live(&provider);
+        provider.mock(|when, then| {
+            when.path("/player_api.php")
+                .query_param("action", "get_series");
+            then.status(200)
+                .json_body(json!([]));
+        });
+        let list = |heat: &str| {
+            let heat = heat.to_string();
+            provider.mock(move |when, then| {
+                when.path("/player_api.php")
+                    .query_param("action", "get_vod_streams");
+                then.status(200)
+                    .json_body(json!([
+                        { "name": "Halloween (2018)", "stream_id": 1, "tmdb": "" },
+                        { "name": "Halloween (2018)", "stream_id": 2 },
+                        { "name": "Nosferatu (1922)", "stream_id": 3, "tmdb": "" },
+                        { "name": "Halloween (2018)", "stream_id": 4 },
+                        { "name": heat, "stream_id": 5, "tmdb": 949, "year": "1995" },
+                    ]));
+            })
+        };
+        let info = |id: &str, body: serde_json::Value| {
+            provider.mock(|when, then| {
+                when.path("/player_api.php")
+                    .query_param("action", "get_vod_info")
+                    .query_param("vod_id", id);
+                then.status(200)
+                    .json_body(body);
+            })
+        };
+        let right = info("1", json!({ "info": { "tmdb_id": "424139" } }));
+        let other = info("2", json!({ "info": { "tmdb_id": 1015 } }));
+        let no_id = info("3", json!({ "info": [] }));
+        let heat_info = info("5", json!({ "info": { "tmdb_id": "949" } }));
+        let failing = provider.mock(|when, then| {
+            when.path("/player_api.php")
+                .query_param("action", "get_vod_info")
+                .query_param("vod_id", "4");
+            then.status(500);
+        });
+        let mut listing = list("Heat");
+        add_xtream(
+            &server,
+            &token,
+            &provider,
+            json!({ "vod_as_streams": true }),
+        )
+        .await;
+        refresh(&ctx).await;
+        let reads = || [&right, &other, &no_id, &failing, &heat_info].map(|m| m.hits());
+        // The refresh reads no details.
+        assert_eq!(reads(), [0; 5]);
+
+        let addon = xtream_streams(&ctx).await;
+        let streams = |media: db::Media| {
+            let (addon, ctx) = (addon.clone(), ctx.clone());
+            async move {
+                urls(
+                    addon
+                        .get_streams(&media, &ctx, None)
+                        .await
+                        .unwrap(),
+                )
+            }
+        };
+        let base = provider.base_url();
+        let halloween = movie("Halloween", Some(424139), 2018);
+        let first = [(
+            "Halloween (2018)".to_string(),
+            format!("{base}/movie/user/pass/1.mp4"),
+        )];
+        // Only the copy whose details carry the movie's id is its version.
+        assert_eq!(streams(halloween.clone()).await, first);
+        assert_eq!(reads(), [1, 1, 0, 1, 0]);
+        // Asked once: the answers are stored, the failed read waits.
+        assert_eq!(streams(halloween.clone()).await, first);
+        assert_eq!(reads(), [1, 1, 0, 1, 0]);
+
+        // Details without an id: title and year still match.
+        let nosferatu = [(
+            "Nosferatu (1922)".to_string(),
+            format!("{base}/movie/user/pass/3.mp4"),
+        )];
+        assert_eq!(
+            streams(movie("Nosferatu", Some(653), 1922)).await,
+            nosferatu
+        );
+        assert_eq!(reads(), [1, 1, 1, 1, 0]);
+
+        // A copy the list gives the id, or a movie without one (title and
+        // year then, as before): no read.
+        assert_eq!(
+            streams(movie("Heat", Some(949), 1995))
+                .await
+                .len(),
+            1
+        );
+        assert_eq!(
+            streams(movie("Halloween", None, 2018))
+                .await
+                .len(),
+            3
+        );
+        assert_eq!(reads(), [1, 1, 1, 1, 0]);
+
+        // A changed list keeps the answers on the rows.
+        listing.delete();
+        listing = list("Heat (1995)");
+        refresh(&ctx).await;
+        assert_eq!(streams(halloween).await, first);
+        assert_eq!(
+            streams(movie("Nosferatu", Some(653), 1922)).await,
+            nosferatu
+        );
+        assert_eq!(reads(), [1, 1, 1, 1, 0]);
+        listing.delete();
+    }
 }

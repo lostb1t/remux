@@ -483,6 +483,8 @@ pub struct VodEntry {
     pub year: Option<i32>,
     /// Unix time the panel added it, used to keep the newest of near-identical copies.
     pub added: Option<i64>,
+    /// The provider's stream id, for `get_vod_info`.
+    pub vod_id: String,
 }
 
 /// The title key for matching: torznab's normalizer, so "Spider-Man: No Way
@@ -533,7 +535,7 @@ fn vod_to_entry(
         .name
         .clone()
         .filter(|n| !n.is_empty())?;
-    let (_, url) = vod_stream_url(&v, base, username, password)?;
+    let (vod_id, url) = vod_stream_url(&v, base, username, password)?;
     let year = v
         .year
         .as_ref()
@@ -560,6 +562,7 @@ fn vod_to_entry(
         name,
         url,
         year,
+        vod_id,
     })
 }
 
@@ -583,6 +586,50 @@ pub async fn fetch_vod_entries(
         move |vod| vod_to_entry(vod, &base, &user, &pass),
     )
     .await
+}
+
+#[derive(Debug, Deserialize)]
+struct XtreamVodInfo {
+    /// An object; panels without details for the movie send `[]`.
+    #[serde(default)]
+    info: serde_json::Value,
+}
+
+/// The TMDB id a VOD's details (`get_vod_info`) carry, for list entries
+/// without one.
+pub async fn fetch_vod_tmdb(
+    client: &reqwest::Client,
+    server: &str,
+    username: &str,
+    password: &str,
+    vod_id: &str,
+) -> Result<Option<i64>> {
+    let base = server.trim_end_matches('/');
+    let details = client
+        .get(format!(
+            "{base}/player_api.php?username={username}&password={password}&action=get_vod_info&vod_id={vod_id}"
+        ))
+        .timeout(std::time::Duration::from_secs(30))
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<XtreamVodInfo>()
+        .await?;
+    Ok(vod_info_tmdb(&details))
+}
+
+/// Either field may be present but empty, so each is tried on its own.
+fn vod_info_tmdb(details: &XtreamVodInfo) -> Option<i64> {
+    ["tmdb_id", "tmdb"]
+        .into_iter()
+        .find_map(|field| {
+            tmdb_field(
+                details
+                    .info
+                    .get(field),
+                None,
+            )
+        })
 }
 
 // ---------------------------------------------------------------------------
@@ -1159,6 +1206,28 @@ mod tests {
         .unwrap();
         assert_eq!(e.url, "http://p/movie/u/p/8.mp4");
         assert_eq!((e.tmdb, e.year), (None, Some(1995)));
+        assert_eq!(e.vod_id, "8");
+    }
+
+    #[test]
+    fn vod_details_give_the_tmdb_id_the_list_left_out() {
+        let tmdb =
+            |v: serde_json::Value| vod_info_tmdb(&serde_json::from_value(v).unwrap());
+        assert_eq!(
+            tmdb(serde_json::json!({"info": {"tmdb_id": "949"}, "movie_data": {}})),
+            Some(949)
+        );
+        assert_eq!(
+            tmdb(serde_json::json!({"info": {"tmdb": "", "tmdb_id": 949}})),
+            Some(949)
+        );
+        assert_eq!(
+            tmdb(serde_json::json!({"info": {"tmdb_id": "", "tmdb": "949"}})),
+            Some(949)
+        );
+        assert_eq!(tmdb(serde_json::json!({"info": {"tmdb_id": "0"}})), None);
+        assert_eq!(tmdb(serde_json::json!({"info": []})), None);
+        assert_eq!(tmdb(serde_json::json!({})), None);
     }
 
     #[test]
