@@ -279,18 +279,47 @@ fn matching<T: AsRef<MatchKeys>>(
         .collect()
 }
 
+/// A VOD movie row matched to a library movie.
+#[derive(sqlx::FromRow)]
+struct VodRow {
+    vod_id: Option<String>,
+    details_read: bool,
+    name: String,
+    url: String,
+    added: Option<i64>,
+    #[sqlx(flatten)]
+    keys: MatchKeys,
+}
+
+impl AsRef<MatchKeys> for VodRow {
+    fn as_ref(&self) -> &MatchKeys {
+        &self.keys
+    }
+}
+
+/// What the add-on has for a library movie.
+#[derive(Debug, Default)]
+pub struct VodLookup {
+    pub versions: Vec<IptvVersion>,
+    /// Stream ids of the copies that match a library movie with a TMDB id by
+    /// title and year only, the list giving none and their details
+    /// (`get_vod_info`) not read yet: they may be another film of that name.
+    pub unconfirmed: Vec<String>,
+}
+
 /// An Xtream add-on's VOD movies, filled by Refresh IPTV. Stored in
-/// `iptv_items`, the add-on's own index, as `kind = 'movie'`.
+/// `iptv_items`, the add-on's own index, as `kind = 'movie'`, one row per
+/// provider stream id.
 pub struct IptvVod;
 
 impl IptvVod {
     /// Two index searches, one per rule; the second skips rows the first
     /// already returned.
-    const FIND_SQL: &str = "SELECT name, url, added, NULL AS width, NULL AS series_name, \
+    const FIND_SQL: &str = "SELECT vod_id, details_read, name, url, added, \
          tmdb_id, year FROM iptv_items \
          WHERE addon_id = ?1 AND kind = 'movie' AND tmdb_id = ?2 \
          UNION ALL \
-         SELECT name, url, added, NULL AS width, NULL AS series_name, \
+         SELECT vod_id, details_read, name, url, added, \
          tmdb_id, year FROM iptv_items \
          WHERE addon_id = ?1 AND kind = 'movie' AND title_key = ?3 AND year = ?4 \
          AND (?2 IS NULL OR tmdb_id IS NOT ?2)";
@@ -322,7 +351,7 @@ impl IptvVod {
                     .unwrap_or(i64::MIN)
                     .to_le_bytes(),
             );
-            for field in [&e.name, &e.url] {
+            for field in [&e.name, &e.url, &e.vod_id] {
                 hasher.update((field.len() as u64).to_le_bytes());
                 hasher.update(field.as_bytes());
             }
@@ -330,8 +359,11 @@ impl IptvVod {
         format!("{:x}", hasher.finalize())
     }
 
-    /// Replace an add-on's VOD movies with `entries`. Writes nothing and
-    /// returns `false` when the list is the one already stored.
+    /// Store the provider's VOD list: each movie updated in place by its
+    /// stream id, keeping the TMDB id read from its details when the list
+    /// still has none, and movies no longer listed dropped. Unchanged rows
+    /// are not rewritten. Writes nothing and returns `false` when the list
+    /// is the one already stored.
     pub async fn replace(
         db: &SqlitePool,
         addon_id: Uuid,
@@ -348,18 +380,16 @@ impl IptvVod {
         let mut tx = db
             .begin()
             .await?;
-        sqlx::query("DELETE FROM iptv_items WHERE addon_id = ?1 AND kind = 'movie'")
-            .bind(addon_id)
-            .execute(&mut *tx)
-            .await?;
         for chunk in entries.chunks(500) {
             let mut query = sqlx::QueryBuilder::new(
-                "INSERT INTO iptv_items (addon_id, kind, tmdb_id, title_key, year, name, url, added) ",
+                "INSERT INTO iptv_items \
+                 (addon_id, kind, vod_id, tmdb_id, title_key, year, name, url, added) ",
             );
             query.push_values(chunk, |mut b, e| {
                 let (title, _) = crate::iptv::xtream::split_title_year(&e.name);
                 b.push_bind(addon_id)
                     .push_bind("movie")
+                    .push_bind(&e.vod_id)
                     .push_bind(e.tmdb)
                     .push_bind(crate::iptv::xtream::title_key(title))
                     .push_bind(e.year)
@@ -367,6 +397,53 @@ impl IptvVod {
                     .push_bind(&e.url)
                     .push_bind(e.added);
             });
+            // The list's TMDB id wins; without one, the id read from the
+            // details (if any) stays.
+            query.push(
+                " ON CONFLICT (addon_id, vod_id) WHERE kind = 'movie' DO UPDATE SET \
+                 tmdb_id = CASE WHEN excluded.tmdb_id IS NOT NULL THEN excluded.tmdb_id \
+                 WHEN details_read = 1 THEN tmdb_id END, \
+                 title_key = excluded.title_key, year = excluded.year, \
+                 name = excluded.name, url = excluded.url, added = excluded.added \
+                 WHERE (excluded.tmdb_id IS NOT NULL AND tmdb_id IS NOT excluded.tmdb_id) \
+                 OR (excluded.tmdb_id IS NULL AND details_read = 0 AND tmdb_id IS NOT NULL) \
+                 OR title_key IS NOT excluded.title_key OR year IS NOT excluded.year \
+                 OR name IS NOT excluded.name OR url IS NOT excluded.url \
+                 OR added IS NOT excluded.added",
+            );
+            query
+                .build()
+                .execute(&mut *tx)
+                .await?;
+        }
+        let listed: std::collections::HashSet<&str> = entries
+            .iter()
+            .map(|e| {
+                e.vod_id
+                    .as_str()
+            })
+            .collect();
+        let stored: Vec<String> = sqlx::query_scalar(
+            "SELECT vod_id FROM iptv_items WHERE addon_id = ?1 AND kind = 'movie'",
+        )
+        .bind(addon_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        let gone: Vec<&String> = stored
+            .iter()
+            .filter(|id| !listed.contains(id.as_str()))
+            .collect();
+        for chunk in gone.chunks(500) {
+            let mut query =
+                sqlx::QueryBuilder::new("DELETE FROM iptv_items WHERE addon_id = ");
+            query
+                .push_bind(addon_id)
+                .push(" AND kind = 'movie' AND vod_id IN (");
+            let mut ids = query.separated(", ");
+            for id in chunk {
+                ids.push_bind(*id);
+            }
+            query.push(")");
             query
                 .build()
                 .execute(&mut *tx)
@@ -383,6 +460,27 @@ impl IptvVod {
         tx.commit()
             .await?;
         Ok(true)
+    }
+
+    /// Record what a movie's details (`get_vod_info`) say its TMDB id is
+    /// (`None`: they have none either), so they are not read again. Returns
+    /// `false`, writing nothing, when the movie is no longer listed.
+    pub async fn save_details_tmdb(
+        db: &SqlitePool,
+        addon_id: Uuid,
+        vod_id: &str,
+        tmdb: Option<i64>,
+    ) -> Result<bool> {
+        let stored = sqlx::query(
+            "UPDATE iptv_items SET tmdb_id = COALESCE(tmdb_id, ?3), details_read = 1 \
+             WHERE addon_id = ?1 AND kind = 'movie' AND vod_id = ?2",
+        )
+        .bind(addon_id)
+        .bind(vod_id)
+        .bind(tmdb)
+        .execute(db)
+        .await?;
+        Ok(stored.rows_affected() > 0)
     }
 
     /// Drop everything the add-on's index holds: movies, series and
@@ -417,26 +515,52 @@ impl IptvVod {
     }
 
     /// The add-on's VOD copies of a library movie: matched by TMDB id, else
-    /// by normalized title and year. One indexed query.
+    /// by normalized title and year. One indexed query. `unconfirmed` names
+    /// the title-and-year matches whose details could still rule them out.
     pub async fn find(
         db: &SqlitePool,
         addon_id: Uuid,
         tmdb: Option<i64>,
         title: &str,
         year: Option<i32>,
-    ) -> Result<Vec<IptvVersion>> {
+    ) -> Result<VodLookup> {
         let key = year.and(crate::iptv::xtream::title_key(title));
         if tmdb.is_none() && key.is_none() {
-            return Ok(vec![]);
+            return Ok(VodLookup::default());
         }
-        let rows = sqlx::query_as::<_, IptvVersion>(Self::FIND_SQL)
+        let rows = sqlx::query_as::<_, VodRow>(Self::FIND_SQL)
             .bind(addon_id)
             .bind(tmdb)
             .bind(key)
             .bind(year)
             .fetch_all(db)
             .await?;
-        Ok(matching(rows, tmdb, year))
+        let mut lookup = VodLookup::default();
+        for row in matching(rows, tmdb, year) {
+            if tmdb.is_some()
+                && row
+                    .keys
+                    .tmdb
+                    .is_none()
+                && !row.details_read
+                && let Some(vod_id) = row.vod_id
+            {
+                lookup
+                    .unconfirmed
+                    .push(vod_id);
+            }
+            lookup
+                .versions
+                .push(IptvVersion {
+                    name: row.name,
+                    url: row.url,
+                    added: row.added,
+                    width: None,
+                    series_name: None,
+                    keys: row.keys,
+                });
+        }
+        Ok(lookup)
     }
 }
 
@@ -769,6 +893,7 @@ mod tests {
             tmdb,
             year,
             added: None,
+            vod_id: name.into(),
         }
     }
 
@@ -782,6 +907,7 @@ mod tests {
         IptvVod::find(db, addon, tmdb, title, year)
             .await
             .unwrap()
+            .versions
             .into_iter()
             .map(|v| v.name)
             .collect()
@@ -867,6 +993,98 @@ mod tests {
 
     /// An unchanged list is not written again; its hash lives in `settings`
     /// and goes with the list.
+    #[tokio::test]
+    async fn a_list_refresh_keeps_details_answers_and_drops_unlisted_copies() {
+        let db = migrated("sqlite::memory:").await;
+        let addon = some_addon(&db).await;
+        let unconfirmed = |tmdb| {
+            let db = db.clone();
+            async move {
+                IptvVod::find(&db, addon, tmdb, "Halloween", Some(2018))
+                    .await
+                    .unwrap()
+                    .unconfirmed
+            }
+        };
+        let list = [
+            vod("Halloween (2018)", None, Some(2018)),
+            VodEntry {
+                vod_id: "2".into(),
+                url: "http://vod/2".into(),
+                ..vod("Halloween (2018)", None, Some(2018))
+            },
+        ];
+        IptvVod::replace(&db, addon, &list)
+            .await
+            .unwrap();
+        let (a, b) = (&list[0].vod_id, &list[1].vod_id);
+        // Only a movie with a TMDB id has anything to confirm.
+        assert_eq!(unconfirmed(Some(424139)).await, [a.clone(), b.clone()]);
+        assert!(
+            unconfirmed(None)
+                .await
+                .is_empty()
+        );
+        assert!(
+            IptvVod::save_details_tmdb(&db, addon, a, Some(1015))
+                .await
+                .unwrap()
+        );
+        assert!(
+            IptvVod::save_details_tmdb(&db, addon, b, None)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !IptvVod::save_details_tmdb(&db, addon, "gone", None)
+                .await
+                .unwrap()
+        );
+        assert!(
+            unconfirmed(Some(424139))
+                .await
+                .is_empty()
+        );
+        let urls = || {
+            let db = db.clone();
+            async move {
+                IptvVod::find(&db, addon, Some(424139), "Halloween", Some(2018))
+                    .await
+                    .unwrap()
+                    .versions
+                    .into_iter()
+                    .map(|v| v.url)
+                    .collect::<Vec<_>>()
+            }
+        };
+        assert_eq!(urls().await, ["http://vod/2"]);
+
+        // Changed and refreshed: the answers stay with the stream ids.
+        let mut changed = list.clone();
+        changed[1].url = "http://vod/2.mkv".into();
+        IptvVod::replace(&db, addon, &changed)
+            .await
+            .unwrap();
+        assert_eq!(urls().await, ["http://vod/2.mkv"]);
+        assert!(
+            unconfirmed(Some(424139))
+                .await
+                .is_empty()
+        );
+        // The list's own id wins over the details'; an unlisted copy goes.
+        let relisted = [vod("Halloween (2018)", Some(424139), Some(2018))];
+        IptvVod::replace(&db, addon, &relisted)
+            .await
+            .unwrap();
+        assert_eq!(urls().await, ["http://vod/Halloween (2018)"]);
+        let rows: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM iptv_items WHERE kind = 'movie'")
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(rows, 1);
+    }
+
     #[tokio::test]
     async fn an_unchanged_vod_list_is_not_rewritten() {
         let db = migrated("sqlite::memory:").await;
@@ -1065,7 +1283,8 @@ mod tests {
             .unwrap();
         let found = IptvVod::find(&db, addon, Some(354912), "Coco", Some(2017))
             .await
-            .unwrap();
+            .unwrap()
+            .versions;
         assert_eq!(
             (
                 found[0].added,

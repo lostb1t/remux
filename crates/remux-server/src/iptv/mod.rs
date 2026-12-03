@@ -7,8 +7,8 @@ pub use m3u::{M3uChannel, parse_m3u_stream};
 pub use xmltv::{EpgChannel, XmltvItem, parse_xmltv};
 pub use xtream::{
     EpisodeEntry, SeriesEntry, VodEntry, fetch_series_entries, fetch_series_episodes,
-    fetch_series_list, fetch_vod_entries, fetch_vod_streams, fetch_xtream_categories,
-    fetch_xtream_channels,
+    fetch_series_list, fetch_vod_entries, fetch_vod_streams, fetch_vod_tmdb,
+    fetch_xtream_categories, fetch_xtream_channels,
 };
 
 use std::collections::{HashMap, HashSet};
