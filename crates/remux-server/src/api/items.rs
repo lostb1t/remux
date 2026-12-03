@@ -1481,6 +1481,18 @@ pub async fn items_flat(
             }
         }
     }
+    // Jellyfin's latest feeds the home screen from the libraries, never from
+    // people: an unscoped query sorted every row by DateCreated with no kind
+    // filter, so the people a metadata refresh had just added (their
+    // `created_at` is now) filled the rows where the movies and shows belong.
+    if q.parent_id
+        .is_none()
+        && q.include_item_types
+            .is_none()
+    {
+        let types = q.get_requested_item_types();
+        q.include_item_types = Some(types);
+    }
     if q.sort_by
         .is_none()
     {
@@ -8556,6 +8568,73 @@ mod tests {
                 })
                 .unwrap_or(false),
             "Season 1 must appear when browsing the series via its alias UUID"
+        );
+    }
+
+    // Regression: GET /items/latest with no ParentId sorted every row by
+    // DateCreated with no kind filter, so a person added last by a metadata
+    // refresh came first and filled the home screen's rows where the movies and
+    // shows belong (the Jellyfin Roku app showed only actors).
+    #[tokio::test]
+    async fn items_latest_without_parent_lists_no_people() {
+        let (server, guard, token) = authenticated_server().await;
+        let auth_hdr = auth_header_with_token(&token);
+        let db = &guard
+            .0
+            .db;
+        let mut movie =
+            insert_media(db, "A Movie", db::MediaKind::Movie, "tt8100001").await;
+        // A digital release a month ago: a movie with no digital date and a
+        // release inside the past year is hidden from browse, as a
+        // theatrical-only one.
+        let now = Utc::now().naive_utc();
+        movie.released_at = Some(now - chrono::Duration::days(365));
+        movie.digital_released_at = Some(now - chrono::Duration::days(30));
+        movie
+            .save(db)
+            .await
+            .unwrap();
+        // Sorts first unless people are excluded: `created_at` is now.
+        let person =
+            insert_media(db, "An Actor", db::MediaKind::Person, "tt8100002").await;
+        // Jellyfin serialises ids as hex without the dashes.
+        let movie_id = movie
+            .id
+            .simple()
+            .to_string();
+        let person_id = person
+            .id
+            .simple()
+            .to_string();
+
+        let resp = server
+            .get("/items/latest")
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth_hdr).unwrap(),
+            )
+            .add_query_params(&[("limit", "20")])
+            .await;
+
+        resp.assert_status_ok();
+        let body: serde_json::Value = resp.json();
+        // Latest answers with a bare array, as Jellyfin does.
+        let items = body
+            .as_array()
+            .or_else(|| body["Items"].as_array())
+            .expect("items array")
+            .clone();
+        let ids: Vec<&str> = items
+            .iter()
+            .filter_map(|i| i["Id"].as_str())
+            .collect();
+        assert!(
+            ids.contains(&movie_id.as_str()),
+            "the movie must be listed as latest: {ids:?} movie={movie_id} person={person_id}"
+        );
+        assert!(
+            !ids.contains(&person_id.as_str()),
+            "a person must never be listed as latest: {ids:?}"
         );
     }
 
