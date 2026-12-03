@@ -2222,7 +2222,7 @@ impl AddonService {
     /// real count as soon as that addon's own scan completes.
     const INDEX_ESTIMATE_FALLBACK: usize = 250;
 
-    fn indexable_addons(&self) -> Vec<AddonRuntime> {
+    pub fn indexable_addons(&self) -> Vec<AddonRuntime> {
         self.inner
             .load()
             .iter()
@@ -2241,8 +2241,18 @@ impl AddonService {
     /// `RefreshLibrary`'s overall progress total before `refresh_indexes` has
     /// actually run.
     pub async fn estimate_index_items(&self, ctx: &AppContext) -> usize {
+        self.estimate_index_items_of(ctx, &self.indexable_addons())
+            .await
+    }
+
+    /// `estimate_index_items` for the given addons only.
+    pub async fn estimate_index_items_of(
+        &self,
+        ctx: &AppContext,
+        addons: &[AddonRuntime],
+    ) -> usize {
         let mut total = 0usize;
-        for runtime in self.indexable_addons() {
+        for runtime in addons {
             let Some(index) = &runtime.index else {
                 continue;
             };
@@ -2268,7 +2278,19 @@ impl AddonService {
         item_progress: &ItemProgress,
         base: usize,
     ) -> Result<(usize, crate::tasks::LibraryChange)> {
-        let addons = self.indexable_addons();
+        self.refresh_indexes_of(ctx, self.indexable_addons(), item_progress, base)
+            .await
+    }
+
+    /// `refresh_indexes` for the given addons only (callers pass addons that
+    /// are enabled and keep an index; others are skipped).
+    pub async fn refresh_indexes_of(
+        &self,
+        ctx: &AppContext,
+        addons: Vec<AddonRuntime>,
+        item_progress: &ItemProgress,
+        base: usize,
+    ) -> Result<(usize, crate::tasks::LibraryChange)> {
         let mut change = crate::tasks::LibraryChange::Unchanged;
         info!(addons = addons.len(), "starting index refresh");
         let start = std::time::Instant::now();

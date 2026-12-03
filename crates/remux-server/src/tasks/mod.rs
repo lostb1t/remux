@@ -49,8 +49,10 @@ use purge_music::PurgeMusicTask;
 use purge_shows::PurgeShowsTask;
 pub(crate) use refresh_all_meta::RefreshAllMetaTask;
 use refresh_iptv::RefreshIptvTask;
+pub(crate) use refresh_library::queue_rescan;
 use refresh_library::{
     RefreshCatalogsTask, RefreshIndexesTask, RefreshLibraryTask, RefreshMetadataTask,
+    RescanAddonsTask,
 };
 use refresh_popularity::RefreshPopularityTask;
 
@@ -376,6 +378,9 @@ impl TaskService {
             .await?;
         service
             .register_task(Arc::new(RefreshIndexesTask))
+            .await?;
+        service
+            .register_task(Arc::new(RescanAddonsTask))
             .await?;
         service
             .register_task(Arc::new(RefreshMetadataTask))

@@ -299,6 +299,24 @@ impl AddonPreset for OpendalWebdavPreset {
                     default: Some(serde_json::Value::Bool(false)),
                     kind: AddonOptionType::Boolean,
                 },
+                AddonOption {
+                    id: crate::api::addon_rescan::RESCAN_SECRET_OPTION.to_string(),
+                    name: "Rescan secret".to_string(),
+                    description: Some(
+                        "Lets the WebDAV server's provider report new files: a POST to \
+                         /remux/addons/<addon id>/rescan?secret=<this secret> (or with an \
+                         X-Rescan-Secret header) rescans this addon's file index shortly \
+                         after. Unlike POST /ScheduledTasks/Running/RefreshIndexes, the \
+                         provider needs no admin API key (which would give full admin \
+                         access if it leaked), only this secret, which can do nothing but \
+                         trigger a rescan of this addon; bursts of calls are also merged \
+                         into one scan. Leave empty to disable."
+                            .to_string(),
+                    ),
+                    required: false,
+                    default: None,
+                    kind: AddonOptionType::Password,
+                },
             ],
         }
     }
