@@ -972,6 +972,36 @@ async fn items_playbackinfo_inner(
         media_sources.push(source);
     }
 
+    // A source whose video would have to be re-encoded — resolution, profile,
+    // level, bit depth — is not playable when video transcoding is disabled:
+    // the transcode URL copies the video instead, so a client that picks the
+    // highest resolution gets the very source it asked to downscale as-is (a
+    // 4K source on a 1080p device, playing at a few frames a second).
+    // Advertise only the sources this server can actually play; when every one
+    // of them needs a re-encode the list is left alone rather than making the
+    // item unplayable. Live channels are copied by design, so their list
+    // stands.
+    if !is_live && !playback_permissions.video_transcoding {
+        if media_sources
+            .iter()
+            .any(|source| playback_permissions.source_is_playable(source))
+        {
+            let mut kept_sources = Vec::with_capacity(media_sources.len());
+            let mut kept_extras = Vec::with_capacity(source_extras.len());
+            for (source, extras) in media_sources
+                .drain(..)
+                .zip(source_extras.drain(..))
+            {
+                if playback_permissions.source_is_playable(&source) {
+                    kept_sources.push(source);
+                    kept_extras.push(extras);
+                }
+            }
+            media_sources = kept_sources;
+            source_extras = kept_extras;
+        }
+    }
+
     // Append only after the real stream indexes are known. Each source gets
     // the subtitles fetched for its own release.
     let subtitle_languages = probe_cfg
