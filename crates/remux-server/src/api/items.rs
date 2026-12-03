@@ -1481,17 +1481,23 @@ pub async fn items_flat(
             }
         }
     }
-    // Jellyfin's latest feeds the home screen from the libraries, never from
-    // people: an unscoped query sorted every row by DateCreated with no kind
-    // filter, so the people a metadata refresh had just added (their
-    // `created_at` is now) filled the rows where the movies and shows belong.
+    // Jellyfin's latest feeds the home screen from the libraries' items,
+    // grouped into their series and albums, never from people, artists or
+    // live TV. We don't group, so an unscoped query lists the kinds grouping
+    // ends up showing, the same rows a library's own latest returns. Without
+    // this, whatever a metadata or EPG refresh had just created (people,
+    // artists, programs: their `created_at` is now) filled the rows where the
+    // movies and shows belong.
     if q.parent_id
         .is_none()
         && q.include_item_types
             .is_none()
     {
-        let types = q.get_requested_item_types();
-        q.include_item_types = Some(types);
+        q.include_item_types = Some(vec![
+            api::MediaType::Movie,
+            api::MediaType::Series,
+            api::MediaType::MusicAlbum,
+        ]);
     }
     if q.sort_by
         .is_none()
@@ -8597,6 +8603,12 @@ mod tests {
         // Sorts first unless people are excluded: `created_at` is now.
         let person =
             insert_media(db, "An Actor", db::MediaKind::Person, "tt8100002").await;
+        // Live TV is created in bulk by EPG refreshes too, and Jellyfin's
+        // latest never lists it.
+        let others = [
+            insert_media(db, "A Channel", db::MediaKind::TvChannel, "tt8100004").await,
+            insert_media(db, "A Program", db::MediaKind::TvProgram, "tt8100005").await,
+        ];
         // Jellyfin serialises ids as hex without the dashes.
         let movie_id = movie
             .id
@@ -8636,6 +8648,17 @@ mod tests {
             !ids.contains(&person_id.as_str()),
             "a person must never be listed as latest: {ids:?}"
         );
+        for other in &others {
+            let id = other
+                .id
+                .simple()
+                .to_string();
+            assert!(
+                !ids.contains(&id.as_str()),
+                "{} must never be listed as latest: {ids:?}",
+                other.kind
+            );
+        }
     }
 
     // Regression: GET /items/latest?parentId=<alias-uuid> used db::Media::get_by_id for the
