@@ -307,11 +307,13 @@ fn person_credit_titles(
 /// Talk and news shows: a guest spot there isn't part of a filmography.
 const NON_FILMOGRAPHY_TV_GENRES: [i64; 2] = [10767, 10763];
 
-/// At most this many titles per person, the most popular ones.
+/// At most this many titles per person and kind (movies, series), the most
+/// popular ones. Per kind, so a person with many series still gets their
+/// movies (a page's kind filter runs after this cut).
 const MAX_PERSON_CREDITS: usize = 200;
 
 /// A person's movies and shows, cast and crew, as stubs: one per title, the
-/// most popular ones, newest first.
+/// most popular ones of each kind, newest first.
 fn person_credit_stubs(credits: &sdks::tmdb::PersonCombinedCredits) -> Vec<db::Media> {
     use sdks::tmdb::CreditMediaType;
     let mut seen = BTreeSet::new();
@@ -343,7 +345,14 @@ fn person_credit_stubs(credits: &sdks::tmdb::PersonCombinedCredits) -> Vec<db::M
                     .unwrap_or(0.0),
             )
     });
-    picked.truncate(MAX_PERSON_CREDITS);
+    let mut per_kind: HashMap<bool, usize> = HashMap::new();
+    picked.retain(|c| {
+        let n = per_kind
+            .entry(c.media_type == CreditMediaType::Tv)
+            .or_default();
+        *n += 1;
+        *n <= MAX_PERSON_CREDITS
+    });
     let mut stubs: Vec<db::Media> = picked
         .into_iter()
         .filter_map(|c| match c.media_type {
@@ -4974,6 +4983,42 @@ mod tests {
         assert_eq!(count(with(Some(10))), 10);
         assert_eq!(count(with(Some(0))), 80);
         assert_eq!(count(with(Some(500))), 80);
+    }
+
+    /// The cap is per kind: a person with many popular series still gets up
+    /// to 200 movies, the most popular ones.
+    #[test]
+    fn person_credits_are_capped_per_kind() {
+        let credits: sdks::tmdb::PersonCombinedCredits =
+            serde_json::from_value(serde_json::json!({
+                "cast": (1..=300)
+                    .map(|id| serde_json::json!({
+                        "id": id, "media_type": "tv", "name": format!("Show {id}"),
+                        "first_air_date": "2000-01-01", "popularity": 2000 - id,
+                    }))
+                    .chain((1..=250).map(|id| serde_json::json!({
+                        "id": id, "media_type": "movie", "title": format!("Movie {id}"),
+                        "release_date": "2000-01-01", "popularity": 1000 - id,
+                    })))
+                    .collect::<Vec<_>>()
+            }))
+            .unwrap();
+        let stubs = person_credit_stubs(&credits);
+        let movies: Vec<_> = stubs
+            .iter()
+            .filter(|m| m.kind == db::MediaKind::Movie)
+            .collect();
+        assert_eq!(movies.len(), 200);
+        assert_eq!(stubs.len() - movies.len(), 200, "series");
+        assert!(
+            movies
+                .iter()
+                .all(|m| m
+                    .external_ids
+                    .tmdb
+                    .is_some_and(|id| id <= 200)),
+            "the most popular movies"
+        );
     }
 
     /// Without an aggregate cast a series keeps the cast from `credits`.
