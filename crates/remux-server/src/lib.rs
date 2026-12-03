@@ -671,6 +671,8 @@ pub struct Config {
     /// Base URL for remuxdb. When set, probe results are submitted after each live probe.
     #[serde(default = "default_remuxdb_url")]
     pub remuxdb_url: Option<String>,
+    /// Days of activity log kept (`ACTIVITY_LOG_RETENTION_DAYS`, default 90),
+    /// trimmed daily by Clean Cache Directory. `0` keeps every entry.
     #[serde(default = "default_activity_log_retention_days")]
     pub activity_log_retention_days: u32,
     #[serde(default = "default_jellyfin_version")]
