@@ -3895,13 +3895,16 @@ impl AddonService {
                     .map(|id| id.to_string())
                     .unwrap_or_default();
 
+                // The addon id alone doesn't tell two streams apart: every
+                // addon stream carries it. With nothing else to go on (an
+                // IPTV provider's copies of a title, say) fall back to the
+                // URL path, or every copy gets the same key and only the
+                // first is kept.
                 if filename.is_empty()
                     && size.is_empty()
                     && binge_group.is_empty()
                     && service_id.is_empty()
-                    && addon_id.is_empty()
                 {
-                    // Plain HTTP with no stable metadata — fall back to URL path.
                     let stable = url
                         .split('?')
                         .next()
@@ -6916,7 +6919,9 @@ mod tests {
     /// [`FixedStream::mode`]), and counts its fetches.
     struct FixedStream {
         url: &'static str,
-        /// 0 serves `url`, 1 serves nothing, 2 fails.
+        /// 0 serves `url`, 1 serves nothing, 2 fails, 3 serves two copies
+        /// (`url` and a second path) with no filename or size, like an IPTV
+        /// provider listing two versions of a title.
         mode: std::sync::atomic::AtomicU8,
         calls: std::sync::atomic::AtomicUsize,
     }
@@ -6955,6 +6960,17 @@ mod tests {
                     ..Default::default()
                 }]),
                 1 => Ok(vec![]),
+                3 => Ok([
+                    self.url
+                        .to_string(),
+                    format!("{}.copy", self.url),
+                ]
+                .into_iter()
+                .map(|url| crate::stream::StreamInfo {
+                    descriptor: crate::stream::StreamDescriptor::http(url),
+                    ..Default::default()
+                })
+                .collect()),
                 _ => Err(anyhow!("addon down")),
             }
         }
@@ -7036,6 +7052,26 @@ mod tests {
             .await
             .unwrap();
         (ids, stubs, movie.id)
+    }
+
+    // Regression: every addon stream carries its addon id, so a stream with no
+    // filename, size, binge group or service never fell back to its URL for
+    // its key. Two copies an addon listed got the same key, and only the
+    // first was kept (an IPTV provider's versions of a title, for one).
+    #[tokio::test]
+    async fn an_addons_copies_without_filenames_are_all_kept() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let (ids, stubs, movie) =
+            stream_fixture(ctx, &["http://iptv/movie/7.mkv"]).await;
+        let user = user_with_addons(ctx, "copies", &ids).await;
+        stubs[0].set_mode(3);
+        assert_eq!(
+            urls_for(ctx, movie, user).await,
+            ["http://iptv/movie/7.mkv", "http://iptv/movie/7.mkv.copy"]
+        );
     }
 
     /// A user whose `addon_users` override is `addons`, in that priority.
