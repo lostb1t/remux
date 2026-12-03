@@ -1388,6 +1388,9 @@ fn collection_item_filter(
                 Some(db::CollectionMediaKind::Playlist) => {
                     vec![db::MediaKind::Playlist]
                 }
+                Some(db::CollectionMediaKind::TvChannel) => {
+                    vec![db::MediaKind::TvChannel]
+                }
                 Some(db::CollectionMediaKind::Collection) => {
                     unreachable!("handled above")
                 }
