@@ -56,6 +56,19 @@ impl Task for CleanCacheDirectoryTask {
         _tasks: Arc<TaskService>,
         progress: ProgressReporter,
     ) -> Result<LibraryChange> {
+        let library = ctx
+            .config
+            .data_dir
+            .join("meta")
+            .join("library");
+        let rows = super::orphan_images::sweep_orphan_image_rows(&ctx.db).await?;
+        let folders = super::orphan_images::sweep_orphan_image_folders(
+            &ctx.db,
+            &library,
+            super::orphan_images::GRACE,
+        )
+        .await?;
+        info!(rows, folders, "swept orphaned images");
         let dirs = disk_cache_dirs(
             &ctx.config
                 .data_dir,
