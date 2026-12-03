@@ -59,6 +59,12 @@ pub const POPULARITY_RECENT_RELEASE_DAYS: i64 = 2 * 365;
 /// Every other title is re-synced once its metrics are this many days old.
 pub const POPULARITY_MAX_AGE_DAYS: i64 = 7;
 
+/// A scheduled refresh leaves out a season that isn't a series' last one
+/// once all its stored episodes aired more than this many days ago.
+pub const CLOSED_SEASON_DAYS: i64 = 30;
+/// ...and still walks every season of a series once per this many days.
+pub const SEASONS_WALK_DAYS: i64 = 30;
+
 #[derive(
     Default,
     strum_macros::EnumString,
@@ -7286,16 +7292,19 @@ impl Media {
         // field). They now only run nightly while a change is plausible, and
         // otherwise at most once per `REFRESH_BACKOFF_DAYS`.
         //  - Series: nightly when added recently, when it has no episodes
-        //    yet, or when an episode aired / airs within
-        //    `EPISODE_WINDOW_DAYS` of today. The episode lookup is an index
-        //    range scan on (kind, released_at) plus (kind, grandparent_id).
+        //    yet, or from the day before one of its stored episodes airs to
+        //    `EPISODE_AIRED_DAYS` after (most edits land around the air
+        //    date; a series announced long before is still caught by the
+        //    weekly refresh). The episode lookup is an index range scan on
+        //    (kind, released_at) plus (kind, grandparent_id).
         //  - Movies: nightly while recently added or while the release date
         //    is within `MOVIE_RELEASE_WINDOW_DAYS` of today; the older
         //    "released within a year" tail is refreshed weekly.
         // Never-refreshed items are always selected.
         const REFRESH_BACKOFF_DAYS: u32 = 7;
         const RECENTLY_ADDED_DAYS: u32 = 7;
-        const EPISODE_WINDOW_DAYS: u32 = 14;
+        const EPISODE_AIRS_IN_DAYS: u32 = 1;
+        const EPISODE_AIRED_DAYS: u32 = 2;
         const MOVIE_RELEASE_WINDOW_DAYS: u32 = 30;
         let changed_binds = changed
             .map(|c| (c.movies_json(), c.series_json(), c.refreshed_before_sql()));
@@ -7323,8 +7332,8 @@ impl Media {
                 OR id IN (
                   SELECT e.grandparent_id FROM media e
                   WHERE e.kind = 'episode'
-                    AND e.released_at >= datetime('now', '-{EPISODE_WINDOW_DAYS} days')
-                    AND e.released_at <= datetime('now', '+{EPISODE_WINDOW_DAYS} days')
+                    AND e.released_at >= datetime('now', '-{EPISODE_AIRED_DAYS} days')
+                    AND e.released_at <= datetime('now', '+{EPISODE_AIRS_IN_DAYS} days')
                 )
               )
             )
@@ -7395,6 +7404,37 @@ impl Media {
             .await?;
 
         Ok((rows, total))
+    }
+
+    /// Whether a scheduled refresh of `series_id` should walk every season:
+    /// never done yet, or last done more than `SEASONS_WALK_DAYS` ago.
+    pub async fn seasons_walk_due(db: &SqlitePool, series_id: Uuid) -> bool {
+        sqlx::query_scalar::<_, bool>(&format!(
+            "SELECT seasons_walked_at IS NULL \
+                 OR datetime(seasons_walked_at) < datetime('now', '-{SEASONS_WALK_DAYS} days') \
+             FROM media WHERE id = ?"
+        ))
+        .bind(series_id)
+        .fetch_optional(db)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(true)
+    }
+
+    /// Records that a refresh just walked every season of `series_id`.
+    pub async fn mark_seasons_walked(db: &SqlitePool, series_id: Uuid) -> Result<()> {
+        let _permit = DB_WRITE_SEMAPHORE
+            .acquire()
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE media SET seasons_walked_at = datetime('now') WHERE id = ?",
+        )
+        .bind(series_id)
+        .execute(db)
+        .await?;
+        Ok(())
     }
 
     /// The TMDB ids of the titles in `changed` that are still not refreshed
@@ -13515,15 +13555,17 @@ mod tests {
             (id, ext)
         };
 
-        // (series imdb, refreshed days ago, optional episode air offset in days)
+        // (series imdb, refreshed days ago, optional episode air offset in hours)
         let mut series_ids = Vec::new();
         for (imdb, refreshed, ep_offset) in [
-            ("tt9991001", Some(2), Some(-100)), // dormant, fresh
-            ("tt9991002", Some(8), Some(-100)), // dormant, stale
-            ("tt9991003", Some(2), Some(5)),    // episode airing in 5 days
-            ("tt9991004", Some(2), Some(-3)),   // episode aired 3 days ago
-            ("tt9991005", Some(2), None),       // no episodes yet
-            ("tt9991006", None, Some(-100)),    // never refreshed
+            ("tt9991001", Some(2), Some(-2400)), // dormant, fresh
+            ("tt9991002", Some(8), Some(-2400)), // dormant, stale
+            ("tt9991003", Some(2), Some(5 * 24)), // episode airing in 5 days
+            ("tt9991004", Some(2), Some(-3 * 24)), // episode aired 3 days ago
+            ("tt9991005", Some(2), None),        // no episodes yet
+            ("tt9991006", None, Some(-2400)),    // never refreshed
+            ("tt9991007", Some(2), Some(20)),    // episode airing tomorrow
+            ("tt9991008", Some(2), Some(-36)),   // episode aired yesterday
         ] {
             let (id, ext) = make_id(MediaKind::Series, imdb);
             let mut series = Media {
@@ -13559,7 +13601,7 @@ mod tests {
                     grandparent_id: Some(id),
                     idx: Some(1),
                     parent_idx: Some(1),
-                    released_at: Some(now + days(off)),
+                    released_at: Some(now + chrono::Duration::hours(off)),
                     created_at: now - days(300),
                     refreshed_at: Some(now - days(2)),
                     ..Default::default()
@@ -13616,12 +13658,20 @@ mod tests {
             "dormant series refreshed 8 days ago must be selected"
         );
         assert!(
-            ids.contains(&series_ids[2]),
-            "series with an episode airing in 5 days must be selected"
+            !ids.contains(&series_ids[2]),
+            "series with an episode airing in 5 days waits for its weekly refresh"
         );
         assert!(
-            ids.contains(&series_ids[3]),
-            "series with an episode aired 3 days ago must be selected"
+            !ids.contains(&series_ids[3]),
+            "series with an episode aired 3 days ago waits for its weekly refresh"
+        );
+        assert!(
+            ids.contains(&series_ids[6]),
+            "series with an episode airing tomorrow must be selected"
+        );
+        assert!(
+            ids.contains(&series_ids[7]),
+            "series with an episode aired yesterday must be selected"
         );
         assert!(
             ids.contains(&series_ids[4]),
