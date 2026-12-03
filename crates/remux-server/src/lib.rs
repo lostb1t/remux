@@ -27,6 +27,7 @@ pub mod sdks {
     pub use remux_sdks::*;
 }
 mod addons;
+mod analytics;
 pub mod api;
 mod common;
 pub mod jellyfin_client;
@@ -400,6 +401,8 @@ pub async fn init_app(
             .await?;
     }
 
+    analytics::spawn(ctx.clone());
+
     let state = AppState {
         ctx: ctx.clone(),
         tasks: task_service,
@@ -675,6 +678,33 @@ pub struct Config {
     /// tracing spans to. `None` (the default) disables tracing export
     /// entirely — normal log output is unaffected either way.
     pub otlp_endpoint: Option<String>,
+    /// Anonymous analytics (`ANALYTICS_ENABLED`), sent once a day: server id, version,
+    /// OS/arch and the number of movies, series and tracks. On by default.
+    #[serde(default = "default_analytics_enabled")]
+    pub analytics_enabled: bool,
+    /// Where the analytics are sent (`ANALYTICS_ENDPOINT`).
+    #[serde(default = "default_analytics_endpoint")]
+    pub analytics_endpoint: String,
+}
+
+/// Off in this crate's unit tests, so they never ping the real endpoint.
+fn default_analytics_enabled() -> bool {
+    !cfg!(test)
+}
+
+fn default_analytics_endpoint() -> String {
+    "https://analytics.1632022.xyz/api/event".to_string()
+}
+
+impl Config {
+    /// The analytics endpoint, or `None` when analytics are off. Test and
+    /// benchmark harnesses (`disable_startup_tasks`) never send it.
+    pub fn analytics_url(&self) -> Option<String> {
+        (self.analytics_enabled && !self.disable_startup_tasks).then(|| {
+            self.analytics_endpoint
+                .clone()
+        })
+    }
 }
 
 fn default_jellyfin_version() -> String {
@@ -839,6 +869,8 @@ impl Default for Config {
             log_file_max_files: default_log_file_max_files(),
             log_file_retention_days: default_log_file_retention_days(),
             otlp_endpoint: None,
+            analytics_enabled: default_analytics_enabled(),
+            analytics_endpoint: default_analytics_endpoint(),
         }
         .resolve()
     }

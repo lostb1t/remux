@@ -83,6 +83,10 @@ File logging is enabled by default and writes daily rolling logs under `<data_di
 
 The dashboard log endpoint requires an administrator session and redacts common credential-shaped values, but arbitrary log content can still contain sensitive information. Treat logs as sensitive and do not rely on redaction as a complete secret scanner.
 
+### Anonymous analytics
+
+At startup and then once a day, Remux sends anonymous analytics: a hash of the server's random id, the Remux version, the OS and CPU architecture, how many movies, series and audio tracks the library has, and whether RemuxDB is enabled. Nothing about users, titles or playback is sent. Set `ANALYTICS_ENABLED=false` to turn it off.
+
 ### Development
 
 Install cargo make
