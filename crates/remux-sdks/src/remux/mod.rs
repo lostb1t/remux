@@ -4663,6 +4663,19 @@ pub enum FilterRule {
     Upcoming {
         value: bool,
     },
+    /// Matches items whose release date is within the last `days` days and
+    /// not in the future, using the same effective release date as
+    /// `Upcoming` (digital release when known, else theatrical). Items
+    /// without a release date never match. Unlike the absolute `Year` rule,
+    /// the window moves with the calendar, so "new releases from the last
+    /// two years" needs no yearly hand edit.
+    ReleasedWithin {
+        days: i64,
+    },
+    /// Matches items added to the library within the last `days` days.
+    AddedWithin {
+        days: i64,
+    },
 }
 
 /// Whether all rules must match (AND) or any rule must match (OR).
