@@ -1827,6 +1827,11 @@ async fn videos_stream_inner(
         audio: FfmpegTrack::new(&audio_codec.clone(), source_audio_codec.as_deref()),
     });
 
+    let accelerator = hw_accel::for_source(
+        &encoding_opts,
+        source_video_codec.as_deref(),
+        source_video_stream.and_then(crate::playback::probe::stream_bit_depth),
+    );
     let params = crate::playback::engine::ProgressiveTranscodeParams {
         input_url: url,
         input_is_hls: media.probes_as_hls(),
@@ -1870,7 +1875,7 @@ async fn videos_stream_inner(
         hevc_copy_tag: q
             .video_codec_tag
             .clone(),
-        accelerator: hw_accel::from_encoding_opts(&encoding_opts),
+        accelerator,
         source_video_range_type,
         enable_tonemapping: encoding_opts
             .enable_tonemapping

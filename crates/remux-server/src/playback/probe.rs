@@ -482,6 +482,21 @@ impl FfprobeBool {
     }
 }
 
+/// A video stream's bit depth: its `BitDepth`, or else derived from its
+/// `PixelFormat` (remote probe data often carries only the latter, or a
+/// `BitDepth` of 0 for unknown).
+pub(crate) fn stream_bit_depth(stream: &remux_sdks::remux::MediaStream) -> Option<i64> {
+    stream
+        .bit_depth
+        .filter(|&d| d > 0)
+        .or_else(|| {
+            stream
+                .pixel_format
+                .as_deref()
+                .and_then(bit_depth_from_pix_fmt)
+        })
+}
+
 /// Derive bit depth from a pixel format string (e.g. "yuv420p10le" → 10, "yuv420p" → 8).
 pub(crate) fn bit_depth_from_pix_fmt(pix_fmt: &str) -> Option<i64> {
     // Check for explicit bit-depth suffixes: 9, 10, 12, 14, 16
@@ -1887,6 +1902,26 @@ mod probe_tests {
         assert_eq!(disposition.original, 1);
         let missing: FfprobeDisposition = serde_json::from_str("{}").unwrap();
         assert_eq!(missing.original, 0);
+    }
+
+    #[test]
+    fn stream_bit_depth_treats_zero_as_unknown() {
+        let stream =
+            |bit_depth, pixel_format: Option<&str>| remux_sdks::remux::MediaStream {
+                bit_depth,
+                pixel_format: pixel_format.map(Into::into),
+                ..Default::default()
+            };
+        assert_eq!(
+            stream_bit_depth(&stream(Some(0), Some("yuv420p10le"))),
+            Some(10)
+        );
+        assert_eq!(
+            stream_bit_depth(&stream(Some(8), Some("yuv420p10le"))),
+            Some(8)
+        );
+        assert_eq!(stream_bit_depth(&stream(None, Some("yuv420p"))), Some(8));
+        assert_eq!(stream_bit_depth(&stream(Some(0), None)), None);
     }
 
     #[test]
