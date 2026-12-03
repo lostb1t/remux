@@ -2,6 +2,7 @@ pub(crate) use crate::db;
 pub mod models;
 pub use models::*;
 
+pub mod addon_rescan;
 pub mod addons;
 pub mod api_keys;
 pub mod artists;
