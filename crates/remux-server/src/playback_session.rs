@@ -53,6 +53,41 @@ pub struct PlaybackSession {
 }
 
 impl PlaybackSession {
+    /// A session on its own device playing `media_source_id` of `item_id`.
+    #[cfg(test)]
+    pub(crate) fn playing_for_test(
+        play_session_id: &str,
+        item_id: Uuid,
+        media_source_id: Option<String>,
+    ) -> Self {
+        Self {
+            play_session_id: play_session_id.to_string(),
+            user_id: Uuid::nil(),
+            item_id,
+            media_source_id,
+            device_id: play_session_id.to_string(),
+            client_name: String::new(),
+            position_ticks: 0,
+            can_seek: true,
+            is_paused: false,
+            last_paused_at: None,
+            is_muted: false,
+            volume_level: None,
+            audio_stream_index: None,
+            subtitle_stream_index: None,
+            play_method: None,
+            served: None,
+            now_playing_queue: None,
+            playlist_item_id: None,
+            started_at: Utc::now(),
+            last_activity: Utc::now(),
+            transcode: None,
+            group_id: None,
+            item_kind: None,
+            torrents: Vec::new(),
+        }
+    }
+
     /// What a stream endpoint served for this session, if one has recorded it.
     pub fn served(&self) -> Option<&ServedPlayback> {
         self.served

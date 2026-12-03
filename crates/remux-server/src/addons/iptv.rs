@@ -145,6 +145,8 @@ impl AddonPreset for IptvM3uPreset {
             sync_vod: false,
             sync_series: false,
             vod_as_streams: false,
+            max_streams: 0,
+            provider_max_streams: false,
             new_channels,
             provider_order,
             vod_versions: VodVersions::default(),
@@ -253,6 +255,34 @@ impl AddonPreset for IptvXstreamPreset {
                     default: Some(serde_json::Value::Bool(false)),
                     kind: AddonOptionType::Boolean,
                 },
+                AddonOption {
+                    id: "max_streams".to_string(),
+                    name: "Max concurrent streams".to_string(),
+                    description: Some(
+                        "How many streams the account may play at once. While that many \
+                         play this provider's versions, its versions are not offered for \
+                         other titles. 0 or empty: no limit."
+                            .to_string(),
+                    ),
+                    required: false,
+                    default: None,
+                    kind: AddonOptionType::Number {
+                        min: Some(0),
+                        max: None,
+                    },
+                },
+                AddonOption {
+                    id: "provider_max_streams".to_string(),
+                    name: "Use the provider's connection limit".to_string(),
+                    description: Some(
+                        "When Max concurrent streams is empty or 0, use the account's \
+                         max_connections the provider reports. Read by Refresh IPTV."
+                            .to_string(),
+                    ),
+                    required: false,
+                    default: Some(serde_json::Value::Bool(false)),
+                    kind: AddonOptionType::Boolean,
+                },
                 enable_new_channels_option(),
                 enable_new_channels_groups_option(),
                 enable_new_channels_skip_groups_option(),
@@ -299,6 +329,12 @@ impl AddonPreset for IptvXstreamPreset {
         let vod_as_streams = cfg["vod_as_streams"]
             .as_bool()
             .unwrap_or(false);
+        let max_streams = cfg["max_streams"]
+            .as_u64()
+            .unwrap_or(0) as usize;
+        let provider_max_streams = cfg["provider_max_streams"]
+            .as_bool()
+            .unwrap_or(false);
         let new_channels = NewChannels::from_cfg(cfg);
         let provider_order = provider_order(cfg);
 
@@ -312,6 +348,8 @@ impl AddonPreset for IptvXstreamPreset {
             sync_vod,
             sync_series,
             vod_as_streams,
+            max_streams,
+            provider_max_streams,
             new_channels,
             provider_order,
             vod_versions: VodVersions::from_cfg(cfg),
@@ -491,6 +529,10 @@ pub(crate) struct IptvAddon {
     pub(crate) sync_series: bool,
     /// Offer VOD movies as stream versions of the matching library movies.
     pub(crate) vod_as_streams: bool,
+    /// Streams the account may play at once (0: no limit set).
+    pub(crate) max_streams: usize,
+    /// Without `max_streams`, take the limit the provider reports.
+    pub(crate) provider_max_streams: bool,
     /// Which live channels are saved enabled the first time they are imported.
     pub(crate) new_channels: NewChannels,
     /// Channel order is Provider: channels are listed in the provider's
@@ -499,6 +541,11 @@ pub(crate) struct IptvAddon {
     /// How the VOD copies are filtered, named, collapsed and ordered.
     pub(crate) vod_versions: VodVersions,
 }
+
+/// Each Xtream add-on's account `max_connections`, as its provider last
+/// reported it to Refresh IPTV.
+static PROVIDER_MAX_STREAMS: std::sync::LazyLock<dashmap::DashMap<Uuid, usize>> =
+    std::sync::LazyLock::new(dashmap::DashMap::new);
 
 impl IptvAddon {
     pub(crate) fn source_id(&self) -> String {
@@ -939,6 +986,16 @@ impl AddonKind for IptvAddon {
 #[async_trait]
 impl CatalogAddon for IptvAddon {
     async fn refresh_stream_index(&self, ctx: &AppContext) -> Result<usize> {
+        if self.is_xtream && self.provider_max_streams {
+            let (user, pass) = self.credentials();
+            // A failed request keeps the last value.
+            if let Some(max) =
+                iptv::fetch_max_connections(&IPTV_CLIENT, &self.m3u_url, user, pass)
+                    .await
+            {
+                PROVIDER_MAX_STREAMS.insert(self.addon_id, max);
+            }
+        }
         if !(self.is_xtream && self.vod_as_streams) {
             // Switched off: drop what an earlier refresh stored.
             db::IptvVod::clear(&ctx.db, self.addon_id).await?;
@@ -1122,6 +1179,18 @@ impl StreamAddon for IptvAddon {
             db::MediaKind::Movie | db::MediaKind::Episode => self.vod_as_streams,
             _ => false,
         }
+    }
+
+    fn max_concurrent_streams(&self) -> Option<usize> {
+        if self.max_streams > 0 {
+            return Some(self.max_streams);
+        }
+        if !self.provider_max_streams {
+            return None;
+        }
+        PROVIDER_MAX_STREAMS
+            .get(&self.addon_id)
+            .map(|max| *max)
     }
 
     async fn get_streams(
