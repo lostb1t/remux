@@ -759,6 +759,37 @@ fn child_refresh_force(
     }
 }
 
+/// The seasons a scheduled refresh of a series leaves out: every season
+/// except the last one whose stored episodes all aired more than
+/// [`db::CLOSED_SEASON_DAYS`] ago. A season with no stored episodes, or with
+/// one that has no air date, is walked. `last_aired` maps a season id to the
+/// latest air date of its stored episodes (`None` when one has no date).
+fn closed_seasons(
+    seasons: &[&db::Media],
+    last_aired: &HashMap<Uuid, Option<chrono::NaiveDateTime>>,
+    now: chrono::NaiveDateTime,
+) -> std::collections::HashSet<Uuid> {
+    let last_idx = seasons
+        .iter()
+        .filter(|s| s.kind == db::MediaKind::Season)
+        .filter_map(|s| s.idx)
+        .max();
+    let cutoff = now - chrono::Duration::days(db::CLOSED_SEASON_DAYS);
+    seasons
+        .iter()
+        .filter(|s| {
+            s.kind == db::MediaKind::Season
+                && s.idx
+                    .is_some()
+                && s.idx != last_idx
+        })
+        .filter(
+            |s| matches!(last_aired.get(&s.id), Some(Some(aired)) if *aired < cutoff),
+        )
+        .map(|s| s.id)
+        .collect()
+}
+
 /// Merges remote results from several addons (each in its own order, in
 /// priority order) into one list: stored titles get their row's id, and a
 /// title more than one addon returned is kept once, the higher-priority copy
@@ -2621,6 +2652,31 @@ impl AddonService {
         force_refresh: bool,
         on_item_done: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Result<HashMap<Uuid, Uuid>> {
+        self.process_meta_batch_with(media, ctx, force_refresh, on_item_done, false)
+            .await
+    }
+
+    /// [`Self::process_meta_batch`] for a scheduled refresh that isn't
+    /// forced: a series' closed seasons (see [`closed_seasons`]) are not
+    /// walked, except once every [`db::SEASONS_WALK_DAYS`]. The series and
+    /// its season list are still fetched, so a new season is walked at once.
+    pub async fn process_scheduled_batch(
+        &self,
+        media: Vec<db::Media>,
+        ctx: &AppContext,
+    ) -> Result<HashMap<Uuid, Uuid>> {
+        self.process_meta_batch_with(media, ctx, false, None, true)
+            .await
+    }
+
+    async fn process_meta_batch_with(
+        &self,
+        media: Vec<db::Media>,
+        ctx: &AppContext,
+        force_refresh: bool,
+        on_item_done: Option<Arc<dyn Fn() + Send + Sync>>,
+        skip_closed_seasons: bool,
+    ) -> Result<HashMap<Uuid, Uuid>> {
         use futures::StreamExt;
 
         let config = db::Settings::get_config_or_default(&ctx.db).await;
@@ -2657,7 +2713,14 @@ impl AddonService {
                     let original_id = m.id;
                     async move {
                         let final_id = svc
-                            .process_meta_item(m, ctx, force_refresh, cfg, sem)
+                            .process_meta_item_inner(
+                                m,
+                                ctx,
+                                force_refresh,
+                                cfg,
+                                sem,
+                                skip_closed_seasons,
+                            )
                             .await;
                         (original_id, final_id)
                     }
@@ -2805,8 +2868,15 @@ impl AddonService {
         config: Arc<api::ServerConfiguration>,
         semaphore: Arc<tokio::sync::Semaphore>,
     ) -> Uuid {
-        self.process_meta_item_inner(media, ctx, force_refresh, config, semaphore)
-            .await
+        self.process_meta_item_inner(
+            media,
+            ctx,
+            force_refresh,
+            config,
+            semaphore,
+            false,
+        )
+        .await
     }
 
     /// Total elapsed here (via span close) covers the whole tree walk for one
@@ -2822,6 +2892,7 @@ impl AddonService {
         force_refresh: bool,
         config: Arc<api::ServerConfiguration>,
         semaphore: Arc<tokio::sync::Semaphore>,
+        skip_closed_seasons: bool,
     ) -> Uuid {
         use futures::StreamExt;
 
@@ -3037,6 +3108,7 @@ impl AddonService {
                 Uuid,
                 Option<chrono::NaiveDateTime>,
                 Option<chrono::NaiveDateTime>,
+                Option<chrono::NaiveDateTime>,
             ),
         > = sqlx::query_as::<
             _,
@@ -3047,9 +3119,10 @@ impl AddonService {
                 Uuid,
                 Option<chrono::NaiveDateTime>,
                 Option<chrono::NaiveDateTime>,
+                Option<chrono::NaiveDateTime>,
             ),
         >(
-            "SELECT parent_id, CAST(kind AS TEXT), idx, id, refreshed_at, digital_released_at
+            "SELECT parent_id, CAST(kind AS TEXT), idx, id, refreshed_at, digital_released_at, released_at
              FROM media WHERE grandparent_id = ? AND idx IS NOT NULL",
         )
         .bind(actual_root_id)
@@ -3057,8 +3130,8 @@ impl AddonService {
         .await
         .unwrap_or_default()
         .into_iter()
-        .filter_map(|(pid, k, idx, id, refreshed_at, digital)| {
-            idx.map(|i| ((pid, k, i), (id, refreshed_at, digital)))
+        .filter_map(|(pid, k, idx, id, refreshed_at, digital, released)| {
+            idx.map(|i| ((pid, k, i), (id, refreshed_at, digital, released)))
         })
         .collect();
 
@@ -3176,8 +3249,43 @@ impl AddonService {
         // (`get_direct_children`, `refresh_meta`, `level2_write` below) —
         // `level2_season` just gives them a common per-season parent so a
         // trace viewer groups one season's work together.
+        // A scheduled refresh leaves out closed seasons, except on the
+        // series' monthly full walk. Any other refresh walks every season.
+        let walk_all = !skip_closed_seasons
+            || media.kind != db::MediaKind::Series
+            || db::Media::seasons_walk_due(&ctx.db, actual_root_id).await;
+        let closed = if walk_all {
+            std::collections::HashSet::new()
+        } else {
+            let mut last_aired: HashMap<Uuid, Option<chrono::NaiveDateTime>> =
+                HashMap::new();
+            for ((season_id, kind, _), &(_, _, _, released)) in &existing_l2 {
+                if kind == "episode" {
+                    let entry = last_aired
+                        .entry(*season_id)
+                        .or_insert(released);
+                    *entry = match (*entry, released) {
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                        _ => None,
+                    };
+                }
+            }
+            closed_seasons(&level1_ok, &last_aired, chrono::Utc::now().naive_utc())
+        };
+        if !closed.is_empty() {
+            debug!(
+                target: "remux_server::metadata_refresh",
+                id = %actual_root_id,
+                skipped = closed.len(),
+                "closed seasons left out of the scheduled refresh"
+            );
+        }
         let written_episodes = std::sync::Mutex::new(Vec::<db::Media>::new());
-        futures::stream::iter(level1_ok)
+        futures::stream::iter(
+            level1_ok
+                .into_iter()
+                .filter(|child| !closed.contains(&child.id)),
+        )
             .for_each_concurrent(concurrency, |child| {
                 let svc = self.clone();
                 let ctx = ctx.clone();
@@ -3227,6 +3335,7 @@ impl AddonService {
                                 existing_id,
                                 existing_refreshed_at,
                                 existing_digital,
+                                _,
                             )) = existing_l2.get(&key)
                             {
                                 gc.id = existing_id;
@@ -3312,6 +3421,14 @@ impl AddonService {
             }
             Err(e) => {
                 warn!(id = %actual_root_id, error = %e, "failed to remove renumbered episodes")
+            }
+        }
+
+        if walk_all && media.kind == db::MediaKind::Series {
+            if let Err(e) =
+                db::Media::mark_seasons_walked(&ctx.db, actual_root_id).await
+            {
+                warn!(id = %actual_root_id, error = %e, "failed to record the full season walk");
             }
         }
 
@@ -5876,6 +5993,238 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    /// Lists `seasons` (season number, days since its last episode aired) and
+    /// records which seasons' episodes were fetched.
+    struct SeasonsTree {
+        seasons: std::sync::Mutex<Vec<(i64, i64)>>,
+        walked: std::sync::Mutex<Vec<i64>>,
+    }
+
+    impl SeasonsTree {
+        fn take_walked(&self) -> Vec<i64> {
+            let mut walked = std::mem::take(
+                &mut *self
+                    .walked
+                    .lock()
+                    .unwrap(),
+            );
+            walked.sort();
+            walked
+        }
+    }
+
+    #[async_trait]
+    impl TreeAddon for SeasonsTree {
+        fn supports(&self, root: &db::Media) -> bool {
+            matches!(root.kind, db::MediaKind::Series | db::MediaKind::Season)
+        }
+
+        async fn get_children(
+            &self,
+            root: &db::Media,
+            _ctx: &AppContext,
+        ) -> anyhow::Result<Option<Vec<db::Media>>> {
+            let series_key = "closed-seasons";
+            let seasons = self
+                .seasons
+                .lock()
+                .unwrap()
+                .clone();
+            if root.kind == db::MediaKind::Series {
+                return Ok(Some(
+                    seasons
+                        .iter()
+                        .map(|&(idx, _)| db::Media {
+                            id: db::Media::season_id(series_key, idx),
+                            kind: db::MediaKind::Season,
+                            title: format!("Season {idx}"),
+                            idx: Some(idx),
+                            parent_id: Some(root.id),
+                            grandparent_id: Some(root.id),
+                            ..Default::default()
+                        })
+                        .collect(),
+                ));
+            }
+            let season = root
+                .idx
+                .unwrap();
+            self.walked
+                .lock()
+                .unwrap()
+                .push(season);
+            let aired_days_ago = seasons
+                .iter()
+                .find(|&&(idx, _)| idx == season)
+                .map(|&(_, days)| days)
+                .unwrap();
+            let now = chrono::Utc::now().naive_utc();
+            Ok(Some(
+                (1..=2)
+                    .map(|idx| db::Media {
+                        id: db::Media::episode_id(series_key, season, idx),
+                        kind: db::MediaKind::Episode,
+                        title: format!("Episode {season}x{idx}"),
+                        idx: Some(idx),
+                        parent_idx: Some(season),
+                        parent_id: Some(root.id),
+                        grandparent_id: root.parent_id,
+                        released_at: Some(
+                            now - chrono::Duration::days(
+                                aired_days_ago + 7 * (2 - idx),
+                            ),
+                        ),
+                        ..Default::default()
+                    })
+                    .collect(),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_scheduled_refresh_leaves_out_closed_seasons_except_monthly() {
+        let tree = std::sync::Arc::new(SeasonsTree {
+            // Season 1 aired long ago, season 2 ten days ago, season 3 (the
+            // last) long ago too.
+            seasons: std::sync::Mutex::new(vec![(1, 400), (2, 10), (3, 300)]),
+            walked: Default::default(),
+        });
+        let now = chrono::Utc::now().naive_utc();
+        let runtime = AddonRuntime {
+            row: addon::Addon {
+                id: uuid::Uuid::new_v4(),
+                name: "seasons".into(),
+                preset: AddonPresetRef {
+                    kind: "scripted".into(),
+                    config: serde_json::Value::Null.into(),
+                },
+                resources: vec![ResourceType::Meta],
+                types: None,
+                enabled: true,
+                priority: 0,
+                created_at: now,
+                updated_at: now,
+                system: false,
+                is_default: false,
+                http_redirect_stream: false,
+                subtitle_extraction: false,
+                probe_on_scan: false,
+                service_filter: vec![],
+            },
+            caps: AddonCapabilities {
+                tree: Some(tree.clone()),
+                meta: Some(std::sync::Arc::new(EchoMeta)),
+                ..Default::default()
+            },
+        };
+        let service = AddonService {
+            inner: std::sync::Arc::new(arc_swap::ArcSwap::from_pointee(vec![runtime])),
+        };
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = guard
+            .0
+            .clone();
+        let mut series = db::Media {
+            id: uuid::Uuid::new_v4(),
+            kind: db::MediaKind::Series,
+            title: "Long Running Series".into(),
+            status: Some(db::MediaStatus::Continuing),
+            external_ids: db::ExternalIds {
+                tmdb: Some(434343),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let ids = service
+            .process_scheduled_batch(vec![series.clone()], &ctx)
+            .await
+            .unwrap();
+        series.id = ids[&series.id];
+        assert_eq!(
+            tree.take_walked(),
+            [1, 2, 3],
+            "first walk covers every season"
+        );
+
+        service
+            .process_scheduled_batch(vec![series.clone()], &ctx)
+            .await
+            .unwrap();
+        assert_eq!(
+            tree.take_walked(),
+            [2, 3],
+            "season 1 is closed; season 2 aired recently and season 3 is the last"
+        );
+
+        service
+            .process_meta_batch(vec![series.clone()], &ctx, false, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            tree.take_walked(),
+            [1, 2, 3],
+            "a manual refresh walks every season"
+        );
+
+        sqlx::query(
+            "UPDATE media SET seasons_walked_at = datetime('now', '-31 days') WHERE id = ?",
+        )
+        .bind(series.id)
+        .execute(&ctx.db)
+        .await
+        .unwrap();
+        service
+            .process_scheduled_batch(vec![series.clone()], &ctx)
+            .await
+            .unwrap();
+        assert_eq!(tree.take_walked(), [1, 2, 3], "every season once a month");
+
+        tree.seasons
+            .lock()
+            .unwrap()
+            .push((4, -30));
+        service
+            .process_scheduled_batch(vec![series.clone()], &ctx)
+            .await
+            .unwrap();
+        assert_eq!(
+            tree.take_walked(),
+            [2, 4],
+            "a new season is walked at once and season 3 is closed now"
+        );
+    }
+
+    #[test]
+    fn closed_seasons_keep_the_last_recent_and_undated_ones() {
+        let now = chrono::Utc::now().naive_utc();
+        let ago = |d: i64| Some(now - chrono::Duration::days(d));
+        let season = |idx: i64| db::Media {
+            id: uuid::Uuid::new_v4(),
+            kind: db::MediaKind::Season,
+            idx: Some(idx),
+            ..Default::default()
+        };
+        let seasons: Vec<db::Media> = (0..=5)
+            .map(season)
+            .collect();
+        let last_aired: HashMap<Uuid, Option<chrono::NaiveDateTime>> = [
+            (seasons[0].id, ago(900)), // specials, long ago
+            (seasons[1].id, ago(400)),
+            (seasons[2].id, None),    // an episode with no air date
+            (seasons[3].id, ago(20)), // aired within 30 days
+            // seasons[4] has no stored episodes
+            (seasons[5].id, ago(400)), // the last season
+        ]
+        .into();
+        let refs: Vec<&db::Media> = seasons
+            .iter()
+            .collect();
+        let closed = closed_seasons(&refs, &last_aired, now);
+        assert_eq!(closed, [seasons[0].id, seasons[1].id].into(),);
     }
 
     fn stream_only_runtime_with_tree(
