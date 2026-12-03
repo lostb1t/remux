@@ -5848,12 +5848,21 @@ impl Media {
                                     .any(|k| matches!(k, MediaKind::Episode))
                         })
                         .unwrap_or(true);
+                    // Only dated kinds carry a release date (matches
+                    // `release_date_applies` in `get_by_jellyfin_filter`); people,
+                    // collections, artists, playlists, folders, channels etc. must
+                    // not be dropped by a query that mixes them with dated kinds.
+                    qb.push(
+                        " AND (media.kind NOT IN \
+                         ('movie', 'series', 'season', 'episode') OR (1 = 1",
+                    );
                     push_release_date_filter(
                         qb,
                         "media",
                         threshold,
                         needs_parent_fallback,
                     );
+                    qb.push("))");
                 }
             }
 
@@ -12920,6 +12929,115 @@ mod tests {
             titles.contains(&"Has Digital Release"),
             "movie with digital release date must be shown; got: {:?}",
             titles
+        );
+    }
+
+    /// A query mixing Movie with Person and BoxSet must keep them: they have no
+    /// release date, so the release-date filter would otherwise drop them.
+    #[tokio::test]
+    async fn release_date_filter_keeps_undated_kinds_in_mixed_kind_query() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        let now = chrono::Utc::now().naive_utc();
+
+        let ext_m = ExternalIds {
+            imdb: Some(NonEmptyString::try_new("tt9990101".to_string()).unwrap()),
+            ..Default::default()
+        };
+        let mut movie = Media {
+            id: uuid::Uuid::from(&MediaIdRaw {
+                kind: MediaKind::Movie,
+                external_ids: ext_m.clone(),
+                season: None,
+                episode: None,
+            }),
+            title: "Old Movie".to_string(),
+            kind: MediaKind::Movie,
+            external_ids: ext_m,
+            released_at: Some(now - chrono::Duration::days(730)),
+            ..Default::default()
+        };
+        movie
+            .save(db)
+            .await
+            .unwrap();
+
+        let ext_p = ExternalIds {
+            tmdb: Some(990101),
+            ..Default::default()
+        };
+        let mut person = Media {
+            id: uuid::Uuid::from(&MediaIdRaw {
+                kind: MediaKind::Person,
+                external_ids: ext_p.clone(),
+                season: None,
+                episode: None,
+            }),
+            title: "Some Person".to_string(),
+            kind: MediaKind::Person,
+            external_ids: ext_p,
+            ..Default::default()
+        };
+        person
+            .save(db)
+            .await
+            .unwrap();
+
+        let ext_c = ExternalIds {
+            tmdb: Some(990102),
+            ..Default::default()
+        };
+        let mut boxset = Media {
+            id: uuid::Uuid::from(&MediaIdRaw {
+                kind: MediaKind::Collection,
+                external_ids: ext_c.clone(),
+                season: None,
+                episode: None,
+            }),
+            title: "Some BoxSet".to_string(),
+            kind: MediaKind::Collection,
+            external_ids: ext_c,
+            ..Default::default()
+        };
+        boxset
+            .save(db)
+            .await
+            .unwrap();
+
+        let result = Media::get_by_filter(
+            db,
+            &MediaFilter {
+                kind: Some(vec![
+                    MediaKind::Movie,
+                    MediaKind::Person,
+                    MediaKind::Collection,
+                ]),
+                digital_released_before: Some(now),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let titles: Vec<&str> = result
+            .records
+            .iter()
+            .map(|m| {
+                m.title
+                    .as_str()
+            })
+            .collect();
+        assert!(titles.contains(&"Old Movie"), "got: {titles:?}");
+        assert!(
+            titles.contains(&"Some Person"),
+            "person dropped: {titles:?}"
+        );
+        assert!(
+            titles.contains(&"Some BoxSet"),
+            "undated boxset dropped: {titles:?}"
         );
     }
 
