@@ -261,6 +261,7 @@ pub async fn init_app(
             .expect("Config::resolve() must be called before init_app"),
         config.slow_query_threshold_ms,
         config.sqlite_mmap_size,
+        config.sqlite_temp_store,
     )
     .await?;
 
@@ -633,6 +634,11 @@ pub struct Config {
     /// should be at least the size of the database file. `0` disables mmap.
     #[serde(default = "default_sqlite_mmap_size")]
     pub sqlite_mmap_size: u64,
+    /// SQLite `temp_store` (`SQLITE_TEMP_STORE`): `memory` (default) or `file`.
+    /// `file` lets large sorts spill to temp files in `SQLITE_TMPDIR` instead
+    /// of growing the heap. Any other value fails at startup.
+    #[serde(default)]
+    pub sqlite_temp_store: db::TempStore,
     /// Disable the DHT gossip socket. Useful when no Torznab sources are
     /// configured or when running in a restricted network environment.
     #[serde(default)]
@@ -870,6 +876,7 @@ impl Default for Config {
             torrent_http_port: default_torrent_http_port_opt(),
             slow_query_threshold_ms: default_slow_query_threshold_ms(),
             sqlite_mmap_size: default_sqlite_mmap_size(),
+            sqlite_temp_store: db::TempStore::default(),
             disable_dht: false,
             disable_startup_tasks: false,
             torrent_peer_port: default_torrent_peer_port(),

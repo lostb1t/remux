@@ -41,14 +41,46 @@ pub use webhook::*;
 /// served from the mapping instead of a `pread` and a copy per page.
 pub const DEFAULT_MMAP_SIZE: u64 = 8 << 30;
 
+/// Where SQLite keeps temp b-trees and sort runs (`SQLITE_TEMP_STORE`).
+///
+/// `memory` (the default) keeps them on the heap, which is fastest but lets one
+/// large sort grow the process by hundreds of MiB. `file` uses temp files in
+/// `SQLITE_TMPDIR`; they stay in the page cache until they outgrow it, so RAM
+/// is bounded at a small cost in speed.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    strum_macros::Display,
+    strum_macros::EnumString,
+    serde_with::DeserializeFromStr,
+    serde_with::SerializeDisplay,
+)]
+#[strum(serialize_all = "lowercase", ascii_case_insensitive)]
+pub enum TempStore {
+    #[default]
+    Memory,
+    File,
+}
+
 pub async fn connect(url: &str, slow_query_threshold_ms: u64) -> Result<SqlitePool> {
-    connect_with_mmap_size(url, slow_query_threshold_ms, DEFAULT_MMAP_SIZE).await
+    connect_with_mmap_size(
+        url,
+        slow_query_threshold_ms,
+        DEFAULT_MMAP_SIZE,
+        TempStore::default(),
+    )
+    .await
 }
 
 pub async fn connect_with_mmap_size(
     url: &str,
     slow_query_threshold_ms: u64,
     mmap_size: u64,
+    temp_store: TempStore,
 ) -> Result<SqlitePool> {
     let opts = SqliteConnectOptions::from_str(url)?
         .journal_mode(SqliteJournalMode::Wal)
@@ -61,7 +93,7 @@ pub async fn connect_with_mmap_size(
         // enough (4 MiB, times 5 connections).
         .pragma("cache_size", "-4096")
         .pragma("mmap_size", mmap_size.to_string())
-        .pragma("temp_store", "memory")
+        .pragma("temp_store", temp_store.to_string())
         // Allow up to 10s of retrying when blocked by another connection's
         // write lock. This is what makes wal_checkpoint(TRUNCATE) actually
         // wait for in-flight reads to finish instead of giving up immediately.
@@ -206,19 +238,29 @@ async fn vacuum_if_needed(pool: &SqlitePool) -> Result<()> {
         let mut conn = pool
             .acquire()
             .await?;
-        // VACUUM's internal sort operations use temp storage. The pool uses
-        // temp_store=memory for query performance, but that causes OOM on large
-        // databases during VACUUM. Switch to file-backed temp for this operation.
-        sqlx::query("PRAGMA temp_store = 1")
-            .execute(&mut *conn)
-            .await?;
-        sqlx::query("VACUUM")
-            .execute(&mut *conn)
-            .await?;
-        sqlx::query("PRAGMA temp_store = 2")
-            .execute(&mut *conn)
-            .await?;
+        vacuum_with_file_temp_store(&mut conn).await?;
     }
+    Ok(())
+}
+
+/// VACUUM rebuilds the whole database through temp storage, which with
+/// `temp_store = memory` can take as much heap as the database is large. Run
+/// it with file-backed temp storage, then restore whatever the pool is
+/// configured with (`SQLITE_TEMP_STORE`), even if VACUUM failed.
+async fn vacuum_with_file_temp_store(conn: &mut sqlx::SqliteConnection) -> Result<()> {
+    let configured: i64 = sqlx::query_scalar("PRAGMA temp_store")
+        .fetch_one(&mut *conn)
+        .await?;
+    sqlx::query("PRAGMA temp_store = FILE")
+        .execute(&mut *conn)
+        .await?;
+    let vacuumed = sqlx::query("VACUUM")
+        .execute(&mut *conn)
+        .await;
+    sqlx::query(&format!("PRAGMA temp_store = {configured}"))
+        .execute(&mut *conn)
+        .await?;
+    vacuumed?;
     Ok(())
 }
 
@@ -572,14 +614,65 @@ mod tests {
         assert_eq!(cache_size, -4096);
         drop(conn);
 
-        let db = super::connect_with_mmap_size(&url, 10_000, 0)
-            .await
-            .unwrap();
+        let db =
+            super::connect_with_mmap_size(&url, 10_000, 0, super::TempStore::default())
+                .await
+                .unwrap();
         let mmap_size: i64 = sqlx::query_scalar("PRAGMA mmap_size")
             .fetch_one(&db)
             .await
             .unwrap();
         assert_eq!(mmap_size, 0, "SQLITE_MMAP_SIZE=0 turns mmap off");
+    }
+
+    async fn temp_store_after_vacuum(temp_store: super::TempStore) -> (i64, i64) {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!(
+            "sqlite://{}?mode=rwc",
+            dir.path()
+                .join("db.sqlite")
+                .display()
+        );
+        let db = super::connect_with_mmap_size(&url, 10_000, 0, temp_store)
+            .await
+            .unwrap();
+        let mut conn = db
+            .acquire()
+            .await
+            .unwrap();
+        let before: i64 = sqlx::query_scalar("PRAGMA temp_store")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        super::vacuum_with_file_temp_store(&mut conn)
+            .await
+            .unwrap();
+        let after: i64 = sqlx::query_scalar("PRAGMA temp_store")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        (before, after)
+    }
+
+    /// `SQLITE_TEMP_STORE=memory` (the default) sets `temp_store = 2` on every
+    /// pool connection, and VACUUM's switch to file temp storage puts it back.
+    #[tokio::test]
+    async fn temp_store_memory_is_applied_and_restored_after_vacuum() {
+        assert_eq!(super::TempStore::default(), super::TempStore::Memory);
+        assert_eq!(
+            temp_store_after_vacuum(super::TempStore::Memory).await,
+            (2, 2)
+        );
+    }
+
+    /// `SQLITE_TEMP_STORE=file` sets `temp_store = 1`, and VACUUM leaves it at 1
+    /// instead of switching the connection back to memory.
+    #[tokio::test]
+    async fn temp_store_file_is_applied_and_kept_after_vacuum() {
+        assert_eq!(
+            temp_store_after_vacuum(super::TempStore::File).await,
+            (1, 1)
+        );
     }
 
     /// SQL in this crate names media kinds as string literals (`kind = 'movie'`,
