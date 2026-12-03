@@ -1621,6 +1621,20 @@ async fn wait_for_file_ready(
     matches!(tokio::fs::metadata(path).await, Ok(m) if m.len() > 0)
 }
 
+/// How long to hold a segment request while ffmpeg finishes writing it.
+///
+/// ffmpeg writes a segment in well under a second, so a few seconds covers
+/// the create-before-write race. A live source has no past: once that window
+/// has passed the segment will not appear, and holding the request longer only
+/// makes the player's own request time out and give up for good on a stream it
+/// would otherwise have reloaded and resumed. VOD keeps the long wait, where a
+/// stalled encoder is worth waiting out.
+fn segment_wait(is_live: bool) -> std::time::Duration {
+    const LIVE_SECS: u64 = 3;
+    const VOD_SECS: u64 = 60;
+    std::time::Duration::from_secs(if is_live { LIVE_SECS } else { VOD_SECS })
+}
+
 async fn hls_segment_inner(
     state: AppState,
     segment_id: String,
@@ -1966,11 +1980,23 @@ async fn hls_segment_inner(
         }
     }
 
-    // Wait up to 60s for ffmpeg to produce the segment (also waiting until it
-    // is non-empty — same create-before-write race as the init segment).
+    // Wait for ffmpeg to produce the segment (also waiting until it is
+    // non-empty — same create-before-write race as the init segment).
     // If there's no live session (e.g. after server restart), only serve from disk.
+    //
+    // A live segment that is not on disk yet gets a short wait only: holding it
+    // for a minute makes the player's own request time out and it never asks
+    // again, so the stream stops for good.
+    let is_live = match &session {
+        Some(s) => {
+            s.read()
+                .await
+                .is_live
+        }
+        None => false,
+    };
     if session.is_some()
-        && !wait_for_file_ready(&segment_path, std::time::Duration::from_secs(60)).await
+        && !wait_for_file_ready(&segment_path, segment_wait(is_live)).await
     {
         // fall through to the not-found error below
     }
@@ -2045,6 +2071,16 @@ mod tests {
         // The same URL again on a stream with a runtime is no seek either.
         assert!(!super::is_seek(600, false, 600));
         assert!(super::is_seek(900, false, 600));
+    }
+
+    #[test]
+    fn a_missing_live_segment_is_not_held_for_a_minute() {
+        // A player's segment request times out in seconds; a live segment
+        // that is not there will not appear, so holding it longer loses the
+        // reply the player needed to reload and resume.
+        assert_eq!(super::segment_wait(true).as_secs(), 3);
+        // A stalled VOD encoder is still worth waiting out.
+        assert_eq!(super::segment_wait(false).as_secs(), 60);
     }
 
     #[test]
