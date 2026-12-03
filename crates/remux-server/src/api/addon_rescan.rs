@@ -9,6 +9,13 @@
 //! changed". Only that addon's index is rescanned, and calls for the same
 //! addon that arrive close together run a single rescan.
 //!
+//! A provider that knows which folder changed can pass it as `path`
+//! (`?path=/Some.Torrent.Name/`, relative to the share root, under one of
+//! the addon's configured paths). Then only that folder is listed and only
+//! rows below it can be pruned, which takes about a second instead of an
+//! incremental scan of the whole share. Calls merged into one rescan merge
+//! their paths; if any of them has no path, the whole addon is rescanned.
+//!
 //! `POST /ScheduledTasks/Running/RefreshIndexes` starts a similar task, but
 //! needs an admin API key (full admin access if it leaks) and doesn't merge
 //! bursts. The rescan secret can do nothing but trigger this addon's rescan.
@@ -23,7 +30,11 @@ use remux_macros::post;
 use serde::Deserialize;
 use uuid::Uuid;
 
-use crate::{AppState, addons::Addon, tasks::TaskService};
+use crate::{
+    AppState,
+    addons::Addon,
+    tasks::{RescanScope, TaskService},
+};
 use axum_anyhow::ApiResult as Result;
 
 /// Addon option holding the secret. An addon without one has no rescan call.
@@ -33,6 +44,13 @@ const RESCAN_SECRET_HEADER: &str = "x-rescan-secret";
 /// How long to wait for more calls before rescanning. A finished download is
 /// often followed by more within seconds (season packs, several files).
 const QUIET_PERIOD: Duration = Duration::from_secs(30);
+/// The quiet period of a call that names a path. Listing one folder costs a
+/// single PROPFIND (about 0.3 s on a debrid WebDAV share), so a second scan
+/// of it is cheap and there is little to save by waiting long. A few seconds
+/// still merge the calls a provider sends for one finished download (one per
+/// file of a pack), which arrive together, and keep the whole call well
+/// under the 30 s an unscoped rescan waits.
+const SCOPED_QUIET_PERIOD: Duration = Duration::from_secs(3);
 /// How often to check whether an index scan that was already running when
 /// the quiet period ended has finished.
 const BUSY_POLL: Duration = Duration::from_secs(5);
@@ -43,11 +61,14 @@ const INDEX_TASKS: [&str; 3] = ["refreshindexes", "refreshlibrary", "rescanaddon
 #[derive(Debug, Deserialize)]
 pub struct RescanQuery {
     secret: Option<String>,
+    /// Folder or file to rescan, relative to the share root.
+    path: Option<String>,
 }
 
-/// Coalesces rescan calls per addon: at most one rescan waits for each addon.
+/// Coalesces rescan calls per addon: at most one rescan waits for each addon,
+/// covering every call merged into it.
 pub(crate) struct RescanDebounce {
-    pending: Mutex<Vec<Uuid>>,
+    pending: Mutex<Vec<(Uuid, RescanScope)>>,
 }
 
 impl RescanDebounce {
@@ -58,41 +79,59 @@ impl RescanDebounce {
     }
 
     /// `true` when the caller should schedule a rescan of `addon`, `false`
-    /// when one is already waiting and will cover this call too.
-    fn claim(&self, addon: Uuid) -> bool {
+    /// when one is already waiting; `scope` is merged into it either way.
+    fn claim(&self, addon: Uuid, scope: RescanScope) -> bool {
         let mut pending = self
             .pending
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if pending.contains(&addon) {
+        if let Some((_, waiting)) = pending
+            .iter_mut()
+            .find(|(id, _)| *id == addon)
+        {
+            waiting.merge(scope);
             return false;
         }
-        pending.push(addon);
+        pending.push((addon, scope));
         true
     }
 
     /// Called right before the rescan starts, so a call that arrives while it
-    /// runs schedules another one instead of being lost.
-    fn release(&self, addon: Uuid) {
-        self.pending
+    /// runs schedules another one instead of being lost. Returns what the
+    /// merged calls asked for.
+    fn release(&self, addon: Uuid) -> RescanScope {
+        let mut pending = self
+            .pending
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|id| *id != addon);
+            .unwrap_or_else(|e| e.into_inner());
+        match pending
+            .iter()
+            .position(|(id, _)| *id == addon)
+        {
+            Some(i) => {
+                pending
+                    .swap_remove(i)
+                    .1
+            }
+            None => RescanScope::Whole,
+        }
     }
 }
 
 static DEBOUNCE: RescanDebounce = RescanDebounce::new();
 
 /// Schedules one rescan of `addon` after `quiet`, unless one is already
-/// scheduled for it. Returns whether this call scheduled it.
+/// scheduled for it (then `scope` joins that one). Returns whether this call
+/// scheduled it.
 pub(crate) fn schedule_rescan(
     debounce: &'static RescanDebounce,
     tasks: TaskService,
     addon: Uuid,
+    scope: RescanScope,
     quiet: Duration,
     busy_poll: Duration,
 ) -> bool {
-    if !debounce.claim(addon) {
+    if !debounce.claim(addon, scope) {
         return false;
     }
     tokio::spawn(async move {
@@ -100,8 +139,8 @@ pub(crate) fn schedule_rescan(
         while index_scan_running(&tasks).await {
             tokio::time::sleep(busy_poll).await;
         }
-        debounce.release(addon);
-        crate::tasks::queue_rescan(addon);
+        let scope = debounce.release(addon);
+        crate::tasks::queue_rescan(addon, scope);
         if let Err(error) = tasks
             .run_task("RescanAddons")
             .await
@@ -142,9 +181,10 @@ fn configured_secret(addon: &Addon) -> Option<&str> {
 }
 
 /// Accepts a change notification for an indexed addon and schedules a
-/// debounced rescan of that addon's index. 202 when accepted; 404 when the
-/// addon doesn't exist, is disabled, keeps no file index or has no rescan
-/// secret; 401 when the secret is wrong.
+/// debounced rescan of that addon's index, or only of `path` when given.
+/// 202 when accepted; 404 when the addon doesn't exist, is disabled, keeps no
+/// file index or has no rescan secret; 401 when the secret is wrong; 400 when
+/// `path` has a `..` segment or is not under the addon's configured paths.
 #[post("/remux/addons/{id}/rescan")]
 pub async fn addon_rescan(
     State(state): State<AppState>,
@@ -185,16 +225,28 @@ pub async fn addon_rescan(
     if !secret_matches(expected, given.trim()) {
         return Ok(StatusCode::UNAUTHORIZED);
     }
+    let (scope, quiet) = match query.path {
+        None => (RescanScope::Whole, QUIET_PERIOD),
+        Some(path) => {
+            let Some(path) =
+                crate::addons::opendal::webdav_scope_path(&runtime.row, &path)
+            else {
+                return Ok(StatusCode::BAD_REQUEST);
+            };
+            (RescanScope::Paths(vec![path]), SCOPED_QUIET_PERIOD)
+        }
+    };
     let scheduled = schedule_rescan(
         &DEBOUNCE,
         state
             .tasks
             .clone(),
         id,
-        QUIET_PERIOD,
+        scope.clone(),
+        quiet,
         BUSY_POLL,
     );
-    tracing::info!(addon = %runtime.row.name, scheduled, "addon rescan requested");
+    tracing::info!(addon = %runtime.row.name, ?scope, scheduled, "addon rescan requested");
     Ok(StatusCode::ACCEPTED)
 }
 
@@ -214,14 +266,51 @@ mod tests {
     fn debounce_lets_one_rescan_wait_per_addon() {
         let debounce = RescanDebounce::new();
         let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
-        assert!(debounce.claim(a));
-        assert!(!debounce.claim(a), "a second call joins the waiting rescan");
-        assert!(debounce.claim(b), "another addon has its own rescan");
+        assert!(debounce.claim(a, RescanScope::Whole));
+        assert!(
+            !debounce.claim(a, RescanScope::Whole),
+            "a second call joins the waiting rescan"
+        );
+        assert!(
+            debounce.claim(b, RescanScope::Whole),
+            "another addon has its own rescan"
+        );
         debounce.release(a);
         assert!(
-            debounce.claim(a),
+            debounce.claim(a, RescanScope::Whole),
             "a call after the rescan started schedules another"
         );
+    }
+
+    fn paths(p: &[&str]) -> RescanScope {
+        RescanScope::Paths(
+            p.iter()
+                .map(|s| s.to_string())
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn debounce_merges_the_paths_of_merged_calls() {
+        let debounce = RescanDebounce::new();
+        let a = Uuid::from_u128(1);
+        assert!(debounce.claim(a, paths(&["/X/"])));
+        assert!(!debounce.claim(a, paths(&["/Y/"])));
+        assert!(!debounce.claim(a, paths(&["/X/"])));
+        assert_eq!(debounce.release(a), paths(&["/X/", "/Y/"]));
+    }
+
+    #[test]
+    fn debounce_rescans_whole_addon_when_any_call_has_no_path() {
+        let debounce = RescanDebounce::new();
+        let a = Uuid::from_u128(1);
+        assert!(debounce.claim(a, paths(&["/X/"])));
+        assert!(!debounce.claim(a, RescanScope::Whole));
+        assert!(!debounce.claim(a, paths(&["/Y/"])));
+        assert_eq!(debounce.release(a), RescanScope::Whole);
+        assert!(debounce.claim(a, RescanScope::Whole));
+        assert!(!debounce.claim(a, paths(&["/Y/"])));
+        assert_eq!(debounce.release(a), RescanScope::Whole);
     }
 
     /// A WebDAV endpoint stand-in that counts connections and answers 500.
@@ -293,6 +382,7 @@ mod tests {
             &TEST_DEBOUNCE,
             tasks.clone(),
             named.id,
+            RescanScope::Whole,
             quiet,
             poll
         ));
@@ -301,6 +391,7 @@ mod tests {
                 &TEST_DEBOUNCE,
                 tasks.clone(),
                 named.id,
+                RescanScope::Whole,
                 quiet,
                 poll
             ));
@@ -326,7 +417,7 @@ mod tests {
             "an addon that was not named must not be scanned"
         );
         assert!(
-            TEST_DEBOUNCE.claim(named.id),
+            TEST_DEBOUNCE.claim(named.id, RescanScope::Whole),
             "the debounce is released once the rescan starts"
         );
     }
@@ -414,5 +505,62 @@ mod tests {
             .add_header("x-rescan-secret", "abc123")
             .await
             .assert_status(StatusCode::ACCEPTED);
+    }
+
+    #[tokio::test]
+    async fn rescan_path_must_be_under_the_configured_paths() {
+        let (server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let addon = insert_addon(
+            ctx,
+            serde_json::json!({
+                "endpoint": "http://x",
+                "paths": ["/Movies/"],
+                "rescan_secret": "abc123",
+            }),
+        )
+        .await;
+        ctx.addons
+            .reload(&ctx.db, &ctx.config)
+            .await
+            .unwrap();
+        let call = |path: &str| {
+            format!(
+                "/remux/addons/{}/rescan?secret=abc123&path={}",
+                addon.id,
+                urlencoding::encode(path)
+            )
+        };
+        for bad in [
+            "/Other/",
+            "/Movies/../Other/",
+            "/Movies/a/../../x",
+            "/Movi",
+            "",
+        ] {
+            server
+                .post(&call(bad))
+                .expect_failure()
+                .await
+                .assert_status(StatusCode::BAD_REQUEST);
+        }
+        // The secret is checked before the path.
+        server
+            .post(&format!("/remux/addons/{}/rescan?path=/Other/", addon.id))
+            .expect_failure()
+            .await
+            .assert_status(StatusCode::UNAUTHORIZED);
+        for good in [
+            "/Movies/",
+            "/Movies/Some.Torrent.Name/",
+            "Movies/A..B/x.mkv",
+        ] {
+            server
+                .post(&call(good))
+                .await
+                .assert_status(StatusCode::ACCEPTED);
+        }
     }
 }
