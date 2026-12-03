@@ -5,11 +5,12 @@
 //! Everything is read from the provider's own metadata (the names, the time a
 //! copy was added, the panel's media info); no file is opened or probed.
 
-use std::collections::HashMap;
-use std::sync::LazyLock;
+use std::{collections::HashMap, sync::LazyLock};
 
-use crate::addons::{AddonOption, AddonOptionType};
-use crate::db::IptvVersion;
+use crate::{
+    addons::{AddonOption, AddonOptionType},
+    db::IptvVersion,
+};
 
 /// The admin's choices for one Xtream add-on, read from its config.
 #[derive(Debug, Clone, PartialEq)]
