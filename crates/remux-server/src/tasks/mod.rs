@@ -51,11 +51,11 @@ use purge_music::PurgeMusicTask;
 use purge_shows::PurgeShowsTask;
 pub(crate) use refresh_all_meta::RefreshAllMetaTask;
 use refresh_iptv::RefreshIptvTask;
-pub(crate) use refresh_library::queue_rescan;
 use refresh_library::{
     RefreshCatalogsTask, RefreshIndexesTask, RefreshLibraryTask, RefreshMetadataTask,
     RescanAddonsTask,
 };
+pub(crate) use refresh_library::{RescanScope, queue_rescan};
 use refresh_popularity::RefreshPopularityTask;
 
 // --- Task category ---

@@ -1043,6 +1043,19 @@ pub trait IndexAddon: Send + Sync {
         addon: &Addon,
         progress: ProgressReporter,
     ) -> Result<crate::tasks::LibraryChange>;
+    /// Rescans only `paths` (folders or files of the addon's source, already
+    /// validated by the caller) and prunes only rows below them. Addons that
+    /// cannot scope a scan rescan everything.
+    async fn refresh_index_paths(
+        &self,
+        ctx: &AppContext,
+        addon: &Addon,
+        _paths: &[String],
+        progress: ProgressReporter,
+    ) -> Result<crate::tasks::LibraryChange> {
+        self.refresh_index(ctx, addon, progress)
+            .await
+    }
     async fn purge_index(&self, ctx: &AppContext, addon: &Addon) -> Result<()>;
 
     /// Best-available estimate of how many items this addon's index holds —
@@ -2411,16 +2424,18 @@ impl AddonService {
         item_progress: &ItemProgress,
         base: usize,
     ) -> Result<(usize, crate::tasks::LibraryChange)> {
-        self.refresh_indexes_of(ctx, self.indexable_addons(), item_progress, base)
+        self.refresh_indexes_of(ctx, self.indexable_addons(), None, item_progress, base)
             .await
     }
 
     /// `refresh_indexes` for the given addons only (callers pass addons that
-    /// are enabled and keep an index; others are skipped).
+    /// are enabled and keep an index; others are skipped). With `paths`, each
+    /// addon rescans only those paths (`IndexAddon::refresh_index_paths`).
     pub async fn refresh_indexes_of(
         &self,
         ctx: &AppContext,
         addons: Vec<AddonRuntime>,
+        paths: Option<&[String]>,
         item_progress: &ItemProgress,
         base: usize,
     ) -> Result<(usize, crate::tasks::LibraryChange)> {
@@ -2437,10 +2452,19 @@ impl AddonService {
                 .await
                 .unwrap_or(Self::INDEX_ESTIMATE_FALLBACK);
             let sub = item_progress.child(offset, estimate);
-            match index
-                .refresh_index(ctx, &runtime.row, sub.clone())
-                .await
-            {
+            let refreshed = match paths {
+                Some(paths) => {
+                    index
+                        .refresh_index_paths(ctx, &runtime.row, paths, sub.clone())
+                        .await
+                }
+                None => {
+                    index
+                        .refresh_index(ctx, &runtime.row, sub.clone())
+                        .await
+                }
+            };
+            match refreshed {
                 Ok(addon_change) => change |= addon_change,
                 Err(e) => {
                     change = crate::tasks::LibraryChange::Changed;

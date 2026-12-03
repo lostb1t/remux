@@ -842,21 +842,54 @@ impl Task for RefreshIndexesTask {
     }
 }
 
-/// Addons whose rescan was requested (by the addon rescan endpoint) and not
-/// yet picked up by `RescanAddons`.
-static RESCAN_QUEUE: std::sync::Mutex<Vec<Uuid>> = std::sync::Mutex::new(Vec::new());
+/// Which part of an addon a requested rescan covers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RescanScope {
+    /// The addon's whole index.
+    Whole,
+    /// Only these paths (validated against the addon's configured paths).
+    Paths(Vec<String>),
+}
 
-/// Queues `addon_id` for the next `RescanAddons` run.
-pub(crate) fn queue_rescan(addon_id: Uuid) {
-    let mut queue = RESCAN_QUEUE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    if !queue.contains(&addon_id) {
-        queue.push(addon_id);
+impl RescanScope {
+    /// Widens `self` to also cover `other`: paths are merged, and anything
+    /// merged with `Whole` is `Whole`.
+    pub(crate) fn merge(&mut self, other: Self) {
+        match (&mut *self, other) {
+            (Self::Whole, _) => {}
+            (_, Self::Whole) => *self = Self::Whole,
+            (Self::Paths(mine), Self::Paths(theirs)) => {
+                for path in theirs {
+                    if !mine.contains(&path) {
+                        mine.push(path);
+                    }
+                }
+            }
+        }
     }
 }
 
-fn take_queued_rescans() -> Vec<Uuid> {
+/// Addons whose rescan was requested (by the addon rescan endpoint) and not
+/// yet picked up by `RescanAddons`.
+static RESCAN_QUEUE: std::sync::Mutex<Vec<(Uuid, RescanScope)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Queues `addon_id` for the next `RescanAddons` run, merged with any rescan
+/// of it already queued.
+pub(crate) fn queue_rescan(addon_id: Uuid, scope: RescanScope) {
+    let mut queue = RESCAN_QUEUE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match queue
+        .iter_mut()
+        .find(|(id, _)| *id == addon_id)
+    {
+        Some((_, queued)) => queued.merge(scope),
+        None => queue.push((addon_id, scope)),
+    }
+}
+
+fn take_queued_rescans() -> Vec<(Uuid, RescanScope)> {
     std::mem::take(
         &mut *RESCAN_QUEUE
             .lock()
@@ -899,18 +932,20 @@ impl Task for RescanAddonsTask {
             if ids.is_empty() {
                 break;
             }
-            for id in ids {
-                change |= rescan_addon(&ctx, id, progress.clone()).await?;
+            for (id, scope) in ids {
+                change |= rescan_addon(&ctx, id, &scope, progress.clone()).await?;
             }
         }
         Ok(change)
     }
 }
 
-/// Rescans one addon's file index and imports its catalogs.
+/// Rescans one addon's file index (all of it, or only the paths in `scope`)
+/// and imports its catalogs.
 pub(crate) async fn rescan_addon(
     ctx: &AppContext,
     addon_id: Uuid,
+    scope: &RescanScope,
     progress: ProgressReporter,
 ) -> Result<LibraryChange> {
     let Some(runtime) = ctx
@@ -926,6 +961,10 @@ pub(crate) async fn rescan_addon(
         return Ok(LibraryChange::Unchanged);
     };
     let addons = vec![runtime];
+    let paths = match scope {
+        RescanScope::Whole => None,
+        RescanScope::Paths(paths) => Some(paths.as_slice()),
+    };
     let plan = plan_catalogs(ctx, CatalogScope::Addon(addon_id)).await;
     let index_estimate = ctx
         .addons
@@ -935,7 +974,7 @@ pub(crate) async fn rescan_addon(
         ItemProgress::new(progress, (index_estimate + plan.total_items).max(1));
     let (index_actual, index_change) = ctx
         .addons
-        .refresh_indexes_of(ctx, addons, &item_progress, 0)
+        .refresh_indexes_of(ctx, addons, paths, &item_progress, 0)
         .await?;
     let (_, catalog_change) =
         import_catalogs(ctx, &plan, &item_progress, index_actual).await?;

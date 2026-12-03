@@ -664,6 +664,24 @@ impl IndexAddon for OpendalAddon {
         Ok(change)
     }
 
+    async fn refresh_index_paths(
+        &self,
+        ctx: &AppContext,
+        addon: &Addon,
+        paths: &[String],
+        progress: ProgressReporter,
+    ) -> Result<LibraryChange> {
+        let tmdb = common::tmdb_client(
+            &ctx.db,
+            &ctx.config
+                .tmdb_base_url,
+        )
+        .await;
+        let change = scan_addon_scoped(ctx, &tmdb, addon, Some(paths)).await?;
+        progress.set(100.0);
+        Ok(change)
+    }
+
     /// Row count from this addon's last completed scan. `None` when nothing
     /// has been indexed yet (first import) — a genuinely empty library reads
     /// the same as "never scanned" here, which just means it gets the
@@ -1417,10 +1435,87 @@ fn parent_dir(entry_rel: &str) -> String {
         .map_or_else(String::new, |(dir, _)| dir.to_string())
 }
 
+/// Normalizes `path`, a folder or file of a WebDAV addon's share, into the form
+/// `scan_addon_scoped` takes (`/A/` or `/A/b.mkv`). `None` when the addon is not
+/// a WebDAV addon, the path is empty or has a `..` segment, or it is not under
+/// one of the addon's configured `paths`.
+pub(crate) fn webdav_scope_path(addon: &Addon, path: &str) -> Option<String> {
+    if addon
+        .preset
+        .kind
+        != "opendal-webdav"
+    {
+        return None;
+    }
+    let trimmed = path
+        .trim()
+        .trim_matches('/');
+    if path
+        .trim()
+        .is_empty()
+        || trimmed
+            .split('/')
+            .any(|segment| segment == ".." || segment == ".")
+    {
+        return None;
+    }
+    let as_dir = webdav_dir_path(trimmed);
+    cfg_paths_webdav(
+        addon
+            .preset
+            .config
+            .expose(),
+    )
+    .iter()
+    .any(|root| as_dir.starts_with(&webdav_dir_path(root)))
+    .then(|| {
+        if path
+            .trim()
+            .ends_with('/')
+        {
+            as_dir
+        } else {
+            format!("/{trimmed}")
+        }
+    })
+}
+
+/// Whether a stored WebDAV row path lies at or below a scope path from
+/// `webdav_scope_path`. `.strm` rows store their target URL and are never inside
+/// a scope.
+fn in_scope(stored: &str, scopes: &[String]) -> bool {
+    if stored.starts_with("http://") || stored.starts_with("https://") {
+        return false;
+    }
+    scopes
+        .iter()
+        .any(|scope| {
+            let scope = scope.trim_matches('/');
+            scope.is_empty()
+                || stored == scope
+                || stored
+                    .strip_prefix(scope)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+}
+
 async fn scan_addon(
     ctx: &AppContext,
     tmdb: &Option<sdks::RestClient<sdks::BearerAuth>>,
     addon: &Addon,
+) -> Result<LibraryChange> {
+    scan_addon_scoped(ctx, tmdb, addon, None).await
+}
+
+/// `scan_addon` limited to `scope` (WebDAV paths from `webdav_scope_path`) when
+/// given: only those paths are listed, in full, and only rows stored below them
+/// can be pruned; every other row is left as it is. A local addon ignores the
+/// scope and is scanned whole.
+async fn scan_addon_scoped(
+    ctx: &AppContext,
+    tmdb: &Option<sdks::RestClient<sdks::BearerAuth>>,
+    addon: &Addon,
+    scope: Option<&[String]>,
 ) -> Result<LibraryChange> {
     let before = index_row_count(ctx, addon.id).await?;
     let cfg = addon
@@ -1433,7 +1528,9 @@ async fn scan_addon(
         .kind
         == "opendal-local";
 
-    info!(addon = %addon.name, kind = %addon.preset.kind, media_kind = %media_kind, "opendal: scanning");
+    let scope = scope.filter(|_| !is_local);
+
+    info!(addon = %addon.name, kind = %addon.preset.kind, media_kind = %media_kind, ?scope, "opendal: scanning");
 
     let is_media_ext: fn(&str) -> bool = if media_kind == OpendalKind::Track {
         |ext| {
@@ -1464,7 +1561,8 @@ async fn scan_addon(
             .collect::<Result<_>>()?
     } else {
         let op = build_webdav_operator(cfg)?;
-        cfg_paths_webdav(cfg)
+        scope
+            .map_or_else(|| cfg_paths_webdav(cfg), <[String]>::to_vec)
             .into_iter()
             .map(|p| (op.clone(), p, String::new()))
             .collect()
@@ -1513,7 +1611,11 @@ async fn scan_addon(
     // (`incremental_scan: true` in the addon config): many servers only bump a
     // directory's mtime for direct children, so a change deep in a tree may not be
     // seen until the weekly full walk. Local scans never skip.
-    let incremental = if is_local || cfg["incremental_scan"].as_bool() != Some(true) {
+    // A scoped scan lists its few paths in full: nothing to gain from skipping.
+    let incremental = if is_local
+        || scope.is_some()
+        || cfg["incremental_scan"].as_bool() != Some(true)
+    {
         None
     } else {
         IncrementalIndex::load(ctx, addon.id).await?
@@ -2217,7 +2319,10 @@ async fn scan_addon(
     if !failed_roots.is_empty() {
         seen_ids.extend(rows_under(ctx, addon.id, &failed_roots).await?);
     }
-    let deleted = prune_stale_paths(ctx, addon.id, &seen_ids).await?;
+    let deleted = match scope {
+        Some(scope) => prune_stale_paths_in(ctx, addon.id, scope, &seen_ids).await?,
+        None => prune_stale_paths(ctx, addon.id, &seen_ids).await?,
+    };
     run_probe_jobs(ctx, addon, probe_jobs).await;
 
     // Rows are only ever pruned or added (an upsert keeps the count), so
@@ -2832,6 +2937,47 @@ async fn rows_under(
         })
         .map(|(id, _)| id)
         .collect())
+}
+
+/// `prune_stale_paths` for a scoped scan: deletes the rows stored below `scope`
+/// that the scan did not see, and no other row.
+async fn prune_stale_paths_in(
+    ctx: &AppContext,
+    addon_id: Uuid,
+    scope: &[String],
+    seen: &[Uuid],
+) -> Result<usize> {
+    let seen: std::collections::HashSet<&Uuid> = seen
+        .iter()
+        .collect();
+    let rows: Vec<(Uuid, String)> =
+        sqlx::query_as("SELECT id, path FROM opendal_files WHERE addon_id = ?")
+            .bind(addon_id)
+            .fetch_all(&ctx.db)
+            .await?;
+    let stale: Vec<Uuid> = rows
+        .into_iter()
+        .filter(|(id, path)| !seen.contains(id) && in_scope(path, scope))
+        .map(|(id, _)| id)
+        .collect();
+    let mut deleted = 0usize;
+    for chunk in stale.chunks(500) {
+        let mut qb =
+            sqlx::QueryBuilder::new("DELETE FROM opendal_files WHERE addon_id = ");
+        qb.push_bind(addon_id)
+            .push(" AND id IN (");
+        let mut ids = qb.separated(", ");
+        for id in chunk {
+            ids.push_bind(*id);
+        }
+        qb.push(")");
+        deleted += qb
+            .build()
+            .execute(&ctx.db)
+            .await?
+            .rows_affected() as usize;
+    }
+    Ok(deleted)
 }
 
 async fn prune_stale_paths(
@@ -6761,6 +6907,140 @@ mod tests {
         assert_eq!(
             indexed_paths(&guard.0, &addon).await,
             vec!["A/[imdbid-tt0133093] The Matrix (1999).mkv".to_string()]
+        );
+    }
+
+    fn scope(paths: &[&str]) -> Vec<String> {
+        paths
+            .iter()
+            .map(|p| p.to_string())
+            .collect()
+    }
+
+    /// Requests other than the listing (and stat) of `/A/` itself.
+    fn hits_outside_a(hits: &DavHits) -> Vec<String> {
+        hits.lock()
+            .unwrap()
+            .iter()
+            .filter(|h| !(h.as_str() == "/A" || h.starts_with("/A/")))
+            .cloned()
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn scoped_rescan_lists_only_that_folder_and_indexes_its_new_file() {
+        let (guard, addon, routes, hits) = scanned_share().await;
+        set_dav_dir(&routes, "A", FUTURE, &[MOVIE, MOVIE2]);
+        // B vanished from the share: a scoped scan of A must not notice.
+        set_dav_root(&routes, &[]);
+        let change = scan_addon_scoped(&guard.0, &None, &addon, Some(&scope(&["/A/"])))
+            .await
+            .unwrap();
+        assert_eq!(change, LibraryChange::Changed);
+        assert_eq!(
+            hits_outside_a(&hits),
+            Vec::<String>::new(),
+            "only the scoped folder may be contacted"
+        );
+        assert!(
+            hits.lock()
+                .unwrap()
+                .contains(&"/A/".to_string())
+        );
+        assert_eq!(
+            indexed_paths(&guard.0, &addon).await,
+            vec![
+                "A/[imdbid-tt0106977] Heat (1995).mkv".to_string(),
+                "A/[imdbid-tt0133093] The Matrix (1999).mkv".to_string(),
+                "B/[imdbid-tt0106977] Heat (1995).mkv".to_string(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn scoped_rescan_prunes_only_below_its_path() {
+        let (guard, addon, routes, hits) = scanned_share().await;
+        set_dav_dir(&routes, "A", FUTURE, &[MOVIE2]);
+        set_dav_root(&routes, &[]);
+        scan_addon_scoped(&guard.0, &None, &addon, Some(&scope(&["/A/"])))
+            .await
+            .unwrap();
+        assert_eq!(hits_outside_a(&hits), Vec::<String>::new());
+        assert_eq!(
+            indexed_paths(&guard.0, &addon).await,
+            vec![
+                "A/[imdbid-tt0106977] Heat (1995).mkv".to_string(),
+                "B/[imdbid-tt0106977] Heat (1995).mkv".to_string(),
+            ],
+            "A's removed file is pruned, B's row is kept"
+        );
+    }
+
+    #[test]
+    fn scope_covers_its_folder_and_nothing_beside_it() {
+        let a = scope(&["/A/"]);
+        assert!(in_scope("A/x.mkv", &a));
+        assert!(in_scope("A/sub/x.mkv", &a));
+        assert!(!in_scope("AB/x.mkv", &a));
+        assert!(!in_scope("B/x.mkv", &a));
+        assert!(!in_scope("https://host/A/x.mkv", &a));
+        let file = scope(&["/A/x.mkv"]);
+        assert!(in_scope("A/x.mkv", &file));
+        assert!(!in_scope("A/x.mkv.srt", &file));
+        assert!(in_scope("B/x.mkv", &scope(&["/"])));
+    }
+
+    #[test]
+    fn scope_path_must_sit_under_a_configured_path() {
+        let now = Utc::now().naive_utc();
+        let addon = |kind: &str| Addon {
+            id: Uuid::nil(),
+            name: "files".into(),
+            preset: AddonPresetRef {
+                kind: kind.into(),
+                config: serde_json::json!({"paths": ["/Movies/", "/Shows"]}).into(),
+            },
+            resources: vec![],
+            types: None,
+            enabled: true,
+            priority: 0,
+            system: false,
+            is_default: true,
+            http_redirect_stream: false,
+            subtitle_extraction: false,
+            probe_on_scan: false,
+            service_filter: vec![],
+            created_at: now,
+            updated_at: now,
+        };
+        let dav = addon("opendal-webdav");
+        assert_eq!(
+            webdav_scope_path(&dav, "/Movies/Some.Name/").as_deref(),
+            Some("/Movies/Some.Name/")
+        );
+        assert_eq!(
+            webdav_scope_path(&dav, "Shows/A..B/e1.mkv").as_deref(),
+            Some("/Shows/A..B/e1.mkv")
+        );
+        assert_eq!(
+            webdav_scope_path(&dav, "/Movies").as_deref(),
+            Some("/Movies")
+        );
+        for bad in [
+            "/",
+            "",
+            " ",
+            "/Other/",
+            "/MoviesX/",
+            "/Movies/../Other/",
+            "/Movies/./x",
+        ] {
+            assert_eq!(webdav_scope_path(&dav, bad), None, "{bad:?}");
+        }
+        assert_eq!(
+            webdav_scope_path(&addon("opendal-local"), "/Movies/x/"),
+            None,
+            "local addons have no scoped rescan"
         );
     }
 
