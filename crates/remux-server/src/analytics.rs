@@ -28,6 +28,8 @@ struct Props {
     movies: i64,
     series: i64,
     tracks: i64,
+    /// Live TV channels. Not part of `library_items`.
+    tv_channels: i64,
     os: &'static str,
     arch: &'static str,
     /// RemuxDB is configured (`REMUXDB_URL`) and turned on in the server
@@ -101,7 +103,7 @@ fn anonymous_server_id(server_id: &str) -> String {
 
 async fn event(ctx: &AppContext) -> anyhow::Result<Event> {
     let counts: Vec<(String, i64)> = sqlx::query_as(
-        "SELECT kind, COUNT(*) FROM media WHERE kind IN ('movie', 'series', 'track') \
+        "SELECT kind, COUNT(*) FROM media WHERE kind IN ('movie', 'series', 'track', 'tv_channel') \
          GROUP BY kind",
     )
     .fetch_all(&ctx.db)
@@ -113,6 +115,7 @@ async fn event(ctx: &AppContext) -> anyhow::Result<Event> {
             .map_or(0, |(_, n)| *n)
     };
     let (movies, series, tracks) = (count("movie"), count("series"), count("track"));
+    let tv_channels = count("tv_channel");
     let remuxdb_enabled = ctx
         .config
         .remuxdb_url
@@ -131,6 +134,7 @@ async fn event(ctx: &AppContext) -> anyhow::Result<Event> {
             movies,
             series,
             tracks,
+            tv_channels,
             os: std::env::consts::OS,
             arch: std::env::consts::ARCH,
             remuxdb_enabled,
@@ -169,6 +173,7 @@ mod tests {
         assert_eq!(json["props"]["movies"], 1);
         assert_eq!(json["props"]["series"], 1);
         assert_eq!(json["props"]["tracks"], 0);
+        assert_eq!(json["props"]["tv_channels"], 0);
         assert_eq!(json["props"]["library_items"], 2);
     }
 

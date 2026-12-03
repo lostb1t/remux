@@ -85,7 +85,7 @@ The dashboard log endpoint requires an administrator session and redacts common 
 
 ### Anonymous analytics
 
-At startup and then once a day, Remux sends anonymous analytics: a hash of the server's random id, the Remux version, the OS and CPU architecture, how many movies, series and audio tracks the library has, and whether RemuxDB is enabled. Nothing about users, titles or playback is sent. Set `ANALYTICS_ENABLED=false` to turn it off.
+At startup and then once a day, Remux sends anonymous analytics: a hash of the server's random id, the Remux version, the OS and CPU architecture, how many movies, series, audio tracks and live TV channels the library has, and whether RemuxDB is enabled. Nothing about users, titles or playback is sent. Set `ANALYTICS_ENABLED=false` to turn it off.
 
 ### Development
 
