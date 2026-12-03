@@ -142,6 +142,21 @@ impl PlaybackPermissions {
         self.remuxing || self.video_transcoding || self.audio_transcoding
     }
 
+    /// Whether `source` can play as it is. A source whose video would have to
+    /// be re-encoded — resolution, profile, level, bit depth — can only be
+    /// handed over when video transcoding is on; otherwise the transcode URL
+    /// copies the video, so a client gets the very source it asked to
+    /// downscale as-is (a 4K source on a 1080p device, at a few frames a
+    /// second) instead of the downscale it picked it for.
+    pub(crate) fn source_is_playable(self, source: &api::MediaSourceInfo) -> bool {
+        self.video_transcoding
+            || !source
+                .transcoding_reasons
+                .0
+                .iter()
+                .any(api::TranscodeReason::is_video)
+    }
+
     /// Constrain a client-reported method to one the server is allowed to use.
     /// The stream endpoint records the exact effective method when it runs;
     /// this is the fallback for clients that report playback before requesting
@@ -904,6 +919,38 @@ mod tests {
             "audio transcode URL should carry the session token: {}",
             outcome.url
         );
+    }
+
+    /// A source that only needs a remux (its container) still plays; one whose
+    /// video needs a re-encode does not while video transcoding is off.
+    #[test]
+    fn a_video_re_encode_makes_a_source_unplayable_without_video_transcoding() {
+        let permissions = PlaybackPermissions {
+            remuxing: true,
+            video_transcoding: false,
+            audio_transcoding: true,
+        };
+        let mut source = make_video_source(VideoContainer::Mkv);
+        source.transcoding_reasons =
+            api::TranscodeReasons(vec![api::TranscodeReason::ContainerNotSupported(
+                "hls".to_string(),
+            )]);
+        assert!(
+            permissions.source_is_playable(&source),
+            "a container remux is still playable"
+        );
+        source.transcoding_reasons = api::TranscodeReasons(vec![
+            api::TranscodeReason::VideoResolutionNotSupported("3840x2160".to_string()),
+        ]);
+        assert!(
+            !permissions.source_is_playable(&source),
+            "a 4K source cannot be downscaled without video transcoding"
+        );
+        let with_video = PlaybackPermissions {
+            video_transcoding: true,
+            ..permissions
+        };
+        assert!(with_video.source_is_playable(&source));
     }
 
     fn make_video_source(container: VideoContainer) -> api::MediaSourceInfo {
