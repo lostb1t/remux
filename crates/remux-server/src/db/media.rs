@@ -1858,6 +1858,18 @@ static STREAM_FETCHES: LazyLock<
         .build()
 });
 
+/// The addons whose latest stream fetch for an item returned nothing or
+/// failed: item id → addon ids. They are asked again sooner than the stream
+/// TTL (see `stale_stream_addons`), so a release that appears after an empty
+/// answer isn't hidden for a whole TTL.
+static EMPTY_STREAM_FETCHES: LazyLock<moka::sync::Cache<Uuid, Arc<HashSet<Uuid>>>> =
+    LazyLock::new(|| {
+        moka::sync::Cache::builder()
+            .max_capacity(100_000)
+            .time_to_live(std::time::Duration::from_secs(24 * 60 * 60))
+            .build()
+    });
+
 /// Similar's genre weights: (item kind, genre id) → (items of that kind with
 /// the genre, items of that kind). Counting them took a scan of the genre's
 /// relations on every request; they change only when the library does, and a
@@ -8295,11 +8307,39 @@ impl Media {
         STREAM_FETCHES.insert(media_id, Arc::new(fetches));
     }
 
+    /// The addons whose latest stream fetch for item `media_id` returned
+    /// nothing (see [`EMPTY_STREAM_FETCHES`]).
+    pub fn stream_addons_empty(media_id: Uuid) -> Arc<HashSet<Uuid>> {
+        EMPTY_STREAM_FETCHES
+            .get(&media_id)
+            .unwrap_or_default()
+    }
+
+    /// Records which of the addons that just fetched streams for item
+    /// `media_id` (`fetched`) returned nothing (`empty`). Callers hold the
+    /// item's stream lock, like [`Self::record_stream_fetches`].
+    pub fn record_empty_stream_fetches(
+        media_id: Uuid,
+        fetched: &[Uuid],
+        empty: &[Uuid],
+    ) {
+        let mut addons = (*Self::stream_addons_empty(media_id)).clone();
+        addons.retain(|addon| !fetched.contains(addon));
+        addons.extend(empty);
+        if addons.is_empty() {
+            // Most items: every addon answered, so keep no entry at all.
+            EMPTY_STREAM_FETCHES.invalidate(&media_id);
+        } else {
+            EMPTY_STREAM_FETCHES.insert(media_id, Arc::new(addons));
+        }
+    }
+
     /// Forgets every recorded stream fetch, so the next request for any item
     /// asks its addons again whatever the stream TTL. Stored rows are then
     /// served by each addon's newest rows, as after a restart.
     pub fn forget_all_stream_fetches() {
         STREAM_FETCHES.invalidate_all();
+        EMPTY_STREAM_FETCHES.invalidate_all();
     }
 
     /// Forgets that `addon` fetched streams for item `media_id`, so the next
@@ -8323,6 +8363,7 @@ impl Media {
             .execute(db)
             .await?;
         STREAM_FETCHES.invalidate(&media_id);
+        EMPTY_STREAM_FETCHES.invalidate(&media_id);
         Ok(())
     }
 

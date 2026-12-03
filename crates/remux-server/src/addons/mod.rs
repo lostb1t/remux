@@ -1426,15 +1426,28 @@ impl AddonRuntime {
     }
 }
 
+/// How long an addon's empty or failed stream fetch for an item is reused,
+/// at most: the default stream TTL, so raising `stream_ttl_secs` makes fewer
+/// calls for lists that have streams without hiding a new release behind an
+/// empty answer for longer.
+const EMPTY_STREAMS_RETRY_SECS: i64 = api::ServerConfiguration::DEFAULT_STREAM_TTL_SECS;
+
 /// The addons among `addons` with no streams fetched for `media_id`, or
-/// fetched `ttl_secs` or more ago (the server's `stream_ttl_secs`).
+/// fetched `ttl_secs` or more ago (the server's `stream_ttl_secs`). A fetch
+/// that returned nothing counts for [`EMPTY_STREAMS_RETRY_SECS`] at most.
 fn stale_stream_addons(media_id: Uuid, addons: &[Uuid], ttl_secs: i64) -> Vec<Uuid> {
     let fresh = db::Media::stream_addons_refreshed(media_id);
+    let empty = db::Media::stream_addons_empty(media_id);
     let now = chrono::Utc::now().naive_utc();
     addons
         .iter()
         .copied()
         .filter(|id| {
+            let ttl_secs = if empty.contains(id) {
+                ttl_secs.min(EMPTY_STREAMS_RETRY_SECS)
+            } else {
+                ttl_secs
+            };
             !fresh
                 .get(id)
                 .is_some_and(|r| (now - *r).num_seconds() < ttl_secs)
@@ -4178,7 +4191,11 @@ impl AddonService {
 
         let now = chrono::Utc::now().naive_utc();
         let mut sources: Vec<db::Media> = Vec::new();
+        let mut empty: Vec<Uuid> = Vec::new();
         for (addon_id, raw) in fetched {
+            if raw.is_empty() {
+                empty.push(addon_id);
+            }
             // Dedup by descriptor content within the addon; first occurrence
             // wins. Duplicates across addons are dropped when serving, by the
             // user's addon priority.
@@ -4249,8 +4266,10 @@ impl AddonService {
         }
         // Stamp every addon that was due, including those that returned
         // nothing or failed: their older rows stop being served, and they are
-        // asked again once the TTL runs out rather than on every request.
+        // asked again once the TTL runs out (sooner for an empty answer, see
+        // `stale_stream_addons`) rather than on every request.
         db::Media::record_stream_fetches(media.id, &stale, now);
+        db::Media::record_empty_stream_fetches(media.id, &stale, &empty);
         media.sources = None;
 
         // delete stale items
@@ -7273,6 +7292,68 @@ mod tests {
             assert_eq!(urls_for(ctx, movie, only_b).await, ["http://b/coco.mkv"]);
         }
         assert_eq!(stubs[0].calls(), 1);
+    }
+
+    // With a long stream TTL, an addon that returned nothing or failed is
+    // asked again after the default TTL rather than the whole TTL, so a
+    // release that appears meanwhile shows up. An addon with streams keeps
+    // its list for the whole TTL, and so does the empty one once it answers.
+    #[tokio::test]
+    async fn empty_or_failing_addon_is_asked_again_before_the_ttl() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let (ids, stubs, movie) =
+            stream_fixture(ctx, &["http://a/coco.mkv", "http://b/coco.mkv"]).await;
+        let user = user_with_addons(ctx, "both", &[ids[0], ids[1]]).await;
+        let mut cfg = db::Settings::get_config_or_default(&ctx.db).await;
+        cfg.stream_ttl_secs = Some(900);
+        db::Settings::set_config(&ctx.db, &cfg)
+            .await
+            .unwrap();
+        let calls = || {
+            stubs
+                .iter()
+                .map(|s| s.calls())
+                .collect::<Vec<_>>()
+        };
+        let age_both = |secs| {
+            for id in &ids {
+                age_addon_fetch(movie, *id, secs);
+            }
+        };
+
+        assert_eq!(
+            urls_for(ctx, movie, user).await,
+            ["http://a/coco.mkv", "http://b/coco.mkv"]
+        );
+        for mode in [1, 2] {
+            // After the TTL, B has nothing (1) or is down (2).
+            stubs[1].set_mode(mode);
+            age_both(900);
+            assert_eq!(urls_for(ctx, movie, user).await, ["http://a/coco.mkv"]);
+            let before = calls();
+            // Within the default TTL, B's empty answer is reused.
+            age_both(59);
+            urls_for(ctx, movie, user).await;
+            assert_eq!(calls(), before, "mode {mode}");
+            // Past it, only B is asked again.
+            age_both(60);
+            assert_eq!(urls_for(ctx, movie, user).await, ["http://a/coco.mkv"]);
+            assert_eq!(calls(), [before[0], before[1] + 1], "mode {mode}");
+            // B's streams appear and the next retry serves them...
+            stubs[1].set_mode(0);
+            age_both(60);
+            assert_eq!(
+                urls_for(ctx, movie, user).await,
+                ["http://a/coco.mkv", "http://b/coco.mkv"]
+            );
+            // ...after which B's list holds for the whole TTL again.
+            age_both(899);
+            urls_for(ctx, movie, user).await;
+            assert_eq!(calls(), [before[0], before[1] + 2], "mode {mode}");
+        }
     }
 
     // Freshness is per (item, addon), so overlapping addon sets share the
