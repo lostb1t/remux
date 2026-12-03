@@ -249,17 +249,18 @@ fn matching<T: AsRef<MatchKeys>>(
         .collect()
 }
 
-/// An Xtream add-on's VOD movies, filled by Refresh IPTV.
+/// An Xtream add-on's VOD movies, filled by Refresh IPTV. Stored in
+/// `iptv_items`, the add-on's own index, as `kind = 'movie'`.
 pub struct IptvVod;
 
 impl IptvVod {
     /// Two index searches, one per rule; the second skips rows the first
     /// already returned.
-    const FIND_SQL: &str = "SELECT name, url, tmdb_id, year FROM iptv_vod \
-         WHERE addon_id = ?1 AND tmdb_id = ?2 \
+    const FIND_SQL: &str = "SELECT name, url, tmdb_id, year FROM iptv_items \
+         WHERE addon_id = ?1 AND kind = 'movie' AND tmdb_id = ?2 \
          UNION ALL \
-         SELECT name, url, tmdb_id, year FROM iptv_vod \
-         WHERE addon_id = ?1 AND title_key = ?3 AND year = ?4 \
+         SELECT name, url, tmdb_id, year FROM iptv_items \
+         WHERE addon_id = ?1 AND kind = 'movie' AND title_key = ?3 AND year = ?4 \
          AND (?2 IS NULL OR tmdb_id IS NOT ?2)";
 
     /// `settings` key prefix of the hash of each add-on's stored list.
@@ -310,17 +311,18 @@ impl IptvVod {
         let mut tx = db
             .begin()
             .await?;
-        sqlx::query("DELETE FROM iptv_vod WHERE addon_id = ?1")
+        sqlx::query("DELETE FROM iptv_items WHERE addon_id = ?1 AND kind = 'movie'")
             .bind(addon_id)
             .execute(&mut *tx)
             .await?;
         for chunk in entries.chunks(500) {
             let mut query = sqlx::QueryBuilder::new(
-                "INSERT INTO iptv_vod (addon_id, tmdb_id, title_key, year, name, url) ",
+                "INSERT INTO iptv_items (addon_id, kind, tmdb_id, title_key, year, name, url) ",
             );
             query.push_values(chunk, |mut b, e| {
                 let (title, _) = crate::iptv::xtream::split_title_year(&e.name);
                 b.push_bind(addon_id)
+                    .push_bind("movie")
                     .push_bind(e.tmdb)
                     .push_bind(crate::iptv::xtream::title_key(title))
                     .push_bind(e.year)
@@ -345,11 +347,13 @@ impl IptvVod {
         Ok(true)
     }
 
+    /// Drop everything the add-on's index holds: movies, series and
+    /// episodes, and the VOD list hash.
     pub async fn clear(db: &SqlitePool, addon_id: Uuid) -> Result<()> {
         let mut tx = db
             .begin()
             .await?;
-        sqlx::query("DELETE FROM iptv_vod WHERE addon_id = ?1")
+        sqlx::query("DELETE FROM iptv_items WHERE addon_id = ?1")
             .bind(addon_id)
             .execute(&mut *tx)
             .await?;
@@ -398,10 +402,14 @@ impl IptvVod {
     }
 }
 
-/// A provider episode row: the series' match keys, and the episode when the
-/// series has it.
+/// A provider series matched to a library series, with the episode asked
+/// for when the add-on has it.
 #[derive(sqlx::FromRow)]
 struct EpisodeRow {
+    series_id: String,
+    episodes_read: bool,
+    last_modified: Option<String>,
+    read_modified: Option<String>,
     name: Option<String>,
     url: Option<String>,
     #[sqlx(flatten)]
@@ -414,146 +422,203 @@ impl AsRef<MatchKeys> for EpisodeRow {
     }
 }
 
-/// The library's series, reduced to what deciding which provider series to
-/// read episodes for needs.
-#[derive(Debug, Default)]
-pub struct LibrarySeries {
-    tmdb: std::collections::HashSet<i64>,
-    /// (title key, year) -> whether any such series has no TMDB id.
-    titles: std::collections::HashMap<(String, i64), bool>,
-}
-
-impl LibrarySeries {
-    /// Whether a provider series can match a library series under the
-    /// lookup's rules: same TMDB id, or same title and year where one side
-    /// has no TMDB id.
-    pub fn wants(&self, series: &crate::iptv::SeriesEntry) -> bool {
-        if series
-            .tmdb
-            .is_some_and(|id| {
-                self.tmdb
-                    .contains(&id)
-            })
-        {
-            return true;
-        }
-        let (title, _) = crate::iptv::xtream::split_title_year(&series.name);
-        let (Some(key), Some(year)) =
-            (crate::iptv::xtream::title_key(title), series.year)
-        else {
-            return false;
-        };
-        self.titles
-            .get(&(key, i64::from(year)))
-            .is_some_and(|&untagged| {
-                untagged
-                    || series
-                        .tmdb
-                        .is_none()
-            })
+impl EpisodeRow {
+    /// Its episodes were never read, or the provider changed the series
+    /// since. A list without `last_modified` counts as unchanged.
+    fn stale(&self) -> bool {
+        !self.episodes_read
+            || (self
+                .last_modified
+                .is_some()
+                && self.read_modified != self.last_modified)
     }
 }
 
-/// An Xtream add-on's series episodes, filled by Refresh IPTV for the
-/// series that match the library.
+/// A provider series to read the episodes of, at the list revision
+/// (`last_modified`) the read starts from.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SeriesRead {
+    pub series_id: String,
+    pub last_modified: Option<String>,
+}
+
+/// What the add-on has for a library episode.
+#[derive(Debug, Default)]
+pub struct EpisodeLookup {
+    pub versions: Vec<IptvVersion>,
+    /// Matched provider series whose episodes are unread or out of date, so
+    /// the episode may be missing only because they weren't read yet.
+    pub stale: Vec<SeriesRead>,
+}
+
+/// An Xtream add-on's series and their episodes, in `iptv_items` as
+/// `kind = 'series'` and `'episode'`. Refresh IPTV stores the whole series
+/// list; a series' episodes are read the first time one is asked for, and
+/// again when the provider changes the series.
 pub struct IptvSeries;
 
 impl IptvSeries {
     /// One query per rule, like [`IptvVod::FIND_SQL`]; a matched series
     /// without the episode still comes back (episode columns NULL) so it
-    /// keeps its precedence.
-    const FIND_SQL: &str = "SELECT e.name, e.url, s.tmdb_id, s.year FROM iptv_series s \
-         LEFT JOIN iptv_episodes e ON e.addon_id = s.addon_id AND e.series_id = s.series_id \
-         AND e.season = ?5 AND e.episode = ?6 \
-         WHERE s.addon_id = ?1 AND s.tmdb_id = ?2 \
+    /// keeps its precedence, and says whether its episodes are current.
+    const FIND_SQL: &str = "SELECT s.series_id, s.episodes_read, s.last_modified, s.read_modified, \
+         e.name, e.url, s.tmdb_id, s.year FROM iptv_items s \
+         LEFT JOIN iptv_items e ON e.kind = 'episode' AND e.addon_id = s.addon_id \
+         AND e.series_id = s.series_id AND e.season = ?5 AND e.episode = ?6 \
+         WHERE s.addon_id = ?1 AND s.kind = 'series' AND s.tmdb_id = ?2 \
          UNION ALL \
-         SELECT e.name, e.url, s.tmdb_id, s.year FROM iptv_series s \
-         LEFT JOIN iptv_episodes e ON e.addon_id = s.addon_id AND e.series_id = s.series_id \
-         AND e.season = ?5 AND e.episode = ?6 \
-         WHERE s.addon_id = ?1 AND s.title_key = ?3 AND s.year = ?4 \
+         SELECT s.series_id, s.episodes_read, s.last_modified, s.read_modified, \
+         e.name, e.url, s.tmdb_id, s.year FROM iptv_items s \
+         LEFT JOIN iptv_items e ON e.kind = 'episode' AND e.addon_id = s.addon_id \
+         AND e.series_id = s.series_id AND e.season = ?5 AND e.episode = ?6 \
+         WHERE s.addon_id = ?1 AND s.kind = 'series' AND s.title_key = ?3 AND s.year = ?4 \
          AND (?2 IS NULL OR s.tmdb_id IS NOT ?2)";
 
-    pub async fn library(db: &SqlitePool) -> Result<LibrarySeries> {
-        let rows: Vec<(String, Option<i64>, Option<i64>)> = sqlx::query_as(
-            "SELECT title, json_extract(external_ids, '$.tmdb'), \
-             CAST(strftime('%Y', released_at) AS INTEGER) FROM media WHERE kind = 'series'",
-        )
-        .fetch_all(db)
-        .await?;
-        let mut library = LibrarySeries::default();
-        for (title, tmdb, year) in rows {
-            if let Some(id) = tmdb {
-                library
-                    .tmdb
-                    .insert(id);
-            }
-            if let (Some(key), Some(year)) =
-                (crate::iptv::xtream::title_key(&title), year)
-            {
-                *library
-                    .titles
-                    .entry((key, year))
-                    .or_default() |= tmdb.is_none();
-            }
-        }
-        Ok(library)
-    }
-
-    /// The stored series of an add-on, with the `last_modified` their
-    /// episodes were read at.
-    pub async fn stored(
+    /// Store the provider's series list: each series' match keys and
+    /// `last_modified`, leaving what was read of its episodes. Series no
+    /// longer listed are dropped with their episodes. Unchanged rows are not
+    /// rewritten.
+    pub async fn save_list(
         db: &SqlitePool,
         addon_id: Uuid,
-    ) -> Result<std::collections::HashMap<String, Option<String>>> {
+        listed: &[crate::iptv::SeriesEntry],
+    ) -> Result<()> {
+        let mut tx = db
+            .begin()
+            .await?;
+        for chunk in listed.chunks(500) {
+            let mut query = sqlx::QueryBuilder::new(
+                "INSERT INTO iptv_items \
+                 (addon_id, kind, series_id, tmdb_id, title_key, year, last_modified) ",
+            );
+            query.push_values(chunk, |mut b, s| {
+                let (title, _) = crate::iptv::xtream::split_title_year(&s.name);
+                b.push_bind(addon_id)
+                    .push_bind("series")
+                    .push_bind(&s.series_id)
+                    .push_bind(s.tmdb)
+                    .push_bind(crate::iptv::xtream::title_key(title))
+                    .push_bind(s.year)
+                    .push_bind(&s.last_modified);
+            });
+            query.push(
+                " ON CONFLICT (addon_id, series_id) WHERE kind = 'series' DO UPDATE SET \
+                 tmdb_id = excluded.tmdb_id, title_key = excluded.title_key, \
+                 year = excluded.year, last_modified = excluded.last_modified \
+                 WHERE tmdb_id IS NOT excluded.tmdb_id OR title_key IS NOT excluded.title_key \
+                 OR year IS NOT excluded.year OR last_modified IS NOT excluded.last_modified",
+            );
+            query
+                .build()
+                .execute(&mut *tx)
+                .await?;
+        }
+        let listed_ids: std::collections::HashSet<&str> = listed
+            .iter()
+            .map(|s| {
+                s.series_id
+                    .as_str()
+            })
+            .collect();
+        let stored: Vec<String> = sqlx::query_scalar(
+            "SELECT series_id FROM iptv_items WHERE addon_id = ?1 AND kind = 'series'",
+        )
+        .bind(addon_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        let gone: Vec<&String> = stored
+            .iter()
+            .filter(|id| !listed_ids.contains(id.as_str()))
+            .collect();
+        for chunk in gone.chunks(500) {
+            let mut query =
+                sqlx::QueryBuilder::new("DELETE FROM iptv_items WHERE addon_id = ");
+            query
+                .push_bind(addon_id)
+                .push(" AND kind IN ('series', 'episode') AND series_id IN (");
+            let mut ids = query.separated(", ");
+            for id in chunk {
+                ids.push_bind(*id);
+            }
+            query.push(")");
+            query
+                .build()
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit()
+            .await?;
+        Ok(())
+    }
+
+    /// Series whose episodes were read before and that the provider changed
+    /// since: a refresh reads them again, so series in use stay current
+    /// without waiting for the next request.
+    pub async fn changed_since_read(
+        db: &SqlitePool,
+        addon_id: Uuid,
+    ) -> Result<Vec<SeriesRead>> {
         let rows: Vec<(String, Option<String>)> = sqlx::query_as(
-            "SELECT series_id, last_modified FROM iptv_series WHERE addon_id = ?1",
+            "SELECT series_id, last_modified FROM iptv_items WHERE addon_id = ?1 \
+             AND kind = 'series' AND episodes_read = 1 AND last_modified IS NOT NULL \
+             AND read_modified IS NOT last_modified",
         )
         .bind(addon_id)
         .fetch_all(db)
         .await?;
         Ok(rows
             .into_iter()
+            .map(|(series_id, last_modified)| SeriesRead {
+                series_id,
+                last_modified,
+            })
             .collect())
     }
 
-    /// Store a series and replace its episodes.
-    pub async fn save(
+    /// Replace a listed series' episodes with `episodes`, recorded as read
+    /// at `read.last_modified`, the list revision the read started from. A
+    /// refresh that stored a newer revision meanwhile leaves the series
+    /// stale, so it is read again. Returns `false`, writing nothing, when the
+    /// series is no longer listed (a refresh dropped it meanwhile).
+    pub async fn save_episodes(
         db: &SqlitePool,
         addon_id: Uuid,
-        series: &crate::iptv::SeriesEntry,
+        read: &SeriesRead,
         episodes: &[crate::iptv::EpisodeEntry],
-    ) -> Result<()> {
-        let (title, _) = crate::iptv::xtream::split_title_year(&series.name);
+    ) -> Result<bool> {
+        let series_id = read
+            .series_id
+            .as_str();
         let mut tx = db
             .begin()
             .await?;
-        sqlx::query(
-            "INSERT INTO iptv_series (addon_id, series_id, tmdb_id, title_key, year, last_modified) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
-             ON CONFLICT (addon_id, series_id) DO UPDATE SET tmdb_id = excluded.tmdb_id, \
-             title_key = excluded.title_key, year = excluded.year, \
-             last_modified = excluded.last_modified",
+        let listed = sqlx::query(
+            "UPDATE iptv_items SET episodes_read = 1, read_modified = ?3 \
+             WHERE addon_id = ?1 AND kind = 'series' AND series_id = ?2",
         )
         .bind(addon_id)
-        .bind(&series.series_id)
-        .bind(series.tmdb)
-        .bind(crate::iptv::xtream::title_key(title))
-        .bind(series.year)
-        .bind(&series.last_modified)
+        .bind(series_id)
+        .bind(&read.last_modified)
         .execute(&mut *tx)
         .await?;
-        sqlx::query("DELETE FROM iptv_episodes WHERE addon_id = ?1 AND series_id = ?2")
-            .bind(addon_id)
-            .bind(&series.series_id)
-            .execute(&mut *tx)
-            .await?;
+        if listed.rows_affected() == 0 {
+            return Ok(false);
+        }
+        sqlx::query(
+            "DELETE FROM iptv_items WHERE addon_id = ?1 AND kind = 'episode' AND series_id = ?2",
+        )
+        .bind(addon_id)
+        .bind(series_id)
+        .execute(&mut *tx)
+        .await?;
         for chunk in episodes.chunks(500) {
             let mut query = sqlx::QueryBuilder::new(
-                "INSERT INTO iptv_episodes (addon_id, series_id, season, episode, name, url) ",
+                "INSERT INTO iptv_items (addon_id, kind, series_id, season, episode, name, url) ",
             );
             query.push_values(chunk, |mut b, e| {
                 b.push_bind(addon_id)
-                    .push_bind(&series.series_id)
+                    .push_bind("episode")
+                    .push_bind(series_id)
                     .push_bind(e.season)
                     .push_bind(e.episode)
                     .push_bind(&e.name)
@@ -566,44 +631,12 @@ impl IptvSeries {
         }
         tx.commit()
             .await?;
-        Ok(())
-    }
-
-    /// Drop stored series (and their episodes).
-    pub async fn remove(
-        db: &SqlitePool,
-        addon_id: Uuid,
-        series_ids: &[String],
-    ) -> Result<()> {
-        for chunk in series_ids.chunks(500) {
-            let mut query =
-                sqlx::QueryBuilder::new("DELETE FROM iptv_series WHERE addon_id = ");
-            query
-                .push_bind(addon_id)
-                .push(" AND series_id IN (");
-            let mut ids = query.separated(", ");
-            for id in chunk {
-                ids.push_bind(id);
-            }
-            query.push(")");
-            query
-                .build()
-                .execute(db)
-                .await?;
-        }
-        Ok(())
-    }
-
-    pub async fn clear(db: &SqlitePool, addon_id: Uuid) -> Result<()> {
-        sqlx::query("DELETE FROM iptv_series WHERE addon_id = ?1")
-            .bind(addon_id)
-            .execute(db)
-            .await?;
-        Ok(())
+        Ok(true)
     }
 
     /// The add-on's copies of a library episode: its series matched like a
     /// VOD movie, then the episode by season and episode number. One query.
+    /// When there is none, `stale` names the matched series worth reading.
     pub async fn find_episode(
         db: &SqlitePool,
         addon_id: Uuid,
@@ -612,10 +645,10 @@ impl IptvSeries {
         series_year: Option<i32>,
         season: i64,
         episode: i64,
-    ) -> Result<Vec<IptvVersion>> {
+    ) -> Result<EpisodeLookup> {
         let key = series_year.and(crate::iptv::xtream::title_key(series_title));
         if series_tmdb.is_none() && key.is_none() {
-            return Ok(vec![]);
+            return Ok(EpisodeLookup::default());
         }
         let rows = sqlx::query_as::<_, EpisodeRow>(Self::FIND_SQL)
             .bind(addon_id)
@@ -626,16 +659,31 @@ impl IptvSeries {
             .bind(episode)
             .fetch_all(db)
             .await?;
-        Ok(matching(rows, series_tmdb, series_year)
-            .into_iter()
-            .filter_map(|r| {
-                Some(IptvVersion {
-                    name: r.name?,
-                    url: r.url?,
-                    keys: r.keys,
-                })
-            })
-            .collect())
+        let mut lookup = EpisodeLookup::default();
+        for row in matching(rows, series_tmdb, series_year) {
+            if row.stale() {
+                lookup
+                    .stale
+                    .push(SeriesRead {
+                        series_id: row
+                            .series_id
+                            .clone(),
+                        last_modified: row
+                            .last_modified
+                            .clone(),
+                    });
+            }
+            if let (Some(name), Some(url)) = (row.name, row.url) {
+                lookup
+                    .versions
+                    .push(IptvVersion {
+                        name,
+                        url,
+                        keys: row.keys,
+                    });
+            }
+        }
+        Ok(lookup)
     }
 }
 
@@ -777,7 +825,7 @@ mod tests {
         let key = IptvVod::hash_key(addon);
         let marker = || async {
             sqlx::query(
-                "UPDATE iptv_vod SET name = 'marker' WHERE url = 'http://vod/Heat'",
+                "UPDATE iptv_items SET name = 'marker' WHERE url = 'http://vod/Heat'",
             )
             .execute(&db)
             .await
@@ -880,9 +928,9 @@ mod tests {
             .map(|r| r.get::<String, _>(3))
             .collect::<Vec<_>>()
             .join(" | ");
-        assert!(plan.contains("idx_iptv_vod_tmdb"), "plan: {plan}");
-        assert!(plan.contains("idx_iptv_vod_title"), "plan: {plan}");
-        assert!(!plan.contains("SCAN iptv_vod"), "plan: {plan}");
+        assert!(plan.contains("idx_iptv_items_tmdb"), "plan: {plan}");
+        assert!(plan.contains("idx_iptv_items_title"), "plan: {plan}");
+        assert!(!plan.contains("SCAN"), "plan: {plan}");
     }
 
     #[tokio::test]
@@ -899,14 +947,12 @@ mod tests {
         IptvVod::replace(&db, addon, &[vod("Heat", Some(949), Some(1995))])
             .await
             .unwrap();
-        IptvSeries::save(
-            &db,
-            addon,
-            &series("1", "Dark", None, Some(2017)),
-            &[ep(1, 1, "Secrets")],
-        )
-        .await
-        .unwrap();
+        IptvSeries::save_list(&db, addon, &[series("1", "Dark", None, Some(2017))])
+            .await
+            .unwrap();
+        IptvSeries::save_episodes(&db, addon, &at("1", "1"), &[ep(1, 1, "Secrets")])
+            .await
+            .unwrap();
         db.close()
             .await;
 
@@ -936,6 +982,14 @@ mod tests {
         }
     }
 
+    /// A read of series `id` starting at list revision `last_modified`.
+    fn at(id: &str, last_modified: &str) -> SeriesRead {
+        SeriesRead {
+            series_id: id.into(),
+            last_modified: Some(last_modified.into()),
+        }
+    }
+
     fn ep(season: i64, episode: i64, name: &str) -> EpisodeEntry {
         EpisodeEntry {
             season,
@@ -956,6 +1010,7 @@ mod tests {
         IptvSeries::find_episode(db, addon, tmdb, title, year, number.0, number.1)
             .await
             .unwrap()
+            .versions
             .into_iter()
             .map(|v| v.name)
             .collect()
@@ -965,34 +1020,27 @@ mod tests {
     async fn a_series_episode_matches_like_a_vod_movie() {
         let db = migrated("sqlite::memory:").await;
         let addon = some_addon(&db).await;
-        let save = |s: SeriesEntry, eps: Vec<EpisodeEntry>| {
-            let db = db.clone();
-            async move {
-                IptvSeries::save(&db, addon, &s, &eps)
+        let list = vec![
+            series("1", "The Office", Some(2316), Some(2005)),
+            series("2", "The Office (2005)", None, Some(2005)),
+            series("3", "The Office", Some(2996), Some(2001)),
+            series("4", "Dark", None, Some(2017)),
+        ];
+        IptvSeries::save_list(&db, addon, &list)
+            .await
+            .unwrap();
+        for (id, eps) in [
+            ("1", vec![ep(1, 1, "Pilot")]),
+            ("2", vec![ep(1, 1, "Pilot EN"), ep(1, 2, "Diversity Day")]),
+            ("3", vec![ep(1, 1, "UK Pilot")]),
+            ("4", vec![ep(1, 1, "Secrets")]),
+        ] {
+            assert!(
+                IptvSeries::save_episodes(&db, addon, &at(id, "1"), &eps)
                     .await
                     .unwrap()
-            }
-        };
-        save(
-            series("1", "The Office", Some(2316), Some(2005)),
-            vec![ep(1, 1, "Pilot")],
-        )
-        .await;
-        save(
-            series("2", "The Office (2005)", None, Some(2005)),
-            vec![ep(1, 1, "Pilot EN"), ep(1, 2, "Diversity Day")],
-        )
-        .await;
-        save(
-            series("3", "The Office", Some(2996), Some(2001)),
-            vec![ep(1, 1, "UK Pilot")],
-        )
-        .await;
-        save(
-            series("4", "Dark", None, Some(2017)),
-            vec![ep(1, 1, "Secrets")],
-        )
-        .await;
+            );
+        }
 
         // A provider series with the TMDB id wins, even without the episode.
         assert_eq!(
@@ -1025,17 +1073,17 @@ mod tests {
                 .is_empty()
         );
 
-        // Saving a series again replaces its episodes; removing drops them.
-        save(
-            series("4", "Dark", None, Some(2017)),
-            vec![ep(1, 1, "Secrets v2")],
-        )
-        .await;
+        // Reading a series again replaces its episodes.
+        IptvSeries::save_episodes(&db, addon, &at("4", "1"), &[ep(1, 1, "Secrets v2")])
+            .await
+            .unwrap();
         assert_eq!(
             episode_names(&db, addon, None, "Dark", Some(2017), (1, 1)).await,
             ["Secrets v2"]
         );
-        IptvSeries::remove(&db, addon, &["4".to_string()])
+        // A series dropped from the list goes with its episodes, and a read
+        // finishing after that stores nothing.
+        IptvSeries::save_list(&db, addon, &list[..3])
             .await
             .unwrap();
         assert!(
@@ -1043,13 +1091,109 @@ mod tests {
                 .await
                 .is_empty()
         );
-        let left: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM iptv_episodes WHERE series_id = '4'",
-        )
-        .fetch_one(&db)
-        .await
-        .unwrap();
+        assert!(
+            !IptvSeries::save_episodes(&db, addon, &at("4", "1"), &[ep(1, 1, "Late")])
+                .await
+                .unwrap()
+        );
+        let left: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM iptv_items WHERE series_id = '4'")
+                .fetch_one(&db)
+                .await
+                .unwrap();
         assert_eq!(left, 0);
+    }
+
+    /// The add-on keeps its own record of which series' episodes it read
+    /// and at which `last_modified`: a lookup names the matched series that
+    /// are unread or changed, and a refresh reads again only those read
+    /// before.
+    #[tokio::test]
+    async fn the_index_tracks_which_series_episodes_are_current() {
+        let db = migrated("sqlite::memory:").await;
+        let addon = some_addon(&db).await;
+        let stale = |db: SqlitePool| async move {
+            IptvSeries::find_episode(
+                &db,
+                addon,
+                Some(2316),
+                "The Office",
+                Some(2005),
+                1,
+                1,
+            )
+            .await
+            .unwrap()
+            .stale
+        };
+        let mut office = series("1", "The Office", Some(2316), Some(2005));
+        let dark = series("2", "Dark", None, Some(2017));
+        IptvSeries::save_list(&db, addon, &[office.clone(), dark.clone()])
+            .await
+            .unwrap();
+
+        // Listed but never read: stale, and not a refresh's job.
+        assert_eq!(stale(db.clone()).await, [at("1", "1")]);
+        assert!(
+            IptvSeries::changed_since_read(&db, addon)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Read: current, also after an unchanged list.
+        IptvSeries::save_episodes(&db, addon, &at("1", "1"), &[ep(1, 1, "Pilot")])
+            .await
+            .unwrap();
+        IptvSeries::save_list(&db, addon, &[office.clone(), dark.clone()])
+            .await
+            .unwrap();
+        assert!(
+            stale(db.clone())
+                .await
+                .is_empty()
+        );
+
+        // The provider changed it: stale again, and a refresh reads it again.
+        // Dark was never read, so a refresh leaves it to the first request.
+        office.last_modified = Some("2".into());
+        IptvSeries::save_list(&db, addon, &[office.clone(), dark.clone()])
+            .await
+            .unwrap();
+        assert_eq!(stale(db.clone()).await, [at("1", "2")]);
+        assert_eq!(
+            IptvSeries::changed_since_read(&db, addon)
+                .await
+                .unwrap(),
+            [at("1", "2")]
+        );
+        IptvSeries::save_episodes(&db, addon, &at("1", "2"), &[ep(1, 1, "Pilot")])
+            .await
+            .unwrap();
+        assert!(
+            IptvSeries::changed_since_read(&db, addon)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // A read that started at revision 2 finishes after a refresh stored
+        // revision 3: it is recorded as read at 2, so the series stays stale
+        // and is read again.
+        office.last_modified = Some("3".into());
+        IptvSeries::save_list(&db, addon, &[office, dark])
+            .await
+            .unwrap();
+        IptvSeries::save_episodes(&db, addon, &at("1", "2"), &[ep(1, 1, "Pilot")])
+            .await
+            .unwrap();
+        assert_eq!(stale(db.clone()).await, [at("1", "3")]);
+        assert_eq!(
+            IptvSeries::changed_since_read(&db, addon)
+                .await
+                .unwrap(),
+            [at("1", "3")]
+        );
     }
 
     #[tokio::test]
@@ -1071,33 +1215,12 @@ mod tests {
             .collect::<Vec<_>>()
             .join(" | ");
         for index in [
-            "idx_iptv_series_tmdb",
-            "idx_iptv_series_title",
-            "idx_iptv_episodes_number",
+            "idx_iptv_items_tmdb",
+            "idx_iptv_items_title",
+            "idx_iptv_items_episode",
         ] {
             assert!(plan.contains(index), "{index} missing; plan: {plan}");
         }
         assert!(!plan.contains("SCAN"), "plan: {plan}");
-    }
-
-    #[test]
-    fn only_provider_series_that_can_match_the_library_are_read() {
-        let mut library = LibrarySeries::default();
-        library
-            .tmdb
-            .insert(2316);
-        library
-            .titles
-            .insert(("the office".into(), 2005), false);
-        library
-            .titles
-            .insert(("dark".into(), 2017), true);
-
-        assert!(library.wants(&series("1", "Anything", Some(2316), None)));
-        // Same title and year: only when one side has no TMDB id.
-        assert!(library.wants(&series("2", "The Office (2005)", None, Some(2005))));
-        assert!(!library.wants(&series("3", "The Office", Some(2996), Some(2005))));
-        assert!(library.wants(&series("4", "Dark", Some(70523), Some(2017))));
-        assert!(!library.wants(&series("5", "Dark", None, Some(2018))));
     }
 }

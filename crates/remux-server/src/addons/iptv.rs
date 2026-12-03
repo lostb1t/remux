@@ -18,6 +18,28 @@ const IPTV_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWe
 /// How many `get_series_info` requests a refresh keeps in flight.
 const SERIES_INFO_CONCURRENCY: usize = 4;
 
+/// How long an episode request waits for its series' episodes to be read.
+const EPISODES_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How long before a series read on request is tried again, so a failing
+/// provider isn't asked on every request.
+const EPISODES_RETRY_AFTER: std::time::Duration =
+    std::time::Duration::from_secs(15 * 60);
+
+/// A series' episode read on request, shared by every request that needs it:
+/// `true` when the episodes were stored.
+type EpisodeRead = futures::future::Shared<futures::future::BoxFuture<'static, bool>>;
+
+/// (add-on, provider series) -> its read on request and when it started,
+/// kept [`EPISODES_RETRY_AFTER`]. Requests meanwhile wait on the same read,
+/// or get its result at once when it finished, so a series is read once and
+/// a failed read is not repeated before then.
+static EPISODE_READS: std::sync::LazyLock<
+    std::sync::Mutex<
+        std::collections::HashMap<(Uuid, String), (std::time::Instant, EpisodeRead)>,
+    >,
+> = std::sync::LazyLock::new(Default::default);
+
 /// Shared by every provider request. Playlists and VOD lists can be large,
 /// so like the per-fetch client this replaces it sets no overall timeout.
 static IPTV_CLIENT: std::sync::LazyLock<reqwest::Client> =
@@ -451,39 +473,18 @@ impl IptvAddon {
         Ok(if changed { entries.len() } else { 0 })
     }
 
-    /// Read the episodes of the provider series that match a library series,
-    /// skipping those whose `last_modified` is unchanged since the last
-    /// refresh. Returns how many episodes were read.
+    /// Store the provider's series list in the add-on's index, and read the
+    /// episodes again of the series read before that the provider changed
+    /// since. Other series have their episodes read the first time one is
+    /// asked for ([`Self::episode_streams`]). Returns how many episodes were
+    /// read.
     async fn refresh_series(&self, ctx: &AppContext) -> Result<usize> {
         let (user, pass) = self.credentials();
         let listed =
             iptv::fetch_series_entries(&IPTV_CLIENT, &self.m3u_url, user, pass).await?;
-        let library = db::IptvSeries::library(&ctx.db).await?;
-        let stored = db::IptvSeries::stored(&ctx.db, self.addon_id).await?;
-        let wanted: Vec<iptv::SeriesEntry> = listed
-            .into_iter()
-            .filter(|s| library.wants(s))
-            .collect();
-        let wanted_ids: std::collections::HashSet<&str> = wanted
-            .iter()
-            .map(|s| {
-                s.series_id
-                    .as_str()
-            })
-            .collect();
-        let gone: Vec<String> = stored
-            .keys()
-            .filter(|id| !wanted_ids.contains(id.as_str()))
-            .cloned()
-            .collect();
-        db::IptvSeries::remove(&ctx.db, self.addon_id, &gone).await?;
-        let changed = wanted
-            .into_iter()
-            .filter(|s| {
-                s.last_modified
-                    .is_none()
-                    || stored.get(&s.series_id) != Some(&s.last_modified)
-            });
+        db::IptvSeries::save_list(&ctx.db, self.addon_id, &listed).await?;
+        let changed =
+            db::IptvSeries::changed_since_read(&ctx.db, self.addon_id).await?;
 
         let mut results = futures::stream::iter(changed)
             .map(|series| async move {
@@ -505,23 +506,148 @@ impl IptvAddon {
         {
             match result {
                 Ok(eps) => {
-                    db::IptvSeries::save(&ctx.db, self.addon_id, &series, &eps).await?;
+                    db::IptvSeries::save_episodes(
+                        &ctx.db,
+                        self.addon_id,
+                        &series,
+                        &eps,
+                    )
+                    .await?;
                     read += 1;
                     episodes += eps.len();
                 }
-                // Keeps what an earlier refresh stored; retried next refresh.
+                // Keeps what was read before; retried next refresh.
                 Err(e) => {
                     failed += 1;
                     debug!(series = %series.series_id, error = %crate::playback::probe::redact_urls_in(&e.to_string()), "failed to read Xtream series episodes");
                 }
             }
         }
-        info!(addon = %self.addon_id, read, failed, removed = gone.len(), episodes, "read Xtream series episodes");
+        info!(addon = %self.addon_id, listed = listed.len(), read, failed, episodes, "refreshed Xtream series");
         Ok(episodes)
     }
 
-    /// The add-on's copies of a library episode, from the tables Refresh
-    /// IPTV fills: one indexed query, no provider request.
+    /// Read the episodes of the given provider series on request: their
+    /// episodes were never read, or the provider changed the series since.
+    /// A series already read (or being read) in the last
+    /// [`EPISODES_RETRY_AFTER`] is not read again; the request waits on that
+    /// read instead. At most [`SERIES_INFO_CONCURRENCY`] new reads start per
+    /// request, and the request waits at most [`EPISODES_WAIT`]. A slower
+    /// read still completes; if it stores anything, `media_id`'s recorded
+    /// fetch from this add-on is forgotten, so the next request asks again
+    /// instead of keeping the empty answer for the stream TTL.
+    async fn read_episodes_now(
+        &self,
+        ctx: &AppContext,
+        media_id: Uuid,
+        stale: Vec<db::SeriesRead>,
+    ) {
+        use futures::FutureExt;
+        let now = std::time::Instant::now();
+        let reads: Vec<EpisodeRead> = {
+            let mut reads = EPISODE_READS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            reads.retain(|_, (at, _)| now.duration_since(*at) < EPISODES_RETRY_AFTER);
+            let mut started = 0;
+            stale
+                .into_iter()
+                .filter_map(|series| {
+                    let key = (
+                        self.addon_id,
+                        series
+                            .series_id
+                            .clone(),
+                    );
+                    if let Some((_, read)) = reads.get(&key) {
+                        return Some(read.clone());
+                    }
+                    if started == SERIES_INFO_CONCURRENCY {
+                        return None;
+                    }
+                    started += 1;
+                    let read = self.spawn_episode_read(ctx, series);
+                    reads.insert(key, (now, read.clone()));
+                    Some(read)
+                })
+                .collect()
+        };
+        if reads.is_empty() {
+            return;
+        }
+        let all = futures::future::join_all(reads.clone());
+        if tokio::time::timeout(EPISODES_WAIT, all)
+            .await
+            .is_err()
+        {
+            let addon_id = self.addon_id;
+            tokio::spawn(futures::future::join_all(reads).map(move |done| {
+                if done
+                    .into_iter()
+                    .any(|stored| stored)
+                {
+                    db::Media::forget_stream_fetch(media_id, addon_id);
+                }
+            }));
+        }
+    }
+
+    /// Start reading one series' episodes in its own task, so it completes
+    /// whoever waits on it.
+    fn spawn_episode_read(
+        &self,
+        ctx: &AppContext,
+        series: db::SeriesRead,
+    ) -> EpisodeRead {
+        use futures::FutureExt;
+        let (db, addon_id) = (
+            ctx.db
+                .clone(),
+            self.addon_id,
+        );
+        let (user, pass) = self.credentials();
+        let (server, user, pass) = (
+            self.m3u_url
+                .clone(),
+            user.to_owned(),
+            pass.to_owned(),
+        );
+        let task = tokio::spawn(async move {
+            let read = async {
+                let episodes = iptv::fetch_series_episodes(
+                    &IPTV_CLIENT,
+                    &server,
+                    &user,
+                    &pass,
+                    &series.series_id,
+                )
+                .await?;
+                db::IptvSeries::save_episodes(&db, addon_id, &series, &episodes)
+                    .await?;
+                anyhow::Ok(episodes.len())
+            };
+            match read.await {
+                Ok(episodes) => {
+                    debug!(addon = %addon_id, series = %series.series_id, episodes, "read Xtream series episodes on request");
+                    true
+                }
+                Err(e) => {
+                    debug!(addon = %addon_id, series = %series.series_id, error = %crate::playback::probe::redact_urls_in(&e.to_string()), "failed to read Xtream series episodes");
+                    false
+                }
+            }
+        });
+        task.map(|done| done.unwrap_or(false))
+            .boxed()
+            .shared()
+    }
+
+    /// The add-on's copies of a library episode, from its own index: one
+    /// indexed query. Only when the episode is missing and its series'
+    /// episodes were never read, or are out of date, are they read from the
+    /// provider first. The series comes from the request (the stream path
+    /// loads it as the episode's grandparent); the add-on never reads the
+    /// library.
     async fn episode_streams(
         &self,
         media: &db::Media,
@@ -530,43 +656,46 @@ impl IptvAddon {
         let (Some(season), Some(episode)) = (media.parent_idx, media.idx) else {
             return Ok(vec![]);
         };
-        // An episode may be linked directly under its series.
-        let Some(series_id) = media
-            .grandparent_id
-            .or(media.parent_id)
-        else {
-            return Ok(vec![]);
-        };
-        // The stream path usually has the series loaded already.
-        let series = match media
+        let Some(series) = media
             .grandparent
-            .clone()
-            .filter(|gp| gp.id == series_id)
-        {
-            Some(series) => series,
-            None => match db::Media::get_by_id(&ctx.db, &series_id).await? {
-                Some(series) => Arc::new(series),
-                None => return Ok(vec![]),
-            },
-        };
-        if series.kind != db::MediaKind::Series {
+            .as_deref()
+            .filter(|gp| gp.kind == db::MediaKind::Series)
+        else {
+            debug!(episode = %media.id, "episode has no series loaded; no IPTV versions");
             return Ok(vec![]);
+        };
+        let tmdb = series
+            .external_ids
+            .tmdb;
+        let year = series
+            .released_at
+            .map(|d| chrono::Datelike::year(&d));
+        let find = || {
+            db::IptvSeries::find_episode(
+                &ctx.db,
+                self.addon_id,
+                tmdb,
+                &series.title,
+                year,
+                season,
+                episode,
+            )
+        };
+        let mut found = find().await?;
+        if found
+            .versions
+            .is_empty()
+            && !found
+                .stale
+                .is_empty()
+        {
+            self.read_episodes_now(ctx, media.id, std::mem::take(&mut found.stale))
+                .await;
+            // Whatever was stored in time, also when another read is slower.
+            found = find().await?;
         }
-        let found = db::IptvSeries::find_episode(
-            &ctx.db,
-            self.addon_id,
-            series
-                .external_ids
-                .tmdb,
-            &series.title,
-            series
-                .released_at
-                .map(|d| chrono::Datelike::year(&d)),
-            season,
-            episode,
-        )
-        .await?;
         Ok(found
+            .versions
             .into_iter()
             .map(version_to_stream)
             .collect())
@@ -701,7 +830,6 @@ impl CatalogAddon for IptvAddon {
         if !(self.is_xtream && self.vod_as_streams) {
             // Switched off: drop what an earlier refresh stored.
             db::IptvVod::clear(&ctx.db, self.addon_id).await?;
-            db::IptvSeries::clear(&ctx.db, self.addon_id).await?;
             return Ok(0);
         }
         let movies = self

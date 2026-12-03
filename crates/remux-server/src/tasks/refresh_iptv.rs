@@ -633,10 +633,11 @@ mod tests {
 
         refresh(&ctx).await;
         vod_list.assert_hits(1);
-        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM iptv_vod")
-            .fetch_one(&ctx.db)
-            .await
-            .unwrap();
+        let rows: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM iptv_items WHERE kind = 'movie'")
+                .fetch_one(&ctx.db)
+                .await
+                .unwrap();
         assert_eq!(rows, 3);
 
         let addon = xtream_streams(&ctx).await;
@@ -718,11 +719,15 @@ mod tests {
         );
     }
 
-    /// Refresh IPTV reads episodes only for provider series that match the
-    /// library, and again only when `last_modified` changes; an episode
-    /// lookup reads the table and never asks the provider.
+    /// Refresh IPTV stores the provider's series list in the add-on's own
+    /// index without looking at the library, and reads no episodes. The
+    /// first request for an episode reads its series' episodes once; later
+    /// requests stay offline. A refresh reads again only series that were
+    /// read before and that the provider changed since. A failing read is not
+    /// repeated on the next request, and a series the provider doesn't list
+    /// costs no provider call.
     #[tokio::test]
-    async fn refresh_stores_matching_series_episodes_and_lookups_stay_offline() {
+    async fn series_episodes_are_read_on_request_and_kept_current() {
         let (server, guard, token) = authenticated_server().await;
         let ctx = guard
             .0
@@ -735,16 +740,19 @@ mod tests {
             then.status(200)
                 .json_body(json!([]));
         });
-        provider.mock(|when, then| {
-            when.path("/player_api.php")
-                .query_param("action", "get_series");
-            then.status(200)
-                .json_body(json!([
-                    { "name": "The Office (US)", "series_id": 1, "tmdb": "2316", "last_modified": "100" },
-                    { "name": "Dark (2017)", "series_id": 2, "tmdb": "", "last_modified": "200" },
-                    { "name": "Not In The Library", "series_id": 3, "tmdb": 999, "last_modified": "300" },
-                ]));
-        });
+        let list = |office_modified: &str| {
+            let office_modified = office_modified.to_string();
+            provider.mock(move |when, then| {
+                when.path("/player_api.php")
+                    .query_param("action", "get_series");
+                then.status(200)
+                    .json_body(json!([
+                        { "name": "The Office (US)", "series_id": 1, "tmdb": "2316", "last_modified": office_modified },
+                        { "name": "Dark (2017)", "series_id": 2, "tmdb": "", "last_modified": "200" },
+                        { "name": "Broken (2020)", "series_id": 3, "tmdb": 4242, "last_modified": "300" },
+                    ]));
+            })
+        };
         let info = |id: &str, eps: serde_json::Value| {
             provider.mock(|when, then| {
                 when.path("/player_api.php")
@@ -759,7 +767,13 @@ mod tests {
             json!({ "1": [{ "id": "11", "season": 1, "episode_num": 1, "title": "Pilot", "container_extension": "mkv" }] }),
         );
         let dark = info("2", json!({ "1": [{ "id": "21", "episode_num": 2 }] }));
-        let other = info("3", json!({ "1": [{ "id": "31", "episode_num": 1 }] }));
+        let broken = provider.mock(|when, then| {
+            when.path("/player_api.php")
+                .query_param("action", "get_series_info")
+                .query_param("series_id", "3");
+            then.status(500);
+        });
+        let mut listing = list("100");
         add_xtream(
             &server,
             &token,
@@ -767,6 +781,19 @@ mod tests {
             json!({ "vod_as_streams": true }),
         )
         .await;
+
+        // The library is empty and the refresh never looks at it: the whole
+        // list is stored, and no episodes are read.
+        refresh(&ctx).await;
+        office.assert_hits(0);
+        dark.assert_hits(0);
+        broken.assert_hits(0);
+        let listed: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM iptv_items WHERE kind = 'series'")
+                .fetch_one(&ctx.db)
+                .await
+                .unwrap();
+        assert_eq!(listed, 3);
 
         let series = |title: &str, tmdb: i64, year: i32| db::Media {
             id: Uuid::new_v4(),
@@ -780,65 +807,105 @@ mod tests {
             },
             ..Default::default()
         };
-        let the_office = series("The Office", 2316, 2005);
-        let dark_series = series("Dark", 70523, 2017);
-        db::Media::insert(&ctx.db, &[the_office.clone(), dark_series.clone()])
-            .await
-            .unwrap();
-
-        refresh(&ctx).await;
-        office.assert_hits(1);
-        dark.assert_hits(1);
-        other.assert_hits(0);
-
-        let addon = xtream_streams(&ctx).await;
+        // The stream path hands the add-on the episode with its series loaded.
         let episode = |series: &db::Media, season: i64, number: i64| db::Media {
             kind: db::MediaKind::Episode,
             parent_idx: Some(season),
             idx: Some(number),
             grandparent_id: Some(series.id),
+            grandparent: Some(Arc::new(series.clone())),
             ..Default::default()
+        };
+        let the_office = series("The Office", 2316, 2005);
+        let dark_series = series("Dark", 70523, 2017);
+        let broken_series = series("Broken", 4242, 2020);
+        let unlisted = series("Severance", 95396, 2022);
+
+        let addon = xtream_streams(&ctx).await;
+        let streams = |media: db::Media| {
+            let (addon, ctx) = (addon.clone(), ctx.clone());
+            async move {
+                urls(
+                    addon
+                        .get_streams(&media, &ctx, None)
+                        .await
+                        .unwrap(),
+                )
+            }
         };
         assert!(addon.supports(&episode(&the_office, 1, 1)));
         let base = provider.base_url();
-        assert_eq!(
-            urls(
-                addon
-                    .get_streams(&episode(&the_office, 1, 1), &ctx, None)
-                    .await
-                    .unwrap()
-            ),
-            [(
-                "Pilot".to_string(),
-                format!("{base}/series/user/pass/11.mkv")
-            )]
+
+        // First request: the series' episodes are read once.
+        let pilot = [(
+            "Pilot".to_string(),
+            format!("{base}/series/user/pass/11.mkv"),
+        )];
+        assert_eq!(streams(episode(&the_office, 1, 1)).await, pilot);
+        office.assert_hits(1);
+        assert_eq!(streams(episode(&the_office, 1, 1)).await, pilot);
+        assert_eq!(routed(&ctx, &episode(&the_office, 1, 1)).await, ["Pilot"]);
+        // An episode the provider doesn't have: no new read either.
+        assert!(
+            streams(episode(&the_office, 2, 1))
+                .await
+                .is_empty()
         );
+        office.assert_hits(1);
+
         // The provider series has no TMDB id: title and year.
         assert_eq!(
-            urls(
-                addon
-                    .get_streams(&episode(&dark_series, 1, 2), &ctx, None)
-                    .await
-                    .unwrap()
-            ),
+            streams(episode(&dark_series, 1, 2)).await,
             [(
                 "S01E02".to_string(),
                 format!("{base}/series/user/pass/21.mp4")
             )]
         );
-        assert_eq!(routed(&ctx, &episode(&the_office, 1, 1)).await, ["Pilot"]);
+        dark.assert_hits(1);
+
+        // A failing read isn't repeated on the next request.
         assert!(
-            addon
-                .get_streams(&episode(&the_office, 2, 1), &ctx, None)
+            streams(episode(&broken_series, 1, 1))
                 .await
-                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            streams(episode(&broken_series, 1, 1))
+                .await
+                .is_empty()
+        );
+        broken.assert_hits(1);
+
+        // A series the provider doesn't list costs no provider call, and
+        // neither does an episode without its series loaded.
+        assert!(
+            streams(episode(&unlisted, 1, 1))
+                .await
+                .is_empty()
+        );
+        let mut orphan = episode(&the_office, 1, 1);
+        orphan.grandparent = None;
+        assert!(
+            streams(orphan)
+                .await
                 .is_empty()
         );
 
-        // Unchanged `last_modified`: the next refresh asks for no episodes,
-        // and the lookups above made no provider call either.
+        // Unchanged list: the refresh reads nothing.
         refresh(&ctx).await;
         office.assert_hits(1);
         dark.assert_hits(1);
+
+        // The provider changed The Office: the refresh reads it again, and
+        // only it. Dark is unchanged, Broken was never read.
+        listing.delete();
+        listing = list("101");
+        refresh(&ctx).await;
+        office.assert_hits(2);
+        dark.assert_hits(1);
+        broken.assert_hits(1);
+        assert_eq!(streams(episode(&the_office, 1, 1)).await, pilot);
+        office.assert_hits(2);
+        listing.delete();
     }
 }
