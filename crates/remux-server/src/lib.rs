@@ -369,6 +369,8 @@ pub async fn init_app(
         .register(services::four_k_capability::FourKCapabilitySubscriber::new(
             ctx.clone(),
         ));
+    ctx.signals
+        .register(tasks::NextEpisodePrefetchSubscriber { ctx: ctx.clone() });
 
     // Sync intro items at startup (best-effort; errors are logged not fatal).
     if let Err(e) = intro::sync_intros(&ctx).await {
