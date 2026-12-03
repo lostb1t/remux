@@ -1,4 +1,5 @@
 pub mod m3u;
+pub mod vod_versions;
 pub mod xmltv;
 pub mod xtream;
 

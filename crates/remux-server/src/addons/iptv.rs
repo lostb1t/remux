@@ -11,6 +11,7 @@ use super::{
     AddonPreset, AddonPresetRegistration, CatalogAddon, CatalogInfo, MediaKind,
     ProgressReporter, ResourceType, StreamAddon,
 };
+use crate::iptv::vod_versions::VodVersions;
 use crate::{AppContext, db, iptv};
 
 const IPTV_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -131,6 +132,7 @@ impl AddonPreset for IptvM3uPreset {
             sync_series: false,
             vod_as_streams: false,
             new_channels,
+            vod_versions: VodVersions::default(),
         });
         Ok(AddonCapabilities {
             kind: Some(addon.clone()),
@@ -239,7 +241,10 @@ impl AddonPreset for IptvXstreamPreset {
                 enable_new_channels_option(),
                 enable_new_channels_groups_option(),
                 enable_new_channels_skip_groups_option(),
-            ],
+            ]
+            .into_iter()
+            .chain(VodVersions::options())
+            .collect(),
         }
     }
 
@@ -291,6 +296,7 @@ impl AddonPreset for IptvXstreamPreset {
             sync_series,
             vod_as_streams,
             new_channels,
+            vod_versions: VodVersions::from_cfg(cfg),
         });
         Ok(AddonCapabilities {
             kind: Some(addon.clone()),
@@ -443,6 +449,8 @@ pub(crate) struct IptvAddon {
     pub(crate) vod_as_streams: bool,
     /// Which live channels are saved enabled the first time they are imported.
     pub(crate) new_channels: NewChannels,
+    /// How the VOD copies are filtered, named, collapsed and ordered.
+    pub(crate) vod_versions: VodVersions,
 }
 
 impl IptvAddon {
@@ -694,11 +702,9 @@ impl IptvAddon {
             // Whatever was stored in time, also when another read is slower.
             found = find().await?;
         }
-        Ok(found
-            .versions
-            .into_iter()
-            .map(version_to_stream)
-            .collect())
+        Ok(self
+            .vod_versions
+            .apply(found.versions))
     }
 
     /// The add-on's VOD copies of a library movie, from the table Refresh
@@ -721,18 +727,9 @@ impl IptvAddon {
             year,
         )
         .await?;
-        Ok(found
-            .into_iter()
-            .map(version_to_stream)
-            .collect())
-    }
-}
-
-fn version_to_stream(v: db::IptvVersion) -> crate::stream::StreamInfo {
-    crate::stream::StreamInfo {
-        descriptor: crate::stream::StreamDescriptor::http(v.url),
-        name: Some(v.name),
-        ..Default::default()
+        Ok(self
+            .vod_versions
+            .apply(found))
     }
 }
 

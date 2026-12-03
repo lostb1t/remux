@@ -283,6 +283,8 @@ struct XtreamVodStream {
     pub tmdb: Option<serde_json::Value>,
     pub tmdb_id: Option<serde_json::Value>,
     pub year: Option<serde_json::Value>,
+    /// Unix time the panel added it.
+    pub added: Option<serde_json::Value>,
 }
 
 /// Fetch VOD streams and convert them to `db::Media` items (kind=Movie).
@@ -479,6 +481,8 @@ pub struct VodEntry {
     pub url: String,
     pub tmdb: Option<i64>,
     pub year: Option<i32>,
+    /// Unix time the panel added it, used to keep the newest of near-identical copies.
+    pub added: Option<i64>,
 }
 
 /// The title key for matching: torznab's normalizer, so "Spider-Man: No Way
@@ -549,6 +553,10 @@ fn vod_to_entry(
             v.tmdb_id
                 .as_ref(),
         ),
+        added: v
+            .added
+            .as_ref()
+            .and_then(json_i64),
         name,
         url,
         year,
@@ -809,6 +817,10 @@ pub struct EpisodeEntry {
     /// The provider's title for it, shown as the version's name.
     pub name: String,
     pub url: String,
+    /// Unix time the panel added it.
+    pub added: Option<i64>,
+    /// Frame width from the panel's own media info, when it sends one.
+    pub width: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -826,6 +838,11 @@ struct XtreamEpisode {
     season: Option<serde_json::Value>,
     title: Option<String>,
     container_extension: Option<String>,
+    added: Option<serde_json::Value>,
+    /// The panel's media info: `{"video": {"width": 1920, ...}, ...}`, or
+    /// `[]` when it has none.
+    #[serde(default)]
+    info: serde_json::Value,
 }
 
 fn series_info_to_episodes(
@@ -890,11 +907,21 @@ fn series_info_to_episodes(
                 .title
                 .filter(|t| !t.is_empty())
                 .unwrap_or_else(|| format!("S{season:02}E{episode:02}"));
+            let width = ep
+                .info
+                .pointer("/video/width")
+                .and_then(json_i64)
+                .filter(|&w| w > 0);
             Some(EpisodeEntry {
                 season,
                 episode,
                 name,
                 url,
+                added: ep
+                    .added
+                    .as_ref()
+                    .and_then(json_i64),
+                width,
             })
         })
         .collect()
@@ -1157,6 +1184,37 @@ mod tests {
         }))
         .unwrap();
         assert_eq!((e.tmdb, e.year, e.last_modified), (None, Some(2001), None));
+    }
+
+    #[test]
+    fn the_added_time_and_the_panel_width_are_kept() {
+        let vod = vod_to_entry(
+            serde_json::from_value(serde_json::json!({
+                "name": "Coco (Lat)", "stream_id": 7, "added": "1700000000",
+            }))
+            .unwrap(),
+            "http://p",
+            "u",
+            "p",
+        )
+        .unwrap();
+        assert_eq!(vod.added, Some(1_700_000_000));
+
+        let info: XtreamSeriesInfo = serde_json::from_value(serde_json::json!({
+            "episodes": { "1": [
+                { "id": 1, "episode_num": 1, "added": 1700000001,
+                  "info": { "video": { "width": "1920", "height": 1080 } } },
+                { "id": 2, "episode_num": 2, "info": [] },
+            ] }
+        }))
+        .unwrap();
+        let mut eps = series_info_to_episodes(info, "http://p", "u", "p");
+        eps.sort_by_key(|e| e.episode);
+        let got: Vec<_> = eps
+            .iter()
+            .map(|e| (e.added, e.width))
+            .collect();
+        assert_eq!(got, [(Some(1_700_000_001), Some(1920)), (None, None)]);
     }
 
     #[test]

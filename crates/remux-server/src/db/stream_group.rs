@@ -869,7 +869,7 @@ fn dimensions_in(raw: &str) -> Option<(u32, u32)> {
 
 /// Resolution class a frame width belongs to. Heights vary with the aspect
 /// ratio and cropping, widths do not.
-fn resolution_class_for_width(width: u32) -> Option<&'static str> {
+pub(crate) fn resolution_class_for_width(width: u32) -> Option<&'static str> {
     match width {
         3700.. => Some("2160p"),
         1850.. => Some("1080p"),
