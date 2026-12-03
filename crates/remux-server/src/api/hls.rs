@@ -60,6 +60,19 @@ async fn version_as_source(
     id
 }
 
+/// Whether a session's ffmpeg starts with the playlist request rather than
+/// waiting for its first segment request.
+///
+/// Live has no first segment to wait for. A recorded TS session waits for the
+/// segment, because the segment URL's `runtimeTicks` is what tells us where to
+/// start. An fMP4 client asks for `init.mp4` (the `EXT-X-MAP`) before any
+/// media segment, so a recorded fMP4 session has to start here too: otherwise
+/// the init file waits 10 s for an ffmpeg no segment request has started and
+/// answers 404, and no segment request follows.
+fn starts_on_playlist(is_live: bool, use_fmp4: bool) -> bool {
+    is_live || use_fmp4
+}
+
 async fn create_hls_session(
     state: &AppState,
     auth: &auth::AuthSession,
@@ -785,10 +798,23 @@ async fn create_hls_session(
             .enable_video_transcoding
             .unwrap_or(true);
         let session_clone = session.clone();
+        let mut params = params;
+        let start_on_playlist = starts_on_playlist(
+            is_live,
+            session
+                .read()
+                .await
+                .use_fmp4(),
+        );
+        if start_on_playlist && !is_live {
+            // A recorded fMP4 session starts here, so the playlist's
+            // `StartTimeTicks` (the resume position) is where it has to
+            // start. A recorded TS session starts later, from the first
+            // segment request's `runtimeTicks`, and leaves this unset.
+            params.start_time_ticks = q.start_time_ticks;
+        }
         tokio::spawn(async move {
-            // A recorded title must wait for its first segment request, which
-            // is what tells us where to start.
-            if !is_live {
+            if !start_on_playlist {
                 return;
             }
             let play_session_id = play_session_id_for_log;
@@ -2687,6 +2713,16 @@ mod tests {
             Some(2)
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fmp4_starts_with_the_playlist_and_ts_with_the_first_segment() {
+        // A recorded TS session waits for its first segment request, which is
+        // where it starts; live and fMP4 start with the playlist request.
+        assert!(!super::starts_on_playlist(false, false));
+        assert!(super::starts_on_playlist(false, true));
+        assert!(super::starts_on_playlist(true, false));
+        assert!(super::starts_on_playlist(true, true));
     }
 
     #[test]
