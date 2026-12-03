@@ -1427,10 +1427,11 @@ impl AddonRuntime {
 }
 
 /// How long an addon's empty or failed stream fetch for an item is reused,
-/// at most: the default stream TTL, so raising `stream_ttl_secs` makes fewer
-/// calls for lists that have streams without hiding a new release behind an
-/// empty answer for longer.
-const EMPTY_STREAMS_RETRY_SECS: i64 = api::ServerConfiguration::DEFAULT_STREAM_TTL_SECS;
+/// at most: a minute, whatever `stream_ttl_secs` is, so raising the TTL
+/// makes fewer calls for lists that have streams without hiding a new release
+/// behind an empty answer for longer. Its own value, not the TTL default, so
+/// changing that default doesn't change this.
+const EMPTY_STREAMS_RETRY_SECS: i64 = 60;
 
 /// The addons among `addons` with no streams fetched for `media_id`, or
 /// fetched `ttl_secs` or more ago (the server's `stream_ttl_secs`). A fetch
