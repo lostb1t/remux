@@ -3864,6 +3864,7 @@ fn parse_collection_type(s: &str) -> Option<db::CollectionMediaKind> {
         "music" => Some(db::CollectionMediaKind::Music),
         "collections" => Some(db::CollectionMediaKind::Collection),
         "playlists" => Some(db::CollectionMediaKind::Playlist),
+        "livetv" => Some(db::CollectionMediaKind::TvChannel),
         _ => None,
     }
 }
