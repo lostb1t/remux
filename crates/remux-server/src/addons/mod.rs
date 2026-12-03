@@ -3463,6 +3463,8 @@ impl AddonService {
     /// Also returns their titles in `language` where they differ. Asks the
     /// person addons the user may search with; nothing is fetched for anyone
     /// who isn't opening a person page.
+    /// A stored title the page doesn't list from the library comes back as
+    /// its library row ([`Self::unlisted_person_credits`]).
     pub async fn person_credits(
         &self,
         person: &db::Media,
@@ -3519,26 +3521,70 @@ impl AddonService {
                 credits
             })
             .collect();
-        let mut credits = merge_remote_results(ctx, per_addon).await;
-        // A stored title is already listed from the library.
+        let credits = merge_remote_results(ctx, per_addon).await;
+        let (credits, stored) =
+            Self::unlisted_person_credits(person, credits, ctx, user_id).await;
+        translated.retain(|id, _| {
+            !stored.contains(id)
+                && credits
+                    .iter()
+                    .any(|m| m.id == *id)
+        });
+        (credits, translated)
+    }
+
+    /// Leaves out the credits the library part of the person's page already
+    /// lists: stored titles linked to the person. A stored title they aren't
+    /// linked to (a guest role is linked to the episode, not the show) is
+    /// listed nowhere else, so it stays, as the library row (with `user_id`'s
+    /// state) in place of its stub. Also returns the stored ids it kept.
+    async fn unlisted_person_credits(
+        person: &db::Media,
+        mut credits: Vec<db::Media>,
+        ctx: &AppContext,
+        user_id: Option<Uuid>,
+    ) -> (Vec<db::Media>, std::collections::HashSet<Uuid>) {
         let ids: Vec<Uuid> = credits
             .iter()
             .map(|m| m.id)
             .collect();
-        let stored: std::collections::HashSet<Uuid> =
-            db::Media::get_by_ids(&ctx.db, &ids)
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .map(|m| m.id)
-                .collect();
-        credits.retain(|m| !stored.contains(&m.id));
-        translated.retain(|id, _| {
-            credits
-                .iter()
-                .any(|m| m.id == *id)
-        });
-        (credits, translated)
+        let linked = db::Media::related_to(&ctx.db, person.id, &ids)
+            .await
+            .unwrap_or_default();
+        credits.retain(|m| !linked.contains(&m.id));
+        let unlinked: Vec<Uuid> = credits
+            .iter()
+            .map(|m| m.id)
+            .collect();
+        let mut stored: HashMap<Uuid, db::Media> = HashMap::new();
+        for chunk in unlinked.chunks(db::SQLITE_VAR_LIMIT) {
+            let rows = db::Media::get_by_filter(
+                &ctx.db,
+                &db::MediaFilter {
+                    id: Some(chunk.to_vec()),
+                    user_id,
+                    include_user_state: user_id.is_some(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .map(|r| r.records)
+            .unwrap_or_default();
+            stored.extend(
+                rows.into_iter()
+                    .map(|m| (m.id, m)),
+            );
+        }
+        let kept = stored
+            .keys()
+            .copied()
+            .collect();
+        for m in &mut credits {
+            if let Some(row) = stored.remove(&m.id) {
+                *m = row;
+            }
+        }
+        (credits, kept)
     }
 
     #[tracing::instrument(skip_all, fields(title = %media.title, kind = %media.kind))]

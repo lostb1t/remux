@@ -4813,6 +4813,34 @@ impl Media {
         Ok(())
     }
 
+    /// Which of `ids` are related to `right_id` (a person, studio, ...): the
+    /// rows a `PersonIds`/`StudioIds` filter on `right_id` matches.
+    pub async fn related_to(
+        db: &SqlitePool,
+        right_id: Uuid,
+        ids: &[Uuid],
+    ) -> Result<HashSet<Uuid>> {
+        let mut out = HashSet::new();
+        for chunk in ids.chunks(SQLITE_VAR_LIMIT - 1) {
+            let mut qb = sqlx::QueryBuilder::new(
+                "SELECT left_media_id FROM media_relations WHERE right_media_id = ",
+            );
+            qb.push_bind(right_id);
+            qb.push(" AND left_media_id IN (");
+            let mut sep = qb.separated(", ");
+            for id in chunk {
+                sep.push_bind(*id);
+            }
+            qb.push(")");
+            out.extend(
+                qb.build_query_scalar::<Uuid>()
+                    .fetch_all(db)
+                    .await?,
+            );
+        }
+        Ok(out)
+    }
+
     /// Fetch media rows by id, chunking the `IN (...)` clause so queries stay
     /// under SQLite's 999-variable limit (SQLITE_VAR_LIMIT).
     pub async fn get_by_ids(db: &SqlitePool, ids: &[Uuid]) -> Result<Vec<Self>> {
