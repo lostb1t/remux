@@ -831,11 +831,6 @@ pub struct ServerConfiguration {
     /// configuration. Saved user orders are kept and apply again once this is off.
     #[default(Some(false))]
     pub force_default_view_order: Option<bool>,
-    /// When a user finishes an episode, refresh the next episode's stream
-    /// list for them in the background, so opening it doesn't wait on
-    /// addons. Off by default.
-    #[default(Some(false))]
-    pub prefetch_next_episode_streams: Option<bool>,
     /// How to order MediaSources for the requesting device when a DeviceProfile
     /// is available: `Disabled` (leave probe/addon order alone), `Best`
     /// (default — Direct Play and Direct Stream count equally, so quality

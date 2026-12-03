@@ -23,7 +23,6 @@ mod clean_transcode_folder;
 mod clear_cache;
 mod import_media_trackers;
 mod jellyfin_import;
-mod prefetch_streams;
 mod purge_iptv;
 mod purge_media;
 mod purge_metrics;
@@ -41,8 +40,6 @@ use clean_transcode_folder::CleanTranscodeFolderTask;
 use clear_cache::ClearCacheTask;
 use import_media_trackers::ImportMediaTrackersTask;
 use jellyfin_import::JellyfinImportTask;
-pub(crate) use prefetch_streams::NextEpisodePrefetchSubscriber;
-use prefetch_streams::PrefetchStreamsTask;
 use purge_iptv::PurgeIptvTask;
 use purge_media::PurgeMediaTask;
 use purge_metrics::PurgeMetricsTask;
@@ -414,9 +411,6 @@ impl TaskService {
             .await?;
         service
             .register_task(Arc::new(ImportMediaTrackersTask))
-            .await?;
-        service
-            .register_task(Arc::new(PrefetchStreamsTask))
             .await?;
         let triggers = db::TaskTrigger::get_all(
             &service
