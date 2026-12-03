@@ -1,5 +1,5 @@
 use anyhow::Result;
-use chrono::NaiveDateTime;
+use chrono::{NaiveDateTime, TimeDelta};
 use quick_xml::{events::Event, reader::Reader};
 use tracing::debug;
 
@@ -225,17 +225,46 @@ pub fn parse_xmltv<R: std::io::BufRead, F: FnMut(XmltvItem)>(
     Ok(())
 }
 
-/// Parse XMLTV datetime format: `20240101120000 +0000` or `20240101120000`
+/// Parse XMLTV datetime format: `20240101120000 +0000` or `20240101120000`,
+/// returned in UTC. A missing or malformed offset is taken as UTC.
 fn parse_xmltv_datetime(s: &str) -> Option<NaiveDateTime> {
-    let s = s.trim();
-    // Strip timezone offset (everything after a space)
-    let dt_part = s
-        .split_whitespace()
-        .next()?;
+    let mut parts = s.split_whitespace();
+    let dt_part = parts.next()?;
     // Try common formats
-    NaiveDateTime::parse_from_str(dt_part, "%Y%m%d%H%M%S")
+    let dt = NaiveDateTime::parse_from_str(dt_part, "%Y%m%d%H%M%S")
         .or_else(|_| NaiveDateTime::parse_from_str(dt_part, "%Y%m%d%H%M"))
-        .ok()
+        .ok()?;
+    let offset = parts
+        .next()
+        .and_then(parse_utc_offset)
+        .unwrap_or_default();
+    Some(dt - offset)
+}
+
+/// Parse an XMLTV `+HHMM` / `-HHMM` offset.
+fn parse_utc_offset(s: &str) -> Option<TimeDelta> {
+    let (sign, hhmm) = match s.split_at_checked(1)? {
+        ("+", rest) => (1, rest),
+        ("-", rest) => (-1, rest),
+        _ => return None,
+    };
+    if hhmm.len() != 4
+        || !hhmm
+            .bytes()
+            .all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let hours: i64 = hhmm[..2]
+        .parse()
+        .ok()?;
+    let minutes: i64 = hhmm[2..]
+        .parse()
+        .ok()?;
+    if hours > 14 || minutes > 59 {
+        return None;
+    }
+    Some(TimeDelta::minutes(sign * (hours * 60 + minutes)))
 }
 
 #[cfg(test)]
@@ -265,5 +294,40 @@ mod tests {
             }]
         );
         assert_eq!(programmes, vec!["News"]);
+    }
+
+    fn dt(s: &str) -> NaiveDateTime {
+        NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S").unwrap()
+    }
+
+    #[test]
+    fn converts_programme_times_to_utc() {
+        assert_eq!(
+            parse_xmltv_datetime("20261203180000 -0500"),
+            Some(dt("2026-12-03 23:00:00"))
+        );
+        assert_eq!(
+            parse_xmltv_datetime("20261203010000 +0530"),
+            Some(dt("2026-12-02 19:30:00"))
+        );
+        assert_eq!(
+            parse_xmltv_datetime("20261203180000 +0000"),
+            Some(dt("2026-12-03 18:00:00"))
+        );
+    }
+
+    #[test]
+    fn missing_or_malformed_offset_is_utc() {
+        let utc = Some(dt("2026-12-03 18:00:00"));
+        assert_eq!(parse_xmltv_datetime("20261203180000"), utc);
+        assert_eq!(parse_xmltv_datetime("202612031800"), utc);
+        for bad in ["EST", "+5", "-05:00", "+2500", "+0560", "0500", "+-500"] {
+            assert_eq!(
+                parse_xmltv_datetime(&format!("20261203180000 {bad}")),
+                utc,
+                "{bad}"
+            );
+        }
+        assert_eq!(parse_xmltv_datetime("not a date +0000"), None);
     }
 }
