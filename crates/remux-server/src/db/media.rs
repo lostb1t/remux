@@ -8302,6 +8302,19 @@ impl Media {
         STREAM_FETCHES.invalidate_all();
     }
 
+    /// Forgets that `addon` fetched streams for item `media_id`, so the next
+    /// request asks it again whatever the stream TTL. For an addon whose
+    /// answer arrived after the request had already been answered empty.
+    pub fn forget_stream_fetch(media_id: Uuid, addon: Uuid) {
+        let mut fetches = (*Self::stream_addons_refreshed(media_id)).clone();
+        if fetches
+            .remove(&addon)
+            .is_some()
+        {
+            STREAM_FETCHES.insert(media_id, Arc::new(fetches));
+        }
+    }
+
     /// Expires item `media_id`'s stream cache, for every addon, so the next
     /// request fetches its streams again.
     pub async fn invalidate_streams(db: &SqlitePool, media_id: Uuid) -> Result<()> {
@@ -19985,5 +19998,26 @@ mod delete_tests {
             count(db, "SELECT COUNT(*) FROM media WHERE id = ?", guest).await,
             1
         );
+    }
+}
+
+#[cfg(test)]
+mod stream_fetch_tests {
+    use super::*;
+
+    /// Forgetting one add-on's fetch keeps the others', so only that add-on
+    /// is asked again.
+    #[test]
+    fn forgetting_one_addons_fetch_keeps_the_others() {
+        let (item, a, b) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let at = chrono::Utc::now().naive_utc();
+        Media::record_stream_fetches(item, &[a, b], at);
+        Media::forget_stream_fetch(item, a);
+        let left = Media::stream_addons_refreshed(item);
+        assert!(!left.contains_key(&a));
+        assert_eq!(left.get(&b), Some(&at));
+        // Nothing recorded for the add-on: nothing to forget.
+        Media::forget_stream_fetch(item, a);
+        assert_eq!(Media::stream_addons_refreshed(item).len(), 1);
     }
 }

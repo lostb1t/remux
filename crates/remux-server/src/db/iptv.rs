@@ -434,13 +434,21 @@ impl EpisodeRow {
     }
 }
 
+/// A provider series to read the episodes of, at the list revision
+/// (`last_modified`) the read starts from.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SeriesRead {
+    pub series_id: String,
+    pub last_modified: Option<String>,
+}
+
 /// What the add-on has for a library episode.
 #[derive(Debug, Default)]
 pub struct EpisodeLookup {
     pub versions: Vec<IptvVersion>,
     /// Matched provider series whose episodes are unread or out of date, so
     /// the episode may be missing only because they weren't read yet.
-    pub stale: Vec<String>,
+    pub stale: Vec<SeriesRead>,
 }
 
 /// An Xtream add-on's series and their episodes, in `iptv_items` as
@@ -549,35 +557,48 @@ impl IptvSeries {
     pub async fn changed_since_read(
         db: &SqlitePool,
         addon_id: Uuid,
-    ) -> Result<Vec<String>> {
-        Ok(sqlx::query_scalar(
-            "SELECT series_id FROM iptv_items WHERE addon_id = ?1 AND kind = 'series' \
-             AND episodes_read = 1 AND last_modified IS NOT NULL \
+    ) -> Result<Vec<SeriesRead>> {
+        let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+            "SELECT series_id, last_modified FROM iptv_items WHERE addon_id = ?1 \
+             AND kind = 'series' AND episodes_read = 1 AND last_modified IS NOT NULL \
              AND read_modified IS NOT last_modified",
         )
         .bind(addon_id)
         .fetch_all(db)
-        .await?)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(series_id, last_modified)| SeriesRead {
+                series_id,
+                last_modified,
+            })
+            .collect())
     }
 
-    /// Replace a listed series' episodes with `episodes`, read at its stored
-    /// `last_modified`. Returns `false`, writing nothing, when the series is
-    /// no longer listed (a refresh dropped it meanwhile).
+    /// Replace a listed series' episodes with `episodes`, recorded as read
+    /// at `read.last_modified`, the list revision the read started from. A
+    /// refresh that stored a newer revision meanwhile leaves the series
+    /// stale, so it is read again. Returns `false`, writing nothing, when the
+    /// series is no longer listed (a refresh dropped it meanwhile).
     pub async fn save_episodes(
         db: &SqlitePool,
         addon_id: Uuid,
-        series_id: &str,
+        read: &SeriesRead,
         episodes: &[crate::iptv::EpisodeEntry],
     ) -> Result<bool> {
+        let series_id = read
+            .series_id
+            .as_str();
         let mut tx = db
             .begin()
             .await?;
         let listed = sqlx::query(
-            "UPDATE iptv_items SET episodes_read = 1, read_modified = last_modified \
+            "UPDATE iptv_items SET episodes_read = 1, read_modified = ?3 \
              WHERE addon_id = ?1 AND kind = 'series' AND series_id = ?2",
         )
         .bind(addon_id)
         .bind(series_id)
+        .bind(&read.last_modified)
         .execute(&mut *tx)
         .await?;
         if listed.rows_affected() == 0 {
@@ -643,10 +664,14 @@ impl IptvSeries {
             if row.stale() {
                 lookup
                     .stale
-                    .push(
-                        row.series_id
+                    .push(SeriesRead {
+                        series_id: row
+                            .series_id
                             .clone(),
-                    );
+                        last_modified: row
+                            .last_modified
+                            .clone(),
+                    });
             }
             if let (Some(name), Some(url)) = (row.name, row.url) {
                 lookup
@@ -925,7 +950,7 @@ mod tests {
         IptvSeries::save_list(&db, addon, &[series("1", "Dark", None, Some(2017))])
             .await
             .unwrap();
-        IptvSeries::save_episodes(&db, addon, "1", &[ep(1, 1, "Secrets")])
+        IptvSeries::save_episodes(&db, addon, &at("1", "1"), &[ep(1, 1, "Secrets")])
             .await
             .unwrap();
         db.close()
@@ -954,6 +979,14 @@ mod tests {
             tmdb,
             year,
             last_modified: Some("1".into()),
+        }
+    }
+
+    /// A read of series `id` starting at list revision `last_modified`.
+    fn at(id: &str, last_modified: &str) -> SeriesRead {
+        SeriesRead {
+            series_id: id.into(),
+            last_modified: Some(last_modified.into()),
         }
     }
 
@@ -1003,7 +1036,7 @@ mod tests {
             ("4", vec![ep(1, 1, "Secrets")]),
         ] {
             assert!(
-                IptvSeries::save_episodes(&db, addon, id, &eps)
+                IptvSeries::save_episodes(&db, addon, &at(id, "1"), &eps)
                     .await
                     .unwrap()
             );
@@ -1041,7 +1074,7 @@ mod tests {
         );
 
         // Reading a series again replaces its episodes.
-        IptvSeries::save_episodes(&db, addon, "4", &[ep(1, 1, "Secrets v2")])
+        IptvSeries::save_episodes(&db, addon, &at("4", "1"), &[ep(1, 1, "Secrets v2")])
             .await
             .unwrap();
         assert_eq!(
@@ -1059,7 +1092,7 @@ mod tests {
                 .is_empty()
         );
         assert!(
-            !IptvSeries::save_episodes(&db, addon, "4", &[ep(1, 1, "Late")])
+            !IptvSeries::save_episodes(&db, addon, &at("4", "1"), &[ep(1, 1, "Late")])
                 .await
                 .unwrap()
         );
@@ -1100,7 +1133,7 @@ mod tests {
             .unwrap();
 
         // Listed but never read: stale, and not a refresh's job.
-        assert_eq!(stale(db.clone()).await, ["1"]);
+        assert_eq!(stale(db.clone()).await, [at("1", "1")]);
         assert!(
             IptvSeries::changed_since_read(&db, addon)
                 .await
@@ -1109,7 +1142,7 @@ mod tests {
         );
 
         // Read: current, also after an unchanged list.
-        IptvSeries::save_episodes(&db, addon, "1", &[ep(1, 1, "Pilot")])
+        IptvSeries::save_episodes(&db, addon, &at("1", "1"), &[ep(1, 1, "Pilot")])
             .await
             .unwrap();
         IptvSeries::save_list(&db, addon, &[office.clone(), dark.clone()])
@@ -1124,17 +1157,17 @@ mod tests {
         // The provider changed it: stale again, and a refresh reads it again.
         // Dark was never read, so a refresh leaves it to the first request.
         office.last_modified = Some("2".into());
-        IptvSeries::save_list(&db, addon, &[office.clone(), dark])
+        IptvSeries::save_list(&db, addon, &[office.clone(), dark.clone()])
             .await
             .unwrap();
-        assert_eq!(stale(db.clone()).await, ["1"]);
+        assert_eq!(stale(db.clone()).await, [at("1", "2")]);
         assert_eq!(
             IptvSeries::changed_since_read(&db, addon)
                 .await
                 .unwrap(),
-            ["1"]
+            [at("1", "2")]
         );
-        IptvSeries::save_episodes(&db, addon, "1", &[ep(1, 1, "Pilot")])
+        IptvSeries::save_episodes(&db, addon, &at("1", "2"), &[ep(1, 1, "Pilot")])
             .await
             .unwrap();
         assert!(
@@ -1142,6 +1175,24 @@ mod tests {
                 .await
                 .unwrap()
                 .is_empty()
+        );
+
+        // A read that started at revision 2 finishes after a refresh stored
+        // revision 3: it is recorded as read at 2, so the series stays stale
+        // and is read again.
+        office.last_modified = Some("3".into());
+        IptvSeries::save_list(&db, addon, &[office, dark])
+            .await
+            .unwrap();
+        IptvSeries::save_episodes(&db, addon, &at("1", "2"), &[ep(1, 1, "Pilot")])
+            .await
+            .unwrap();
+        assert_eq!(stale(db.clone()).await, [at("1", "3")]);
+        assert_eq!(
+            IptvSeries::changed_since_read(&db, addon)
+                .await
+                .unwrap(),
+            [at("1", "3")]
         );
     }
 
