@@ -26,6 +26,11 @@ const DEVICE_ROWS: &str = r#"
     )
 "#;
 
+/// How stale a device's `last_activity_at` may get before a signed-in
+/// request writes it again. Device name, client, version and IP changes are
+/// written at once.
+const ACTIVITY_WRITE_INTERVAL: Duration = Duration::seconds(60);
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, sqlx::FromRow)]
 #[serde(rename_all = "PascalCase")]
 pub struct Device {
@@ -374,41 +379,70 @@ impl Device {
         Ok(result.rows_affected())
     }
 
-    fn merge_runtime_metadata_from_header(&mut self, header: &JellyfinAuthHeader) {
+    /// Take the device name, client and version from the auth header.
+    /// Returns true when any of them changed.
+    fn merge_runtime_metadata_from_header(
+        &mut self,
+        header: &JellyfinAuthHeader,
+    ) -> bool {
         // Only trust metadata updates for this exact device identity.
         if let Some(device_id) = header
             .device_id
             .as_deref()
         {
             if device_id != self.id {
-                return;
+                return false;
             }
         }
 
-        if let Some(device_name) = header
-            .device
-            .as_deref()
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-        {
-            self.name = device_name.to_string();
+        let mut changed = false;
+        for (field, value) in [
+            (&mut self.name, &header.device),
+            (&mut self.app_name, &header.client),
+            (&mut self.app_version, &header.version),
+        ] {
+            if let Some(value) = value
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                && *field != value
+            {
+                *field = value.to_string();
+                changed = true;
+            }
         }
-        if let Some(client_name) = header
-            .client
-            .as_deref()
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-        {
-            self.app_name = client_name.to_string();
+        changed
+    }
+
+    /// Record a signed-in request on this device. The row is written only
+    /// when the name, client, version or IP changed, or when the stored
+    /// activity time is at least `ACTIVITY_WRITE_INTERVAL` old, so a burst of
+    /// requests doesn't write the same row on every one of them. Returns
+    /// whether it wrote.
+    pub async fn record_activity(
+        &mut self,
+        db: &SqlitePool,
+        header: &JellyfinAuthHeader,
+        remote_ip: Option<&str>,
+    ) -> Result<bool> {
+        let metadata_changed = self.merge_runtime_metadata_from_header(header);
+        let ip_changed = remote_ip.is_some_and(|ip| {
+            self.remote_ip
+                .as_deref()
+                != Some(ip)
+        });
+        let recent = self
+            .last_activity_at
+            .is_some_and(|at| {
+                let age = Utc::now() - at;
+                age >= Duration::zero() && age < ACTIVITY_WRITE_INTERVAL
+            });
+        if recent && !metadata_changed && !ip_changed {
+            return Ok(false);
         }
-        if let Some(client_version) = header
-            .version
-            .as_deref()
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-        {
-            self.app_version = client_version.to_string();
-        }
+        self.touch(db, remote_ip)
+            .await?;
+        Ok(true)
     }
 
     /// Update last_activity_at to now and refresh runtime-identifying fields
@@ -659,12 +693,12 @@ impl FromRequestParts<AppState> for AuthSession {
         )
         .await?
         {
-            device.merge_runtime_metadata_from_header(&jfauth);
             let _ = device
-                .touch(
+                .record_activity(
                     &state
                         .ctx
                         .db,
+                    &jfauth,
                     remote_ip.as_deref(),
                 )
                 .await;
@@ -1053,6 +1087,132 @@ mod tests {
             app_version: "1.0".to_string(),
             ..Default::default()
         }
+    }
+
+    /// Counts the `devices` rows written by UPDATE.
+    async fn count_device_writes(db: &SqlitePool) {
+        sqlx::query("CREATE TABLE device_writes (n INTEGER)")
+            .execute(db)
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TRIGGER count_device_writes AFTER UPDATE ON devices \
+             BEGIN INSERT INTO device_writes VALUES (1); END",
+        )
+        .execute(db)
+        .await
+        .unwrap();
+    }
+
+    async fn device_writes(db: &SqlitePool) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM device_writes")
+            .fetch_one(db)
+            .await
+            .unwrap()
+    }
+
+    /// One signed-in request: load the device by token and record it.
+    async fn request(
+        db: &SqlitePool,
+        header: &JellyfinAuthHeader,
+        ip: Option<&str>,
+    ) -> bool {
+        Device::get_by_access_token(db, "tok")
+            .await
+            .unwrap()
+            .unwrap()
+            .record_activity(db, header, ip)
+            .await
+            .unwrap()
+    }
+
+    fn header(version: &str) -> JellyfinAuthHeader {
+        JellyfinAuthHeader {
+            client: Some("Test".to_string()),
+            device: Some("Test Device".to_string()),
+            device_id: Some("dev".to_string()),
+            version: Some(version.to_string()),
+            token: Some("tok".to_string()),
+        }
+    }
+
+    #[tokio::test]
+    async fn repeated_requests_write_the_device_once() {
+        let db = test_db().await;
+        sign_in_device(Uuid::new_v4(), "tok")
+            .save(&db)
+            .await
+            .unwrap();
+        count_device_writes(&db).await;
+
+        for _ in 0..100 {
+            request(&db, &header("1.0"), Some("10.0.0.1")).await;
+        }
+        assert_eq!(device_writes(&db).await, 1);
+        let device = Device::get_by_access_token(&db, "tok")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            device
+                .last_activity_at
+                .is_some()
+        );
+        assert_eq!(
+            device
+                .remote_ip
+                .as_deref(),
+            Some("10.0.0.1")
+        );
+    }
+
+    #[tokio::test]
+    async fn changed_ip_or_version_writes_at_once() {
+        let db = test_db().await;
+        sign_in_device(Uuid::new_v4(), "tok")
+            .save(&db)
+            .await
+            .unwrap();
+        count_device_writes(&db).await;
+
+        assert!(request(&db, &header("1.0"), Some("10.0.0.1")).await);
+        assert!(!request(&db, &header("1.0"), Some("10.0.0.1")).await);
+        // No IP (no proxy header) keeps the stored one, so nothing to write.
+        assert!(!request(&db, &header("1.0"), None).await);
+        assert!(request(&db, &header("1.0"), Some("10.0.0.2")).await);
+        assert!(request(&db, &header("1.1"), Some("10.0.0.2")).await);
+        assert_eq!(device_writes(&db).await, 3);
+        let device = Device::get_by_access_token(&db, "tok")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            device
+                .remote_ip
+                .as_deref(),
+            Some("10.0.0.2")
+        );
+        assert_eq!(device.app_version, "1.1");
+    }
+
+    #[tokio::test]
+    async fn stale_activity_is_written_again() {
+        let db = test_db().await;
+        sign_in_device(Uuid::new_v4(), "tok")
+            .save(&db)
+            .await
+            .unwrap();
+        // A sign-in has just set the activity time.
+        assert!(!request(&db, &header("1.0"), None).await);
+        sqlx::query(
+            "UPDATE devices SET last_activity_at = \
+             strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-61 seconds')",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        assert!(request(&db, &header("1.0"), None).await);
+        assert!(!request(&db, &header("1.0"), None).await);
     }
 
     /// As in Jellyfin, a sign-in deletes the device's rows that existed when
