@@ -1626,6 +1626,9 @@ fn apply_manifest_info(
 /// server-language results arrive.
 const TRANSLATED_SEARCH_GRACE: Duration = Duration::from_secs(1);
 
+/// Below this many results a search tries a looser form of the query.
+pub(crate) const SEARCH_FEW_RESULTS: usize = 5;
+
 /// `main`'s output, and `extra`'s if it is done by then or within
 /// [`TRANSLATED_SEARCH_GRACE`] after.
 async fn with_grace<A, B: Default>(
@@ -3350,7 +3353,51 @@ impl AddonService {
         let addons = self
             .search_addons(kind, ctx, user_id)
             .await;
+        let (mut merged, mut translated) =
+            Self::search_merged(&addons, kind, query, limit, ctx, language).await;
+        // Few results for "The Materialists"? Providers match every word, so
+        // ask again without the leading article ("Materialists"). Only then:
+        // a query that already found enough costs no extra calls.
+        if merged.len() < SEARCH_FEW_RESULTS.min(limit)
+            && let Some(stripped) = db::title_search::strip_leading_article(query)
+        {
+            let (more, titles) =
+                Self::search_merged(&addons, kind, stripped, limit, ctx, language)
+                    .await;
+            for media in more {
+                if !merged
+                    .iter()
+                    .any(|m| m.id == media.id)
+                {
+                    merged.push(media);
+                }
+            }
+            for (id, title) in titles {
+                translated
+                    .entry(id)
+                    .or_insert(title);
+            }
+        }
+        merged.truncate(limit);
+        stash_remote_stubs(ctx, &merged);
+        translated.retain(|id, _| {
+            merged
+                .iter()
+                .any(|m| m.id == *id)
+        });
+        Ok((merged, translated))
+    }
 
+    /// One query's results from every search addon in `addons`, merged and
+    /// deduped, with their titles in `language` by result id.
+    async fn search_merged(
+        addons: &[AddonRuntime],
+        kind: &db::MediaKind,
+        query: &str,
+        limit: usize,
+        ctx: &AppContext,
+        language: Option<&remux_sdks::remux::MetadataLanguage>,
+    ) -> (Vec<db::Media>, HashMap<Uuid, String>) {
         // Ask every eligible addon concurrently and merge, so an empty answer
         // (Stremio addons always answer) can't hide the others' results.
         // Every addon gets the full configured timeout, even once others have
@@ -3358,7 +3405,7 @@ impl AddonService {
         let config = db::Settings::get_config_or_default(&ctx.db).await;
         let addon_fetch_timeout = config.addon_fetch_timeout();
         let mut searches = Vec::with_capacity(addons.len());
-        for r in &addons {
+        for r in addons {
             if let Some(search) = &r.search
                 && search
                     .search_supports(kind)
@@ -3415,16 +3462,9 @@ impl AddonService {
                 results
             })
             .collect();
-        // Dedupe before truncating, so duplicates don't eat into the limit.
-        let mut merged = merge_remote_results(ctx, per_addon).await;
-        merged.truncate(limit);
-        stash_remote_stubs(ctx, &merged);
-        translated.retain(|id, _| {
-            merged
-                .iter()
-                .any(|m| m.id == *id)
-        });
-        Ok((merged, translated))
+        // Deduped here; the caller truncates, so duplicates don't eat into
+        // the limit.
+        (merge_remote_results(ctx, per_addon).await, translated)
     }
 
     /// The search-capable addons for `kind` that `user_id` may use, in
@@ -6794,6 +6834,105 @@ mod tests {
             .await
             .unwrap();
         search_titles(&service, &guard.0, "query", limit).await
+    }
+
+    /// Answers with the hits listed for the exact query, logging each query.
+    #[derive(Default)]
+    struct QueryLogSearch {
+        hits: HashMap<String, Vec<db::Media>>,
+        queries: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl SearchAddon for QueryLogSearch {
+        async fn search_supports(&self, _kind: &db::MediaKind) -> bool {
+            true
+        }
+
+        async fn search(
+            &self,
+            _kind: &db::MediaKind,
+            query: &str,
+            _limit: usize,
+            _ctx: &AppContext,
+        ) -> Result<Option<Vec<db::Media>>> {
+            self.queries
+                .lock()
+                .unwrap()
+                .push(query.to_string());
+            Ok(self
+                .hits
+                .get(query)
+                .cloned())
+        }
+    }
+
+    async fn cascade_search(
+        hits: Vec<(&str, Vec<db::Media>)>,
+        query: &str,
+    ) -> (Vec<String>, Vec<String>) {
+        let search = Arc::new(QueryLogSearch {
+            hits: hits
+                .into_iter()
+                .map(|(q, h)| (q.to_string(), h))
+                .collect(),
+            ..Default::default()
+        });
+        let mut runtime = unreachable_runtime(vec![ResourceType::Search], None);
+        runtime
+            .caps
+            .search = Some(search.clone());
+        let service = AddonService {
+            inner: Arc::new(ArcSwap::from_pointee(vec![runtime])),
+        };
+        let (_, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let titles = search_titles(&service, &guard.0, query, 20).await;
+        let queries = search
+            .queries
+            .lock()
+            .unwrap()
+            .clone();
+        (titles, queries)
+    }
+
+    /// "The Materialists" finds nothing (providers want every word), so the
+    /// search asks again without the article, after the exact query.
+    #[tokio::test]
+    async fn search_retries_without_leading_article_when_few_results() {
+        let (titles, queries) = cascade_search(
+            vec![(
+                "Materialists",
+                vec![search_hit("Materialists", "tt9900101")],
+            )],
+            "The Materialists",
+        )
+        .await;
+        assert_eq!(queries, ["The Materialists", "Materialists"]);
+        assert_eq!(titles, ["Materialists"]);
+    }
+
+    /// A query that already finds enough asks each addon once.
+    #[tokio::test]
+    async fn search_makes_no_extra_calls_on_an_exact_hit() {
+        let hits: Vec<db::Media> = (0..SEARCH_FEW_RESULTS)
+            .map(|i| {
+                search_hit(&format!("The Godfather {i}"), &format!("tt99002{i:02}"))
+            })
+            .collect();
+        let (titles, queries) =
+            cascade_search(vec![("The Godfather", hits)], "The Godfather").await;
+        assert_eq!(queries, ["The Godfather"]);
+        assert_eq!(titles.len(), SEARCH_FEW_RESULTS);
+    }
+
+    /// Without a leading article there's nothing looser to ask.
+    #[tokio::test]
+    async fn search_without_article_is_not_retried() {
+        let (titles, queries) = cascade_search(vec![], "Godfater").await;
+        assert_eq!(queries, ["Godfater"]);
+        assert!(titles.is_empty());
     }
 
     /// Results from every search addon are interleaved in priority order; the
