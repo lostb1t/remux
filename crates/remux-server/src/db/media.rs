@@ -8025,6 +8025,9 @@ impl Media {
         Ok(item)
     }
 
+    /// Deletes the row `id`. Rows under it go through `parent_id`'s
+    /// `ON DELETE CASCADE`, and the `media_delete_left_relations` trigger
+    /// drops the relations each deleted row is the left side of.
     pub async fn delete(db: &SqlitePool, id: &Uuid) -> Result<()> {
         sqlx::query("DELETE FROM media WHERE id = ?1")
             .bind(id)
@@ -19829,6 +19832,158 @@ mod metadata_rule_tests {
         assert!(
             seasons.contains("USING COVERING INDEX idx_media_parent"),
             "{seasons}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod delete_tests {
+    use super::*;
+
+    async fn insert(
+        db: &SqlitePool,
+        kind: MediaKind,
+        parent: Option<Uuid>,
+        grandparent: Option<Uuid>,
+    ) -> Uuid {
+        let mut media = Media {
+            id: Uuid::new_v4(),
+            title: kind.to_string(),
+            external_ids: ExternalIds {
+                imdb: NonEmptyString::try_new(format!(
+                    "tt{}",
+                    Uuid::new_v4().as_u128() % 10_000_000
+                ))
+                .ok(),
+                ..Default::default()
+            },
+            kind,
+            parent_id: parent,
+            grandparent_id: grandparent,
+            idx: Some(1),
+            ..Default::default()
+        };
+        media
+            .save(db)
+            .await
+            .unwrap();
+        media.id
+    }
+
+    async fn link(
+        db: &SqlitePool,
+        left: Uuid,
+        right: Uuid,
+        role: Option<RelationRole>,
+    ) {
+        MediaRelation::upsert(
+            db,
+            &[MediaRelation {
+                left_media_id: left,
+                right_media_id: right,
+                role,
+                ..Default::default()
+            }],
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn count(db: &SqlitePool, sql: &str, id: Uuid) -> i64 {
+        sqlx::query_scalar(sql)
+            .bind(id)
+            .fetch_one(db)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn delete_takes_children_and_their_relations() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        let series = insert(db, MediaKind::Series, None, None).await;
+        let season = insert(db, MediaKind::Season, Some(series), Some(series)).await;
+        let episode = insert(db, MediaKind::Episode, Some(season), Some(series)).await;
+        let actor = insert(db, MediaKind::Person, None, None).await;
+        let guest = insert(db, MediaKind::Person, None, None).await;
+        let genre = insert(db, MediaKind::Genre, None, None).await;
+        let collection = insert(db, MediaKind::Collection, None, None).await;
+        link(db, series, actor, Some(RelationRole::Actor)).await;
+        link(db, series, genre, None).await;
+        link(db, episode, guest, Some(RelationRole::Actor)).await;
+        link(db, collection, series, Some(RelationRole::Collection)).await;
+
+        Media::delete(db, &series)
+            .await
+            .unwrap();
+
+        for id in [series, season, episode] {
+            assert_eq!(
+                count(db, "SELECT COUNT(*) FROM media WHERE id = ?", id).await,
+                0
+            );
+            assert_eq!(
+                count(
+                    db,
+                    "SELECT COUNT(*) FROM media_relations WHERE left_media_id = ?1 OR right_media_id = ?1",
+                    id
+                )
+                .await,
+                0,
+                "relations of a deleted row are left behind"
+            );
+        }
+        for id in [actor, guest, genre, collection] {
+            assert_eq!(
+                count(db, "SELECT COUNT(*) FROM media WHERE id = ?", id).await,
+                1
+            );
+        }
+    }
+
+    /// Rows the `parent_id` cascade removes lose their relations too, on any
+    /// delete path, not only through `Media::delete`.
+    #[tokio::test]
+    async fn cascade_drops_the_relations_of_removed_children() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        let series = insert(db, MediaKind::Series, None, None).await;
+        let season = insert(db, MediaKind::Season, Some(series), Some(series)).await;
+        let episode = insert(db, MediaKind::Episode, Some(season), Some(series)).await;
+        let guest = insert(db, MediaKind::Person, None, None).await;
+        link(db, episode, guest, Some(RelationRole::Actor)).await;
+
+        sqlx::query("DELETE FROM media WHERE id = ?")
+            .bind(series)
+            .execute(db)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            count(db, "SELECT COUNT(*) FROM media WHERE id = ?", episode).await,
+            0
+        );
+        assert_eq!(
+            count(
+                db,
+                "SELECT COUNT(*) FROM media_relations WHERE left_media_id = ?",
+                episode
+            )
+            .await,
+            0,
+            "the episode's guest-star relation is left behind"
+        );
+        assert_eq!(
+            count(db, "SELECT COUNT(*) FROM media WHERE id = ?", guest).await,
+            1
         );
     }
 }
