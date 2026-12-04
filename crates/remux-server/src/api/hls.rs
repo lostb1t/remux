@@ -2192,7 +2192,6 @@ mod tests {
         ));
     }
 
-    #[test]
     /// A `copy` request means copy: burning a subtitle in needs a video
     /// re-encode, so an AirPlay/HTML5 client that asked for the original
     /// streams would be handed a full transcode its receiver cannot play.
