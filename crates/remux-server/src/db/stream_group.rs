@@ -1,9 +1,9 @@
 use anyhow::Result;
 use chrono::Utc;
 use remux_sdks::remux::{
-    FilterMatchMode, NumericOp, SetOp, StreamCodec, StreamFilter, StreamQuality,
-    StreamResolution, StreamRule, format_bitrate_rule, format_size_rule,
-    language_label, normalize_lang_code,
+    FilterMatchMode, NumericOp, SetOp, SortMediaSourcesMode, StreamCodec, StreamFilter,
+    StreamGroupPick, StreamQuality, StreamResolution, StreamRule, format_bitrate_rule,
+    format_size_rule, language_label, normalize_lang_code,
 };
 use sqlx::SqlitePool;
 use std::collections::HashSet;
@@ -25,6 +25,8 @@ pub struct StreamGroup {
     pub priority: i64,
     pub enabled: bool,
     pub hidden: bool,
+    /// Set for a pick group, see [`StreamGroupPick`].
+    pub pick: Option<StreamGroupPick>,
     pub created_at: String,
 }
 
@@ -65,6 +67,9 @@ impl StreamGroup {
             priority: data.priority,
             enabled: m.enabled,
             hidden: data.hidden,
+            pick: data
+                .pick
+                .and_then(StreamGroupPick::normalized),
             created_at: data.created_at,
         })
     }
@@ -79,6 +84,7 @@ impl StreamGroup {
                 .clone(),
             priority: self.priority,
             hidden: self.hidden,
+            pick: self.pick,
             created_at: self
                 .created_at
                 .clone(),
@@ -145,6 +151,7 @@ impl StreamGroup {
                 priority: l.priority,
                 enabled: l.enabled,
                 hidden: l.hidden,
+                pick: None,
                 created_at: l.created_at,
             };
             let _ = group
@@ -204,6 +211,16 @@ impl StreamGroup {
         filter: StreamFilter,
         priority: i64,
     ) -> Result<Self> {
+        Self::create_with_pick(db, name, filter, priority, None).await
+    }
+
+    pub async fn create_with_pick(
+        db: &SqlitePool,
+        name: &str,
+        filter: StreamFilter,
+        priority: i64,
+        pick: Option<StreamGroupPick>,
+    ) -> Result<Self> {
         let group = Self {
             id: Uuid::new_v4(),
             name: name.to_string(),
@@ -211,6 +228,7 @@ impl StreamGroup {
             priority,
             enabled: true,
             hidden: false,
+            pick: pick.and_then(StreamGroupPick::normalized),
             created_at: Utc::now()
                 .format("%Y-%m-%dT%H:%M:%SZ")
                 .to_string(),
@@ -229,6 +247,7 @@ impl StreamGroup {
         priority: i64,
         enabled: bool,
         hidden: bool,
+        pick: Option<StreamGroupPick>,
     ) -> Result<Self> {
         let existing = Self::get_by_id(db, id)
             .await?
@@ -240,6 +259,7 @@ impl StreamGroup {
             priority,
             enabled,
             hidden,
+            pick: pick.and_then(StreamGroupPick::normalized),
             created_at: existing.created_at,
         };
         group
@@ -263,32 +283,94 @@ impl StreamGroup {
         sources: Vec<Media>,
         show_ungrouped: bool,
     ) -> Vec<Media> {
-        let enabled = match Self::list_enabled(db).await {
-            Ok(g) => g,
-            Err(_) => return sources,
-        };
-        if enabled.is_empty() {
+        match Self::list_enabled(db).await {
+            Ok(groups) => Self::lay_out(&groups, sources, &[], show_ungrouped),
+            Err(_) => sources,
+        }
+    }
+
+    fn matches(&self, source: &Media) -> bool {
+        source
+            .stream_info
+            .as_ref()
+            .map_or(false, |info| {
+                self.match_outcome_with_runtime(
+                    info,
+                    source
+                        .probe_data
+                        .as_ref(),
+                    source.runtime,
+                ) == MatchOutcome::Match
+            })
+    }
+
+    /// Lays `sources` (already in the list's order) out by `groups`, in
+    /// priority order. A plain group lists one entry standing in for all its
+    /// matches, which leave the list; a hidden one only removes them. A pick
+    /// group lists its first matches themselves, ranked as in `orders` for its
+    /// [`StreamGroupPick::order`] (the list's order when absent there), skips
+    /// a source an earlier pick already listed or a hidden group removes, and
+    /// leaves its other matches in the list. With `show_ungrouped` the sources
+    /// no group took follow, in the list's order.
+    pub fn lay_out(
+        groups: &[StreamGroup],
+        sources: Vec<Media>,
+        orders: &[(SortMediaSourcesMode, Vec<Media>)],
+        show_ungrouped: bool,
+    ) -> Vec<Media> {
+        if groups.is_empty() {
             return sources;
         }
 
+        let hidden: HashSet<Uuid> = sources
+            .iter()
+            .filter(|s| {
+                groups
+                    .iter()
+                    .any(|g| {
+                        g.hidden
+                            && g.pick
+                                .is_none()
+                            && g.matches(s)
+                    })
+            })
+            .map(|s| s.id)
+            .collect();
         let mut result: Vec<Media> = vec![];
-        let mut matched_ids: HashSet<Uuid> = HashSet::new();
+        let mut taken: HashSet<Uuid> = HashSet::new();
+        let mut picked: HashSet<Uuid> = HashSet::new();
 
-        for group in &enabled {
+        for group in groups {
+            if let Some(pick) = group.pick {
+                let ordered = pick
+                    .order
+                    .and_then(|mode| {
+                        orders
+                            .iter()
+                            .find(|(m, _)| *m == mode)
+                    })
+                    .map_or(sources.as_slice(), |(_, v)| v.as_slice());
+                let name = group.display_name();
+                let chosen: Vec<&Media> = ordered
+                    .iter()
+                    .filter(|s| !hidden.contains(&s.id) && !picked.contains(&s.id))
+                    .filter(|s| group.matches(s))
+                    .take(usize::from(pick.count))
+                    .collect();
+                for s in chosen {
+                    let mut listed = s.clone();
+                    listed.title = format!("{name} · {}", s.title);
+                    listed.pick_group = Some(group.id);
+                    picked.insert(s.id);
+                    taken.insert(s.id);
+                    result.push(listed);
+                }
+                continue;
+            }
+
             let matching: Vec<&Media> = sources
                 .iter()
-                .filter(|s| {
-                    s.stream_info
-                        .as_ref()
-                        .map_or(false, |info| {
-                            group.match_outcome_with_runtime(
-                                info,
-                                s.probe_data
-                                    .as_ref(),
-                                s.runtime,
-                            ) == MatchOutcome::Match
-                        })
-                })
+                .filter(|s| group.matches(s))
                 .collect();
 
             if matching.is_empty() {
@@ -296,7 +378,7 @@ impl StreamGroup {
             }
 
             for s in &matching {
-                matched_ids.insert(s.id);
+                taken.insert(s.id);
             }
 
             if !group.hidden {
@@ -311,11 +393,11 @@ impl StreamGroup {
         }
 
         if show_ungrouped {
-            for s in &sources {
-                if !matched_ids.contains(&s.id) {
-                    result.push(s.clone());
-                }
-            }
+            result.extend(
+                sources
+                    .into_iter()
+                    .filter(|s| !taken.contains(&s.id)),
+            );
         }
 
         result
@@ -339,6 +421,7 @@ pub fn apply_stream_filter(filter: &StreamFilter, sources: Vec<Media>) -> Vec<Me
         priority: 0,
         enabled: true,
         hidden: false,
+        pick: None,
         created_at: String::new(),
     };
     sources
@@ -696,7 +779,14 @@ impl StreamGroup {
                 }
                 continue;
             }
-            result.push(Self::candidates_for_group(group, &raw));
+            // A pick group lists sources rather than standing in for them,
+            // so it has no share in a group's fallback.
+            if group
+                .pick
+                .is_none()
+            {
+                result.push(Self::candidates_for_group(group, &raw));
+            }
         }
         Ok(result)
     }
@@ -1099,6 +1189,7 @@ mod tests {
     fn group_1080p_bluray() -> StreamGroup {
         StreamGroup {
             id: Uuid::nil(),
+            pick: None,
             name: "1080p · Blu-ray".to_string(),
             filter: StreamFilter {
                 match_mode: FilterMatchMode::All,
@@ -1180,6 +1271,7 @@ mod tests {
     fn group_audio_lang(op: SetOp, values: &[&str]) -> StreamGroup {
         StreamGroup {
             id: Uuid::nil(),
+            pick: None,
             name: "audio".to_string(),
             filter: StreamFilter {
                 match_mode: FilterMatchMode::All,
@@ -1303,6 +1395,7 @@ mod tests {
             priority: 0,
             enabled: true,
             hidden: false,
+            pick: None,
             created_at: String::new(),
         };
         let si = StreamInfo {
@@ -1321,6 +1414,7 @@ mod tests {
     fn audio_lang_combined_with_resolution_passes_through_in_all_mode() {
         let group = StreamGroup {
             id: Uuid::nil(),
+            pick: None,
             name: "1080p · rus".to_string(),
             filter: StreamFilter {
                 match_mode: FilterMatchMode::All,
@@ -1352,6 +1446,7 @@ mod tests {
     fn audio_lang_passthrough_is_not_a_success_in_any_mode() {
         let group = StreamGroup {
             id: Uuid::nil(),
+            pick: None,
             name: "rus or bluray".to_string(),
             filter: StreamFilter {
                 match_mode: FilterMatchMode::Any,
@@ -1389,6 +1484,7 @@ mod tests {
             priority: 0,
             enabled: true,
             hidden: false,
+            pick: None,
             created_at: String::new(),
         }
     }
@@ -1466,6 +1562,7 @@ mod tests {
     fn size_combined_with_resolution_all() {
         let group = StreamGroup {
             id: Uuid::nil(),
+            pick: None,
             name: "1080p · big".to_string(),
             filter: StreamFilter {
                 match_mode: FilterMatchMode::All,
@@ -1579,6 +1676,7 @@ mod tests {
             priority: 0,
             enabled: true,
             hidden: false,
+            pick: None,
             created_at: String::new(),
         }
     }
@@ -1954,5 +2052,240 @@ mod tests {
             ..nameless_info()
         };
         assert_eq!(mixed.match_outcome(&uncached, None), MatchOutcome::NoMatch);
+    }
+
+    fn layout_source(id: u128, idx: i64, cached: bool, size: i64) -> Media {
+        Media {
+            id: Uuid::from_u128(id),
+            idx: Some(idx),
+            title: format!("release {id}"),
+            stream_info: Some(StreamInfo {
+                filename: Some(format!("Show.S01E01.1080p.WEB-DL.x264-{id}.mkv")),
+                service_cached: Some(cached),
+                size: Some(size),
+                ..nameless_info()
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn layout_group(
+        id: u128,
+        name: &str,
+        rules: Vec<StreamRule>,
+        pick: Option<StreamGroupPick>,
+    ) -> StreamGroup {
+        StreamGroup {
+            id: Uuid::from_u128(id),
+            name: name.to_string(),
+            filter: StreamFilter {
+                match_mode: FilterMatchMode::All,
+                rules,
+            },
+            priority: 0,
+            enabled: true,
+            hidden: false,
+            pick,
+            created_at: String::new(),
+        }
+    }
+
+    fn pick(count: u8, order: Option<SortMediaSourcesMode>) -> Option<StreamGroupPick> {
+        Some(StreamGroupPick { count, order })
+    }
+
+    fn ids(list: &[Media]) -> Vec<u128> {
+        list.iter()
+            .map(|m| {
+                m.id.as_u128()
+            })
+            .collect()
+    }
+
+    /// The layout the pick groups exist for: the addon's own first two, then
+    /// two by another ranking, two cached and two small cached ones, then
+    /// everything else in the list's order without the ones listed above.
+    #[test]
+    fn pick_groups_list_their_matches_in_group_order_then_the_rest() {
+        const GB: i64 = 1024 * 1024 * 1024;
+        // Addon order: 1..=9. The list's order (the server sort) puts the
+        // cached ones first; the "quality" order is a third order.
+        let addon: Vec<Media> = vec![
+            layout_source(1, 0, false, 9 * GB),
+            layout_source(2, 1, true, 8 * GB),
+            layout_source(3, 2, true, 6 * GB),
+            layout_source(4, 3, false, 20 * GB),
+            layout_source(5, 4, true, GB / 2),
+            layout_source(6, 5, true, 3 * GB),
+            layout_source(7, 6, true, GB / 3),
+            layout_source(8, 7, false, GB),
+            layout_source(9, 8, true, 2 * GB),
+        ];
+        let by = |order: &[u128]| -> Vec<Media> {
+            order
+                .iter()
+                .map(|id| {
+                    addon
+                        .iter()
+                        .find(|m| m.id == Uuid::from_u128(*id))
+                        .cloned()
+                        .unwrap()
+                })
+                .collect()
+        };
+        let list = by(&[2, 3, 5, 6, 7, 9, 1, 4, 8]);
+        let orders = vec![
+            (SortMediaSourcesMode::Disabled, addon.clone()),
+            (
+                SortMediaSourcesMode::Quality,
+                by(&[4, 1, 2, 3, 6, 9, 8, 5, 7]),
+            ),
+        ];
+        let groups = vec![
+            layout_group(
+                101,
+                "Top",
+                vec![],
+                pick(2, Some(SortMediaSourcesMode::Disabled)),
+            ),
+            layout_group(
+                102,
+                "Best",
+                vec![],
+                pick(2, Some(SortMediaSourcesMode::Quality)),
+            ),
+            layout_group(
+                103,
+                "Download",
+                vec![StreamRule::Cached { value: true }],
+                pick(2, None),
+            ),
+            layout_group(
+                104,
+                "Saver",
+                vec![
+                    StreamRule::Cached { value: true },
+                    StreamRule::Size {
+                        op: NumericOp::Lte,
+                        value: GB,
+                    },
+                ],
+                pick(2, None),
+            ),
+        ];
+
+        let out = StreamGroup::lay_out(&groups, list, &orders, true);
+
+        // Top: the addon's #1 and #2. Best: 4, 3 (1 and 2 are listed above).
+        // Download: 5, 6 (2 and 3 are listed). Saver: only 7 is left (5 is
+        // listed, 9 is too big). Rest: the list's order without those seven.
+        assert_eq!(ids(&out), vec![1, 2, 4, 3, 5, 6, 7, 9, 8]);
+        let titles: Vec<&str> = out
+            .iter()
+            .map(|m| {
+                m.title
+                    .as_str()
+            })
+            .collect();
+        assert_eq!(
+            titles,
+            vec![
+                "Top · release 1",
+                "Top · release 2",
+                "Best · release 4",
+                "Best · release 3",
+                "Download · release 5",
+                "Download · release 6",
+                "Saver · release 7",
+                "release 9",
+                "release 8",
+            ]
+        );
+        assert_eq!(out[0].pick_group, Some(Uuid::from_u128(101)));
+        assert_eq!(out[6].pick_group, Some(Uuid::from_u128(104)));
+        assert!(
+            out.iter()
+                .all(|m| m
+                    .group_id
+                    .is_none())
+        );
+        assert_eq!(out[7].pick_group, None);
+    }
+
+    #[test]
+    fn a_pick_group_never_lists_what_a_hidden_group_removes() {
+        let list = vec![
+            layout_source(1, 0, true, 1),
+            layout_source(2, 1, true, 1),
+            layout_source(3, 2, false, 1),
+        ];
+        let mut hide_cached =
+            layout_group(1, "", vec![StreamRule::Cached { value: true }], None);
+        hide_cached.hidden = true;
+        hide_cached.priority = 10;
+        let groups = vec![layout_group(2, "Top", vec![], pick(2, None)), hide_cached];
+
+        let out = StreamGroup::lay_out(&groups, list, &[], true);
+
+        assert_eq!(ids(&out), vec![3]);
+        assert_eq!(out[0].title, "Top · release 3");
+    }
+
+    #[test]
+    fn a_pick_order_without_a_ranking_falls_back_to_the_list_order() {
+        let list = vec![layout_source(2, 1, true, 1), layout_source(1, 0, true, 1)];
+        let groups = vec![layout_group(
+            1,
+            "Best",
+            vec![],
+            pick(1, Some(SortMediaSourcesMode::Quality)),
+        )];
+
+        let out = StreamGroup::lay_out(&groups, list, &[], false);
+
+        assert_eq!(ids(&out), vec![2]);
+    }
+
+    #[test]
+    fn a_plain_group_still_stands_in_for_all_its_matches() {
+        let list = vec![
+            layout_source(1, 0, false, 1),
+            layout_source(2, 1, true, 1),
+            layout_source(3, 2, true, 1),
+        ];
+        let groups = vec![
+            layout_group(10, "Cached", vec![StreamRule::Cached { value: true }], None),
+            layout_group(11, "Top", vec![], pick(1, None)),
+        ];
+
+        let out = StreamGroup::lay_out(&groups, list, &[], true);
+
+        // The plain group's entry, then the pick (the list's first source),
+        // and nothing else: 2 and 3 went into the group, 1 into the pick.
+        assert_eq!(ids(&out), vec![2, 1]);
+        assert_eq!(out[0].group_id, Some(Uuid::from_u128(10)));
+        assert_eq!(out[0].title, "Cached");
+        assert_eq!(out[1].title, "Top · release 1");
+    }
+
+    #[test]
+    fn a_pick_count_is_kept_between_one_and_the_maximum() {
+        assert_eq!(
+            StreamGroupPick {
+                count: 0,
+                order: None
+            }
+            .normalized(),
+            None
+        );
+        assert_eq!(
+            StreamGroupPick {
+                count: 200,
+                order: None
+            }
+            .normalized()
+            .map(|p| p.count),
+            Some(StreamGroupPick::MAX_COUNT)
+        );
     }
 }

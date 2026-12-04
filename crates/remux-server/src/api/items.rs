@@ -2497,6 +2497,39 @@ async fn rank_item_sources(
     .await;
 }
 
+/// [`rank_item_sources`] followed by the stream-group layout, see
+/// [`crate::services::StreamService::rank_and_group`].
+async fn rank_and_group_item_sources(
+    db: &sqlx::SqlitePool,
+    sources: Vec<db::Media>,
+    ranking: SourceRankingContext<'_>,
+    user_cfg: &api::UserConfiguration,
+    server_metadata_language: Option<&str>,
+    original_language: Option<&str>,
+    remembered_audio: Option<i64>,
+    remembered_subtitle: Option<i64>,
+    remembered_languages: &remux_sdks::remux::RememberedLanguages,
+    show_ungrouped: bool,
+) -> Vec<db::Media> {
+    crate::services::StreamService::rank_and_group(
+        db,
+        sources,
+        Some(ranking),
+        crate::services::DefaultStreamPrefs {
+            user_cfg,
+            server_metadata_language,
+            original_language,
+            requested_audio: None,
+            requested_subtitle: None,
+            remembered_audio,
+            remembered_subtitle,
+            remembered_languages,
+        },
+        show_ungrouped,
+    )
+    .await
+}
+
 async fn item_for_user(
     state: AppState,
     session: auth::AuthSession,
@@ -2806,12 +2839,11 @@ async fn item_for_user(
             .await?;
         // Best first before grouping, so a group's representative (its first
         // match) is its best stream for this device.
-        let mut raw = raw;
-        rank_item_sources(
+        let grouped = rank_and_group_item_sources(
             &state
                 .ctx
                 .db,
-            &mut raw,
+            raw,
             ranking_ctx,
             &user_cfg,
             server_config
@@ -2821,14 +2853,6 @@ async fn item_for_user(
             remembered_audio,
             remembered_subtitle,
             &remembered_languages,
-            false,
-        )
-        .await;
-        let grouped = db::StreamGroup::filter_sources(
-            &state
-                .ctx
-                .db,
-            raw,
             show_ungrouped,
         )
         .await;
@@ -2954,12 +2978,11 @@ async fn item_for_user(
             .await?;
         // Best first before grouping, so a group's representative (its first
         // match) is its best stream for this device.
-        let mut raw = raw;
-        rank_item_sources(
+        let grouped = rank_and_group_item_sources(
             &state
                 .ctx
                 .db,
-            &mut raw,
+            raw,
             ranking_ctx,
             &user_cfg,
             server_config
@@ -2969,14 +2992,6 @@ async fn item_for_user(
             remembered_audio,
             remembered_subtitle,
             &remembered_languages,
-            false,
-        )
-        .await;
-        let grouped = db::StreamGroup::filter_sources(
-            &state
-                .ctx
-                .db,
-            raw,
             show_ungrouped,
         )
         .await;

@@ -1845,6 +1845,8 @@ pub struct StreamGroupData {
     pub priority: i64,
     #[serde(default)]
     pub hidden: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pick: Option<remux_sdks::remux::StreamGroupPick>,
     #[serde(default)]
     pub created_at: String,
 }
@@ -1973,6 +1975,11 @@ pub struct Media {
     #[sqlx(skip)]
     #[serde(skip)]
     pub group_id: Option<Uuid>,
+    /// When a pick stream group listed this source at its place in a filtered
+    /// result, holds that group's UUID. Such a list keeps its order.
+    #[sqlx(skip)]
+    #[serde(skip)]
+    pub pick_group: Option<Uuid>,
     #[sqlx(skip)]
     pub seasons: Option<Vec<Media>>,
     #[sqlx(skip)]
