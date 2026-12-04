@@ -458,35 +458,43 @@ impl StreamGroup {
                     let hit = values.contains(codec);
                     bool_to_outcome(matches!(op, SetOp::In | SetOp::Is) == hit)
                 }
-                // No probe data → PassThrough: we can't confirm or deny the
-                // language, so the source must not be absorbed by the group
-                // (which shows only one representative) but also must not be
-                // hidden — it stays visible via the ungrouped list.
-                StreamRule::AudioLanguage { op, values } => match probe_data {
-                    None => MatchOutcome::PassThrough,
-                    Some(pd) => {
-                        let wanted: Vec<String> = values
-                            .iter()
-                            .map(|v| normalize_lang_code(v))
-                            .collect();
-                        let hit = pd
+                // Probe data wins. Without it, judge the languages the addon
+                // reports for the release. With neither → PassThrough: we can't
+                // confirm or deny the language, so the source must not be
+                // absorbed by the group (which shows only one representative)
+                // but also must not be hidden — it stays visible via the
+                // ungrouped list.
+                StreamRule::AudioLanguage { op, values } => {
+                    let wanted: Vec<String> = values
+                        .iter()
+                        .map(|v| normalize_lang_code(v))
+                        .collect();
+                    let is_wanted = |code: &str| {
+                        let code = normalize_lang_code(code);
+                        !is_unspecified_language(&code) && wanted.contains(&code)
+                    };
+                    let hit = match probe_data {
+                        Some(pd) => pd
                             .media_streams
                             .iter()
                             .any(|s| {
                                 s.type_ == MediaStreamType::Audio
                                     && s.language
                                         .as_deref()
-                                        .map_or(false, |l| {
-                                            let l = normalize_lang_code(l);
-                                            !matches!(
-                                                l.as_str(),
-                                                "und" | "mis" | "zxx" | "mul"
-                                            ) && wanted.contains(&l)
-                                        })
-                            });
-                        bool_to_outcome(matches!(op, SetOp::In | SetOp::Is) == hit)
-                    }
-                },
+                                        .is_some_and(&is_wanted)
+                            }),
+                        None if !info
+                            .languages
+                            .is_empty() =>
+                        {
+                            info.languages
+                                .iter()
+                                .any(|l| is_wanted(l))
+                        }
+                        None => return MatchOutcome::PassThrough,
+                    };
+                    bool_to_outcome(matches!(op, SetOp::In | SetOp::Is) == hit)
+                }
                 // Unknown size (None) passes through, consistent with Size's
                 // original semantics and the AudioLanguage behavior above.
                 StreamRule::Size { op, value } => match info.size {
@@ -1242,6 +1250,69 @@ mod tests {
         assert_eq!(
             group.match_outcome(&info("a.mkv"), None),
             MatchOutcome::PassThrough
+        );
+    }
+
+    fn info_with_addon_langs(langs: &[&str]) -> StreamInfo {
+        StreamInfo {
+            languages: langs
+                .iter()
+                .map(|l| l.to_string())
+                .collect(),
+            ..info("a.mkv")
+        }
+    }
+
+    // Without probe data, the languages the addon reports decide the rule.
+    #[test]
+    fn audio_lang_unprobed_matches_addon_languages() {
+        let group = group_audio_lang(SetOp::Is, &["spa"]);
+        assert_eq!(
+            group.match_outcome(&info_with_addon_langs(&["eng", "spa"]), None),
+            MatchOutcome::Match
+        );
+    }
+
+    #[test]
+    fn audio_lang_unprobed_rejects_other_addon_languages() {
+        let group = group_audio_lang(SetOp::Is, &["spa"]);
+        assert_eq!(
+            group.match_outcome(&info_with_addon_langs(&["eng"]), None),
+            MatchOutcome::NoMatch
+        );
+        let group = group_audio_lang(SetOp::NotIn, &["spa"]);
+        assert_eq!(
+            group.match_outcome(&info_with_addon_langs(&["eng"]), None),
+            MatchOutcome::Match
+        );
+    }
+
+    #[test]
+    fn audio_lang_unprobed_without_addon_languages_is_passthrough() {
+        let group = group_audio_lang(SetOp::Is, &["spa"]);
+        assert_eq!(
+            group.match_outcome(&info_with_addon_langs(&[]), None),
+            MatchOutcome::PassThrough
+        );
+    }
+
+    // Probe data, when present, wins over what the addon reports.
+    #[test]
+    fn audio_lang_probe_data_wins_over_addon_languages() {
+        let group = group_audio_lang(SetOp::Is, &["spa"]);
+        assert_eq!(
+            group.match_outcome(
+                &info_with_addon_langs(&["spa"]),
+                Some(&probe_with_langs(&["eng"]))
+            ),
+            MatchOutcome::NoMatch
+        );
+        assert_eq!(
+            group.match_outcome(
+                &info_with_addon_langs(&["eng"]),
+                Some(&probe_with_langs(&["spa"]))
+            ),
+            MatchOutcome::Match
         );
     }
 
