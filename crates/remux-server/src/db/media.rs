@@ -5918,7 +5918,21 @@ impl Media {
                         threshold,
                         needs_parent_fallback,
                     );
-                    qb.push("))");
+                    qb.push(")");
+                    let may_hold_seasons = filter
+                        .kind
+                        .as_ref()
+                        .map(|k| {
+                            k.is_empty()
+                                || k.iter()
+                                    .any(|k| matches!(k, MediaKind::Season))
+                        })
+                        .unwrap_or(true);
+                    if may_hold_seasons {
+                        qb.push(" OR ");
+                        push_undated_season_release_filter(qb, "media", threshold);
+                    }
+                    qb.push(")");
                 }
             }
 
@@ -9934,24 +9948,32 @@ pub fn push_release_date_filter(
         ))
         .push_bind(threshold)
         .push(format!(
-            " AND NOT ({a}kind = 'movie' AND +{a}released_at > date('now', '-1 year')))"
-        ))
-        // Branch 3: a season without a date of its own (TMDB's season list
-        // often has none, e.g. most of One Piece's) is shown once one of its
-        // episodes is released, as Jellyfin shows every season that isn't
-        // missing. Only evaluated for undated seasons. The unary `+` keeps the
-        // date indexes out of the plan, as above; the episode lookup uses the
-        // parent index.
-        .push(format!(
-            " OR ({a}kind = 'season' AND +{a}digital_released_at IS NULL \
-              AND +{a}released_at IS NULL \
-              AND EXISTS (SELECT 1 FROM media e WHERE e.parent_id = {a}id \
-                AND e.kind = 'episode' \
-                AND COALESCE(e.digital_released_at, e.released_at) <= "
-        ))
-        .push_bind(threshold)
-        .push(")))");
+            " AND NOT ({a}kind = 'movie' AND +{a}released_at > date('now', '-1 year'))))"
+        ));
     }
+}
+
+/// A season without a date of its own (TMDB's season list often has none,
+/// e.g. most of One Piece's) is shown once one of its episodes is released, as
+/// Jellyfin shows every season that isn't missing. Pushed as an alternative to
+/// [`push_release_date_filter`], and only when the query can return seasons:
+/// the episode lookup reads the row's `id`, which keeps a library count from
+/// being answered by `idx_media_kind_title_avail` alone.
+pub fn push_undated_season_release_filter(
+    qb: &mut sqlx::QueryBuilder<sqlx::Sqlite>,
+    alias: &str,
+    threshold: NaiveDateTime,
+) {
+    let a = format!("{alias}.");
+    qb.push(format!(
+        "({a}kind = 'season' AND +{a}digital_released_at IS NULL \
+          AND +{a}released_at IS NULL \
+          AND EXISTS (SELECT 1 FROM media e WHERE e.parent_id = {a}id \
+            AND e.kind = 'episode' \
+            AND COALESCE(e.digital_released_at, e.released_at) <= "
+    ))
+    .push_bind(threshold)
+    .push("))");
 }
 
 /// Opens the id-only page query of a default-sort `get_by_filter`; the WHERE
