@@ -1233,6 +1233,21 @@ pub async fn get_items(
                 q.sort_by = Some(vec![api::ItemSortBy::DigitalReleaseDate]);
                 q.sort_order = Some(vec![api::SortOrder::Ascending]);
             }
+            // Best match first, unless the collection or the client chose an
+            // order.
+            if smart_filter.is_some_and(|f| {
+                f.for_you_rule()
+                    .is_some()
+            }) && !lists_upcoming
+                && parent
+                    .collection_default_sort
+                    .as_ref()
+                    .is_none_or(|s| s.is_empty())
+                && client.is_default_sort(&q)
+            {
+                q.sort_by = Some(vec![api::ItemSortBy::SimilarityScore]);
+                q.sort_order = Some(vec![api::SortOrder::Ascending]);
+            }
 
             let mut result = db::Media::get_by_jellyfin_filter(
                 &state

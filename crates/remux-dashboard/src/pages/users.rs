@@ -1000,7 +1000,7 @@ pub fn UserForm(
             FilterRuleEditor {
                 match_mode: fr_match,
                 groups: fr_groups,
-                hidden_fields: vec!["collection_id", "collection_tag"],
+                hidden_fields: vec!["collection_id", "collection_tag", "for_you", "recent_seed"],
             }
             CollectionRuleEditor {
                 rules: cf_rules,

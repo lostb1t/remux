@@ -2,10 +2,10 @@ use super::form::Switch;
 use crate::state::AppState;
 use dioxus::prelude::*;
 use remux_sdks::remux::{
-    FilterGroup, FilterMatchMode, FilterRule, GetAddonCatalogs,
+    FilterGroup, FilterMatchMode, FilterRule, ForYouDimension, GetAddonCatalogs,
     GetCertificationSuggestions, GetCountrySuggestions, GetLanguageSuggestions,
     GetLocalSuggestions, GetParentalRatings, GetTagSuggestions, ListAddons, NumericOp,
-    ParentalRating, SetOp,
+    ParentalRating, RecentSeedKind, SetOp,
 };
 use uuid::Uuid;
 
@@ -37,6 +37,8 @@ fn rule_values(rule: &FilterRule) -> Vec<String> {
         FilterRule::Watchlist { .. } => vec![],
         FilterRule::Played { .. } => vec![],
         FilterRule::Upcoming { .. } => vec![],
+        FilterRule::ForYou { .. } => vec![],
+        FilterRule::RecentSeed { .. } => vec![],
         _ => vec![],
     }
 }
@@ -222,6 +224,67 @@ async fn fetch_suggestions(
     }
 }
 
+/// `ForYou` dimensions as (value, label), in menu order.
+const FOR_YOU_DIMENSIONS: [(&str, &str); 5] = [
+    ("genre", "By genre"),
+    ("actor", "By actor"),
+    ("director", "By director"),
+    ("writer", "By writer"),
+    ("studio", "By studio"),
+];
+
+fn for_you_dimension_str(d: &ForYouDimension) -> &'static str {
+    match d {
+        ForYouDimension::Genre => "genre",
+        ForYouDimension::Actor => "actor",
+        ForYouDimension::Director => "director",
+        ForYouDimension::Writer => "writer",
+        ForYouDimension::Studio => "studio",
+    }
+}
+
+fn parse_for_you_dimension(s: &str) -> ForYouDimension {
+    match s {
+        "actor" => ForYouDimension::Actor,
+        "director" => ForYouDimension::Director,
+        "writer" => ForYouDimension::Writer,
+        "studio" => ForYouDimension::Studio,
+        _ => ForYouDimension::Genre,
+    }
+}
+
+/// `RecentSeed` kinds as (value, label), in menu order.
+const RECENT_SEED_KINDS: [(&str, &str); 6] = [
+    ("title", "Recent title"),
+    ("genre", "Recent genre"),
+    ("actor", "Recent actor"),
+    ("director", "Recent director"),
+    ("writer", "Recent writer"),
+    ("studio", "Recent studio"),
+];
+
+fn recent_seed_kind_str(k: &RecentSeedKind) -> &'static str {
+    match k {
+        RecentSeedKind::Title => "title",
+        RecentSeedKind::Genre => "genre",
+        RecentSeedKind::Actor => "actor",
+        RecentSeedKind::Director => "director",
+        RecentSeedKind::Writer => "writer",
+        RecentSeedKind::Studio => "studio",
+    }
+}
+
+fn parse_recent_seed_kind(s: &str) -> RecentSeedKind {
+    match s {
+        "genre" => RecentSeedKind::Genre,
+        "actor" => RecentSeedKind::Actor,
+        "director" => RecentSeedKind::Director,
+        "writer" => RecentSeedKind::Writer,
+        "studio" => RecentSeedKind::Studio,
+        _ => RecentSeedKind::Title,
+    }
+}
+
 fn field_label(key: &str) -> &'static str {
     match key {
         "genre" => "Genre",
@@ -250,6 +313,8 @@ fn field_label(key: &str) -> &'static str {
         "in_progress" => "In Progress",
         "played" => "Played",
         "upcoming" => "Upcoming",
+        "for_you" => "For You",
+        "recent_seed" => "Recent Seed",
         "media_kind" => "Media Kind",
         _ => "",
     }
@@ -267,7 +332,7 @@ fn ops_for_field(field_key: &str) -> Vec<(&'static str, &'static str)> {
             ("lte", "<="),
         ],
         "parental_rating" | "has_trailer" | "favorite" | "watchlist" | "played"
-        | "upcoming" => {
+        | "upcoming" | "for_you" | "recent_seed" => {
             vec![]
         }
         _ => vec![("is", "is"), ("is_not", "is not")],
@@ -394,6 +459,16 @@ fn rule_to_raw(rule: &FilterRule) -> (String, String, String) {
         FilterRule::Upcoming { value } => {
             ("upcoming".into(), String::new(), value.to_string())
         }
+        FilterRule::ForYou { dimension, .. } => (
+            "for_you".into(),
+            String::new(),
+            for_you_dimension_str(dimension).into(),
+        ),
+        FilterRule::RecentSeed { seed, .. } => (
+            "recent_seed".into(),
+            String::new(),
+            recent_seed_kind_str(seed).into(),
+        ),
     }
 }
 
@@ -564,6 +639,23 @@ fn raw_to_rule(field: &str, op: &str, value_str: &str) -> FilterRule {
         },
         "upcoming" => FilterRule::Upcoming {
             value: value_str == "true",
+        },
+        "for_you" => FilterRule::ForYou {
+            dimension: parse_for_you_dimension(value_str),
+            seeds: None,
+            window_days: None,
+            top_attributes: None,
+            max_share: None,
+            min_overlap: None,
+            limit: None,
+        },
+        "recent_seed" => FilterRule::RecentSeed {
+            seed: parse_recent_seed_kind(value_str),
+            index: None,
+            name: None,
+            window_days: None,
+            min_overlap: None,
+            limit: None,
         },
         _ => FilterRule::Genre {
             op: set_op,
@@ -960,7 +1052,11 @@ pub fn FilterRuleRow(
         .into_iter()
         .find(|field| *field == field_val);
     let is_media_kind = field_val == "media_kind";
-    let hide_operator = is_trailer || is_parental_rating || boolean_field.is_some();
+    let hide_operator = is_trailer
+        || is_parental_rating
+        || boolean_field.is_some()
+        || field_val == "for_you"
+        || field_val == "recent_seed";
 
     let fv1 = field_val.clone();
     let fv2 = field_val.clone();
@@ -1066,6 +1162,8 @@ pub fn FilterRuleRow(
                 if show_field("in_progress")     { option { value: "in_progress",      selected: field_val == "in_progress",      { field_label("in_progress") } } }
                 if show_field("played")         { option { value: "played",          selected: field_val == "played",          { field_label("played") } } }
                 if show_field("upcoming")        { option { value: "upcoming",         selected: field_val == "upcoming",         { field_label("upcoming") } } }
+                if show_field("for_you")         { option { value: "for_you",          selected: field_val == "for_you",          { field_label("for_you") } } }
+                if show_field("recent_seed")     { option { value: "recent_seed",      selected: field_val == "recent_seed",      { field_label("recent_seed") } } }
                 if show_field("media_kind")      { option { value: "media_kind",       selected: field_val == "media_kind",       { field_label("media_kind") } } }
             }
             if !hide_operator {
@@ -1158,6 +1256,65 @@ pub fn FilterRuleRow(
                     idx,
                     rules,
                     value_labels: Some(collection_options),
+                }
+            } else if field_val == "for_you" {
+                select {
+                    class: "select-input",
+                    style: "flex:2 1 130px;min-width:130px",
+                    value: "{value_val}",
+                    onchange: move |e| {
+                        if let Some(row) = rules.write().get_mut(idx) {
+                            // Keep any tuning set in the rule's JSON.
+                            if let FilterRule::ForYou { dimension, .. } = row {
+                                *dimension = parse_for_you_dimension(&e.value());
+                            } else {
+                                *row = raw_to_rule("for_you", "", &e.value());
+                            }
+                        }
+                    },
+                    for (dv, dl) in FOR_YOU_DIMENSIONS {
+                        option { value: dv, selected: value_val == dv, "{dl}" }
+                    }
+                }
+            } else if let FilterRule::RecentSeed { index, name, .. } = &rule {
+                select {
+                    class: "select-input",
+                    style: "flex:2 1 130px;min-width:130px",
+                    value: "{value_val}",
+                    onchange: move |e| {
+                        if let Some(FilterRule::RecentSeed { seed, .. }) = rules.write().get_mut(idx) {
+                            *seed = parse_recent_seed_kind(&e.value());
+                        }
+                    },
+                    for (kv, kl) in RECENT_SEED_KINDS {
+                        option { value: kv, selected: value_val == kv, "{kl}" }
+                    }
+                }
+                input {
+                    class: "field-input",
+                    style: "flex:0 1 70px;min-width:60px",
+                    r#type: "number",
+                    min: "1",
+                    title: "Which seed, from 1",
+                    value: "{index.unwrap_or(1)}",
+                    oninput: move |e| {
+                        if let Some(FilterRule::RecentSeed { index, .. }) = rules.write().get_mut(idx) {
+                            *index = e.value().parse().ok().filter(|n| *n > 1);
+                        }
+                    },
+                }
+                input {
+                    class: "field-input",
+                    style: "flex:2 1 160px;min-width:130px",
+                    r#type: "text",
+                    placeholder: "Row name, e.g. Because you watched {{seed}}",
+                    value: "{name.clone().unwrap_or_default()}",
+                    oninput: move |e| {
+                        if let Some(FilterRule::RecentSeed { name, .. }) = rules.write().get_mut(idx) {
+                            let v = e.value();
+                            *name = (!v.trim().is_empty()).then_some(v);
+                        }
+                    },
                 }
             } else if let Some(field) = boolean_field {
                 select {
