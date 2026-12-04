@@ -146,6 +146,45 @@ mod tests {
     }
 
     #[test]
+    fn parses_sqlite_temp_store_and_rejects_typos() {
+        let load = |value: Option<&str>| {
+            load_config(config::Environment::default().source(Some({
+                let mut env = config::Map::new();
+                if let Some(value) = value {
+                    env.insert("SQLITE_TEMP_STORE".into(), value.into());
+                }
+                env
+            })))
+        };
+        use remux_server::db::TempStore;
+        assert_eq!(
+            load(None)
+                .unwrap()
+                .sqlite_temp_store,
+            TempStore::Memory
+        );
+        assert_eq!(
+            load(Some("memory"))
+                .unwrap()
+                .sqlite_temp_store,
+            TempStore::Memory
+        );
+        assert_eq!(
+            load(Some("file"))
+                .unwrap()
+                .sqlite_temp_store,
+            TempStore::File
+        );
+        assert_eq!(
+            load(Some("FILE"))
+                .unwrap()
+                .sqlite_temp_store,
+            TempStore::File
+        );
+        assert!(load(Some("fiel")).is_err());
+    }
+
+    #[test]
     fn parses_host_from_environment_value() {
         let env = config::Environment::default().source(Some({
             let mut env = config::Map::new();

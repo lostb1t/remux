@@ -59,6 +59,12 @@ pub const POPULARITY_RECENT_RELEASE_DAYS: i64 = 2 * 365;
 /// Every other title is re-synced once its metrics are this many days old.
 pub const POPULARITY_MAX_AGE_DAYS: i64 = 7;
 
+/// A scheduled refresh leaves out a season that isn't a series' last one
+/// once all its stored episodes aired more than this many days ago.
+pub const CLOSED_SEASON_DAYS: i64 = 30;
+/// ...and still walks every season of a series once per this many days.
+pub const SEASONS_WALK_DAYS: i64 = 30;
+
 #[derive(
     Default,
     strum_macros::EnumString,
@@ -1858,6 +1864,18 @@ static STREAM_FETCHES: LazyLock<
         .build()
 });
 
+/// The addons whose latest stream fetch for an item returned nothing or
+/// failed: item id → addon ids. They are asked again sooner than the stream
+/// TTL (see `stale_stream_addons`), so a release that appears after an empty
+/// answer isn't hidden for a whole TTL.
+static EMPTY_STREAM_FETCHES: LazyLock<moka::sync::Cache<Uuid, Arc<HashSet<Uuid>>>> =
+    LazyLock::new(|| {
+        moka::sync::Cache::builder()
+            .max_capacity(100_000)
+            .time_to_live(std::time::Duration::from_secs(24 * 60 * 60))
+            .build()
+    });
+
 /// Similar's genre weights: (item kind, genre id) → (items of that kind with
 /// the genre, items of that kind). Counting them took a scan of the genre's
 /// relations on every request; they change only when the library does, and a
@@ -2022,6 +2040,11 @@ pub struct Media {
     pub enabled: bool,
     /// User-defined display order for channels. Lower = earlier.
     pub sort_order: Option<i64>,
+    /// The channel's position in its provider's list, set by an IPTV import
+    /// when the add-on's Channel order is Provider; `None` otherwise. Orders
+    /// channels without a `sort_order` ahead of the channel number.
+    #[sqlx(default)]
+    pub channel_position: Option<i64>,
     /// User-defined name override; takes precedence over `title` for display.
     pub custom_name: Option<String>,
     /// Admin-pinned XMLTV channel id; the guide import uses it instead of
@@ -2949,9 +2972,9 @@ impl Media {
             collection_smart_filter, country, program_kind, collection_latest_auto_unplayed, collection_latest_sort_digital,
             collection_default_sort, collection_default_sort_order, collection_image_config,
             original_language, is_locked, locked_fields, album_kind, end_date,
-            user_id, public
+            user_id, public, channel_position
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, $51)
         ON CONFLICT (id) DO UPDATE SET
             title = excluded.title,
             kind = excluded.kind,
@@ -2994,6 +3017,7 @@ impl Media {
             live_end = excluded.live_end,
             tvg_id = excluded.tvg_id,
             channel_number = excluded.channel_number,
+            channel_position = excluded.channel_position,
             enabled = excluded.enabled,
             sort_order = excluded.sort_order,
             custom_name = excluded.custom_name,
@@ -3059,6 +3083,7 @@ impl Media {
         .bind(self.end_date)
         .bind(self.user_id)
         .bind(self.public)
+        .bind(self.channel_position)
         .execute(db)
         .await?;
 
@@ -3155,7 +3180,7 @@ impl Media {
                 id, title, kind, parent_id, idx, released_at, runtime,
                 rating_critic, rating_audience, description, trailers, stream_info, probe_data, promoted, collection_kind, collection_media_kind,
                 external_ids, external_ratings, created_at, updated_at, certification, certification_age, parent_idx,
-                live_start, live_end, tvg_id, channel_number, enabled, sort_order, custom_name, digital_released_at, status, grandparent_id, country, program_kind, collection_latest_auto_unplayed, collection_latest_sort_digital,
+                live_start, live_end, tvg_id, channel_number, channel_position, enabled, sort_order, custom_name, digital_released_at, status, grandparent_id, country, program_kind, collection_latest_auto_unplayed, collection_latest_sort_digital,
                 collection_default_sort, collection_default_sort_order,
                 original_language, is_locked, locked_fields, album_kind, end_date
             )",
@@ -3195,6 +3220,7 @@ impl Media {
                     .push_bind(&item.live_end)
                     .push_bind(&item.tvg_id)
                     .push_bind(&item.channel_number)
+                    .push_bind(&item.channel_position)
                     .push_bind(&item.enabled)
                     .push_bind(&item.sort_order)
                     .push_bind(&item.custom_name)
@@ -3276,7 +3302,7 @@ impl Media {
                 id, title, kind, parent_id, idx, released_at, runtime,
                 rating_critic, rating_audience, description, trailers, stream_info, probe_data, promoted, collection_kind, collection_media_kind,
                 external_ids, external_ratings, created_at, updated_at, certification, certification_age, parent_idx,
-                live_start, live_end, tvg_id, channel_number, enabled, sort_order, custom_name, digital_released_at, status, refreshed_at, grandparent_id, country, program_kind, collection_latest_auto_unplayed, collection_latest_sort_digital,
+                live_start, live_end, tvg_id, channel_number, channel_position, enabled, sort_order, custom_name, digital_released_at, status, refreshed_at, grandparent_id, country, program_kind, collection_latest_auto_unplayed, collection_latest_sort_digital,
                 collection_default_sort, collection_default_sort_order,
                 original_language, is_locked, locked_fields, album_kind, end_date
             )",
@@ -3314,6 +3340,7 @@ impl Media {
                     .push_bind(&item.live_end)
                     .push_bind(&item.tvg_id)
                     .push_bind(&item.channel_number)
+                    .push_bind(&item.channel_position)
                     .push_bind(&item.enabled)
                     .push_bind(&item.sort_order)
                     .push_bind(&item.custom_name)
@@ -3368,6 +3395,7 @@ impl Media {
                 live_end = excluded.live_end,
                 tvg_id = excluded.tvg_id,
                 channel_number = excluded.channel_number,
+                channel_position = excluded.channel_position,
                 status = COALESCE(excluded.status, media.status),
                 country = COALESCE(excluded.country, media.country),
                 refreshed_at = COALESCE(excluded.refreshed_at, media.refreshed_at),
@@ -4801,6 +4829,34 @@ impl Media {
         Ok(())
     }
 
+    /// Which of `ids` are related to `right_id` (a person, studio, ...): the
+    /// rows a `PersonIds`/`StudioIds` filter on `right_id` matches.
+    pub async fn related_to(
+        db: &SqlitePool,
+        right_id: Uuid,
+        ids: &[Uuid],
+    ) -> Result<HashSet<Uuid>> {
+        let mut out = HashSet::new();
+        for chunk in ids.chunks(SQLITE_VAR_LIMIT - 1) {
+            let mut qb = sqlx::QueryBuilder::new(
+                "SELECT left_media_id FROM media_relations WHERE right_media_id = ",
+            );
+            qb.push_bind(right_id);
+            qb.push(" AND left_media_id IN (");
+            let mut sep = qb.separated(", ");
+            for id in chunk {
+                sep.push_bind(*id);
+            }
+            qb.push(")");
+            out.extend(
+                qb.build_query_scalar::<Uuid>()
+                    .fetch_all(db)
+                    .await?,
+            );
+        }
+        Ok(out)
+    }
+
     /// Fetch media rows by id, chunking the `IN (...)` clause so queries stay
     /// under SQLite's 999-variable limit (SQLITE_VAR_LIMIT).
     pub async fn get_by_ids(db: &SqlitePool, ids: &[Uuid]) -> Result<Vec<Self>> {
@@ -5848,12 +5904,21 @@ impl Media {
                                     .any(|k| matches!(k, MediaKind::Episode))
                         })
                         .unwrap_or(true);
+                    // Only dated kinds carry a release date (matches
+                    // `release_date_applies` in `get_by_jellyfin_filter`); people,
+                    // collections, artists, playlists, folders, channels etc. must
+                    // not be dropped by a query that mixes them with dated kinds.
+                    qb.push(
+                        " AND (media.kind NOT IN \
+                         ('movie', 'series', 'season', 'episode') OR (1 = 1",
+                    );
                     push_release_date_filter(
                         qb,
                         "media",
                         threshold,
                         needs_parent_fallback,
                     );
+                    qb.push("))");
                 }
             }
 
@@ -6187,7 +6252,7 @@ impl Media {
                         }
                         api::ItemSortBy::Random => "RANDOM()".to_string(),
                         api::ItemSortBy::ChannelOrder => {
-                            format!("(sort_order IS NULL), COALESCE(sort_order, channel_number, 999999) {dir}, {title_sql} COLLATE NOCASE")
+                            format!("(sort_order IS NULL), COALESCE(sort_order, channel_position, channel_number, 999999) {dir}, {title_sql} COLLATE NOCASE")
                         }
                         api::ItemSortBy::DisplayOrder => {
                             format!("(sort_order IS NULL), COALESCE(sort_order, 999999) {dir}, {title_sql} COLLATE NOCASE")
@@ -6305,11 +6370,11 @@ impl Media {
             records_qb.push(" ORDER BY mr.weight ASC");
         } else if filter.sort_by_channel_order {
             records_qb.push(
-                " ORDER BY (SELECT COALESCE(c.sort_order, c.channel_number, 999999) FROM media c WHERE c.id = media.parent_id)",
+                " ORDER BY (SELECT COALESCE(c.sort_order, c.channel_position, c.channel_number, 999999) FROM media c WHERE c.id = media.parent_id)",
             );
         } else if is_channel_query {
             records_qb.push(
-                format!(" ORDER BY (sort_order IS NULL), COALESCE(sort_order, channel_number, 999999), {title_sql} COLLATE NOCASE"),
+                format!(" ORDER BY (sort_order IS NULL), COALESCE(sort_order, channel_position, channel_number, 999999), {title_sql} COLLATE NOCASE"),
             );
         } else if filter
             .title_contains
@@ -7227,16 +7292,19 @@ impl Media {
         // field). They now only run nightly while a change is plausible, and
         // otherwise at most once per `REFRESH_BACKOFF_DAYS`.
         //  - Series: nightly when added recently, when it has no episodes
-        //    yet, or when an episode aired / airs within
-        //    `EPISODE_WINDOW_DAYS` of today. The episode lookup is an index
-        //    range scan on (kind, released_at) plus (kind, grandparent_id).
+        //    yet, or from the day before one of its stored episodes airs to
+        //    `EPISODE_AIRED_DAYS` after (most edits land around the air
+        //    date; a series announced long before is still caught by the
+        //    weekly refresh). The episode lookup is an index range scan on
+        //    (kind, released_at) plus (kind, grandparent_id).
         //  - Movies: nightly while recently added or while the release date
         //    is within `MOVIE_RELEASE_WINDOW_DAYS` of today; the older
         //    "released within a year" tail is refreshed weekly.
         // Never-refreshed items are always selected.
         const REFRESH_BACKOFF_DAYS: u32 = 7;
         const RECENTLY_ADDED_DAYS: u32 = 7;
-        const EPISODE_WINDOW_DAYS: u32 = 14;
+        const EPISODE_AIRS_IN_DAYS: u32 = 1;
+        const EPISODE_AIRED_DAYS: u32 = 2;
         const MOVIE_RELEASE_WINDOW_DAYS: u32 = 30;
         let changed_binds = changed
             .map(|c| (c.movies_json(), c.series_json(), c.refreshed_before_sql()));
@@ -7264,8 +7332,8 @@ impl Media {
                 OR id IN (
                   SELECT e.grandparent_id FROM media e
                   WHERE e.kind = 'episode'
-                    AND e.released_at >= datetime('now', '-{EPISODE_WINDOW_DAYS} days')
-                    AND e.released_at <= datetime('now', '+{EPISODE_WINDOW_DAYS} days')
+                    AND e.released_at >= datetime('now', '-{EPISODE_AIRED_DAYS} days')
+                    AND e.released_at <= datetime('now', '+{EPISODE_AIRS_IN_DAYS} days')
                 )
               )
             )
@@ -7336,6 +7404,37 @@ impl Media {
             .await?;
 
         Ok((rows, total))
+    }
+
+    /// Whether a scheduled refresh of `series_id` should walk every season:
+    /// never done yet, or last done more than `SEASONS_WALK_DAYS` ago.
+    pub async fn seasons_walk_due(db: &SqlitePool, series_id: Uuid) -> bool {
+        sqlx::query_scalar::<_, bool>(&format!(
+            "SELECT seasons_walked_at IS NULL \
+                 OR datetime(seasons_walked_at) < datetime('now', '-{SEASONS_WALK_DAYS} days') \
+             FROM media WHERE id = ?"
+        ))
+        .bind(series_id)
+        .fetch_optional(db)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(true)
+    }
+
+    /// Records that a refresh just walked every season of `series_id`.
+    pub async fn mark_seasons_walked(db: &SqlitePool, series_id: Uuid) -> Result<()> {
+        let _permit = DB_WRITE_SEMAPHORE
+            .acquire()
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE media SET seasons_walked_at = datetime('now') WHERE id = ?",
+        )
+        .bind(series_id)
+        .execute(db)
+        .await?;
+        Ok(())
     }
 
     /// The TMDB ids of the titles in `changed` that are still not refreshed
@@ -8016,6 +8115,9 @@ impl Media {
         Ok(item)
     }
 
+    /// Deletes the row `id`. Rows under it go through `parent_id`'s
+    /// `ON DELETE CASCADE`, and the `media_delete_left_relations` trigger
+    /// drops the relations each deleted row is the left side of.
     pub async fn delete(db: &SqlitePool, id: &Uuid) -> Result<()> {
         sqlx::query("DELETE FROM media WHERE id = ?1")
             .bind(id)
@@ -8283,11 +8385,52 @@ impl Media {
         STREAM_FETCHES.insert(media_id, Arc::new(fetches));
     }
 
+    /// The addons whose latest stream fetch for item `media_id` returned
+    /// nothing (see [`EMPTY_STREAM_FETCHES`]).
+    pub fn stream_addons_empty(media_id: Uuid) -> Arc<HashSet<Uuid>> {
+        EMPTY_STREAM_FETCHES
+            .get(&media_id)
+            .unwrap_or_default()
+    }
+
+    /// Records which of the addons that just fetched streams for item
+    /// `media_id` (`fetched`) returned nothing (`empty`). Callers hold the
+    /// item's stream lock, like [`Self::record_stream_fetches`].
+    pub fn record_empty_stream_fetches(
+        media_id: Uuid,
+        fetched: &[Uuid],
+        empty: &[Uuid],
+    ) {
+        let mut addons = (*Self::stream_addons_empty(media_id)).clone();
+        addons.retain(|addon| !fetched.contains(addon));
+        addons.extend(empty);
+        if addons.is_empty() {
+            // Most items: every addon answered, so keep no entry at all.
+            EMPTY_STREAM_FETCHES.invalidate(&media_id);
+        } else {
+            EMPTY_STREAM_FETCHES.insert(media_id, Arc::new(addons));
+        }
+    }
+
     /// Forgets every recorded stream fetch, so the next request for any item
     /// asks its addons again whatever the stream TTL. Stored rows are then
     /// served by each addon's newest rows, as after a restart.
     pub fn forget_all_stream_fetches() {
         STREAM_FETCHES.invalidate_all();
+        EMPTY_STREAM_FETCHES.invalidate_all();
+    }
+
+    /// Forgets that `addon` fetched streams for item `media_id`, so the next
+    /// request asks it again whatever the stream TTL. For an addon whose
+    /// answer arrived after the request had already been answered empty.
+    pub fn forget_stream_fetch(media_id: Uuid, addon: Uuid) {
+        let mut fetches = (*Self::stream_addons_refreshed(media_id)).clone();
+        if fetches
+            .remove(&addon)
+            .is_some()
+        {
+            STREAM_FETCHES.insert(media_id, Arc::new(fetches));
+        }
     }
 
     /// Expires item `media_id`'s stream cache, for every addon, so the next
@@ -8298,6 +8441,7 @@ impl Media {
             .execute(db)
             .await?;
         STREAM_FETCHES.invalidate(&media_id);
+        EMPTY_STREAM_FETCHES.invalidate(&media_id);
         Ok(())
     }
 
@@ -12923,6 +13067,115 @@ mod tests {
         );
     }
 
+    /// A query mixing Movie with Person and BoxSet must keep them: they have no
+    /// release date, so the release-date filter would otherwise drop them.
+    #[tokio::test]
+    async fn release_date_filter_keeps_undated_kinds_in_mixed_kind_query() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        let now = chrono::Utc::now().naive_utc();
+
+        let ext_m = ExternalIds {
+            imdb: Some(NonEmptyString::try_new("tt9990101".to_string()).unwrap()),
+            ..Default::default()
+        };
+        let mut movie = Media {
+            id: uuid::Uuid::from(&MediaIdRaw {
+                kind: MediaKind::Movie,
+                external_ids: ext_m.clone(),
+                season: None,
+                episode: None,
+            }),
+            title: "Old Movie".to_string(),
+            kind: MediaKind::Movie,
+            external_ids: ext_m,
+            released_at: Some(now - chrono::Duration::days(730)),
+            ..Default::default()
+        };
+        movie
+            .save(db)
+            .await
+            .unwrap();
+
+        let ext_p = ExternalIds {
+            tmdb: Some(990101),
+            ..Default::default()
+        };
+        let mut person = Media {
+            id: uuid::Uuid::from(&MediaIdRaw {
+                kind: MediaKind::Person,
+                external_ids: ext_p.clone(),
+                season: None,
+                episode: None,
+            }),
+            title: "Some Person".to_string(),
+            kind: MediaKind::Person,
+            external_ids: ext_p,
+            ..Default::default()
+        };
+        person
+            .save(db)
+            .await
+            .unwrap();
+
+        let ext_c = ExternalIds {
+            tmdb: Some(990102),
+            ..Default::default()
+        };
+        let mut boxset = Media {
+            id: uuid::Uuid::from(&MediaIdRaw {
+                kind: MediaKind::Collection,
+                external_ids: ext_c.clone(),
+                season: None,
+                episode: None,
+            }),
+            title: "Some BoxSet".to_string(),
+            kind: MediaKind::Collection,
+            external_ids: ext_c,
+            ..Default::default()
+        };
+        boxset
+            .save(db)
+            .await
+            .unwrap();
+
+        let result = Media::get_by_filter(
+            db,
+            &MediaFilter {
+                kind: Some(vec![
+                    MediaKind::Movie,
+                    MediaKind::Person,
+                    MediaKind::Collection,
+                ]),
+                digital_released_before: Some(now),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let titles: Vec<&str> = result
+            .records
+            .iter()
+            .map(|m| {
+                m.title
+                    .as_str()
+            })
+            .collect();
+        assert!(titles.contains(&"Old Movie"), "got: {titles:?}");
+        assert!(
+            titles.contains(&"Some Person"),
+            "person dropped: {titles:?}"
+        );
+        assert!(
+            titles.contains(&"Some BoxSet"),
+            "undated boxset dropped: {titles:?}"
+        );
+    }
+
     /// Two existing rows can each hold a *disjoint* external id for the same
     /// real title (row A: imdb only, row B: tmdb only) — neither collides
     /// with the other's unique index alone. Once a refreshed item arrives
@@ -13302,15 +13555,17 @@ mod tests {
             (id, ext)
         };
 
-        // (series imdb, refreshed days ago, optional episode air offset in days)
+        // (series imdb, refreshed days ago, optional episode air offset in hours)
         let mut series_ids = Vec::new();
         for (imdb, refreshed, ep_offset) in [
-            ("tt9991001", Some(2), Some(-100)), // dormant, fresh
-            ("tt9991002", Some(8), Some(-100)), // dormant, stale
-            ("tt9991003", Some(2), Some(5)),    // episode airing in 5 days
-            ("tt9991004", Some(2), Some(-3)),   // episode aired 3 days ago
-            ("tt9991005", Some(2), None),       // no episodes yet
-            ("tt9991006", None, Some(-100)),    // never refreshed
+            ("tt9991001", Some(2), Some(-2400)), // dormant, fresh
+            ("tt9991002", Some(8), Some(-2400)), // dormant, stale
+            ("tt9991003", Some(2), Some(5 * 24)), // episode airing in 5 days
+            ("tt9991004", Some(2), Some(-3 * 24)), // episode aired 3 days ago
+            ("tt9991005", Some(2), None),        // no episodes yet
+            ("tt9991006", None, Some(-2400)),    // never refreshed
+            ("tt9991007", Some(2), Some(20)),    // episode airing tomorrow
+            ("tt9991008", Some(2), Some(-36)),   // episode aired yesterday
         ] {
             let (id, ext) = make_id(MediaKind::Series, imdb);
             let mut series = Media {
@@ -13346,7 +13601,7 @@ mod tests {
                     grandparent_id: Some(id),
                     idx: Some(1),
                     parent_idx: Some(1),
-                    released_at: Some(now + days(off)),
+                    released_at: Some(now + chrono::Duration::hours(off)),
                     created_at: now - days(300),
                     refreshed_at: Some(now - days(2)),
                     ..Default::default()
@@ -13403,12 +13658,20 @@ mod tests {
             "dormant series refreshed 8 days ago must be selected"
         );
         assert!(
-            ids.contains(&series_ids[2]),
-            "series with an episode airing in 5 days must be selected"
+            !ids.contains(&series_ids[2]),
+            "series with an episode airing in 5 days waits for its weekly refresh"
         );
         assert!(
-            ids.contains(&series_ids[3]),
-            "series with an episode aired 3 days ago must be selected"
+            !ids.contains(&series_ids[3]),
+            "series with an episode aired 3 days ago waits for its weekly refresh"
+        );
+        assert!(
+            ids.contains(&series_ids[6]),
+            "series with an episode airing tomorrow must be selected"
+        );
+        assert!(
+            ids.contains(&series_ids[7]),
+            "series with an episode aired yesterday must be selected"
         );
         assert!(
             ids.contains(&series_ids[4]),
@@ -19712,5 +19975,178 @@ mod metadata_rule_tests {
             seasons.contains("USING COVERING INDEX idx_media_parent"),
             "{seasons}"
         );
+    }
+}
+
+#[cfg(test)]
+mod delete_tests {
+    use super::*;
+
+    async fn insert(
+        db: &SqlitePool,
+        kind: MediaKind,
+        parent: Option<Uuid>,
+        grandparent: Option<Uuid>,
+    ) -> Uuid {
+        let mut media = Media {
+            id: Uuid::new_v4(),
+            title: kind.to_string(),
+            external_ids: ExternalIds {
+                imdb: NonEmptyString::try_new(format!(
+                    "tt{}",
+                    Uuid::new_v4().as_u128() % 10_000_000
+                ))
+                .ok(),
+                ..Default::default()
+            },
+            kind,
+            parent_id: parent,
+            grandparent_id: grandparent,
+            idx: Some(1),
+            ..Default::default()
+        };
+        media
+            .save(db)
+            .await
+            .unwrap();
+        media.id
+    }
+
+    async fn link(
+        db: &SqlitePool,
+        left: Uuid,
+        right: Uuid,
+        role: Option<RelationRole>,
+    ) {
+        MediaRelation::upsert(
+            db,
+            &[MediaRelation {
+                left_media_id: left,
+                right_media_id: right,
+                role,
+                ..Default::default()
+            }],
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn count(db: &SqlitePool, sql: &str, id: Uuid) -> i64 {
+        sqlx::query_scalar(sql)
+            .bind(id)
+            .fetch_one(db)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn delete_takes_children_and_their_relations() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        let series = insert(db, MediaKind::Series, None, None).await;
+        let season = insert(db, MediaKind::Season, Some(series), Some(series)).await;
+        let episode = insert(db, MediaKind::Episode, Some(season), Some(series)).await;
+        let actor = insert(db, MediaKind::Person, None, None).await;
+        let guest = insert(db, MediaKind::Person, None, None).await;
+        let genre = insert(db, MediaKind::Genre, None, None).await;
+        let collection = insert(db, MediaKind::Collection, None, None).await;
+        link(db, series, actor, Some(RelationRole::Actor)).await;
+        link(db, series, genre, None).await;
+        link(db, episode, guest, Some(RelationRole::Actor)).await;
+        link(db, collection, series, Some(RelationRole::Collection)).await;
+
+        Media::delete(db, &series)
+            .await
+            .unwrap();
+
+        for id in [series, season, episode] {
+            assert_eq!(
+                count(db, "SELECT COUNT(*) FROM media WHERE id = ?", id).await,
+                0
+            );
+            assert_eq!(
+                count(
+                    db,
+                    "SELECT COUNT(*) FROM media_relations WHERE left_media_id = ?1 OR right_media_id = ?1",
+                    id
+                )
+                .await,
+                0,
+                "relations of a deleted row are left behind"
+            );
+        }
+        for id in [actor, guest, genre, collection] {
+            assert_eq!(
+                count(db, "SELECT COUNT(*) FROM media WHERE id = ?", id).await,
+                1
+            );
+        }
+    }
+
+    /// Rows the `parent_id` cascade removes lose their relations too, on any
+    /// delete path, not only through `Media::delete`.
+    #[tokio::test]
+    async fn cascade_drops_the_relations_of_removed_children() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        let series = insert(db, MediaKind::Series, None, None).await;
+        let season = insert(db, MediaKind::Season, Some(series), Some(series)).await;
+        let episode = insert(db, MediaKind::Episode, Some(season), Some(series)).await;
+        let guest = insert(db, MediaKind::Person, None, None).await;
+        link(db, episode, guest, Some(RelationRole::Actor)).await;
+
+        sqlx::query("DELETE FROM media WHERE id = ?")
+            .bind(series)
+            .execute(db)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            count(db, "SELECT COUNT(*) FROM media WHERE id = ?", episode).await,
+            0
+        );
+        assert_eq!(
+            count(
+                db,
+                "SELECT COUNT(*) FROM media_relations WHERE left_media_id = ?",
+                episode
+            )
+            .await,
+            0,
+            "the episode's guest-star relation is left behind"
+        );
+        assert_eq!(
+            count(db, "SELECT COUNT(*) FROM media WHERE id = ?", guest).await,
+            1
+        );
+    }
+}
+
+#[cfg(test)]
+mod stream_fetch_tests {
+    use super::*;
+
+    /// Forgetting one add-on's fetch keeps the others', so only that add-on
+    /// is asked again.
+    #[test]
+    fn forgetting_one_addons_fetch_keeps_the_others() {
+        let (item, a, b) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let at = chrono::Utc::now().naive_utc();
+        Media::record_stream_fetches(item, &[a, b], at);
+        Media::forget_stream_fetch(item, a);
+        let left = Media::stream_addons_refreshed(item);
+        assert!(!left.contains_key(&a));
+        assert_eq!(left.get(&b), Some(&at));
+        // Nothing recorded for the add-on: nothing to forget.
+        Media::forget_stream_fetch(item, a);
+        assert_eq!(Media::stream_addons_refreshed(item).len(), 1);
     }
 }

@@ -1541,12 +1541,14 @@ async fn videos_stream_inner(
     let requested_audio_codec = q
         .audio_codec
         .clone();
-    let burn_subtitle_requested = q
-        .subtitle_method
-        .as_deref()
-        == Some("Encode")
-        && q.subtitle_stream_index
-            .is_some_and(|index| index >= 0);
+    let burn_subtitle_requested = crate::api::hls::burn_subtitle_requested(
+        requested_video_codec,
+        q.subtitle_method
+            .as_deref()
+            == Some("Encode")
+            && q.subtitle_stream_index
+                .is_some_and(|index| index >= 0),
+    );
     let source_audio = media
         .probe_data
         .as_ref()
@@ -1654,36 +1656,24 @@ async fn videos_stream_inner(
             return Ok(axum::response::Redirect::temporary(url).into_response());
         }
         // If the producing addon has http_redirect_stream enabled, issue a 302
-        // directly to the stream URL instead of proxying bytes through remux —
-        // unless the URL's host is only reachable from remux's own network, in
-        // which case a client redirected there would just fail to connect.
-        if let (Some(addon_id), crate::stream::StreamDescriptor::Http { url, .. }) =
-            (si.addon_id, &descriptor)
-        {
-            // Fail closed: a URL we can't parse, or one with no host, is not
-            // confirmed reachable by the client either — treat it as internal
-            // rather than defaulting to allowing the redirect.
-            let host_is_internal = url::Url::parse(url)
-                .ok()
-                .and_then(|u| {
-                    u.host_str()
-                        .map(crate::stream::is_internal_host)
+        // directly to the stream URL instead of proxying bytes through remux.
+        // Only a URL the client can open itself qualifies: `client_reachable_url`
+        // returns None for a host only remux can reach, for a stream carrying
+        // `notWebReady`, and for one whose request headers only remux would
+        // send. A client redirected to any of those either fails to connect or
+        // is rejected by the origin.
+        if let (Some(addon_id), Some(url)) = (si.addon_id, si.client_reachable_url())
+            && state
+                .ctx
+                .addons
+                .get(addon_id)
+                .map(|a| {
+                    a.row
+                        .http_redirect_stream
                 })
-                .unwrap_or(true);
-            if !host_is_internal
-                && !si.not_web_ready
-                && state
-                    .ctx
-                    .addons
-                    .get(addon_id)
-                    .map(|a| {
-                        a.row
-                            .http_redirect_stream
-                    })
-                    .unwrap_or(false)
-            {
-                return Ok(axum::response::Redirect::temporary(url).into_response());
-            }
+                .unwrap_or(false)
+        {
+            return Ok(axum::response::Redirect::temporary(url).into_response());
         }
 
         let resp = if let Some(addon_id) = descriptor.addon_id() {
@@ -1837,6 +1827,11 @@ async fn videos_stream_inner(
         audio: FfmpegTrack::new(&audio_codec.clone(), source_audio_codec.as_deref()),
     });
 
+    let accelerator = hw_accel::for_source(
+        &encoding_opts,
+        source_video_codec.as_deref(),
+        source_video_stream.and_then(crate::playback::probe::stream_bit_depth),
+    );
     let params = crate::playback::engine::ProgressiveTranscodeParams {
         input_url: url,
         input_is_hls: media.probes_as_hls(),
@@ -1880,7 +1875,7 @@ async fn videos_stream_inner(
         hevc_copy_tag: q
             .video_codec_tag
             .clone(),
-        accelerator: hw_accel::from_encoding_opts(&encoding_opts),
+        accelerator,
         source_video_range_type,
         enable_tonemapping: encoding_opts
             .enable_tonemapping
@@ -2991,26 +2986,22 @@ mod tests {
         );
     }
 
-    /// A stream URL whose host is only reachable from remux's own network
-    /// (here, a bare Docker-style hostname) must never be handed to the
-    /// client as a redirect target, even with `http_redirect_stream` enabled —
-    /// it falls back to proxying instead.
-    #[tokio::test]
-    async fn http_redirect_stream_skips_redirect_for_internal_host() {
+    /// A stream of an addon with `http_redirect_stream` on, for the redirect
+    /// tests. Returns the stream's id.
+    async fn redirect_addon_stream(
+        ctx: &crate::AppContext,
+        descriptor: crate::stream::StreamDescriptor,
+    ) -> uuid::Uuid {
         use crate::{addons::addon::Addon, stream};
         use chrono::Utc;
         use remux_sdks::{remux::AddonPresetRef, stremio::ResourceType};
         use uuid::Uuid;
 
-        let (server, guard, token) = authenticated_server().await;
-        let ctx = &guard.0;
         let now = Utc::now().naive_utc();
         let addon_id = Uuid::new_v4();
-        let stream_url = "http://internal-addon-service:1234/movie.mp4";
-
-        let addon = Addon {
+        Addon {
             id: addon_id,
-            name: "redirect-test-addon-internal".to_string(),
+            name: format!("redirect-test-addon-{addon_id}"),
             preset: AddonPresetRef {
                 kind: "stremio".to_string(),
                 config: serde_json::json!({
@@ -3030,22 +3021,20 @@ mod tests {
             service_filter: vec![],
             created_at: now,
             updated_at: now,
-        };
-        addon
-            .insert(&ctx.db)
-            .await
-            .unwrap();
-
+        }
+        .insert(&ctx.db)
+        .await
+        .unwrap();
         ctx.addons
             .reload(&ctx.db, &ctx.config)
             .await
             .unwrap();
 
         let mut media = crate::db::Media {
-            title: "Redirect Test Internal".to_string(),
+            title: "Redirect Test".to_string(),
             kind: crate::db::MediaKind::Stream,
             stream_info: Some(stream::StreamInfo {
-                descriptor: stream::StreamDescriptor::http(stream_url),
+                descriptor,
                 addon_id: Some(addon_id),
                 ..Default::default()
             }),
@@ -3057,9 +3046,26 @@ mod tests {
             .save(&ctx.db)
             .await
             .unwrap();
+        media.id
+    }
+
+    /// A stream URL whose host is only reachable from remux's own network
+    /// (here, a bare Docker-style hostname) must never be handed to the
+    /// client as a redirect target, even with `http_redirect_stream` enabled —
+    /// it falls back to proxying instead.
+    #[tokio::test]
+    async fn http_redirect_stream_skips_redirect_for_internal_host() {
+        let (server, guard, token) = authenticated_server().await;
+        let id = redirect_addon_stream(
+            &guard.0,
+            crate::stream::StreamDescriptor::http(
+                "http://internal-addon-service:1234/movie.mp4",
+            ),
+        )
+        .await;
 
         let resp = server
-            .get(&format!("/videos/{}/stream", media.id))
+            .get(&format!("/videos/{id}/stream"))
             .add_query_params([("Static", "true"), ("ApiKey", &token)])
             .expect_failure()
             .await;
@@ -3068,6 +3074,40 @@ mod tests {
             resp.status_code(),
             StatusCode::TEMPORARY_REDIRECT,
             "must not redirect a client to an internal-only host"
+        );
+    }
+
+    /// A stream whose addon asks for request headers is relayed, not
+    /// redirected: the client can't send those headers, so the origin would
+    /// refuse it. The host is public but doesn't resolve (`.example`), so the
+    /// relay fails without leaving the machine.
+    #[tokio::test]
+    async fn http_redirect_stream_skips_redirect_when_request_headers_are_needed() {
+        let (server, guard, token) = authenticated_server().await;
+        let id = redirect_addon_stream(
+            &guard.0,
+            crate::stream::StreamDescriptor::Http {
+                url: "https://cdn.remux-test.example/movie.mp4".to_string(),
+                request_headers: [(
+                    "Referer".to_string(),
+                    "https://addon.remux-test.example/".to_string(),
+                )]
+                .into(),
+                response_headers: Default::default(),
+            },
+        )
+        .await;
+
+        let resp = server
+            .get(&format!("/videos/{id}/stream"))
+            .add_query_params([("Static", "true"), ("ApiKey", &token)])
+            .expect_failure()
+            .await;
+
+        assert_ne!(
+            resp.status_code(),
+            StatusCode::TEMPORARY_REDIRECT,
+            "must not redirect a client to a stream that needs request headers"
         );
     }
 

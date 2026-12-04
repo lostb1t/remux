@@ -3,27 +3,28 @@ name: Test
 on:
   workflow_call:
   workflow_dispatch:
+  # Keeps main's test cache current for PRs to restore.
+  push:
+    branches: [main]
 
 jobs:
   test:
     name: Unit tests
     runs-on: ubuntu-latest
-    env:
-      SCCACHE_GHA_ENABLED: "true"
-      RUSTC_WRAPPER: "sccache"
     steps:
       - uses: actions/checkout@v4
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Set up sccache
-        uses: mozilla-actions/sccache-action@v0.0.9
-
       - name: Cache cargo build
         uses: Swatinem/rust-cache@v2
         with:
           key: test
+          # Each PR's cache is only readable by that PR, and at ~850 MB a
+          # handful of them push main's caches out of the 10 GB limit. PRs
+          # restore main's cache; only main saves one.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Run tests
         # Warnings fail the build: they hid dead code and ignored errors for a

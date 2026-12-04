@@ -120,9 +120,12 @@ async fn create_hls_session(
         video_codec_raw,
         &audio_codec_raw,
         false,
-        q.subtitle_method == Some(api::SubtitleDeliveryMethod::Encode)
-            && q.subtitle_stream_index
-                .is_some_and(|index| index >= 0),
+        burn_subtitle_requested(
+            video_codec_raw,
+            q.subtitle_method == Some(api::SubtitleDeliveryMethod::Encode)
+                && q.subtitle_stream_index
+                    .is_some_and(|index| index >= 0),
+        ),
     );
 
     if resolved_codecs.direct_play_only {
@@ -578,6 +581,9 @@ async fn create_hls_session(
                 s.profile
                     .clone()
             });
+        let source_video_bit_depth = source_video_stream
+            .as_ref()
+            .and_then(|s| crate::playback::probe::stream_bit_depth(s));
         let source_video_level = source_video_stream
             .as_ref()
             .and_then(|s| s.level);
@@ -673,6 +679,7 @@ async fn create_hls_session(
             session.source_audio_index = source_audio.map(|s| s.index as i32);
             session.hevc_in_ts = hevc_in_ts;
             session.input_is_hls = resolved_media.probes_as_hls();
+            session.source_video_bit_depth = source_video_bit_depth;
         }
         if !state
             .ctx
@@ -746,7 +753,15 @@ async fn create_hls_session(
                 .clone(),
             hevc_in_ts,
             source_frame_rate,
-            accelerator: hw_accel::from_encoding_opts(&encoding_opts),
+            accelerator: hw_accel::for_source(
+                &encoding_opts,
+                session
+                    .read()
+                    .await
+                    .source_video_codec
+                    .as_deref(),
+                source_video_bit_depth,
+            ),
             source_video_range_type,
             enable_tonemapping: encoding_opts
                 .enable_tonemapping
@@ -1279,6 +1294,19 @@ fn audio_track_changed(
     requested.is_some_and(|r| r >= 0) && session_index.or(mapped_index) != requested
 }
 
+/// Whether a subtitle should be burned into the video, which requires a video
+/// re-encode.
+///
+/// A `copy` request means copy: honouring `SubtitleMethod=Encode` there turns
+/// the original streams into a full transcode, and an AirPlay or HTML5 client
+/// that asked for the original streams has a receiver with nothing it can play.
+/// `build_hls_args` and `build_progressive_args` already ignore
+/// `burn_subtitle` for a copy video for the same reason, so only allow it when
+/// the client asked for an encode.
+pub(crate) fn burn_subtitle_requested(video_codec: &str, client_asked: bool) -> bool {
+    client_asked && !video_codec.eq_ignore_ascii_case("copy")
+}
+
 fn should_serve_ffmpeg_variant_playlist(
     is_live: bool,
     _use_fmp4: bool,
@@ -1547,7 +1575,21 @@ async fn serve_file_with_length(
     content_type: &str,
     if_none_match: Option<&str>,
 ) -> Result<Response<Body>> {
-    let file = tokio::fs::File::open(path).await?;
+    let file = match tokio::fs::File::open(path).await {
+        Ok(file) => file,
+        // A segment that is gone — not written yet, or cleaned up after a
+        // restart — is missing, not a server fault. A 500 tells the player the
+        // request is permanently broken, so it aborts the stream instead of
+        // retrying it.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(
+                anyhow::anyhow!("not found").context_not_found("segment not found")
+            );
+        }
+        Err(e) => {
+            return Err(anyhow::Error::from(e).context_internal("segment read failed"));
+        }
+    };
     let meta = file
         .metadata()
         .await?;
@@ -1641,6 +1683,20 @@ async fn wait_for_file_ready(
     }
     // Last chance: file exists and is non-empty right now.
     matches!(tokio::fs::metadata(path).await, Ok(m) if m.len() > 0)
+}
+
+/// How long to hold a segment request while ffmpeg finishes writing it.
+///
+/// ffmpeg writes a segment in well under a second, so a few seconds covers
+/// the create-before-write race. A live source has no past: once that window
+/// has passed the segment will not appear, and holding the request longer only
+/// makes the player's own request time out and give up for good on a stream it
+/// would otherwise have reloaded and resumed. VOD keeps the long wait, where a
+/// stalled encoder is worth waiting out.
+fn segment_wait(is_live: bool) -> std::time::Duration {
+    const LIVE_SECS: u64 = 3;
+    const VOD_SECS: u64 = 60;
+    std::time::Duration::from_secs(if is_live { LIVE_SECS } else { VOD_SECS })
 }
 
 async fn hls_segment_inner(
@@ -1903,7 +1959,17 @@ async fn hls_segment_inner(
                         .read()
                         .await
                         .source_frame_rate,
-                    accelerator: hw_accel::from_encoding_opts(&encoding_opts),
+                    accelerator: {
+                        let s = session
+                            .read()
+                            .await;
+                        hw_accel::for_source(
+                            &encoding_opts,
+                            s.source_video_codec
+                                .as_deref(),
+                            s.source_video_bit_depth,
+                        )
+                    },
                     source_video_range_type: session
                         .read()
                         .await
@@ -1972,11 +2038,23 @@ async fn hls_segment_inner(
         }
     }
 
-    // Wait up to 60s for ffmpeg to produce the segment (also waiting until it
-    // is non-empty — same create-before-write race as the init segment).
+    // Wait for ffmpeg to produce the segment (also waiting until it is
+    // non-empty — same create-before-write race as the init segment).
     // If there's no live session (e.g. after server restart), only serve from disk.
+    //
+    // A live segment that is not on disk yet gets a short wait only: holding it
+    // for a minute makes the player's own request time out and it never asks
+    // again, so the stream stops for good.
+    let is_live = match &session {
+        Some(s) => {
+            s.read()
+                .await
+                .is_live
+        }
+        None => false,
+    };
     if session.is_some()
-        && !wait_for_file_ready(&segment_path, std::time::Duration::from_secs(60)).await
+        && !wait_for_file_ready(&segment_path, segment_wait(is_live)).await
     {
         // fall through to the not-found error below
     }
@@ -2079,6 +2157,20 @@ mod tests {
     }
 
     #[test]
+    /// A `copy` request means copy: burning a subtitle in needs a video
+    /// re-encode, so an AirPlay/HTML5 client that asked for the original
+    /// streams would be handed a full transcode its receiver cannot play.
+    #[test]
+    fn a_copy_request_is_never_reencoded_to_burn_a_subtitle_in() {
+        assert!(!super::burn_subtitle_requested("copy", true));
+        assert!(!super::burn_subtitle_requested("Copy", true));
+        assert!(!super::burn_subtitle_requested("copy", false));
+        // A client that asked for an encode still gets its subtitle burned in.
+        assert!(super::burn_subtitle_requested("h264", true));
+        assert!(!super::burn_subtitle_requested("h264", false));
+    }
+
+    #[test]
     fn only_a_different_burned_in_subtitle_restarts_the_transcode() {
         // The same playlist URL again.
         assert!(!super::burned_subtitle_changed(
@@ -2099,6 +2191,16 @@ mod tests {
         assert!(super::burned_subtitle_changed(true, Some(3), true, Some(4)));
         assert!(super::burned_subtitle_changed(false, None, true, Some(3)));
         assert!(super::burned_subtitle_changed(true, Some(3), false, None));
+    }
+
+    #[test]
+    fn a_missing_live_segment_is_not_held_for_a_minute() {
+        // A player's segment request times out in seconds; a live segment
+        // that is not there will not appear, so holding it longer loses the
+        // reply the player needed to reload and resume.
+        assert_eq!(super::segment_wait(true).as_secs(), 3);
+        // A stalled VOD encoder is still worth waiting out.
+        assert_eq!(super::segment_wait(false).as_secs(), 60);
     }
 
     #[test]

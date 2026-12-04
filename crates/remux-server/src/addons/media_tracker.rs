@@ -422,7 +422,7 @@ pub trait MediaTrackerAddon: AddonKind + Send + Sync {
         &self,
         _creds: &MediaTrackerCredentials,
         _ctx: &MediaTrackerCtx,
-    ) -> MediaTrackerResult<Vec<RemoteWatch>> {
+    ) -> MediaTrackerResult<RemoteHistory> {
         Err(MediaTrackerError::unsupported("history import"))
     }
 
@@ -466,11 +466,25 @@ pub trait MediaTrackerAddon: AddonKind + Send + Sync {
     }
 }
 
+/// What `import_history` read from a provider.
+#[derive(Debug, Clone, Default)]
+pub struct RemoteHistory {
+    pub watches: Vec<RemoteWatch>,
+    /// Whether `watches` is everything the provider has. `false` when the
+    /// read stopped early (a page cap, say): such a list can still add
+    /// watched state, but an item missing from it says nothing.
+    pub complete: bool,
+}
+
 /// One item's user data read back from a provider, by `import_history` and
 /// `pull_changes`.
 #[derive(Debug, Clone)]
 pub struct RemoteWatch {
     pub ids: db::ExternalIds,
+    /// The provider's own id for the movie, or for the series of an
+    /// episode, when it has one. It names the item on the provider however
+    /// the item matches the library.
+    pub provider_id: Option<String>,
     pub season: Option<i64>,
     pub episode: Option<i64>,
     pub watched: bool,
@@ -734,6 +748,7 @@ mod tests {
     #[test]
     fn remote_user_data_can_carry_a_favourite_on_its_own() {
         let watch = RemoteWatch {
+            provider_id: None,
             ids: db::ExternalIds {
                 tmdb: Some(603),
                 ..Default::default()
@@ -755,6 +770,7 @@ mod tests {
     #[test]
     fn remote_user_data_can_carry_a_rating_on_its_own() {
         let watch = RemoteWatch {
+            provider_id: None,
             ids: db::ExternalIds {
                 tmdb: Some(603),
                 ..Default::default()

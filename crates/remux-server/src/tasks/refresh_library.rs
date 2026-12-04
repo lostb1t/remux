@@ -530,8 +530,9 @@ fn split_changed(
 /// Runs the metadata refresh pass over `db::Media::get_refreshable`.
 /// `refreshable_estimate` is the count taken before the earlier phases ran; it
 /// is corrected against the real count here. Titles in `changed` are
-/// refreshed in full, since TMDB says their data is different now. Any
-/// refreshed item counts as a library change.
+/// refreshed in full, since TMDB says their data is different now; the rest
+/// leave out closed seasons (see `AddonService::process_scheduled_batch`).
+/// Any refreshed item counts as a library change.
 async fn refresh_metadata(
     ctx: &AppContext,
     item_progress: &ItemProgress,
@@ -575,9 +576,16 @@ async fn refresh_metadata(
             .map(|m| m.id);
         let batch_start = std::time::Instant::now();
         for (items, force) in split_changed(batch, changed) {
-            if !items.is_empty() {
+            if items.is_empty() {
+                continue;
+            }
+            if force {
                 ctx.addons
-                    .process_meta_batch(items, ctx, force, None)
+                    .process_meta_batch(items, ctx, true, None)
+                    .await?;
+            } else {
+                ctx.addons
+                    .process_scheduled_batch(items, ctx)
                     .await?;
             }
         }

@@ -118,6 +118,9 @@ pub struct TranscodeSession {
     /// Profile of the source video stream (e.g. "Main 10"), used to generate
     /// the correct HLS CODECS attribute string for HEVC.
     pub source_video_profile: Option<String>,
+    /// Bit depth of the source video stream, used to pick software decode
+    /// when the GPU can't decode it (see `hw_accel::for_source`).
+    pub source_video_bit_depth: Option<i64>,
     /// Level of the source video stream (e.g. 150.0 for level 5.0).
     pub source_video_level: Option<f64>,
     /// HDR type of the source video (SDR/HDR10/HLG/…), used for VIDEO-RANGE in master playlist.
@@ -198,6 +201,7 @@ impl TranscodeSession {
             source_audio_codec,
             hevc_copy_tag,
             source_video_profile,
+            source_video_bit_depth: None,
             source_video_level,
             source_video_range_type,
             source_video_width,

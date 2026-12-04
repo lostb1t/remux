@@ -63,7 +63,12 @@ impl ActivityLog {
         Ok(())
     }
 
+    /// Deletes entries older than `retention_days`. `0` keeps every entry,
+    /// like the log file settings, instead of emptying the log.
     pub async fn rotate(db: &SqlitePool, retention_days: u32) -> Result<()> {
+        if retention_days == 0 {
+            return Ok(());
+        }
         sqlx::query(
             "DELETE FROM activity_log WHERE timestamp < datetime('now', '-' || ? || ' days')",
         )
@@ -262,5 +267,41 @@ mod tests {
                 .as_deref(),
             Some("forced")
         );
+    }
+
+    #[tokio::test]
+    async fn rotate_keeps_everything_when_retention_is_zero() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        let uid = Uuid::new_v4();
+        ActivityLog::insert(db, &uid, "u", "old", None, None, None, None, None, None)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE activity_log SET timestamp = datetime('now', '-400 days')")
+            .execute(db)
+            .await
+            .unwrap();
+        let count = || async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM activity_log WHERE user_id = ?",
+            )
+            .bind(uid.to_string())
+            .fetch_one(db)
+            .await
+            .unwrap()
+        };
+
+        ActivityLog::rotate(db, 0)
+            .await
+            .unwrap();
+        assert_eq!(count().await, 1);
+        ActivityLog::rotate(db, 90)
+            .await
+            .unwrap();
+        assert_eq!(count().await, 0);
     }
 }

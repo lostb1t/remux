@@ -41,7 +41,7 @@ impl Task for CleanCacheDirectoryTask {
         "Clean Cache Directory"
     }
     fn description(&self) -> &str {
-        "Deletes cached images and extracted subtitles and fonts that haven't been rewritten in 30 days, and stream lists older than a day. They are created again on demand."
+        "Deletes cached images and extracted subtitles and fonts that haven't been rewritten in 30 days, stream lists older than a day, and activity log entries older than the retention setting. Cached files are created again on demand."
     }
     fn short_description(&self) -> &str {
         "Deletes cache files older than 30 days"
@@ -56,6 +56,19 @@ impl Task for CleanCacheDirectoryTask {
         _tasks: Arc<TaskService>,
         progress: ProgressReporter,
     ) -> Result<LibraryChange> {
+        let library = ctx
+            .config
+            .data_dir
+            .join("meta")
+            .join("library");
+        let rows = super::orphan_images::sweep_orphan_image_rows(&ctx.db).await?;
+        let folders = super::orphan_images::sweep_orphan_image_folders(
+            &ctx.db,
+            &library,
+            super::orphan_images::GRACE,
+        )
+        .await?;
+        info!(rows, folders, "swept orphaned images");
         let dirs = disk_cache_dirs(
             &ctx.config
                 .data_dir,
@@ -72,6 +85,14 @@ impl Task for CleanCacheDirectoryTask {
         progress.set(50.0);
         let streams = prune_stale_streams(&ctx.db).await?;
         info!(streams, "pruned stale stream rows");
+        progress.set(75.0);
+        // The activity log is otherwise only trimmed when a device is deleted.
+        crate::db::ActivityLog::rotate(
+            &ctx.db,
+            ctx.config
+                .activity_log_retention_days,
+        )
+        .await?;
         progress.set(100.0);
         Ok(LibraryChange::Unchanged)
     }
@@ -283,6 +304,58 @@ mod tests {
                 .unwrap();
         assert_eq!(left.len(), 3);
         assert!(!left.contains(&stale));
+    }
+
+    // The activity log has a retention setting, but it was only applied when a
+    // device was deleted, so the log of a server that never deletes one grew
+    // without bound.
+    #[tokio::test]
+    async fn cleaning_applies_the_activity_log_retention() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let db = &ctx.db;
+        let uid = uuid::Uuid::new_v4();
+        let retention = ctx
+            .config
+            .activity_log_retention_days;
+        for action in ["old", "recent"] {
+            crate::db::ActivityLog::insert(
+                db, &uid, "u", action, None, None, None, None, None, None,
+            )
+            .await
+            .unwrap();
+        }
+        sqlx::query(
+            "UPDATE activity_log SET timestamp = datetime('now', ?) WHERE action = 'old'",
+        )
+        .bind(format!("-{} days", retention + 1))
+        .execute(db)
+        .await
+        .unwrap();
+
+        let tasks = Arc::new(
+            TaskService::new(ctx.clone())
+                .await
+                .unwrap(),
+        );
+        CleanCacheDirectoryTask
+            .run(
+                ctx.clone(),
+                tasks,
+                ProgressReporter::new(Default::default()),
+            )
+            .await
+            .unwrap();
+
+        let left: Vec<String> =
+            sqlx::query_scalar("SELECT action FROM activity_log WHERE user_id = ?")
+                .bind(uid.to_string())
+                .fetch_all(db)
+                .await
+                .unwrap();
+        assert_eq!(left, ["recent"]);
     }
 
     #[tokio::test]

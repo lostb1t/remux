@@ -759,6 +759,37 @@ fn child_refresh_force(
     }
 }
 
+/// The seasons a scheduled refresh of a series leaves out: every season
+/// except the last one whose stored episodes all aired more than
+/// [`db::CLOSED_SEASON_DAYS`] ago. A season with no stored episodes, or with
+/// one that has no air date, is walked. `last_aired` maps a season id to the
+/// latest air date of its stored episodes (`None` when one has no date).
+fn closed_seasons(
+    seasons: &[&db::Media],
+    last_aired: &HashMap<Uuid, Option<chrono::NaiveDateTime>>,
+    now: chrono::NaiveDateTime,
+) -> std::collections::HashSet<Uuid> {
+    let last_idx = seasons
+        .iter()
+        .filter(|s| s.kind == db::MediaKind::Season)
+        .filter_map(|s| s.idx)
+        .max();
+    let cutoff = now - chrono::Duration::days(db::CLOSED_SEASON_DAYS);
+    seasons
+        .iter()
+        .filter(|s| {
+            s.kind == db::MediaKind::Season
+                && s.idx
+                    .is_some()
+                && s.idx != last_idx
+        })
+        .filter(
+            |s| matches!(last_aired.get(&s.id), Some(Some(aired)) if *aired < cutoff),
+        )
+        .map(|s| s.id)
+        .collect()
+}
+
 /// Merges remote results from several addons (each in its own order, in
 /// priority order) into one list: stored titles get their row's id, and a
 /// title more than one addon returned is kept once, the higher-priority copy
@@ -1426,15 +1457,29 @@ impl AddonRuntime {
     }
 }
 
+/// How long an addon's empty or failed stream fetch for an item is reused,
+/// at most: a minute, whatever `stream_ttl_secs` is, so raising the TTL
+/// makes fewer calls for lists that have streams without hiding a new release
+/// behind an empty answer for longer. Its own value, not the TTL default, so
+/// changing that default doesn't change this.
+const EMPTY_STREAMS_RETRY_SECS: i64 = 60;
+
 /// The addons among `addons` with no streams fetched for `media_id`, or
-/// fetched `ttl_secs` or more ago (the server's `stream_ttl_secs`).
+/// fetched `ttl_secs` or more ago (the server's `stream_ttl_secs`). A fetch
+/// that returned nothing counts for [`EMPTY_STREAMS_RETRY_SECS`] at most.
 fn stale_stream_addons(media_id: Uuid, addons: &[Uuid], ttl_secs: i64) -> Vec<Uuid> {
     let fresh = db::Media::stream_addons_refreshed(media_id);
+    let empty = db::Media::stream_addons_empty(media_id);
     let now = chrono::Utc::now().naive_utc();
     addons
         .iter()
         .copied()
         .filter(|id| {
+            let ttl_secs = if empty.contains(id) {
+                ttl_secs.min(EMPTY_STREAMS_RETRY_SECS)
+            } else {
+                ttl_secs
+            };
             !fresh
                 .get(id)
                 .is_some_and(|r| (now - *r).num_seconds() < ttl_secs)
@@ -1611,6 +1656,9 @@ fn apply_manifest_info(
 /// How long a search waits for a reader's translated titles after its
 /// server-language results arrive.
 const TRANSLATED_SEARCH_GRACE: Duration = Duration::from_secs(1);
+
+/// Below this many results a search tries a looser form of the query.
+pub(crate) const SEARCH_FEW_RESULTS: usize = 5;
 
 /// `main`'s output, and `extra`'s if it is done by then or within
 /// [`TRANSLATED_SEARCH_GRACE`] after.
@@ -2607,6 +2655,31 @@ impl AddonService {
         force_refresh: bool,
         on_item_done: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Result<HashMap<Uuid, Uuid>> {
+        self.process_meta_batch_with(media, ctx, force_refresh, on_item_done, false)
+            .await
+    }
+
+    /// [`Self::process_meta_batch`] for a scheduled refresh that isn't
+    /// forced: a series' closed seasons (see [`closed_seasons`]) are not
+    /// walked, except once every [`db::SEASONS_WALK_DAYS`]. The series and
+    /// its season list are still fetched, so a new season is walked at once.
+    pub async fn process_scheduled_batch(
+        &self,
+        media: Vec<db::Media>,
+        ctx: &AppContext,
+    ) -> Result<HashMap<Uuid, Uuid>> {
+        self.process_meta_batch_with(media, ctx, false, None, true)
+            .await
+    }
+
+    async fn process_meta_batch_with(
+        &self,
+        media: Vec<db::Media>,
+        ctx: &AppContext,
+        force_refresh: bool,
+        on_item_done: Option<Arc<dyn Fn() + Send + Sync>>,
+        skip_closed_seasons: bool,
+    ) -> Result<HashMap<Uuid, Uuid>> {
         use futures::StreamExt;
 
         let config = db::Settings::get_config_or_default(&ctx.db).await;
@@ -2643,7 +2716,14 @@ impl AddonService {
                     let original_id = m.id;
                     async move {
                         let final_id = svc
-                            .process_meta_item(m, ctx, force_refresh, cfg, sem)
+                            .process_meta_item_inner(
+                                m,
+                                ctx,
+                                force_refresh,
+                                cfg,
+                                sem,
+                                skip_closed_seasons,
+                            )
                             .await;
                         (original_id, final_id)
                     }
@@ -2791,8 +2871,15 @@ impl AddonService {
         config: Arc<api::ServerConfiguration>,
         semaphore: Arc<tokio::sync::Semaphore>,
     ) -> Uuid {
-        self.process_meta_item_inner(media, ctx, force_refresh, config, semaphore)
-            .await
+        self.process_meta_item_inner(
+            media,
+            ctx,
+            force_refresh,
+            config,
+            semaphore,
+            false,
+        )
+        .await
     }
 
     /// Total elapsed here (via span close) covers the whole tree walk for one
@@ -2808,6 +2895,7 @@ impl AddonService {
         force_refresh: bool,
         config: Arc<api::ServerConfiguration>,
         semaphore: Arc<tokio::sync::Semaphore>,
+        skip_closed_seasons: bool,
     ) -> Uuid {
         use futures::StreamExt;
 
@@ -3023,6 +3111,7 @@ impl AddonService {
                 Uuid,
                 Option<chrono::NaiveDateTime>,
                 Option<chrono::NaiveDateTime>,
+                Option<chrono::NaiveDateTime>,
             ),
         > = sqlx::query_as::<
             _,
@@ -3033,9 +3122,10 @@ impl AddonService {
                 Uuid,
                 Option<chrono::NaiveDateTime>,
                 Option<chrono::NaiveDateTime>,
+                Option<chrono::NaiveDateTime>,
             ),
         >(
-            "SELECT parent_id, CAST(kind AS TEXT), idx, id, refreshed_at, digital_released_at
+            "SELECT parent_id, CAST(kind AS TEXT), idx, id, refreshed_at, digital_released_at, released_at
              FROM media WHERE grandparent_id = ? AND idx IS NOT NULL",
         )
         .bind(actual_root_id)
@@ -3043,8 +3133,8 @@ impl AddonService {
         .await
         .unwrap_or_default()
         .into_iter()
-        .filter_map(|(pid, k, idx, id, refreshed_at, digital)| {
-            idx.map(|i| ((pid, k, i), (id, refreshed_at, digital)))
+        .filter_map(|(pid, k, idx, id, refreshed_at, digital, released)| {
+            idx.map(|i| ((pid, k, i), (id, refreshed_at, digital, released)))
         })
         .collect();
 
@@ -3162,8 +3252,43 @@ impl AddonService {
         // (`get_direct_children`, `refresh_meta`, `level2_write` below) —
         // `level2_season` just gives them a common per-season parent so a
         // trace viewer groups one season's work together.
+        // A scheduled refresh leaves out closed seasons, except on the
+        // series' monthly full walk. Any other refresh walks every season.
+        let walk_all = !skip_closed_seasons
+            || media.kind != db::MediaKind::Series
+            || db::Media::seasons_walk_due(&ctx.db, actual_root_id).await;
+        let closed = if walk_all {
+            std::collections::HashSet::new()
+        } else {
+            let mut last_aired: HashMap<Uuid, Option<chrono::NaiveDateTime>> =
+                HashMap::new();
+            for ((season_id, kind, _), &(_, _, _, released)) in &existing_l2 {
+                if kind == "episode" {
+                    let entry = last_aired
+                        .entry(*season_id)
+                        .or_insert(released);
+                    *entry = match (*entry, released) {
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                        _ => None,
+                    };
+                }
+            }
+            closed_seasons(&level1_ok, &last_aired, chrono::Utc::now().naive_utc())
+        };
+        if !closed.is_empty() {
+            debug!(
+                target: "remux_server::metadata_refresh",
+                id = %actual_root_id,
+                skipped = closed.len(),
+                "closed seasons left out of the scheduled refresh"
+            );
+        }
         let written_episodes = std::sync::Mutex::new(Vec::<db::Media>::new());
-        futures::stream::iter(level1_ok)
+        futures::stream::iter(
+            level1_ok
+                .into_iter()
+                .filter(|child| !closed.contains(&child.id)),
+        )
             .for_each_concurrent(concurrency, |child| {
                 let svc = self.clone();
                 let ctx = ctx.clone();
@@ -3213,6 +3338,7 @@ impl AddonService {
                                 existing_id,
                                 existing_refreshed_at,
                                 existing_digital,
+                                _,
                             )) = existing_l2.get(&key)
                             {
                                 gc.id = existing_id;
@@ -3301,6 +3427,14 @@ impl AddonService {
             }
         }
 
+        if walk_all && media.kind == db::MediaKind::Series {
+            if let Err(e) =
+                db::Media::mark_seasons_walked(&ctx.db, actual_root_id).await
+            {
+                warn!(id = %actual_root_id, error = %e, "failed to record the full season walk");
+            }
+        }
+
         self.notify_series_done(&media);
         actual_root_id
     }
@@ -3336,7 +3470,51 @@ impl AddonService {
         let addons = self
             .search_addons(kind, ctx, user_id)
             .await;
+        let (mut merged, mut translated) =
+            Self::search_merged(&addons, kind, query, limit, ctx, language).await;
+        // Few results for "The Materialists"? Providers match every word, so
+        // ask again without the leading article ("Materialists"). Only then:
+        // a query that already found enough costs no extra calls.
+        if merged.len() < SEARCH_FEW_RESULTS.min(limit)
+            && let Some(stripped) = db::title_search::strip_leading_article(query)
+        {
+            let (more, titles) =
+                Self::search_merged(&addons, kind, stripped, limit, ctx, language)
+                    .await;
+            for media in more {
+                if !merged
+                    .iter()
+                    .any(|m| m.id == media.id)
+                {
+                    merged.push(media);
+                }
+            }
+            for (id, title) in titles {
+                translated
+                    .entry(id)
+                    .or_insert(title);
+            }
+        }
+        merged.truncate(limit);
+        stash_remote_stubs(ctx, &merged);
+        translated.retain(|id, _| {
+            merged
+                .iter()
+                .any(|m| m.id == *id)
+        });
+        Ok((merged, translated))
+    }
 
+    /// One query's results from every search addon in `addons`, merged and
+    /// deduped, with their titles in `language` by result id.
+    async fn search_merged(
+        addons: &[AddonRuntime],
+        kind: &db::MediaKind,
+        query: &str,
+        limit: usize,
+        ctx: &AppContext,
+        language: Option<&remux_sdks::remux::MetadataLanguage>,
+    ) -> (Vec<db::Media>, HashMap<Uuid, String>) {
         // Ask every eligible addon concurrently and merge, so an empty answer
         // (Stremio addons always answer) can't hide the others' results.
         // Every addon gets the full configured timeout, even once others have
@@ -3344,7 +3522,7 @@ impl AddonService {
         let config = db::Settings::get_config_or_default(&ctx.db).await;
         let addon_fetch_timeout = config.addon_fetch_timeout();
         let mut searches = Vec::with_capacity(addons.len());
-        for r in &addons {
+        for r in addons {
             if let Some(search) = &r.search
                 && search
                     .search_supports(kind)
@@ -3401,16 +3579,9 @@ impl AddonService {
                 results
             })
             .collect();
-        // Dedupe before truncating, so duplicates don't eat into the limit.
-        let mut merged = merge_remote_results(ctx, per_addon).await;
-        merged.truncate(limit);
-        stash_remote_stubs(ctx, &merged);
-        translated.retain(|id, _| {
-            merged
-                .iter()
-                .any(|m| m.id == *id)
-        });
-        Ok((merged, translated))
+        // Deduped here; the caller truncates, so duplicates don't eat into
+        // the limit.
+        (merge_remote_results(ctx, per_addon).await, translated)
     }
 
     /// The search-capable addons for `kind` that `user_id` may use, in
@@ -3449,6 +3620,8 @@ impl AddonService {
     /// Also returns their titles in `language` where they differ. Asks the
     /// person addons the user may search with; nothing is fetched for anyone
     /// who isn't opening a person page.
+    /// A stored title the page doesn't list from the library comes back as
+    /// its library row ([`Self::unlisted_person_credits`]).
     pub async fn person_credits(
         &self,
         person: &db::Media,
@@ -3505,26 +3678,70 @@ impl AddonService {
                 credits
             })
             .collect();
-        let mut credits = merge_remote_results(ctx, per_addon).await;
-        // A stored title is already listed from the library.
+        let credits = merge_remote_results(ctx, per_addon).await;
+        let (credits, stored) =
+            Self::unlisted_person_credits(person, credits, ctx, user_id).await;
+        translated.retain(|id, _| {
+            !stored.contains(id)
+                && credits
+                    .iter()
+                    .any(|m| m.id == *id)
+        });
+        (credits, translated)
+    }
+
+    /// Leaves out the credits the library part of the person's page already
+    /// lists: stored titles linked to the person. A stored title they aren't
+    /// linked to (a guest role is linked to the episode, not the show) is
+    /// listed nowhere else, so it stays, as the library row (with `user_id`'s
+    /// state) in place of its stub. Also returns the stored ids it kept.
+    async fn unlisted_person_credits(
+        person: &db::Media,
+        mut credits: Vec<db::Media>,
+        ctx: &AppContext,
+        user_id: Option<Uuid>,
+    ) -> (Vec<db::Media>, std::collections::HashSet<Uuid>) {
         let ids: Vec<Uuid> = credits
             .iter()
             .map(|m| m.id)
             .collect();
-        let stored: std::collections::HashSet<Uuid> =
-            db::Media::get_by_ids(&ctx.db, &ids)
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .map(|m| m.id)
-                .collect();
-        credits.retain(|m| !stored.contains(&m.id));
-        translated.retain(|id, _| {
-            credits
-                .iter()
-                .any(|m| m.id == *id)
-        });
-        (credits, translated)
+        let linked = db::Media::related_to(&ctx.db, person.id, &ids)
+            .await
+            .unwrap_or_default();
+        credits.retain(|m| !linked.contains(&m.id));
+        let unlinked: Vec<Uuid> = credits
+            .iter()
+            .map(|m| m.id)
+            .collect();
+        let mut stored: HashMap<Uuid, db::Media> = HashMap::new();
+        for chunk in unlinked.chunks(db::SQLITE_VAR_LIMIT) {
+            let rows = db::Media::get_by_filter(
+                &ctx.db,
+                &db::MediaFilter {
+                    id: Some(chunk.to_vec()),
+                    user_id,
+                    include_user_state: user_id.is_some(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .map(|r| r.records)
+            .unwrap_or_default();
+            stored.extend(
+                rows.into_iter()
+                    .map(|m| (m.id, m)),
+            );
+        }
+        let kept = stored
+            .keys()
+            .copied()
+            .collect();
+        for m in &mut credits {
+            if let Some(row) = stored.remove(&m.id) {
+                *m = row;
+            }
+        }
+        (credits, kept)
     }
 
     #[tracing::instrument(skip_all, fields(title = %media.title, kind = %media.kind))]
@@ -3895,13 +4112,16 @@ impl AddonService {
                     .map(|id| id.to_string())
                     .unwrap_or_default();
 
+                // The addon id alone doesn't tell two streams apart: every
+                // addon stream carries it. With nothing else to go on (an
+                // IPTV provider's copies of a title, say) fall back to the
+                // URL path, or every copy gets the same key and only the
+                // first is kept.
                 if filename.is_empty()
                     && size.is_empty()
                     && binge_group.is_empty()
                     && service_id.is_empty()
-                    && addon_id.is_empty()
                 {
-                    // Plain HTTP with no stable metadata — fall back to URL path.
                     let stable = url
                         .split('?')
                         .next()
@@ -4175,7 +4395,11 @@ impl AddonService {
 
         let now = chrono::Utc::now().naive_utc();
         let mut sources: Vec<db::Media> = Vec::new();
+        let mut empty: Vec<Uuid> = Vec::new();
         for (addon_id, raw) in fetched {
+            if raw.is_empty() {
+                empty.push(addon_id);
+            }
             // Dedup by descriptor content within the addon; first occurrence
             // wins. Duplicates across addons are dropped when serving, by the
             // user's addon priority.
@@ -4246,8 +4470,10 @@ impl AddonService {
         }
         // Stamp every addon that was due, including those that returned
         // nothing or failed: their older rows stop being served, and they are
-        // asked again once the TTL runs out rather than on every request.
+        // asked again once the TTL runs out (sooner for an empty answer, see
+        // `stale_stream_addons`) rather than on every request.
         db::Media::record_stream_fetches(media.id, &stale, now);
+        db::Media::record_empty_stream_fetches(media.id, &stale, &empty);
         media.sources = None;
 
         // delete stale items
@@ -5809,6 +6035,238 @@ mod tests {
         );
     }
 
+    /// Lists `seasons` (season number, days since its last episode aired) and
+    /// records which seasons' episodes were fetched.
+    struct SeasonsTree {
+        seasons: std::sync::Mutex<Vec<(i64, i64)>>,
+        walked: std::sync::Mutex<Vec<i64>>,
+    }
+
+    impl SeasonsTree {
+        fn take_walked(&self) -> Vec<i64> {
+            let mut walked = std::mem::take(
+                &mut *self
+                    .walked
+                    .lock()
+                    .unwrap(),
+            );
+            walked.sort();
+            walked
+        }
+    }
+
+    #[async_trait]
+    impl TreeAddon for SeasonsTree {
+        fn supports(&self, root: &db::Media) -> bool {
+            matches!(root.kind, db::MediaKind::Series | db::MediaKind::Season)
+        }
+
+        async fn get_children(
+            &self,
+            root: &db::Media,
+            _ctx: &AppContext,
+        ) -> anyhow::Result<Option<Vec<db::Media>>> {
+            let series_key = "closed-seasons";
+            let seasons = self
+                .seasons
+                .lock()
+                .unwrap()
+                .clone();
+            if root.kind == db::MediaKind::Series {
+                return Ok(Some(
+                    seasons
+                        .iter()
+                        .map(|&(idx, _)| db::Media {
+                            id: db::Media::season_id(series_key, idx),
+                            kind: db::MediaKind::Season,
+                            title: format!("Season {idx}"),
+                            idx: Some(idx),
+                            parent_id: Some(root.id),
+                            grandparent_id: Some(root.id),
+                            ..Default::default()
+                        })
+                        .collect(),
+                ));
+            }
+            let season = root
+                .idx
+                .unwrap();
+            self.walked
+                .lock()
+                .unwrap()
+                .push(season);
+            let aired_days_ago = seasons
+                .iter()
+                .find(|&&(idx, _)| idx == season)
+                .map(|&(_, days)| days)
+                .unwrap();
+            let now = chrono::Utc::now().naive_utc();
+            Ok(Some(
+                (1..=2)
+                    .map(|idx| db::Media {
+                        id: db::Media::episode_id(series_key, season, idx),
+                        kind: db::MediaKind::Episode,
+                        title: format!("Episode {season}x{idx}"),
+                        idx: Some(idx),
+                        parent_idx: Some(season),
+                        parent_id: Some(root.id),
+                        grandparent_id: root.parent_id,
+                        released_at: Some(
+                            now - chrono::Duration::days(
+                                aired_days_ago + 7 * (2 - idx),
+                            ),
+                        ),
+                        ..Default::default()
+                    })
+                    .collect(),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_scheduled_refresh_leaves_out_closed_seasons_except_monthly() {
+        let tree = std::sync::Arc::new(SeasonsTree {
+            // Season 1 aired long ago, season 2 ten days ago, season 3 (the
+            // last) long ago too.
+            seasons: std::sync::Mutex::new(vec![(1, 400), (2, 10), (3, 300)]),
+            walked: Default::default(),
+        });
+        let now = chrono::Utc::now().naive_utc();
+        let runtime = AddonRuntime {
+            row: addon::Addon {
+                id: uuid::Uuid::new_v4(),
+                name: "seasons".into(),
+                preset: AddonPresetRef {
+                    kind: "scripted".into(),
+                    config: serde_json::Value::Null.into(),
+                },
+                resources: vec![ResourceType::Meta],
+                types: None,
+                enabled: true,
+                priority: 0,
+                created_at: now,
+                updated_at: now,
+                system: false,
+                is_default: false,
+                http_redirect_stream: false,
+                subtitle_extraction: false,
+                probe_on_scan: false,
+                service_filter: vec![],
+            },
+            caps: AddonCapabilities {
+                tree: Some(tree.clone()),
+                meta: Some(std::sync::Arc::new(EchoMeta)),
+                ..Default::default()
+            },
+        };
+        let service = AddonService {
+            inner: std::sync::Arc::new(arc_swap::ArcSwap::from_pointee(vec![runtime])),
+        };
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = guard
+            .0
+            .clone();
+        let mut series = db::Media {
+            id: uuid::Uuid::new_v4(),
+            kind: db::MediaKind::Series,
+            title: "Long Running Series".into(),
+            status: Some(db::MediaStatus::Continuing),
+            external_ids: db::ExternalIds {
+                tmdb: Some(434343),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let ids = service
+            .process_scheduled_batch(vec![series.clone()], &ctx)
+            .await
+            .unwrap();
+        series.id = ids[&series.id];
+        assert_eq!(
+            tree.take_walked(),
+            [1, 2, 3],
+            "first walk covers every season"
+        );
+
+        service
+            .process_scheduled_batch(vec![series.clone()], &ctx)
+            .await
+            .unwrap();
+        assert_eq!(
+            tree.take_walked(),
+            [2, 3],
+            "season 1 is closed; season 2 aired recently and season 3 is the last"
+        );
+
+        service
+            .process_meta_batch(vec![series.clone()], &ctx, false, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            tree.take_walked(),
+            [1, 2, 3],
+            "a manual refresh walks every season"
+        );
+
+        sqlx::query(
+            "UPDATE media SET seasons_walked_at = datetime('now', '-31 days') WHERE id = ?",
+        )
+        .bind(series.id)
+        .execute(&ctx.db)
+        .await
+        .unwrap();
+        service
+            .process_scheduled_batch(vec![series.clone()], &ctx)
+            .await
+            .unwrap();
+        assert_eq!(tree.take_walked(), [1, 2, 3], "every season once a month");
+
+        tree.seasons
+            .lock()
+            .unwrap()
+            .push((4, -30));
+        service
+            .process_scheduled_batch(vec![series.clone()], &ctx)
+            .await
+            .unwrap();
+        assert_eq!(
+            tree.take_walked(),
+            [2, 4],
+            "a new season is walked at once and season 3 is closed now"
+        );
+    }
+
+    #[test]
+    fn closed_seasons_keep_the_last_recent_and_undated_ones() {
+        let now = chrono::Utc::now().naive_utc();
+        let ago = |d: i64| Some(now - chrono::Duration::days(d));
+        let season = |idx: i64| db::Media {
+            id: uuid::Uuid::new_v4(),
+            kind: db::MediaKind::Season,
+            idx: Some(idx),
+            ..Default::default()
+        };
+        let seasons: Vec<db::Media> = (0..=5)
+            .map(season)
+            .collect();
+        let last_aired: HashMap<Uuid, Option<chrono::NaiveDateTime>> = [
+            (seasons[0].id, ago(900)), // specials, long ago
+            (seasons[1].id, ago(400)),
+            (seasons[2].id, None),    // an episode with no air date
+            (seasons[3].id, ago(20)), // aired within 30 days
+            // seasons[4] has no stored episodes
+            (seasons[5].id, ago(400)), // the last season
+        ]
+        .into();
+        let refs: Vec<&db::Media> = seasons
+            .iter()
+            .collect();
+        let closed = closed_seasons(&refs, &last_aired, now);
+        assert_eq!(closed, [seasons[0].id, seasons[1].id].into(),);
+    }
+
     fn stream_only_runtime_with_tree(
         called: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> AddonRuntime {
@@ -6727,6 +7185,105 @@ mod tests {
         search_titles(&service, &guard.0, "query", limit).await
     }
 
+    /// Answers with the hits listed for the exact query, logging each query.
+    #[derive(Default)]
+    struct QueryLogSearch {
+        hits: HashMap<String, Vec<db::Media>>,
+        queries: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl SearchAddon for QueryLogSearch {
+        async fn search_supports(&self, _kind: &db::MediaKind) -> bool {
+            true
+        }
+
+        async fn search(
+            &self,
+            _kind: &db::MediaKind,
+            query: &str,
+            _limit: usize,
+            _ctx: &AppContext,
+        ) -> Result<Option<Vec<db::Media>>> {
+            self.queries
+                .lock()
+                .unwrap()
+                .push(query.to_string());
+            Ok(self
+                .hits
+                .get(query)
+                .cloned())
+        }
+    }
+
+    async fn cascade_search(
+        hits: Vec<(&str, Vec<db::Media>)>,
+        query: &str,
+    ) -> (Vec<String>, Vec<String>) {
+        let search = Arc::new(QueryLogSearch {
+            hits: hits
+                .into_iter()
+                .map(|(q, h)| (q.to_string(), h))
+                .collect(),
+            ..Default::default()
+        });
+        let mut runtime = unreachable_runtime(vec![ResourceType::Search], None);
+        runtime
+            .caps
+            .search = Some(search.clone());
+        let service = AddonService {
+            inner: Arc::new(ArcSwap::from_pointee(vec![runtime])),
+        };
+        let (_, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let titles = search_titles(&service, &guard.0, query, 20).await;
+        let queries = search
+            .queries
+            .lock()
+            .unwrap()
+            .clone();
+        (titles, queries)
+    }
+
+    /// "The Materialists" finds nothing (providers want every word), so the
+    /// search asks again without the article, after the exact query.
+    #[tokio::test]
+    async fn search_retries_without_leading_article_when_few_results() {
+        let (titles, queries) = cascade_search(
+            vec![(
+                "Materialists",
+                vec![search_hit("Materialists", "tt9900101")],
+            )],
+            "The Materialists",
+        )
+        .await;
+        assert_eq!(queries, ["The Materialists", "Materialists"]);
+        assert_eq!(titles, ["Materialists"]);
+    }
+
+    /// A query that already finds enough asks each addon once.
+    #[tokio::test]
+    async fn search_makes_no_extra_calls_on_an_exact_hit() {
+        let hits: Vec<db::Media> = (0..SEARCH_FEW_RESULTS)
+            .map(|i| {
+                search_hit(&format!("The Godfather {i}"), &format!("tt99002{i:02}"))
+            })
+            .collect();
+        let (titles, queries) =
+            cascade_search(vec![("The Godfather", hits)], "The Godfather").await;
+        assert_eq!(queries, ["The Godfather"]);
+        assert_eq!(titles.len(), SEARCH_FEW_RESULTS);
+    }
+
+    /// Without a leading article there's nothing looser to ask.
+    #[tokio::test]
+    async fn search_without_article_is_not_retried() {
+        let (titles, queries) = cascade_search(vec![], "Godfater").await;
+        assert_eq!(queries, ["Godfater"]);
+        assert!(titles.is_empty());
+    }
+
     /// Results from every search addon are interleaved in priority order; the
     /// same item from two addons (shared imdb id) appears once, as the
     /// higher-priority copy.
@@ -6916,7 +7473,9 @@ mod tests {
     /// [`FixedStream::mode`]), and counts its fetches.
     struct FixedStream {
         url: &'static str,
-        /// 0 serves `url`, 1 serves nothing, 2 fails.
+        /// 0 serves `url`, 1 serves nothing, 2 fails, 3 serves two copies
+        /// (`url` and a second path) with no filename or size, like an IPTV
+        /// provider listing two versions of a title.
         mode: std::sync::atomic::AtomicU8,
         calls: std::sync::atomic::AtomicUsize,
     }
@@ -6955,6 +7514,17 @@ mod tests {
                     ..Default::default()
                 }]),
                 1 => Ok(vec![]),
+                3 => Ok([
+                    self.url
+                        .to_string(),
+                    format!("{}.copy", self.url),
+                ]
+                .into_iter()
+                .map(|url| crate::stream::StreamInfo {
+                    descriptor: crate::stream::StreamDescriptor::http(url),
+                    ..Default::default()
+                })
+                .collect()),
                 _ => Err(anyhow!("addon down")),
             }
         }
@@ -7036,6 +7606,26 @@ mod tests {
             .await
             .unwrap();
         (ids, stubs, movie.id)
+    }
+
+    // Regression: every addon stream carries its addon id, so a stream with no
+    // filename, size, binge group or service never fell back to its URL for
+    // its key. Two copies an addon listed got the same key, and only the
+    // first was kept (an IPTV provider's versions of a title, for one).
+    #[tokio::test]
+    async fn an_addons_copies_without_filenames_are_all_kept() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let (ids, stubs, movie) =
+            stream_fixture(ctx, &["http://iptv/movie/7.mkv"]).await;
+        let user = user_with_addons(ctx, "copies", &ids).await;
+        stubs[0].set_mode(3);
+        assert_eq!(
+            urls_for(ctx, movie, user).await,
+            ["http://iptv/movie/7.mkv", "http://iptv/movie/7.mkv.copy"]
+        );
     }
 
     /// A user whose `addon_users` override is `addons`, in that priority.
@@ -7237,6 +7827,68 @@ mod tests {
             assert_eq!(urls_for(ctx, movie, only_b).await, ["http://b/coco.mkv"]);
         }
         assert_eq!(stubs[0].calls(), 1);
+    }
+
+    // With a long stream TTL, an addon that returned nothing or failed is
+    // asked again after the default TTL rather than the whole TTL, so a
+    // release that appears meanwhile shows up. An addon with streams keeps
+    // its list for the whole TTL, and so does the empty one once it answers.
+    #[tokio::test]
+    async fn empty_or_failing_addon_is_asked_again_before_the_ttl() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let (ids, stubs, movie) =
+            stream_fixture(ctx, &["http://a/coco.mkv", "http://b/coco.mkv"]).await;
+        let user = user_with_addons(ctx, "both", &[ids[0], ids[1]]).await;
+        let mut cfg = db::Settings::get_config_or_default(&ctx.db).await;
+        cfg.stream_ttl_secs = Some(900);
+        db::Settings::set_config(&ctx.db, &cfg)
+            .await
+            .unwrap();
+        let calls = || {
+            stubs
+                .iter()
+                .map(|s| s.calls())
+                .collect::<Vec<_>>()
+        };
+        let age_both = |secs| {
+            for id in &ids {
+                age_addon_fetch(movie, *id, secs);
+            }
+        };
+
+        assert_eq!(
+            urls_for(ctx, movie, user).await,
+            ["http://a/coco.mkv", "http://b/coco.mkv"]
+        );
+        for mode in [1, 2] {
+            // After the TTL, B has nothing (1) or is down (2).
+            stubs[1].set_mode(mode);
+            age_both(900);
+            assert_eq!(urls_for(ctx, movie, user).await, ["http://a/coco.mkv"]);
+            let before = calls();
+            // Within the default TTL, B's empty answer is reused.
+            age_both(59);
+            urls_for(ctx, movie, user).await;
+            assert_eq!(calls(), before, "mode {mode}");
+            // Past it, only B is asked again.
+            age_both(60);
+            assert_eq!(urls_for(ctx, movie, user).await, ["http://a/coco.mkv"]);
+            assert_eq!(calls(), [before[0], before[1] + 1], "mode {mode}");
+            // B's streams appear and the next retry serves them...
+            stubs[1].set_mode(0);
+            age_both(60);
+            assert_eq!(
+                urls_for(ctx, movie, user).await,
+                ["http://a/coco.mkv", "http://b/coco.mkv"]
+            );
+            // ...after which B's list holds for the whole TTL again.
+            age_both(899);
+            urls_for(ctx, movie, user).await;
+            assert_eq!(calls(), [before[0], before[1] + 2], "mode {mode}");
+        }
     }
 
     // Freshness is per (item, addon), so overlapping addon sets share the

@@ -27,6 +27,7 @@ pub mod sdks {
     pub use remux_sdks::*;
 }
 mod addons;
+mod analytics;
 pub mod api;
 mod common;
 pub mod jellyfin_client;
@@ -260,6 +261,7 @@ pub async fn init_app(
             .expect("Config::resolve() must be called before init_app"),
         config.slow_query_threshold_ms,
         config.sqlite_mmap_size,
+        config.sqlite_temp_store,
     )
     .await?;
 
@@ -300,6 +302,19 @@ pub async fn init_app(
             crate::playback::engine::detect_opencl_tonemap(device, &driver).await;
         tracing::info!(opencl_tonemap = opencl, "OpenCL tone mapping probed");
         crate::playback::hw_accel::set_opencl_tonemap_available(opencl);
+        if matches!(
+            enc_opts.hardware_acceleration_type,
+            Some(
+                remux_sdks::remux::HardwareAccelerationType::Qsv
+                    | remux_sdks::remux::HardwareAccelerationType::Vaapi
+            )
+        ) {
+            let hevc_10bit =
+                crate::playback::engine::detect_hevc_10bit_hw_decode(device, &driver)
+                    .await;
+            tracing::info!(hevc_10bit, "HEVC Main 10 hardware decode probed");
+            crate::playback::hw_accel::set_hevc_10bit_hw_decode(hevc_10bit);
+        }
         enc_opts.vaapi_driver = Some(driver);
         db::Settings::set_encoding_config(&conn, &enc_opts).await?;
     }
@@ -399,6 +414,8 @@ pub async fn init_app(
             .run_startup_tasks()
             .await?;
     }
+
+    analytics::spawn(ctx.clone());
 
     let state = AppState {
         ctx: ctx.clone(),
@@ -617,6 +634,11 @@ pub struct Config {
     /// should be at least the size of the database file. `0` disables mmap.
     #[serde(default = "default_sqlite_mmap_size")]
     pub sqlite_mmap_size: u64,
+    /// SQLite `temp_store` (`SQLITE_TEMP_STORE`): `memory` (default) or `file`.
+    /// `file` lets large sorts spill to temp files in `SQLITE_TMPDIR` instead
+    /// of growing the heap. Any other value fails at startup.
+    #[serde(default)]
+    pub sqlite_temp_store: db::TempStore,
     /// Disable the DHT gossip socket. Useful when no Torznab sources are
     /// configured or when running in a restricted network environment.
     #[serde(default)]
@@ -655,6 +677,8 @@ pub struct Config {
     /// Base URL for remuxdb. When set, probe results are submitted after each live probe.
     #[serde(default = "default_remuxdb_url")]
     pub remuxdb_url: Option<String>,
+    /// Days of activity log kept (`ACTIVITY_LOG_RETENTION_DAYS`, default 90),
+    /// trimmed daily by Clean Cache Directory. `0` keeps every entry.
     #[serde(default = "default_activity_log_retention_days")]
     pub activity_log_retention_days: u32,
     #[serde(default = "default_jellyfin_version")]
@@ -675,6 +699,33 @@ pub struct Config {
     /// tracing spans to. `None` (the default) disables tracing export
     /// entirely — normal log output is unaffected either way.
     pub otlp_endpoint: Option<String>,
+    /// Anonymous analytics (`ANALYTICS_ENABLED`), sent once a day: server id, version,
+    /// OS/arch and the number of movies, series and tracks. On by default.
+    #[serde(default = "default_analytics_enabled")]
+    pub analytics_enabled: bool,
+    /// Where the analytics are sent (`ANALYTICS_ENDPOINT`).
+    #[serde(default = "default_analytics_endpoint")]
+    pub analytics_endpoint: String,
+}
+
+/// Off in this crate's unit tests, so they never ping the real endpoint.
+fn default_analytics_enabled() -> bool {
+    !cfg!(test)
+}
+
+fn default_analytics_endpoint() -> String {
+    "https://analytics.1632022.xyz/api/event".to_string()
+}
+
+impl Config {
+    /// The analytics endpoint, or `None` when analytics are off. Test and
+    /// benchmark harnesses (`disable_startup_tasks`) never send it.
+    pub fn analytics_url(&self) -> Option<String> {
+        (self.analytics_enabled && !self.disable_startup_tasks).then(|| {
+            self.analytics_endpoint
+                .clone()
+        })
+    }
 }
 
 fn default_jellyfin_version() -> String {
@@ -825,6 +876,7 @@ impl Default for Config {
             torrent_http_port: default_torrent_http_port_opt(),
             slow_query_threshold_ms: default_slow_query_threshold_ms(),
             sqlite_mmap_size: default_sqlite_mmap_size(),
+            sqlite_temp_store: db::TempStore::default(),
             disable_dht: false,
             disable_startup_tasks: false,
             torrent_peer_port: default_torrent_peer_port(),
@@ -839,6 +891,8 @@ impl Default for Config {
             log_file_max_files: default_log_file_max_files(),
             log_file_retention_days: default_log_file_retention_days(),
             otlp_endpoint: None,
+            analytics_enabled: default_analytics_enabled(),
+            analytics_endpoint: default_analytics_endpoint(),
         }
         .resolve()
     }

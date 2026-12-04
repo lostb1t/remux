@@ -16,6 +16,8 @@ use remux_macros::{delete, get, patch, post, query};
 use remux_utils::merge_option;
 use serde::Deserialize;
 use std::collections::HashMap;
+
+use crate::db::title_search::{MatchTier, match_title};
 use tracing::{debug, info, warn};
 use uuid::{Uuid, uuid};
 
@@ -314,23 +316,20 @@ fn is_remote_enabled(cfg: &api::ServerConfiguration, kind: &db::MediaKind) -> bo
     }
 }
 
-/// How well an item's title matches the search query, best first.
+/// How well an item's title matches the search query, best first: exact,
+/// prefix, every word present, then anything else (a typo, or a title the
+/// provider matched some other way).
 ///
-/// 0 = the title (or original title, or `server_title`, its title in the
-/// server language when the reader's differs) equals the query, 1 = it starts
-/// with the query, 2 = anything else. Comparison is case-insensitive on
-/// trimmed text.
+/// Every title counts: the item's title and original title, `server_title`
+/// (its title in the server language when the reader's differs) and
+/// `stored`, the best match among the titles the library holds for it in any
+/// language. Case, accents, punctuation and a leading article don't matter.
 fn search_title_match_tier(
     query: &str,
     item: &api::BaseItemDto,
     server_title: Option<&str>,
-) -> u8 {
-    let q = query
-        .trim()
-        .to_lowercase();
-    if q.is_empty() {
-        return 2;
-    }
+    stored: Option<MatchTier>,
+) -> usize {
     let titles = [
         item.name
             .as_deref(),
@@ -338,46 +337,103 @@ fn search_title_match_tier(
             .as_deref(),
         server_title,
     ];
-    let mut tier = 2;
-    for title in titles
+    let best = titles
         .into_iter()
         .flatten()
-    {
-        let t = title
-            .trim()
-            .to_lowercase();
-        if t == q {
-            return 0;
-        }
-        if t.starts_with(&q) {
-            tier = 1;
-        }
+        .filter_map(|t| match_title(query, t).map(|(tier, _)| tier))
+        .chain(stored)
+        .min();
+    match best {
+        Some(MatchTier::Exact) => 0,
+        Some(MatchTier::Prefix) => 1,
+        Some(MatchTier::AllTokens) => 2,
+        Some(MatchTier::Fuzzy) | None => 3,
     }
-    tier
 }
 
-/// Merge the per-kind remote search results into one relevance-ordered list.
+/// The library's title matches to list besides the providers' results, in
+/// order: those not listed already, typo matches only when the providers and
+/// the library found fewer than `SEARCH_FEW_RESULTS` closer ones.
+fn library_search_extras(
+    query: &str,
+    listed: &[Vec<(api::BaseItemDto, String)>],
+    library: &[db::title_search::LibraryTitleMatch],
+    stored: &HashMap<Uuid, MatchTier>,
+) -> Vec<Uuid> {
+    let listed_ids: std::collections::HashSet<Uuid> = listed
+        .iter()
+        .flatten()
+        .map(|(item, _)| item.id)
+        .collect();
+    let close_listed = listed
+        .iter()
+        .flatten()
+        .filter(|(item, server_title)| {
+            search_title_match_tier(
+                query,
+                item,
+                Some(server_title),
+                stored
+                    .get(&item.id)
+                    .copied(),
+            ) < 3
+        })
+        .count();
+    let unlisted: Vec<_> = library
+        .iter()
+        .filter(|m| !listed_ids.contains(&m.media_id))
+        .collect();
+    // Titles merely starting with a short query ("Here", "Hero" for "her")
+    // are an arbitrary slice of hundreds, so for those only exact and
+    // all-word matches are always listed.
+    let short = db::title_search::is_short_query(query);
+    let always = |tier: MatchTier| match tier {
+        MatchTier::Exact | MatchTier::AllTokens => true,
+        MatchTier::Prefix => !short,
+        MatchTier::Fuzzy => false,
+    };
+    let close = close_listed
+        + unlisted
+            .iter()
+            .filter(|m| always(m.tier))
+            .count();
+    unlisted
+        .into_iter()
+        .filter(|m| always(m.tier) || close < crate::addons::SEARCH_FEW_RESULTS)
+        .map(|m| m.media_id)
+        .collect()
+}
+
+/// Merge the per-kind search results into one relevance-ordered list.
 ///
-/// Each input list is already in its addon's own order (TMDB ranks within a
-/// kind by popularity), so that order is kept. Items are grouped by title match
-/// tier — exact title, title starts with the query, everything else — and
-/// within a tier the kinds are interleaved round-robin. Appending the lists
-/// one kind after another put every movie before the first series, which hid
-/// an exact series match (e.g. "Columbo") behind a page of loosely matching
-/// movies. Each item comes with its server-language title, which also counts
-/// for its tier.
+/// Each input list is already in its source's own order (TMDB ranks within a
+/// kind by popularity, library matches come by similarity then popularity),
+/// so that order is kept. Items are grouped by title match tier (see
+/// `search_title_match_tier`) and within a tier the lists are interleaved
+/// round-robin. Appending the lists one kind after another put every movie
+/// before the first series, which hid an exact series match (e.g. "Columbo")
+/// behind a page of loosely matching movies. Each item comes with its
+/// server-language title, which also counts for its tier, as do the
+/// library's stored titles for it in `stored`.
 fn rank_remote_search_results(
     query: &str,
     per_kind: Vec<Vec<(api::BaseItemDto, String)>>,
+    stored: &HashMap<Uuid, MatchTier>,
 ) -> Vec<api::BaseItemDto> {
-    let mut tiers: [Vec<std::collections::VecDeque<api::BaseItemDto>>; 3] =
-        [vec![], vec![], vec![]];
+    let mut tiers: [Vec<std::collections::VecDeque<api::BaseItemDto>>; 4] =
+        Default::default();
     for list in per_kind {
-        let mut buckets: [std::collections::VecDeque<api::BaseItemDto>; 3] =
-            [Default::default(), Default::default(), Default::default()];
+        let mut buckets: [std::collections::VecDeque<api::BaseItemDto>; 4] =
+            Default::default();
         for (item, server_title) in list {
-            let tier =
-                search_title_match_tier(query, &item, Some(&server_title)) as usize;
+            let tier = search_title_match_tier(
+                query,
+                &item,
+                Some(&server_title),
+                stored
+                    .get(&item.id)
+                    .copied(),
+            );
             buckets[tier].push_back(item);
         }
         for (tier, bucket) in buckets
@@ -686,7 +742,117 @@ pub async fn get_items(
             // Merge the per-kind lists by title relevance instead of stacking one kind
             // after another, so an exact series match is not buried under every movie
             // whose title merely contains the query.
-            let mut all_items = rank_remote_search_results(s, remote_lists);
+            // Library: the stored movie and series titles in every language,
+            // typos included. It's local, so it costs no provider calls. It
+            // lifts an item a provider matched under another language's title
+            // ("El Padrino" on an English server) and adds stored titles the
+            // providers missed: exact, prefix and all-word matches always,
+            // typo matches only when everything else found few.
+            let title_kinds: Vec<db::MediaKind> = remote_kinds
+                .iter()
+                .chain(local_kinds.iter())
+                .filter(|k| matches!(k, db::MediaKind::Movie | db::MediaKind::Series))
+                .cloned()
+                .collect();
+            let library_matches = if title_kinds.is_empty() {
+                vec![]
+            } else {
+                db::title_search::library_title_matches(
+                    &state
+                        .ctx
+                        .db,
+                    s,
+                    &title_kinds,
+                    fetch_limit,
+                )
+                .await
+                .unwrap_or_else(|e| {
+                    warn!(error = %e, "get_items: library title search failed");
+                    vec![]
+                })
+            };
+            let stored: HashMap<Uuid, MatchTier> = library_matches
+                .iter()
+                .map(|m| (m.media_id, m.tier))
+                .collect();
+            let extra_ids =
+                library_search_extras(s, &remote_lists, &library_matches, &stored);
+            if !extra_ids.is_empty() {
+                let mut library_q = q.clone();
+                library_q.search_term = None;
+                library_q.ids = Some(extra_ids.clone());
+                library_q.include_item_types = Some(
+                    title_kinds
+                        .iter()
+                        .map(|k| {
+                            k.clone()
+                                .into()
+                        })
+                        .collect(),
+                );
+                library_q.parent_id = None;
+                library_q.start_index = None;
+                library_q.limit = Some(extra_ids.len() as u32);
+                match db::Media::get_by_jellyfin_filter(
+                    &state
+                        .ctx
+                        .db,
+                    &library_q,
+                    false,
+                    Some(&session.user),
+                    Some(&server_config),
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                {
+                    Ok(r) => {
+                        let translations = session
+                            .translations(
+                                &state
+                                    .ctx
+                                    .db,
+                                &r.records,
+                            )
+                            .await;
+                        let mut by_id: HashMap<Uuid, db::Media> = r
+                            .records
+                            .into_iter()
+                            .map(|m| (m.id, m))
+                            .collect();
+                        let items: Vec<_> = extra_ids
+                            .iter()
+                            .filter_map(|id| by_id.remove(id))
+                            .map(|m| {
+                                let server_title = m
+                                    .title
+                                    .clone();
+                                (
+                                    api::db_media_to_item(
+                                        m,
+                                        hide_sources,
+                                        &translations,
+                                    ),
+                                    server_title,
+                                )
+                            })
+                            .filter(|(item, _)| {
+                                q.media_types
+                                    .as_ref()
+                                    .map_or(true, |mt| mt.contains(&item.media_type))
+                            })
+                            .collect();
+                        debug_counts.push(("library".to_string(), items.len()));
+                        remote_lists.push(items);
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "get_items: library title search failed")
+                    }
+                }
+            }
+
+            let mut all_items = rank_remote_search_results(s, remote_lists, &stored);
 
             // Local: single DB query for all local kinds combined.
             if !local_kinds.is_empty() {
@@ -755,6 +921,10 @@ pub async fn get_items(
                 elapsed_ms = search_start.elapsed().as_millis(),
                 "search"
             );
+
+            // The library lookups above can list an item twice.
+            let mut seen = std::collections::HashSet::new();
+            all_items.retain(|item| seen.insert(item.id));
 
             let total_count = all_items.len() as i64;
             let paged_items = all_items
@@ -1480,6 +1650,24 @@ pub async fn items_flat(
                 }
             }
         }
+    }
+    // Jellyfin's latest feeds the home screen from the libraries' items,
+    // grouped into their series and albums, never from people, artists or
+    // live TV. We don't group, so an unscoped query lists the kinds grouping
+    // ends up showing, the same rows a library's own latest returns. Without
+    // this, whatever a metadata or EPG refresh had just created (people,
+    // artists, programs: their `created_at` is now) filled the rows where the
+    // movies and shows belong.
+    if q.parent_id
+        .is_none()
+        && q.include_item_types
+            .is_none()
+    {
+        q.include_item_types = Some(vec![
+            api::MediaType::Movie,
+            api::MediaType::Series,
+            api::MediaType::MusicAlbum,
+        ]);
     }
     if q.sort_by
         .is_none()
@@ -5031,6 +5219,7 @@ pub async fn media_segments(
 #[cfg(test)]
 mod tests {
     use crate::ids::{ItemId, StreamGroupId, UserId};
+    use std::collections::HashMap;
 
     #[test]
     fn person_filmography_query_is_one_person_without_other_filters() {
@@ -5174,6 +5363,7 @@ mod tests {
         let ranked = rank_remote_search_results(
             "columbo",
             vec![with_server_titles(movies), with_server_titles(series)],
+            &HashMap::new(),
         );
         let names: Vec<_> = ranked
             .iter()
@@ -5228,7 +5418,8 @@ mod tests {
         assert_eq!(
             names(rank_remote_search_results(
                 "spirited away",
-                vec![movies.clone()]
+                vec![movies.clone()],
+                &HashMap::new()
             ))[0],
             "El viaje de Chihiro",
             "the server-language title still counts"
@@ -5236,7 +5427,8 @@ mod tests {
         assert_eq!(
             names(rank_remote_search_results(
                 "el viaje de chihiro",
-                vec![movies]
+                vec![movies],
+                &HashMap::new()
             ))[0],
             "El viaje de Chihiro",
             "and so does the reader's"
@@ -5268,7 +5460,8 @@ mod tests {
                 (i, title)
             })
             .collect();
-        let ranked = rank_remote_search_results("primer", vec![movies, vec![]]);
+        let ranked =
+            rank_remote_search_results("primer", vec![movies, vec![]], &HashMap::new());
         let names: Vec<_> = ranked
             .iter()
             .map(|i| {
@@ -5278,8 +5471,136 @@ mod tests {
             })
             .collect();
         assert_eq!(names, vec!["Alpha Primer", "Beta Primer"]);
-        assert!(rank_remote_search_results("primer", vec![]).is_empty());
+        assert!(
+            rank_remote_search_results("primer", vec![], &HashMap::new()).is_empty()
+        );
     }
+    fn ranked_item(name: &str) -> (crate::api::BaseItemDto, String) {
+        (
+            crate::api::BaseItemDto {
+                id: Uuid::new_v4(),
+                name: Some(name.to_string()),
+                type_: crate::api::MediaType::Movie,
+                ..Default::default()
+            },
+            name.to_string(),
+        )
+    }
+
+    /// Exact titles first, then prefixes, then every word present, then the
+    /// rest; a leading article and accents don't count.
+    #[test]
+    fn search_ranking_orders_exact_prefix_all_words_then_the_rest() {
+        use super::rank_remote_search_results;
+        let movies = vec![
+            ranked_item("Wedding of the Godfather"),
+            ranked_item("Godfather of Harlem"),
+            ranked_item("Godfather Wedding"),
+            ranked_item("Gödfather"),
+        ];
+        let ranked: Vec<_> =
+            rank_remote_search_results("The Godfather", vec![movies], &HashMap::new())
+                .into_iter()
+                .filter_map(|i| i.name)
+                .collect();
+        assert_eq!(
+            ranked,
+            [
+                "Gödfather",
+                "Godfather of Harlem",
+                "Godfather Wedding",
+                "Wedding of the Godfather"
+            ]
+        );
+    }
+
+    /// A title the provider matched in another language ("El Padrino" for
+    /// "The Godfather") ranks by the library's stored translation.
+    #[test]
+    fn search_ranking_counts_stored_titles_in_any_language() {
+        use super::rank_remote_search_results;
+        let godfather = ranked_item("The Godfather");
+        let stored = HashMap::from([(
+            godfather
+                .0
+                .id,
+            super::MatchTier::Exact,
+        )]);
+        let movies = vec![ranked_item("El Padrino: The Latin Godfather"), godfather];
+        let ranked: Vec<_> =
+            rank_remote_search_results("El Padrino", vec![movies], &stored)
+                .into_iter()
+                .filter_map(|i| i.name)
+                .collect();
+        assert_eq!(ranked, ["The Godfather", "El Padrino: The Latin Godfather"]);
+    }
+
+    /// Typo matches from the library are added only when the rest found few.
+    #[test]
+    fn library_typo_matches_only_fill_in_few_results() {
+        use super::{MatchTier, library_search_extras};
+        use crate::db::title_search::LibraryTitleMatch;
+        let typo = LibraryTitleMatch {
+            media_id: Uuid::new_v4(),
+            tier: MatchTier::Fuzzy,
+            score: 0.7,
+        };
+        let prefix = LibraryTitleMatch {
+            media_id: Uuid::new_v4(),
+            tier: MatchTier::Prefix,
+            score: 0.5,
+        };
+        let library = [typo.clone(), prefix.clone()];
+        let stored = HashMap::new();
+        assert_eq!(
+            library_search_extras("Godfater", &[], &library, &stored),
+            [typo.media_id, prefix.media_id]
+        );
+        let plenty: Vec<_> = (0..crate::addons::SEARCH_FEW_RESULTS)
+            .map(|i| ranked_item(&format!("Godfater {i}")))
+            .collect();
+        assert_eq!(
+            library_search_extras("Godfater", &[plenty], &library, &stored),
+            [prefix.media_id]
+        );
+    }
+
+    /// For a query under 4 characters ("her"), titles that merely start with
+    /// it fill in only when results are few, like typo matches.
+    #[test]
+    fn short_query_prefix_matches_only_fill_in_few_results() {
+        use super::{MatchTier, library_search_extras};
+        use crate::db::title_search::LibraryTitleMatch;
+        let matched = |tier| LibraryTitleMatch {
+            media_id: Uuid::new_v4(),
+            tier,
+            score: 0.5,
+        };
+        let (exact, words, prefix) = (
+            matched(MatchTier::Exact),
+            matched(MatchTier::AllTokens),
+            matched(MatchTier::Prefix),
+        );
+        let library = [exact.clone(), words.clone(), prefix.clone()];
+        let stored = HashMap::new();
+        assert_eq!(
+            library_search_extras("Her", &[], &library, &stored),
+            [exact.media_id, words.media_id, prefix.media_id]
+        );
+        let plenty: Vec<_> = (0..crate::addons::SEARCH_FEW_RESULTS)
+            .map(|i| ranked_item(&format!("Her {i}")))
+            .collect();
+        assert_eq!(
+            library_search_extras("Her", &[plenty.clone()], &library, &stored),
+            [exact.media_id, words.media_id]
+        );
+        assert_eq!(
+            library_search_extras("Here", &[plenty], &library, &stored),
+            [exact.media_id, words.media_id, prefix.media_id],
+            "4 characters keep prefix matches"
+        );
+    }
+
     #[test]
     fn countdown_label_reads_naturally() {
         use super::countdown_label;
@@ -8557,6 +8878,90 @@ mod tests {
                 .unwrap_or(false),
             "Season 1 must appear when browsing the series via its alias UUID"
         );
+    }
+
+    // Regression: GET /items/latest with no ParentId sorted every row by
+    // DateCreated with no kind filter, so a person added last by a metadata
+    // refresh came first and filled the home screen's rows where the movies and
+    // shows belong (the Jellyfin Roku app showed only actors).
+    #[tokio::test]
+    async fn items_latest_without_parent_lists_no_people() {
+        let (server, guard, token) = authenticated_server().await;
+        let auth_hdr = auth_header_with_token(&token);
+        let db = &guard
+            .0
+            .db;
+        let mut movie =
+            insert_media(db, "A Movie", db::MediaKind::Movie, "tt8100001").await;
+        // A digital release a month ago: a movie with no digital date and a
+        // release inside the past year is hidden from browse, as a
+        // theatrical-only one.
+        let now = Utc::now().naive_utc();
+        movie.released_at = Some(now - chrono::Duration::days(365));
+        movie.digital_released_at = Some(now - chrono::Duration::days(30));
+        movie
+            .save(db)
+            .await
+            .unwrap();
+        // Sorts first unless people are excluded: `created_at` is now.
+        let person =
+            insert_media(db, "An Actor", db::MediaKind::Person, "tt8100002").await;
+        // Live TV is created in bulk by EPG refreshes too, and Jellyfin's
+        // latest never lists it.
+        let others = [
+            insert_media(db, "A Channel", db::MediaKind::TvChannel, "tt8100004").await,
+            insert_media(db, "A Program", db::MediaKind::TvProgram, "tt8100005").await,
+        ];
+        // Jellyfin serialises ids as hex without the dashes.
+        let movie_id = movie
+            .id
+            .simple()
+            .to_string();
+        let person_id = person
+            .id
+            .simple()
+            .to_string();
+
+        let resp = server
+            .get("/items/latest")
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth_hdr).unwrap(),
+            )
+            .add_query_params(&[("limit", "20")])
+            .await;
+
+        resp.assert_status_ok();
+        let body: serde_json::Value = resp.json();
+        // Latest answers with a bare array, as Jellyfin does.
+        let items = body
+            .as_array()
+            .or_else(|| body["Items"].as_array())
+            .expect("items array")
+            .clone();
+        let ids: Vec<&str> = items
+            .iter()
+            .filter_map(|i| i["Id"].as_str())
+            .collect();
+        assert!(
+            ids.contains(&movie_id.as_str()),
+            "the movie must be listed as latest: {ids:?} movie={movie_id} person={person_id}"
+        );
+        assert!(
+            !ids.contains(&person_id.as_str()),
+            "a person must never be listed as latest: {ids:?}"
+        );
+        for other in &others {
+            let id = other
+                .id
+                .simple()
+                .to_string();
+            assert!(
+                !ids.contains(&id.as_str()),
+                "{} must never be listed as latest: {ids:?}",
+                other.kind
+            );
+        }
     }
 
     // Regression: GET /items/latest?parentId=<alias-uuid> used db::Media::get_by_id for the

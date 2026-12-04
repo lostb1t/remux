@@ -112,6 +112,10 @@ pub async fn resolve_target(
 pub struct ImportSummary {
     pub marked_played: usize,
     pub positions_restored: usize,
+    /// Played locally because an earlier import found them watched on the
+    /// tracker, and un-played now that it no longer has them. Only with
+    /// `mirror_unwatched` on.
+    pub marked_unplayed: usize,
     /// No local item carries the ids the provider sent.
     pub unmatched: usize,
     /// The provider reported no activity since the last import, so its
@@ -203,7 +207,61 @@ pub async fn apply_remote_watches(
     user: &db::User,
     watches: &[RemoteWatch],
 ) -> Result<ImportSummary> {
+    Ok(apply_watches(ctx, user, watches)
+        .await?
+        .0)
+}
+
+/// What one import found watched on the tracker: each item as the tracker
+/// names it, with the local item it matched this time if any, and which
+/// kinds the tracker reported at all, matched or not.
+#[derive(Debug, Default)]
+struct WatchedOnTracker {
+    items: Vec<(db::TrackedItem, Option<uuid::Uuid>)>,
+    any_movie: bool,
+    any_episode: bool,
+}
+
+/// `watch` as the tracker names it: by its own id when it sends one, else by
+/// the first of imdb, tmdb and tvdb; an episode adds season and episode.
+/// `None` when it carries no id at all, so could never match anything.
+fn tracked_item(watch: &RemoteWatch) -> Option<db::TrackedItem> {
+    let ids = &watch.ids;
+    let id = match (&watch.provider_id, &ids.imdb, ids.tmdb, ids.tvdb) {
+        (Some(p), ..) => format!("id:{p}"),
+        (None, Some(imdb), ..) => format!("imdb:{imdb}"),
+        (None, None, Some(tmdb), _) => format!("tmdb:{tmdb}"),
+        (None, None, None, Some(tvdb)) => format!("tvdb:{tvdb}"),
+        (None, None, None, None) => return None,
+    };
+    let numbers = watch
+        .season
+        .zip(watch.episode);
+    Some(db::TrackedItem {
+        item: match numbers {
+            Some((season, episode)) => format!("{id}/{season}/{episode}"),
+            None => id,
+        },
+        imdb: ids
+            .imdb
+            .as_ref()
+            .map(|s| s.to_string()),
+        tmdb: ids.tmdb,
+        tvdb: ids.tvdb,
+        season: numbers.map(|(s, _)| s),
+        episode: numbers.map(|(_, e)| e),
+    })
+}
+
+/// [`apply_remote_watches`], also returning what was found watched, so
+/// mirroring un-watched items needs no lookups of its own.
+async fn apply_watches(
+    ctx: &AppContext,
+    user: &db::User,
+    watches: &[RemoteWatch],
+) -> Result<(ImportSummary, WatchedOnTracker)> {
     let mut summary = ImportSummary::default();
+    let mut found = WatchedOnTracker::default();
     let now = chrono::Utc::now().naive_utc();
     let release_threshold = db::Settings::get_config_or_default(&ctx.db)
         .await
@@ -233,6 +291,18 @@ pub async fn apply_remote_watches(
         .into_iter()
         .zip(ids)
     {
+        let is_episode = watch
+            .episode
+            .is_some();
+        if watch.watched {
+            found.any_episode |= is_episode;
+            found.any_movie |= !is_episode;
+            if let Some(item) = tracked_item(watch) {
+                found
+                    .items
+                    .push((item, id));
+            }
+        }
         let Some(id) = id else {
             summary.unmatched += 1;
             continue;
@@ -301,7 +371,167 @@ pub async fn apply_remote_watches(
             summary.positions_restored += 1;
         }
     }
-    Ok(summary)
+    Ok((summary, found))
+}
+
+/// Un-plays what the previous import found watched on the tracker and this
+/// one did not, then records this import's list for the next. Both lists
+/// name items the way the tracker does, so only an item gone from the
+/// tracker counts as un-watched, and only that one is then matched to a
+/// local item: one still there that fails to match the library this time is
+/// left alone. Only items on the previous list are candidates, so a play
+/// that never came from the tracker (made here with pushing off, say) is
+/// never undone. An item played here since the previous import is left
+/// alone too: local activity wins.
+///
+/// A kind the tracker reported none of this time, while the previous import
+/// had some, is left alone rather than read as "everything was un-watched":
+/// that is far more likely a provider answering in a shape it was not asked
+/// for than a user clearing their whole history.
+async fn mirror_unwatched(
+    ctx: &AppContext,
+    user: &db::User,
+    tracker: &db::UserMediaTracker,
+    found: &WatchedOnTracker,
+) -> Result<usize> {
+    let before = db::UserMediaTracker::imported_items(&ctx.db, tracker.id).await?;
+    let still: std::collections::HashSet<&str> = found
+        .items
+        .iter()
+        .map(|(item, _)| {
+            item.item
+                .as_str()
+        })
+        .collect();
+    let reported = |is_episode: bool| {
+        if is_episode {
+            found.any_episode
+        } else {
+            found.any_movie
+        }
+    };
+    let mut gone = Vec::new();
+    let mut held_back = 0usize;
+    for item in &before {
+        if still.contains(
+            item.item
+                .as_str(),
+        ) {
+            continue;
+        }
+        if reported(item.is_episode()) {
+            gone.push(RemoteWatch {
+                ids: db::ExternalIds {
+                    imdb: item
+                        .imdb
+                        .clone()
+                        .and_then(|s| db::NonEmptyString::try_new(s).ok()),
+                    tmdb: item.tmdb,
+                    tvdb: item.tvdb,
+                    ..Default::default()
+                },
+                provider_id: None,
+                season: item.season,
+                episode: item.episode,
+                watched: true,
+                position_ticks: None,
+                watched_at: None,
+                favorite: None,
+                rating: None,
+            });
+        } else {
+            held_back += 1;
+        }
+    }
+    if held_back > 0 {
+        warn!(
+            tracker = %tracker.id,
+            held_back,
+            "tracker reported nothing watched of a kind it had before, not un-playing those"
+        );
+    }
+
+    let mut unplayed = 0;
+    if !gone.is_empty() {
+        // A local item that something still on the tracker matched stays,
+        // even if another entry for it is gone.
+        let kept: std::collections::HashSet<uuid::Uuid> = found
+            .items
+            .iter()
+            .filter_map(|(_, id)| *id)
+            .collect();
+        let gone: Vec<&RemoteWatch> = gone
+            .iter()
+            .collect();
+        let mut ids: Vec<uuid::Uuid> = find_local_ids(ctx, &gone)
+            .await?
+            .into_iter()
+            .flatten()
+            .filter(|id| !kept.contains(id))
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let states =
+            db::UserMediaState::get_many_by_media_ids(&ctx.db, user.id, &ids).await?;
+        for id in ids {
+            let Some(state) = states.get(&id) else {
+                continue;
+            };
+            let played = state.play_count > 0
+                || state
+                    .played_at
+                    .is_some();
+            let touched_since = tracker
+                .imported_at
+                .is_none_or(|at| {
+                    state
+                        .played_at
+                        .max(state.last_played_at)
+                        .is_some_and(|t| t > at)
+                });
+            if !played || touched_since {
+                continue;
+            }
+            let Some(media) = db::Media::get_by_id(&ctx.db, &id).await? else {
+                continue;
+            };
+            media
+                .mark_unplayed(&ctx.db, user, true)
+                .await?;
+            unplayed += 1;
+        }
+    }
+
+    // Recorded for next time: what matched a local item now, plus what was
+    // recorded before and is still there, matched or not. A held-back kind
+    // keeps its old entries, so it is judged again next time.
+    let known: std::collections::HashSet<&str> = before
+        .iter()
+        .map(|item| {
+            item.item
+                .as_str()
+        })
+        .collect();
+    let mut keep: Vec<db::TrackedItem> = found
+        .items
+        .iter()
+        .filter(|(item, id)| {
+            id.is_some()
+                || known.contains(
+                    item.item
+                        .as_str(),
+                )
+        })
+        .map(|(item, _)| item.clone())
+        .collect();
+    keep.extend(
+        before
+            .iter()
+            .filter(|item| !reported(item.is_episode()))
+            .cloned(),
+    );
+    db::UserMediaTracker::set_imported_items(&ctx.db, tracker.id, &keep).await?;
+    Ok(unplayed)
 }
 
 /// One lock per connection, so only one refresh of its token runs at a time.
@@ -425,7 +655,7 @@ pub async fn import_history(
             .map(|w| Some((marker, Some(w))))
     }
     .await;
-    let (marker, watches) = match pulled {
+    let (marker, history) = match pulled {
         Ok(Some(p)) => p,
         Ok(None) => return Ok(ImportSummary::default()),
         Err(e) => {
@@ -433,7 +663,7 @@ pub async fn import_history(
             return Err(anyhow::anyhow!("{e}"));
         }
     };
-    let Some(watches) = watches else {
+    let Some(history) = history else {
         db::UserMediaTracker::mark_success(&ctx.db, tracker.id).await?;
         return Ok(ImportSummary {
             unchanged: true,
@@ -441,7 +671,20 @@ pub async fn import_history(
         });
     };
 
-    let summary = apply_remote_watches(ctx, &user, &watches).await?;
+    let (mut summary, found) = apply_watches(ctx, &user, &history.watches).await?;
+    if tracker.mirror_unwatched {
+        if history.complete {
+            summary.marked_unplayed =
+                mirror_unwatched(ctx, &user, tracker, &found).await?;
+        } else {
+            // Whatever is past the cut is missing from it, not un-watched.
+            // The recorded list stays as it was, for the next full read.
+            warn!(
+                tracker = %tracker.id,
+                "tracker history was only partly read, not un-playing anything"
+            );
+        }
+    }
     db::UserMediaTracker::set_imported(&ctx.db, tracker.id, marker.as_deref(), started)
         .await?;
     db::UserMediaTracker::mark_success(&ctx.db, tracker.id).await?;
@@ -688,7 +931,7 @@ mod tests {
             AddonKind,
             media_tracker::{
                 MediaTrackerAddon, MediaTrackerCapabilities, MediaTrackerCredentials,
-                MediaTrackerEventKind, MediaTrackerResult,
+                MediaTrackerEventKind, MediaTrackerResult, RemoteHistory,
             },
         },
         db::{MediaTrackerStatus, UserMediaTracker},
@@ -1008,6 +1251,7 @@ mod tests {
         episode: Option<i64>,
     ) -> RemoteWatch {
         RemoteWatch {
+            provider_id: None,
             ids,
             season,
             episode,
@@ -1020,8 +1264,17 @@ mod tests {
         }
     }
 
+    /// A history the provider read in full.
+    fn all(watches: Vec<RemoteWatch>) -> RemoteHistory {
+        RemoteHistory {
+            watches,
+            complete: true,
+        }
+    }
+
     fn paused_at(ids: db::ExternalIds, seconds: i64) -> RemoteWatch {
         RemoteWatch {
+            provider_id: None,
             watched: false,
             position_ticks: Some(seconds * 10_000_000),
             ..remote(ids, None, None)
@@ -1085,6 +1338,7 @@ mod tests {
             ImportSummary {
                 marked_played: 2,
                 positions_restored: 0,
+                marked_unplayed: 0,
                 unmatched: 1,
                 unchanged: false,
             }
@@ -1138,6 +1392,7 @@ mod tests {
             ImportSummary {
                 marked_played: 1,
                 positions_restored: 1,
+                marked_unplayed: 0,
                 unmatched: 1,
                 unchanged: false,
             }
@@ -1167,6 +1422,7 @@ mod tests {
             ImportSummary {
                 marked_played: 0,
                 positions_restored: 0,
+                marked_unplayed: 0,
                 unmatched: 1,
                 unchanged: false,
             }
@@ -1281,20 +1537,20 @@ mod tests {
             &self,
             creds: &MediaTrackerCredentials,
             _ctx: &MediaTrackerCtx,
-        ) -> MediaTrackerResult<Vec<RemoteWatch>> {
+        ) -> MediaTrackerResult<RemoteHistory> {
             if creds.get_str("token") != Some("new") {
                 return Err(crate::addons::media_tracker::MediaTrackerError::reauth(
                     "imported with the old token",
                 ));
             }
-            Ok(vec![remote(
+            Ok(all(vec![remote(
                 db::ExternalIds {
                     tmdb: Some(949),
                     ..Default::default()
                 },
                 None,
                 None,
-            )])
+            )]))
         }
     }
 
@@ -1428,6 +1684,7 @@ mod tests {
             ImportSummary {
                 marked_played: 1,
                 positions_restored: 0,
+                marked_unplayed: 0,
                 unmatched: 3,
                 unchanged: false,
             }
@@ -1530,8 +1787,8 @@ mod tests {
             &self,
             _creds: &MediaTrackerCredentials,
             _ctx: &MediaTrackerCtx,
-        ) -> MediaTrackerResult<Vec<RemoteWatch>> {
-            Ok(vec![])
+        ) -> MediaTrackerResult<RemoteHistory> {
+            Ok(all(vec![]))
         }
     }
 
@@ -1651,17 +1908,17 @@ mod tests {
             &self,
             _creds: &MediaTrackerCredentials,
             _ctx: &MediaTrackerCtx,
-        ) -> MediaTrackerResult<Vec<RemoteWatch>> {
+        ) -> MediaTrackerResult<RemoteHistory> {
             self.imports
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Ok(vec![remote(
+            Ok(all(vec![remote(
                 db::ExternalIds {
                     tmdb: Some(949),
                     ..Default::default()
                 },
                 None,
                 None,
-            )])
+            )]))
         }
     }
 
@@ -1864,5 +2121,425 @@ mod tests {
                 .is_some()
         );
         assert_eq!(stored.status, MediaTrackerStatus::Connected);
+    }
+
+    /// Hands back whatever `watched` holds at the time of the import, with no
+    /// activity marker, so every import reads it in full.
+    #[derive(Default)]
+    struct ScriptedHistory {
+        watched: std::sync::Mutex<Vec<RemoteWatch>>,
+        /// Report the history as read only in part.
+        cut_short: std::sync::atomic::AtomicBool,
+    }
+
+    impl AddonKind for ScriptedHistory {
+        fn id(&self) -> &'static str {
+            "scripted"
+        }
+    }
+
+    #[async_trait]
+    impl MediaTrackerAddon for ScriptedHistory {
+        fn capabilities(&self) -> MediaTrackerCapabilities {
+            MediaTrackerCapabilities {
+                history_import: true,
+                ..Default::default()
+            }
+        }
+
+        async fn on_event(
+            &self,
+            _event: &MediaTrackerEvent,
+            _target: &MediaTrackerTarget,
+            _creds: &MediaTrackerCredentials,
+            _ctx: &MediaTrackerCtx,
+        ) -> MediaTrackerResult<()> {
+            Ok(())
+        }
+
+        async fn import_history(
+            &self,
+            _creds: &MediaTrackerCredentials,
+            _ctx: &MediaTrackerCtx,
+        ) -> MediaTrackerResult<RemoteHistory> {
+            Ok(RemoteHistory {
+                watches: self
+                    .watched
+                    .lock()
+                    .unwrap()
+                    .clone(),
+                complete: !self
+                    .cut_short
+                    .load(std::sync::atomic::Ordering::SeqCst),
+            })
+        }
+    }
+
+    struct Mirrored {
+        tracker: Arc<ScriptedHistory>,
+        row: UserMediaTracker,
+        heat: db::Media,
+        local_only: db::Media,
+        episode: db::Media,
+    }
+
+    impl Mirrored {
+        /// Heat and an episode of The Wire are on the tracker; a second movie
+        /// is played only here, never on the tracker.
+        async fn new(ctx: &AppContext, mirror: bool) -> Self {
+            let heat = crate::integration_test::seed_movie(ctx).await;
+            let episode = crate::integration_test::seed_episode(ctx).await;
+            let mut local_only = db::Media {
+                title: "Ronin".into(),
+                kind: db::MediaKind::Movie,
+                external_ids: db::ExternalIds {
+                    tmdb: Some(8195),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            local_only
+                .save(&ctx.db)
+                .await
+                .unwrap();
+            local_only
+                .mark_played(&ctx.db, &test_user(ctx).await, true, None)
+                .await
+                .unwrap();
+            let tracker = Arc::new(ScriptedHistory::default());
+            let addon = crate::integration_test::register_media_tracker(
+                ctx,
+                "scripted",
+                tracker.clone(),
+            )
+            .await;
+            let row = UserMediaTracker::new(
+                user_id(ctx).await,
+                addon.id,
+                Default::default(),
+                Vec::new(),
+            );
+            row.upsert(&ctx.db)
+                .await
+                .unwrap();
+            UserMediaTracker::set_mirror_unwatched(&ctx.db, row.id, mirror)
+                .await
+                .unwrap();
+            let this = Self {
+                tracker,
+                row,
+                heat,
+                local_only,
+                episode,
+            };
+            this.on_tracker(&[this.heat_watch(), the_wire_watch()]);
+            this
+        }
+
+        fn heat_watch(&self) -> RemoteWatch {
+            remote(
+                self.heat
+                    .external_ids
+                    .clone(),
+                None,
+                None,
+            )
+        }
+
+        fn on_tracker(&self, watches: &[RemoteWatch]) {
+            *self
+                .tracker
+                .watched
+                .lock()
+                .unwrap() = watches.to_vec();
+        }
+
+        async fn import(&self, ctx: &AppContext) -> ImportSummary {
+            let row = UserMediaTracker::get(
+                &ctx.db,
+                self.row
+                    .id,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            import_history(ctx, &row)
+                .await
+                .unwrap()
+        }
+    }
+
+    fn the_wire_watch() -> RemoteWatch {
+        remote(
+            db::ExternalIds {
+                tvdb: Some(79126),
+                ..Default::default()
+            },
+            Some(1),
+            Some(1),
+        )
+    }
+
+    async fn played(ctx: &AppContext, media: &db::Media) -> bool {
+        state_of(ctx, media)
+            .await
+            .play_count
+            > 0
+    }
+
+    #[tokio::test]
+    async fn an_item_unwatched_on_the_tracker_is_unplayed_but_a_local_play_never_is() {
+        let (_s, guard) = new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let m = Mirrored::new(ctx, true).await;
+
+        let first = m
+            .import(ctx)
+            .await;
+        assert_eq!(first.marked_played, 2);
+        assert_eq!(first.marked_unplayed, 0);
+
+        // Heat is un-marked on the tracker (which still has another movie, not
+        // in this library). The movie played only here was never on it, so it
+        // is not a candidate however often this runs.
+        m.on_tracker(&[
+            the_wire_watch(),
+            remote(
+                db::ExternalIds {
+                    tmdb: Some(1),
+                    ..Default::default()
+                },
+                None,
+                None,
+            ),
+        ]);
+        let second = m
+            .import(ctx)
+            .await;
+        assert_eq!(second.marked_unplayed, 1);
+        assert!(!played(ctx, &m.heat).await);
+        assert!(
+            played(ctx, &m.local_only).await,
+            "a play made only here is never undone"
+        );
+        assert!(played(ctx, &m.episode).await);
+
+        let third = m
+            .import(ctx)
+            .await;
+        assert_eq!(third.marked_unplayed, 0);
+        assert!(played(ctx, &m.local_only).await);
+
+        // A sign-in, maybe to another account, forgets the old account's list.
+        m.row
+            .upsert(&ctx.db)
+            .await
+            .unwrap();
+        assert!(
+            UserMediaTracker::imported_items(
+                &ctx.db,
+                m.row
+                    .id
+            )
+            .await
+            .unwrap()
+            .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn unwatched_items_are_not_mirrored_unless_turned_on() {
+        let (_s, guard) = new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let m = Mirrored::new(ctx, false).await;
+        m.import(ctx)
+            .await;
+        m.on_tracker(&[the_wire_watch()]);
+
+        assert_eq!(
+            m.import(ctx)
+                .await
+                .marked_unplayed,
+            0
+        );
+        assert!(played(ctx, &m.heat).await);
+        assert!(
+            UserMediaTracker::imported_items(
+                &ctx.db,
+                m.row
+                    .id
+            )
+            .await
+            .unwrap()
+            .is_empty(),
+            "nothing is recorded while it is off"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_item_played_here_since_the_last_import_is_not_unplayed() {
+        let (_s, guard) = new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let m = Mirrored::new(ctx, true).await;
+        m.import(ctx)
+            .await;
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        m.heat
+            .mark_played(&ctx.db, &test_user(ctx).await, true, None)
+            .await
+            .unwrap();
+        m.on_tracker(&[
+            the_wire_watch(),
+            remote(
+                db::ExternalIds {
+                    tmdb: Some(1),
+                    ..Default::default()
+                },
+                None,
+                None,
+            ),
+        ]);
+
+        assert_eq!(
+            m.import(ctx)
+                .await
+                .marked_unplayed,
+            0
+        );
+        assert!(played(ctx, &m.heat).await);
+    }
+
+    #[tokio::test]
+    async fn a_kind_the_tracker_stops_reporting_altogether_is_left_played() {
+        let (_s, guard) = new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let m = Mirrored::new(ctx, true).await;
+        m.import(ctx)
+            .await;
+
+        // No episodes at all, e.g. shows sent without their seasons.
+        m.on_tracker(&[m.heat_watch()]);
+        assert_eq!(
+            m.import(ctx)
+                .await
+                .marked_unplayed,
+            0
+        );
+        assert!(played(ctx, &m.episode).await);
+
+        // Still remembered: once episodes come back without this one, it goes.
+        m.on_tracker(&[
+            m.heat_watch(),
+            remote(
+                db::ExternalIds {
+                    tvdb: Some(79126),
+                    ..Default::default()
+                },
+                Some(1),
+                Some(2),
+            ),
+        ]);
+        assert_eq!(
+            m.import(ctx)
+                .await
+                .marked_unplayed,
+            1
+        );
+        assert!(!played(ctx, &m.episode).await);
+        assert!(played(ctx, &m.heat).await);
+    }
+
+    #[tokio::test]
+    async fn an_import_read_only_in_part_unplays_nothing() {
+        let (_s, guard) = new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let m = Mirrored::new(ctx, true).await;
+        m.import(ctx)
+            .await;
+
+        // Heat is past the cut, not un-marked: the list is missing it, and
+        // still reports movies.
+        m.tracker
+            .cut_short
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        m.on_tracker(&[
+            the_wire_watch(),
+            remote(
+                db::ExternalIds {
+                    tmdb: Some(1),
+                    ..Default::default()
+                },
+                None,
+                None,
+            ),
+        ]);
+        assert_eq!(
+            m.import(ctx)
+                .await
+                .marked_unplayed,
+            0
+        );
+        assert!(played(ctx, &m.heat).await);
+
+        // The list from the last full read is kept, so a full read without
+        // Heat still un-plays it.
+        m.tracker
+            .cut_short
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            m.import(ctx)
+                .await
+                .marked_unplayed,
+            1
+        );
+        assert!(!played(ctx, &m.heat).await);
+    }
+
+    #[tokio::test]
+    async fn an_item_still_on_the_tracker_that_no_longer_matches_is_left_played() {
+        let (_s, guard) = new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let m = Mirrored::new(ctx, true).await;
+        let heat = RemoteWatch {
+            provider_id: Some("1".into()),
+            ..m.heat_watch()
+        };
+        m.on_tracker(&[heat.clone(), the_wire_watch()]);
+        assert_eq!(
+            m.import(ctx)
+                .await
+                .marked_played,
+            2
+        );
+
+        // Still watched there, but its ids no longer match the library.
+        m.on_tracker(&[
+            RemoteWatch {
+                ids: db::ExternalIds {
+                    tmdb: Some(1),
+                    ..Default::default()
+                },
+                ..heat
+            },
+            the_wire_watch(),
+        ]);
+        let second = m
+            .import(ctx)
+            .await;
+        assert_eq!(second.unmatched, 1);
+        assert_eq!(second.marked_unplayed, 0);
+        assert!(played(ctx, &m.heat).await);
     }
 }

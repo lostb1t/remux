@@ -23,6 +23,7 @@ mod clean_transcode_folder;
 mod clear_cache;
 mod import_media_trackers;
 mod jellyfin_import;
+mod orphan_images;
 mod purge_iptv;
 mod purge_media;
 mod purge_metrics;

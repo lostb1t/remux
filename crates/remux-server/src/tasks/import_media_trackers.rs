@@ -59,6 +59,7 @@ impl Task for ImportMediaTrackersTask {
                     unchanged = summary.unchanged,
                     marked_played = summary.marked_played,
                     positions_restored = summary.positions_restored,
+                    marked_unplayed = summary.marked_unplayed,
                     unmatched = summary.unmatched,
                     "imported tracker history"
                 ),

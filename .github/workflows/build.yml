@@ -113,9 +113,6 @@ jobs:
   build-dashboard:
     name: Build dashboard
     runs-on: ubuntu-latest
-    env:
-      SCCACHE_GHA_ENABLED: "true"
-      RUSTC_WRAPPER: "sccache"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -125,9 +122,6 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
-
-      - name: Set up sccache
-        uses: mozilla-actions/sccache-action@v0.0.9
 
       - name: Cache cargo build
         uses: Swatinem/rust-cache@v2
@@ -158,11 +152,9 @@ jobs:
           retention-days: 2
 
   server-targets:
-    # Computes build-server's matrix so the macOS legs can be left out of the
-    # list entirely for docker-only builds (desktop: false) — a job-level
-    # `if:` can't reference `matrix.*` (only github/inputs/needs/vars are
-    # available there), so excluding a leg has to happen in the matrix data
-    # itself, not via a condition on the job.
+    # Computes build-server's matrix: the Linux servers. The macOS servers
+    # are built in the macOS desktop jobs (build-desktop), so they only exist
+    # when desktop builds run, as before.
     name: Compute server build matrix
     runs-on: ubuntu-latest
     outputs:
@@ -171,33 +163,23 @@ jobs:
       - name: Set matrix
         id: set
         run: |
-          if [ "${{ inputs.desktop }}" = "true" ]; then
-            include='[
-              {"runner":"ubuntu-24.04","target":"x86_64-unknown-linux-gnu","arch":"amd64","os_name":"linux"},
-              {"runner":"ubuntu-24.04-arm","target":"aarch64-unknown-linux-gnu","arch":"arm64","os_name":"linux"},
-              {"runner":"macos-latest","target":"x86_64-apple-darwin","arch":"amd64","os_name":"macos"},
-              {"runner":"macos-latest","target":"aarch64-apple-darwin","arch":"arm64","os_name":"macos"}
-            ]'
-          else
-            include='[
-              {"runner":"ubuntu-24.04","target":"x86_64-unknown-linux-gnu","arch":"amd64","os_name":"linux"},
-              {"runner":"ubuntu-24.04-arm","target":"aarch64-unknown-linux-gnu","arch":"arm64","os_name":"linux"}
-            ]'
-          fi
+          # The macOS server binaries are built in the macOS desktop jobs
+          # (build-desktop), which compile the same crates anyway: macOS
+          # runners are scarce, so the release needs two of them, not four.
+          include='[
+            {"runner":"ubuntu-24.04","target":"x86_64-unknown-linux-gnu","arch":"amd64","os_name":"linux"},
+            {"runner":"ubuntu-24.04-arm","target":"aarch64-unknown-linux-gnu","arch":"arm64","os_name":"linux"}
+          ]'
           echo "include=$(echo "$include" | jq -c .)" >> "$GITHUB_OUTPUT"
 
   build-server:
-    # macOS legs produce the standalone server binaries release.yml/nightly.yml
-    # attach to a release — build-docker only ever pulls server-linux-*, and
-    # build-desktop bundles remux-desktop directly rather than downloading
-    # these artifacts. Excluded from the matrix entirely for docker-only
-    # builds (desktop: false) by server-targets above.
+    # The Linux servers, for build-docker (server-linux-*). The standalone
+    # macOS servers that release.yml attaches (server-macos-*) come from the
+    # macOS build-desktop jobs.
     needs: server-targets
     name: Build server (${{ matrix.os_name }}-${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
     env:
-      SCCACHE_GHA_ENABLED: "true"
-      RUSTC_WRAPPER: "sccache"
       # Keep bundled C code (jemalloc, sqlite, ...) on baseline x86-64 so the
       # binary runs on CPUs without AVX/BMI2 (e.g. Celeron J4125).
       CFLAGS_x86_64_unknown_linux_gnu: "-march=x86-64 -mtune=generic"
@@ -224,9 +206,6 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-
-      - name: Set up sccache
-        uses: mozilla-actions/sccache-action@v0.0.9
 
       - name: Cache cargo build
         uses: Swatinem/rust-cache@v2
@@ -257,8 +236,6 @@ jobs:
     needs: [build-dashboard, build-jellyfin-web, fetch-remux-web]
     runs-on: ${{ matrix.os }}
     env:
-      SCCACHE_GHA_ENABLED: "true"
-      RUSTC_WRAPPER: "sccache"
       # Keep bundled C code (jemalloc, sqlite, ...) on baseline x86-64 so the
       # binary runs on CPUs without AVX/BMI2 (e.g. Celeron J4125).
       CFLAGS_x86_64_unknown_linux_gnu: "-march=x86-64 -mtune=generic"
@@ -269,12 +246,17 @@ jobs:
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             artifact: remux-desktop-linux-x86_64
-          - os: macos-latest
+          # Pinned rather than macos-latest: a new macos-latest image starts
+          # with a small runner pool, and jobs then wait until they are
+          # cancelled. Bump by hand.
+          - os: macos-15
             target: aarch64-apple-darwin
             artifact: remux-desktop-macos-aarch64
-          - os: macos-latest
+            server_artifact: server-macos-arm64
+          - os: macos-15
             target: x86_64-apple-darwin
             artifact: remux-desktop-macos-x86_64
+            server_artifact: server-macos-amd64
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             artifact: remux-desktop-windows-x86_64
@@ -303,15 +285,13 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
         with:
-          # Windows stays on 1.99 for now: with Cargo 1.100's per-unit build
-          # dirs, sccache expands Cargo's @argfile into a rustc command line
-          # past Windows' 32K limit (os error 206). Back to stable once an
-          # sccache release fixes that.
-          toolchain: ${{ matrix.os == 'windows-latest' && '1.99' || 'stable' }}
+          toolchain: stable
           targets: ${{ matrix.target }}
 
-      - name: Set up sccache
-        uses: mozilla-actions/sccache-action@v0.0.9
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: desktop-${{ matrix.target }}
 
       - name: Install cargo-binstall
         uses: cargo-bins/cargo-binstall@main
@@ -372,6 +352,23 @@ jobs:
           WEB_PATH: ${{ github.workspace }}/jellyfin-web
           REMUX_WEB_PATH: ${{ github.workspace }}/remux-web
         run: cargo bundle --release --target ${{ matrix.target }} -p remux-desktop
+
+      # The standalone macOS server for the release (see server-targets),
+      # built like build-server does: without the desktop's embedded web
+      # asset paths.
+      - name: Build remux-server (macOS)
+        if: runner.os == 'macOS'
+        env:
+          SQLX_OFFLINE: "true"
+        run: cargo build --release --target ${{ matrix.target }} -p remux-server
+
+      - name: Upload server artifact (macOS)
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.server_artifact }}
+          path: target/${{ matrix.target }}/release/remux-server
+          retention-days: 1
 
       - name: Build remux-desktop (Windows)
         if: runner.os == 'Windows'
