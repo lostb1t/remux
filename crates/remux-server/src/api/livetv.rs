@@ -1863,6 +1863,101 @@ mod tests {
         }
     }
 
+    /// A channel collection lists its channels whatever item types the client
+    /// asks for, as the `TvChannel` items of Live TV with a video type, a path
+    /// and a playable source; Live TV keeps its placeholder source.
+    #[tokio::test]
+    async fn a_channel_collection_lists_channels_as_openable_videos() {
+        let (server, guard, token) = authenticated_server().await;
+        let db = &guard
+            .0
+            .db;
+        let auth = auth_header_with_token(&token);
+        let mut channel = insert_channel(db, "Channel 1", 1).await;
+        channel
+            .external_ids
+            .iptv_group = Some("News".to_string());
+        channel
+            .save(db)
+            .await
+            .unwrap();
+        let now = chrono::Utc::now().naive_utc();
+        let mut collection = db::Media {
+            title: "News".to_string(),
+            kind: db::MediaKind::Collection,
+            collection_kind: Some(db::CollectionKind::Smart),
+            collection_media_kind: Some(db::CollectionMediaKind::TvChannel),
+            collection_smart_filter: Some(CollectionFilter {
+                match_mode: FilterMatchMode::All,
+                groups: vec![FilterGroup {
+                    match_mode: FilterMatchMode::All,
+                    rules: vec![FilterRule::Tag {
+                        op: SetOp::Is,
+                        values: vec!["news".to_string()],
+                    }],
+                }],
+            }),
+            created_at: now,
+            updated_at: now,
+            ..Default::default()
+        };
+        collection
+            .save(db)
+            .await
+            .unwrap();
+        let get = |url: String| {
+            let server = &server;
+            let auth = auth.clone();
+            async move {
+                server
+                    .get(&url)
+                    .add_header(
+                        http::header::AUTHORIZATION,
+                        HeaderValue::from_str(&auth).unwrap(),
+                    )
+                    .await
+                    .json::<serde_json::Value>()
+            }
+        };
+        let fields = "Fields=MediaSources,Path";
+
+        for types in [
+            "",
+            "&IncludeItemTypes=Movie",
+            "&IncludeItemTypes=Movie,Series",
+        ] {
+            let body = get(format!(
+                "/Items?ParentId={}&Recursive=true&{fields}{types}",
+                collection.id
+            ))
+            .await;
+            assert_eq!(names(&body), vec!["Channel 1"], "{types}");
+            let item = &body["Items"][0];
+            assert_eq!(item["Type"], "TvChannel", "{types}");
+            assert_eq!(item["IsLive"], true, "{types}");
+            assert_eq!(item["MediaType"], "Video", "{types}");
+            assert_eq!(item["IsFolder"], false, "{types}");
+            assert_eq!(item["VideoType"], "VideoFile", "{types}");
+            assert_eq!(item["Path"], "https://example.com/live.m3u8", "{types}");
+            assert!(
+                item.get("RunTimeTicks")
+                    .is_none(),
+                "{types}"
+            );
+            let source = &item["MediaSources"][0];
+            assert_eq!(source["Type"], "Default", "{types}");
+            assert_eq!(source["IsInfiniteStream"], true, "{types}");
+        }
+
+        let body = get(format!("/LiveTv/Channels?{fields}")).await;
+        let item = &body["Items"][0];
+        assert_eq!(item["MediaSources"][0]["Type"], "Placeholder");
+        assert!(
+            item.get("VideoType")
+                .is_none()
+        );
+    }
+
     /// The guide id is set, trimmed and cleared like the custom name, and a
     /// patch without it keeps it.
     #[tokio::test]
