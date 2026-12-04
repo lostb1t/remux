@@ -377,7 +377,10 @@ pub fn SessionsCard(app_state: AppState) -> Element {
                                                         if paused { "⏸ " } else { "▶ " }
                                                         "{now_playing_title(item)}"
                                                         if let Some(runtime) = runtime {
-                                                            " · {fmt_ticks(position)} / {fmt_ticks(runtime)}"
+                                                            " · "
+                                                            span { class: "session-position",
+                                                                "{fmt_ticks(position)} / {fmt_ticks(runtime)}"
+                                                            }
                                                         }
                                                     }
                                                     if let Some(runtime) = runtime {
