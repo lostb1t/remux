@@ -5940,6 +5940,9 @@ pub struct HlsVideoQuery {
     /// because the profile isn't available on this request.
     pub video_codec_tag: Option<String>,
     pub audio_codec: Option<String>,
+    /// `ts` or `mp4`: the HLS segment container PlaybackInfo picked from the
+    /// client's transcoding profiles, carried here as in Jellyfin.
+    pub segment_container: Option<String>,
     pub segment_length: Option<i32>,
     pub start_time_ticks: Option<i64>,
     pub max_width: Option<i32>,
