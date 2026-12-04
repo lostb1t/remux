@@ -402,6 +402,31 @@ pub fn db_media_to_item_for_list(
     db_media_to_item_inner(media, hide_sources, include_sources, translations)
 }
 
+/// A live TV channel as a channel collection lists it: the same `TvChannel`
+/// item, plus what clients check before they open a list item as a video
+/// (a `VideoType`, a `Path` and a media source that is not a placeholder).
+/// The Live TV routes keep the placeholder source, as Jellyfin does.
+pub fn channel_for_collection(item: &mut BaseItemDto) {
+    if item.type_ != MediaType::TvChannel {
+        return;
+    }
+    item.video_type = Some(VideoType::VideoFile);
+    if let Some(sources) = item
+        .media_sources
+        .as_mut()
+    {
+        for source in sources.iter_mut() {
+            source.type_ = MediaSourceType::Default;
+        }
+        item.path = sources
+            .first()
+            .and_then(|s| {
+                s.path
+                    .clone()
+            });
+    }
+}
+
 fn db_media_to_item_inner(
     mut media: db::Media,
     hide_sources: bool,
@@ -1534,5 +1559,75 @@ mod channel_tag_tests {
         let mut movie = channel(Some("News"), &[]);
         movie.kind = db::MediaKind::Movie;
         assert!(tags(movie).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod channel_for_collection_tests {
+    use super::*;
+
+    fn item(kind: db::MediaKind, include_sources: bool) -> BaseItemDto {
+        let media = db::Media {
+            kind,
+            title: "News 24".into(),
+            stream_info: Some(crate::stream::StreamInfo {
+                descriptor: crate::stream::StreamDescriptor::http(
+                    "https://example.com/live.m3u8",
+                ),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        db_media_to_item_inner(media, false, include_sources, &db::Translations::none())
+    }
+
+    #[test]
+    fn a_channel_gets_a_video_type_a_path_and_a_playable_source() {
+        let mut channel = item(db::MediaKind::TvChannel, true);
+        channel_for_collection(&mut channel);
+        assert_eq!(channel.type_, MediaType::TvChannel);
+        assert_eq!(channel.is_live, Some(true));
+        assert_eq!(channel.video_type, Some(VideoType::VideoFile));
+        assert_eq!(
+            channel
+                .path
+                .as_deref(),
+            Some("https://example.com/live.m3u8")
+        );
+        assert!(
+            channel
+                .run_time_ticks
+                .is_none()
+        );
+        let source = &channel
+            .media_sources
+            .unwrap()[0];
+        assert_eq!(source.type_, MediaSourceType::Default);
+        assert!(source.is_infinite_stream);
+    }
+
+    #[test]
+    fn a_channel_listed_without_sources_gets_no_path() {
+        let mut channel = item(db::MediaKind::TvChannel, false);
+        channel_for_collection(&mut channel);
+        assert_eq!(channel.video_type, Some(VideoType::VideoFile));
+        assert!(
+            channel
+                .path
+                .is_none()
+        );
+        assert!(
+            channel
+                .media_sources
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn other_items_are_left_as_they_are() {
+        let mut movie = item(db::MediaKind::Movie, true);
+        let before = serde_json::to_value(&movie).unwrap();
+        channel_for_collection(&mut movie);
+        assert_eq!(serde_json::to_value(&movie).unwrap(), before);
     }
 }
