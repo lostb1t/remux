@@ -961,6 +961,7 @@ impl CatalogAddon for IptvAddon {
             default_max_items: Some(999999999),
             collection_media_kind: None,
             media_kind: Some(db::MediaKind::TvChannel),
+            window: None,
         }])
     }
 
@@ -1325,6 +1326,7 @@ mod tests {
             max_items: None,
             tags: vec![],
             collection: false,
+            window: None,
         };
         db::Media {
             id: collection_id,
