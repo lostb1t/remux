@@ -1,4 +1,7 @@
-use remux_sdks::remux::{AudioCodec, TranscodeReasons, VideoCodec};
+use remux_sdks::remux::{
+    AudioCodec, DeviceProfile, DlnaProfileType, TranscodeReasons, TranscodingProfile,
+    TranscodingProtocol, VideoCodec, VideoContainer,
+};
 use std::{
     path::PathBuf,
     sync::{Arc, atomic::AtomicU32},
@@ -46,6 +49,91 @@ impl SegmentContainer {
         }
     }
 
+    /// The segment container for a recorded title, picked the way Jellyfin's
+    /// StreamBuilder picks a transcoding profile: of the client's HLS video
+    /// profiles, the one that can copy the source video codec, then the one
+    /// that lists the source audio codec, else the first in the client's own
+    /// order. Jellyfin Web lists its fMP4 profile first when the user prefers
+    /// fMP4, so that preference is honoured.
+    ///
+    /// An HEVC copy keeps [`Self::for_codecs`]: the HLS spec requires fMP4 for
+    /// HEVC, except on clients that take it in TS only. Live streams, and a
+    /// client without an HLS video profile, keep it too.
+    pub fn for_client(
+        profile: Option<&DeviceProfile>,
+        copy_video: bool,
+        source_video_codec: Option<&str>,
+        copy_audio: bool,
+        source_audio_codec: Option<&str>,
+        is_live: bool,
+    ) -> Self {
+        let hevc_in_ts = profile.is_some_and(client_wants_hevc_in_ts);
+        let fallback = Self::for_codecs(copy_video, source_video_codec, hevc_in_ts);
+        let video = source_video_codec.and_then(|s| {
+            s.parse::<VideoCodec>()
+                .ok()
+        });
+        let hevc_copy = copy_video
+            && video
+                .as_ref()
+                .is_some_and(|c| c.is_hevc());
+        let Some(profile) = profile.filter(|_| !is_live && !hevc_copy) else {
+            return fallback;
+        };
+        let audio = source_audio_codec.and_then(|s| {
+            s.parse::<AudioCodec>()
+                .ok()
+        });
+        hls_video_profiles(profile)
+            .enumerate()
+            .min_by_key(|(i, p)| {
+                let copies_video = copy_video
+                    && video
+                        .as_ref()
+                        .is_some_and(|v| {
+                            p.video_codec
+                                .as_deref()
+                                .unwrap_or_default()
+                                .contains(v)
+                        });
+                let lists_audio = copy_audio
+                    && audio
+                        .as_ref()
+                        .is_some_and(|a| {
+                            p.audio_codec
+                                .as_deref()
+                                .unwrap_or_default()
+                                .contains(a)
+                        });
+                (!copies_video, !lists_audio, *i)
+            })
+            .map_or(fallback, |(_, p)| match p.container {
+                Some(VideoContainer::Ts) => Self::Ts,
+                _ => Self::Fmp4,
+            })
+    }
+
+    /// The `SegmentContainer` query value of a TranscodingUrl (`ts`, `mp4`).
+    pub fn from_query(value: &str) -> Option<Self> {
+        match value
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "ts" => Some(Self::Ts),
+            "mp4" | "m4s" | "fmp4" => Some(Self::Fmp4),
+            _ => None,
+        }
+    }
+
+    /// The `SegmentContainer` query value for this container.
+    pub fn as_query(self) -> &'static str {
+        match self {
+            Self::Ts => "ts",
+            Self::Fmp4 => "mp4",
+        }
+    }
+
     /// Whether source audio can be stream-copied into these segments.
     ///
     /// TrueHD, FLAC, and PCM have no MPEG-TS stream type. fMP4 carries FLAC,
@@ -61,6 +149,44 @@ impl SegmentContainer {
             _ => true,
         }
     }
+}
+
+/// The client's HLS video transcoding profiles in TS or MP4, in its own order.
+fn hls_video_profiles(
+    profile: &DeviceProfile,
+) -> impl Iterator<Item = &TranscodingProfile> {
+    profile
+        .transcoding_profiles
+        .iter()
+        .filter(|p| {
+            matches!(p.type_, Some(DlnaProfileType::Video))
+                && matches!(p.protocol, Some(TranscodingProtocol::Hls))
+                && matches!(
+                    p.container,
+                    Some(
+                        VideoContainer::Ts | VideoContainer::Mp4 | VideoContainer::M4v
+                    )
+                )
+        })
+}
+
+/// Whether the client lists HEVC only for MPEG-TS HLS segments, not fMP4
+/// (webOS and Tizen: their players stall on fMP4 HEVC). Every other client,
+/// and one with no stored profile, keeps fMP4, which iOS and the HLS spec
+/// require for HEVC.
+pub(crate) fn client_wants_hevc_in_ts(profile: &DeviceProfile) -> bool {
+    let lists_hevc = |ts: bool| {
+        hls_video_profiles(profile)
+            .filter(|p| matches!(p.container, Some(VideoContainer::Ts)) == ts)
+            .any(|p| {
+                p.video_codec
+                    .as_deref()
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|c| c.is_hevc())
+            })
+    };
+    lists_hevc(true) && !lists_hevc(false)
 }
 
 pub struct TranscodeSession {
@@ -83,8 +209,10 @@ pub struct TranscodeSession {
     /// Stream index of the audio track the session actually maps, which is the
     /// source's default when the client named none.
     pub source_audio_index: Option<i32>,
-    /// The client takes HEVC copies in MPEG-TS segments rather than fMP4.
-    pub hevc_in_ts: bool,
+    /// The segment container chosen from the client's profile (see
+    /// `SegmentContainer::for_client`), or `None` for the HEVC rule of
+    /// `SegmentContainer::for_codecs`.
+    pub segment_container: Option<SegmentContainer>,
     /// See `TranscodeParams::input_is_hls`.
     pub input_is_hls: bool,
     pub subtitle_stream_index: Option<i32>,
@@ -183,7 +311,7 @@ impl TranscodeSession {
             audio_stream_index,
             audio_channels: None,
             source_audio_index: None,
-            hevc_in_ts: false,
+            segment_container: None,
             input_is_hls: false,
             subtitle_stream_index,
             burn_subtitle,
@@ -223,13 +351,16 @@ impl TranscodeSession {
     }
 
     pub fn segment_container(&self) -> SegmentContainer {
-        SegmentContainer::for_codecs(
-            self.video_codec
-                .is_copy(),
-            self.source_video_codec
-                .as_deref(),
-            self.hevc_in_ts,
-        )
+        self.segment_container
+            .unwrap_or_else(|| {
+                SegmentContainer::for_codecs(
+                    self.video_codec
+                        .is_copy(),
+                    self.source_video_codec
+                        .as_deref(),
+                    false,
+                )
+            })
     }
 
     /// Returns true if this session should use fragmented MP4 (fMP4) segments
@@ -262,5 +393,108 @@ impl TranscodeSession {
             self.media_source_id
                 .as_simple(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SegmentContainer::{self, Fmp4, Ts};
+    use remux_sdks::remux::DeviceProfile;
+
+    /// HLS video profiles as `(container, video codecs, audio codecs)`, in
+    /// the client's order.
+    fn profile(hls: &[(&str, &str, &str)]) -> DeviceProfile {
+        serde_json::from_value(serde_json::json!({
+            "TranscodingProfiles": hls.iter().map(|(c, v, a)| serde_json::json!({
+                "Type": "Video", "Protocol": "hls", "Context": "Streaming",
+                "Container": c, "VideoCodec": v, "AudioCodec": a,
+            })).collect::<Vec<_>>()
+        }))
+        .unwrap()
+    }
+
+    fn pick(
+        profile: Option<&DeviceProfile>,
+        copy_video: bool,
+        video: &str,
+        copy_audio: bool,
+        audio: &str,
+    ) -> SegmentContainer {
+        SegmentContainer::for_client(
+            profile,
+            copy_video,
+            Some(video),
+            copy_audio,
+            Some(audio),
+            false,
+        )
+    }
+
+    #[test]
+    fn a_client_that_lists_fmp4_first_gets_fmp4() {
+        // Jellyfin Web on Safari with "Prefer fMP4-HLS".
+        let safari = profile(&[
+            ("mp4", "av1,hevc,h264,vp9", "aac,mp3,ac3,eac3,flac,alac"),
+            ("ts", "h264", "aac,mp3"),
+        ]);
+        assert_eq!(pick(Some(&safari), false, "h264", false, "dts"), Fmp4);
+        assert_eq!(pick(Some(&safari), true, "h264", true, "aac"), Fmp4);
+        // Without the setting it lists TS only.
+        let ts_only = profile(&[("ts", "h264", "aac,mp3")]);
+        assert_eq!(pick(Some(&ts_only), false, "h264", false, "dts"), Ts);
+    }
+
+    #[test]
+    fn the_profile_that_copies_the_source_wins_then_list_order() {
+        // fMP4 first, but only TS lists the copied codec.
+        let p = profile(&[("mp4", "hevc", "aac"), ("ts", "h264", "aac")]);
+        assert_eq!(pick(Some(&p), true, "h264", true, "aac"), Ts);
+        // Both copy the video: the one listing the source audio wins.
+        let p = profile(&[("ts", "h264", "aac"), ("mp4", "h264", "aac,flac")]);
+        assert_eq!(pick(Some(&p), true, "h264", true, "flac"), Fmp4);
+        // A full tie keeps the client's order.
+        let p = profile(&[("ts", "h264", "aac"), ("mp4", "h264", "aac")]);
+        assert_eq!(pick(Some(&p), true, "h264", true, "aac"), Ts);
+        // AV1 copy only fits fMP4.
+        let p = profile(&[("ts", "h264", "aac"), ("mp4", "av1,h264", "aac")]);
+        assert_eq!(pick(Some(&p), true, "av1", true, "aac"), Fmp4);
+    }
+
+    #[test]
+    fn hevc_copy_live_and_no_profile_keep_the_hevc_rule() {
+        // HEVC copy: fMP4, unless the client takes HEVC in TS only.
+        let ts_first = profile(&[("ts", "h264", "aac"), ("mp4", "hevc,h264", "aac")]);
+        assert_eq!(pick(Some(&ts_first), true, "hevc", true, "aac"), Fmp4);
+        let webos = profile(&[("ts", "h264,hevc", "aac")]);
+        assert_eq!(pick(Some(&webos), true, "hevc", true, "aac"), Ts);
+        // Live TV stays TS even for an fMP4-first client.
+        let safari = profile(&[("mp4", "hevc,h264", "aac"), ("ts", "h264", "aac")]);
+        assert_eq!(
+            SegmentContainer::for_client(
+                Some(&safari),
+                false,
+                Some("h264"),
+                false,
+                Some("aac"),
+                true
+            ),
+            Ts
+        );
+        // No profile, or no HLS profile in it.
+        assert_eq!(pick(None, false, "h264", false, "aac"), Ts);
+        assert_eq!(pick(None, true, "hevc", true, "aac"), Fmp4);
+        assert_eq!(
+            pick(Some(&DeviceProfile::default()), false, "h264", false, "aac"),
+            Ts
+        );
+    }
+
+    #[test]
+    fn the_url_value_round_trips() {
+        for c in [Ts, Fmp4] {
+            assert_eq!(SegmentContainer::from_query(c.as_query()), Some(c));
+        }
+        assert_eq!(SegmentContainer::from_query("MP4"), Some(Fmp4));
+        assert_eq!(SegmentContainer::from_query("mkv"), None);
     }
 }

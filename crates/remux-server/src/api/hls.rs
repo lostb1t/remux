@@ -437,14 +437,26 @@ async fn create_hls_session(
         let client_profile = auth
             .device
             .parsed_device_profile();
-        let hevc_in_ts = client_profile
-            .as_ref()
-            .is_some_and(client_wants_hevc_in_ts);
-        let segment_container = SegmentContainer::for_codecs(
-            video_codec.is_copy(),
-            source_video_codec.as_deref(),
-            hevc_in_ts,
-        );
+        // The container PlaybackInfo chose travels on the URL, as in
+        // Jellyfin; a URL without one gets the same choice from the profile.
+        let segment_container = q
+            .segment_container
+            .as_deref()
+            .and_then(SegmentContainer::from_query)
+            .filter(|_| !is_live)
+            .unwrap_or_else(|| {
+                SegmentContainer::for_client(
+                    client_profile.as_ref(),
+                    video_codec.is_copy(),
+                    source_video_codec.as_deref(),
+                    audio_codec.is_copy(),
+                    source_audio.and_then(|s| {
+                        s.codec
+                            .as_deref()
+                    }),
+                    is_live,
+                )
+            });
         let hls_profile = client_profile
             .as_ref()
             .and_then(|p| hls_transcoding_profile(p, segment_container));
@@ -707,7 +719,7 @@ async fn create_hls_session(
                 .await;
             session.audio_channels = audio_channels;
             session.source_audio_index = source_audio.map(|s| s.index as i32);
-            session.hevc_in_ts = hevc_in_ts;
+            session.segment_container = Some(segment_container);
             session.input_is_hls = resolved_media.probes_as_hls();
             session.source_video_bit_depth = source_video_bit_depth;
         }
@@ -779,7 +791,7 @@ async fn create_hls_session(
                 .await
                 .hevc_copy_tag
                 .clone(),
-            hevc_in_ts,
+            segment_container: Some(segment_container),
             source_frame_rate,
             accelerator: hw_accel::for_source(
                 &encoding_opts,
@@ -1027,36 +1039,6 @@ fn resolve_hls_audio_codec(
     } else {
         requested.clone()
     }
-}
-
-/// Whether the client takes HEVC in MPEG-TS HLS segments: it lists `hevc` in a
-/// TS HLS video profile and in no fMP4 one. jellyfin-web declares that for
-/// webOS and Tizen unless the user ticks "Prefer fMP4-HLS" (their native
-/// players stall on fMP4 HEVC). Every other client, and one with no stored
-/// profile, keeps fMP4, which iOS and the HLS spec require for HEVC.
-fn client_wants_hevc_in_ts(profile: &remux_sdks::remux::DeviceProfile) -> bool {
-    use remux_sdks::remux::{DlnaProfileType, TranscodingProtocol, VideoContainer};
-    let lists_hevc = |is_container: fn(&VideoContainer) -> bool| {
-        profile
-            .transcoding_profiles
-            .iter()
-            .filter(|p| {
-                matches!(p.type_, Some(DlnaProfileType::Video))
-                    && matches!(p.protocol, Some(TranscodingProtocol::Hls))
-                    && p.container
-                        .as_ref()
-                        .is_some_and(is_container)
-            })
-            .any(|p| {
-                p.video_codec
-                    .as_deref()
-                    .unwrap_or_default()
-                    .iter()
-                    .any(|c| c.is_hevc())
-            })
-    };
-    lists_hevc(|c| matches!(c, VideoContainer::Ts))
-        && !lists_hevc(|c| matches!(c, VideoContainer::Mp4 | VideoContainer::M4v))
 }
 
 /// The transcoding profile the client declared for HLS in the segment
@@ -1946,10 +1928,10 @@ async fn hls_segment_inner(
                             .await
                             .hevc_copy_tag
                             .clone(),
-                        hevc_in_ts: session
+                        segment_container: session
                             .read()
                             .await
-                            .hevc_in_ts,
+                            .segment_container,
                         source_frame_rate: session
                             .read()
                             .await
@@ -2526,23 +2508,24 @@ mod tests {
             .unwrap()
             };
         // webOS/Tizen default: TS lists hevc, no fMP4 profile.
-        assert!(super::client_wants_hevc_in_ts(&profile(&[(
-            "ts",
-            "h264,hevc"
-        )])));
+        assert!(crate::playback::session::client_wants_hevc_in_ts(&profile(
+            &[("ts", "h264,hevc")]
+        )));
         // The user ticked "Prefer fMP4-HLS": both are declared.
-        assert!(!super::client_wants_hevc_in_ts(&profile(&[
-            ("mp4", "av1,hevc,h264"),
-            ("ts", "h264,hevc"),
-        ])));
+        assert!(!crate::playback::session::client_wants_hevc_in_ts(
+            &profile(&[("mp4", "av1,hevc,h264"), ("ts", "h264,hevc"),])
+        ));
         // Safari/Chrome: fMP4 with hevc, TS without it.
-        assert!(!super::client_wants_hevc_in_ts(&profile(&[
-            ("mp4", "av1,hevc,h264"),
-            ("ts", "h264"),
-        ])));
+        assert!(!crate::playback::session::client_wants_hevc_in_ts(
+            &profile(&[("mp4", "av1,hevc,h264"), ("ts", "h264"),])
+        ));
         // TS without hevc, or no HLS profile at all, keeps the fMP4 default.
-        assert!(!super::client_wants_hevc_in_ts(&profile(&[("ts", "h264")])));
-        assert!(!super::client_wants_hevc_in_ts(&Default::default()));
+        assert!(!crate::playback::session::client_wants_hevc_in_ts(
+            &profile(&[("ts", "h264")])
+        ));
+        assert!(!crate::playback::session::client_wants_hevc_in_ts(
+            &Default::default()
+        ));
     }
 
     #[test]
@@ -2555,7 +2538,7 @@ mod tests {
                 }]
             }))
             .unwrap();
-        assert!(!super::client_wants_hevc_in_ts(&profile));
+        assert!(!crate::playback::session::client_wants_hevc_in_ts(&profile));
     }
 
     #[test]

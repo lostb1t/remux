@@ -926,13 +926,12 @@ impl MediaTrackerSubscriber {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::addons::media_tracker::RemoteHistory;
     use crate::{
         addons::{
             AddonKind,
             media_tracker::{
                 MediaTrackerAddon, MediaTrackerCapabilities, MediaTrackerCredentials,
-                MediaTrackerEventKind, MediaTrackerResult,
+                MediaTrackerEventKind, MediaTrackerResult, RemoteHistory,
             },
         },
         db::{MediaTrackerStatus, UserMediaTracker},
