@@ -72,6 +72,36 @@ pub async fn fetch_xtream_categories(
     categories_by_id(cats)
 }
 
+/// The account's `user_info.max_connections` from `player_api.php`, the
+/// number of streams the provider lets it play at once. `None` when the
+/// provider does not say (or says 0) or the request fails.
+pub async fn fetch_max_connections(
+    client: &reqwest::Client,
+    server: &str,
+    username: &str,
+    password: &str,
+) -> Option<usize> {
+    let base = server.trim_end_matches('/');
+    let url = format!("{base}/player_api.php?username={username}&password={password}");
+    let info: serde_json::Value = client
+        .get(&url)
+        .send()
+        .await
+        .ok()?
+        .json()
+        .await
+        .ok()?;
+    max_connections(&info)
+}
+
+fn max_connections(info: &serde_json::Value) -> Option<usize> {
+    json_value_to_string(&info["user_info"]["max_connections"])?
+        .trim()
+        .parse()
+        .ok()
+        .filter(|max| *max > 0)
+}
+
 fn categories_by_id(cats: Vec<XtreamCategory>) -> HashMap<String, Category> {
     cats.into_iter()
         .enumerate()
@@ -1074,6 +1104,17 @@ fn parse_rating(v: &serde_json::Value) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Providers send the limit as a string or a number; 0 or none is no limit.
+    #[test]
+    fn max_connections_reads_the_account_limit() {
+        let read = |body: &str| max_connections(&serde_json::from_str(body).unwrap());
+        assert_eq!(read(r#"{"user_info": {"max_connections": "3"}}"#), Some(3));
+        assert_eq!(read(r#"{"user_info": {"max_connections": 5}}"#), Some(5));
+        assert_eq!(read(r#"{"user_info": {"max_connections": "0"}}"#), None);
+        assert_eq!(read(r#"{"user_info": {}}"#), None);
+        assert_eq!(read(r#"{"user_info": {"auth": 0}}"#), None);
+    }
 
     fn categories() -> HashMap<String, Category> {
         categories_by_id(
