@@ -4016,6 +4016,7 @@ impl AddonService {
             .as_ref()
             .unwrap()
             .get_streams(media, ctx, id_prefixes.as_deref())
+            .instrument(tracing::info_span!("stream_addon", addon = %name))
             .await
         {
             Ok(mut streams) => {

@@ -2189,13 +2189,15 @@ async fn stremio_streams(
 
     let mut last_err: Option<anyhow::Error> = None;
     let mut streams_opt: Option<Vec<sdks::stremio::Stream>> = None;
+    let mut answered_id = String::new();
     for id in ids_to_try {
         match svc
-            .get_streams(media_type.clone(), id)
+            .get_streams(media_type.clone(), id.clone())
             .await
         {
             Ok(s) => {
                 streams_opt = Some(s);
+                answered_id = id;
                 break;
             }
             Err(e) if is_404(&e) => {
@@ -2208,6 +2210,15 @@ async fn stremio_streams(
         Some(s) => s,
         None => return Err(last_err.unwrap_or_else(|| anyhow!("no streams found"))),
     };
+
+    // A valid entry always yields a descriptor below, so "no valid entry" is
+    // exactly "zero usable streams": say what the add-on sent instead.
+    if !streams
+        .iter()
+        .any(|s| s.is_valid())
+    {
+        warn_unusable_streams(manifest_url, &answered_id, &streams);
+    }
 
     Ok(streams
         .into_iter()
@@ -2379,6 +2390,95 @@ async fn stremio_streams(
             })
         })
         .collect())
+}
+
+/// Longest body preview, in bytes, written by [`warn_unusable_streams`].
+const UNUSABLE_PREVIEW_BYTES: usize = 500;
+
+/// Why [`sdks::stremio::Stream::is_valid`] rejects `s`.
+fn invalid_stream_reason(s: &sdks::stremio::Stream) -> &'static str {
+    match s
+        .url
+        .as_deref()
+        .map(str::trim)
+    {
+        None => {
+            if s.message
+                .is_some()
+                || s.description
+                    .is_some()
+                || s.name
+                    .is_some()
+            {
+                "no_url_message_only"
+            } else {
+                "no_url"
+            }
+        }
+        Some("") => "empty_url",
+        Some(u) => match url::Url::parse(u) {
+            Err(_) => "unparsable_url",
+            Ok(p)
+                if p.path() == "/"
+                    || p.path()
+                        .is_empty() =>
+            {
+                "root_path_url"
+            }
+            Ok(_) => "valid",
+        },
+    }
+}
+
+/// Counts of dropped entries per reason, in a stable order.
+fn invalid_stream_reasons(streams: &[sdks::stremio::Stream]) -> String {
+    let mut counts = std::collections::BTreeMap::<&str, usize>::new();
+    for s in streams {
+        if !s.is_valid() {
+            *counts
+                .entry(invalid_stream_reason(s))
+                .or_default() += 1;
+        }
+    }
+    counts
+        .into_iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// First [`UNUSABLE_PREVIEW_BYTES`] of the reply as the add-on's JSON, with
+/// every URL reduced to its host so no token, key or query string is logged.
+fn streams_body_preview(streams: &[sdks::stremio::Stream]) -> String {
+    let body = serde_json::to_string(&serde_json::json!({ "streams": streams }))
+        .unwrap_or_default();
+    let body = crate::playback::probe::redact_urls_in(&body);
+    let mut end = body
+        .len()
+        .min(UNUSABLE_PREVIEW_BYTES);
+    while !body.is_char_boundary(end) {
+        end -= 1;
+    }
+    body[..end].to_string()
+}
+
+/// One warn line for an OK add-on reply with no usable stream, so an empty or
+/// all-error answer can be diagnosed from the logs. Not logged for replies
+/// that carry at least one usable stream.
+fn warn_unusable_streams(
+    manifest_url: &StremioManifestUrl,
+    item: &str,
+    streams: &[sdks::stremio::Stream],
+) {
+    warn!(
+        addon_host = %crate::playback::probe::redact_url(&manifest_url.to_string()),
+        item = %item,
+        status = "2xx",
+        raw_entries = streams.len(),
+        dropped = %invalid_stream_reasons(streams),
+        body_preview = %streams_body_preview(streams),
+        "stream addon replied with no usable streams"
+    );
 }
 
 #[cfg(test)]
@@ -3015,6 +3115,33 @@ mod tests {
             external_ids,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn unusable_streams_report_counts_reasons_and_redacts_urls() {
+        let streams: Vec<sdks::stremio::Stream> =
+            serde_json::from_value(serde_json::json!([
+                {"name": "Error", "description": "rate limited"},
+                {"name": "Error 2", "description": "bad config"},
+                {"url": "https://host.example/?token=SECRET"},
+                {"url": "not a url"},
+                {"url": "https://host.example/a?apikey=SECRET", "name": "x"}
+            ]))
+            .unwrap();
+        assert_eq!(
+            invalid_stream_reasons(&streams),
+            "no_url_message_only=2,root_path_url=1,unparsable_url=1"
+        );
+        let preview = streams_body_preview(&streams);
+        assert!(!preview.contains("SECRET"), "{preview}");
+        assert!(preview.contains("rate limited"));
+        assert!(preview.len() <= UNUSABLE_PREVIEW_BYTES);
+        let long: Vec<sdks::stremio::Stream> =
+            serde_json::from_value(serde_json::json!(
+                [{"description": "é".repeat(2000)}]
+            ))
+            .unwrap();
+        assert!(streams_body_preview(&long).len() <= UNUSABLE_PREVIEW_BYTES);
     }
 
     #[tokio::test]
