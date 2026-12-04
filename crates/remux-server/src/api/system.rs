@@ -307,6 +307,10 @@ pub async fn update_system_configuration(
         .ctx
         .store
         .delete(crate::addons::tmdb::TRANSLATION_LANGUAGES_CACHE_KEY);
+    state
+        .ctx
+        .store
+        .delete(crate::api::images::HOST_LANGUAGES_CACHE_KEY);
 
     Ok(StatusCode::NO_CONTENT)
 }

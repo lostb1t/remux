@@ -5,7 +5,9 @@ pub use codecs::{
     AudioCodec, AudioContainer, CodecProfileType, DlnaProfileType, SubtitleCodec,
     TranscodingProtocol, VideoCodec, VideoContainer,
 };
-pub use metadata_language::{InvalidMetadataLanguage, MetadataLanguage};
+pub use metadata_language::{
+    InvalidMetadataLanguage, MetadataLanguage, MetadataLanguageHost,
+};
 pub use provider_ids::{AnyProviderIds, ExternalIdProvider};
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
@@ -831,6 +833,9 @@ pub struct ServerConfiguration {
     /// configuration. Saved user orders are kept and apply again once this is off.
     #[default(Some(false))]
     pub force_default_view_order: Option<bool>,
+    /// Metadata language by request host, for requests that carry no user,
+    /// such as a bare poster request. Empty: they get the server language.
+    pub metadata_language_hosts: Option<Vec<MetadataLanguageHost>>,
     /// How to order MediaSources for the requesting device when a DeviceProfile
     /// is available: `Disabled` (leave probe/addon order alone), `Best`
     /// (default — Direct Play and Direct Stream count equally, so quality
