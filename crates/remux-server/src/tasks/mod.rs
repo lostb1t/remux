@@ -51,7 +51,9 @@ pub(crate) use refresh_all_meta::RefreshAllMetaTask;
 use refresh_iptv::RefreshIptvTask;
 use refresh_library::{
     RefreshCatalogsTask, RefreshIndexesTask, RefreshLibraryTask, RefreshMetadataTask,
+    RescanAddonsTask,
 };
+pub(crate) use refresh_library::{RescanScope, queue_rescan};
 use refresh_popularity::RefreshPopularityTask;
 
 // --- Task category ---
@@ -376,6 +378,9 @@ impl TaskService {
             .await?;
         service
             .register_task(Arc::new(RefreshIndexesTask))
+            .await?;
+        service
+            .register_task(Arc::new(RescanAddonsTask))
             .await?;
         service
             .register_task(Arc::new(RefreshMetadataTask))
