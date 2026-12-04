@@ -5,7 +5,7 @@ use axum::{
 };
 use http::StatusCode;
 use remux_macros::{delete, get, post, put};
-use remux_sdks::remux::StreamFilter;
+use remux_sdks::remux::{StreamFilter, StreamGroupPick};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use uuid::Uuid;
@@ -27,6 +27,8 @@ struct StreamGroupResponse {
     priority: i64,
     enabled: bool,
     hidden: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pick: Option<StreamGroupPick>,
     created_at: String,
 }
 
@@ -39,6 +41,7 @@ impl From<StreamGroup> for StreamGroupResponse {
             priority: g.priority,
             enabled: g.enabled,
             hidden: g.hidden,
+            pick: g.pick,
             created_at: g.created_at,
         }
     }
@@ -53,6 +56,8 @@ pub struct CreateStreamGroupPayload {
     pub filter: StreamFilter,
     #[serde(default)]
     pub priority: i64,
+    #[serde(default)]
+    pub pick: Option<StreamGroupPick>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -68,6 +73,8 @@ pub struct UpdateStreamGroupPayload {
     pub enabled: bool,
     #[serde(default)]
     pub hidden: bool,
+    #[serde(default)]
+    pub pick: Option<StreamGroupPick>,
 }
 
 fn bool_true() -> bool {
@@ -98,13 +105,14 @@ pub async fn create_stream_group(
     _session: auth::AdminSession,
     Json(payload): Json<CreateStreamGroupPayload>,
 ) -> Result<impl IntoResponse> {
-    let group = StreamGroup::create(
+    let group = StreamGroup::create_with_pick(
         &state
             .ctx
             .db,
         &payload.name,
         payload.filter,
         payload.priority,
+        payload.pick,
     )
     .await?;
     Ok((StatusCode::CREATED, Json(StreamGroupResponse::from(group))))
@@ -127,6 +135,7 @@ pub async fn update_stream_group(
         payload.priority,
         payload.enabled,
         payload.hidden,
+        payload.pick,
     )
     .await?;
     Ok(Json(StreamGroupResponse::from(group)))

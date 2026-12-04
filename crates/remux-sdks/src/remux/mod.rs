@@ -8214,6 +8214,37 @@ pub struct StreamFilter {
     pub rules: Vec<StreamRule>,
 }
 
+/// Turns a stream group into a pick: instead of one entry that stands in for
+/// all its matches, the group lists its first `count` matches themselves, at
+/// the group's place in the list and labelled with the group's name. Its other
+/// matches stay in the list below the groups, in their usual order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamGroupPick {
+    /// How many matches the group lists, from 1 to [`StreamGroupPick::MAX_COUNT`].
+    pub count: u8,
+    /// How the group ranks its matches before taking the first `count`.
+    /// `None` keeps the list's own order (the server's sort), `Disabled` the
+    /// addons' own order, any other mode ranks them as that sort would.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<SortMediaSourcesMode>,
+}
+
+impl StreamGroupPick {
+    pub const MAX_COUNT: u8 = 10;
+
+    /// The pick as stored: `count` limited to `1..=MAX_COUNT`, a zero count
+    /// meaning no pick.
+    pub fn normalized(self) -> Option<Self> {
+        (self.count > 0).then(|| Self {
+            count: self
+                .count
+                .min(Self::MAX_COUNT),
+            ..self
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StreamGroupDto {
@@ -8225,6 +8256,8 @@ pub struct StreamGroupDto {
     pub enabled: bool,
     #[serde(default)]
     pub hidden: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pick: Option<StreamGroupPick>,
     pub created_at: String,
 }
 
@@ -8236,6 +8269,8 @@ pub struct CreateStreamGroupRequest {
     pub filter: StreamFilter,
     #[serde(default)]
     pub priority: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pick: Option<StreamGroupPick>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -8248,6 +8283,8 @@ pub struct UpdateStreamGroupRequest {
     pub enabled: bool,
     #[serde(default)]
     pub hidden: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pick: Option<StreamGroupPick>,
 }
 
 #[derive(Debug, Clone, Default)]
