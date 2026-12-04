@@ -301,12 +301,12 @@ pub fn SessionsCard(app_state: AppState) -> Element {
             } else {
                 div { class: "data-table-container",
                     div { style: "overflow-x:auto;-webkit-overflow-scrolling:touch",
-                        div { class: "row-list", style: "min-width:480px",
+                        div { class: "row-list session-list",
                             for session in sessions.read().iter() {
                                 div {
-                                    class: "flex items-center border-b border-[var(--border)] hover:bg-[var(--hover-overlay)]",
+                                    class: "session-item flex items-center border-b border-[var(--border)] hover:bg-[var(--hover-overlay)]",
                                     key: "{session.id.as_deref().unwrap_or(\"\")}",
-                                    div { class: "flex-1 min-w-0 px-3 py-[10px]",
+                                    div { class: "session-col-main flex-1 min-w-0 px-3 py-[10px]",
                                         div { class: "session-name",
                                             "{session.device_name.as_deref().unwrap_or(\"Unknown device\")}"
                                         }
@@ -375,12 +375,12 @@ pub fn SessionsCard(app_state: AppState) -> Element {
                                             }
                                         }
                                     }
-                                    div { class: "shrink-0 px-3 py-[10px]",
+                                    div { class: "session-col-user shrink-0 px-3 py-[10px]",
                                         if let Some(user) = &session.user_name {
                                             div { class: "session-user", "{user}" }
                                         }
                                     }
-                                    div { class: "shrink-0 px-3 py-[10px]",
+                                    div { class: "session-col-client shrink-0 px-3 py-[10px]",
                                         if let Some(client_name) = &session.client {
                                             div { class: "session-client-badge",
                                                 "{client_name}"
@@ -390,7 +390,7 @@ pub fn SessionsCard(app_state: AppState) -> Element {
                                             }
                                         }
                                     }
-                                    div { class: "shrink-0 px-3 py-[10px] text-right font-mono text-[var(--text-dim)] text-xs",
+                                    div { class: "session-col-time shrink-0 px-3 py-[10px] text-right font-mono text-[var(--text-dim)] text-xs",
                                         "{fmt_time(session.last_activity_date)}"
                                     }
                                 }
