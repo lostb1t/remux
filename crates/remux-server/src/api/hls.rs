@@ -1323,17 +1323,24 @@ fn transcode_needs_restart(
     is_live: bool,
     state: &TranscodeState,
     current_idx: Option<u32>,
+    run_start_idx: u32,
     requested_idx: u32,
     segment_length: u32,
 ) -> bool {
     match current_idx {
         // Nothing on disk yet. A recorded session that has never started is
-        // `Starting`; a running one is still buffering its first segment.
+        // `Starting`; a running one is still buffering its first segment,
+        // `run_start_idx`. A request outside what that run will write restarts
+        // it there: Safari asks for segment 0 before seeking, even when the
+        // playlist request started an fMP4 run at the resume position, and
+        // waiting would hold it until the player gives up.
         None => {
             if is_live {
                 matches!(state, TranscodeState::Error(_) | TranscodeState::Complete)
             } else {
                 !matches!(state, TranscodeState::Running)
+                    || requested_idx < run_start_idx
+                    || requested_idx - run_start_idx > 24 / segment_length.max(1)
             }
         }
         Some(cur) if !is_live && requested_idx < cur => true, // seeking backward
@@ -1836,10 +1843,12 @@ async fn hls_segment_inner(
                     .context_not_found("segment is no longer available"));
             }
 
+            let run_start_idx = s.start_time_secs / segment_length.max(1);
             let needs_restart = transcode_needs_restart(
                 s.is_live,
                 &s.state,
                 current_idx,
+                run_start_idx,
                 requested_idx,
                 segment_length,
             );
@@ -2104,22 +2113,45 @@ mod tests {
     fn a_recorded_transcode_starts_on_the_first_segment_and_follows_seeks() {
         use super::TranscodeState::{Complete, Error, Running, Starting};
         // Nothing has started, or the last run ended: start at this segment.
-        assert!(super::transcode_needs_restart(false, &Starting, None, 0, 6));
-        assert!(super::transcode_needs_restart(false, &Complete, None, 0, 6));
+        assert!(super::transcode_needs_restart(
+            false, &Starting, None, 0, 0, 6
+        ));
+        assert!(super::transcode_needs_restart(
+            false, &Complete, None, 0, 0, 6
+        ));
         assert!(super::transcode_needs_restart(
             false,
             &Error("x".into()),
             None,
             0,
+            0,
             6
         ));
         // Already running and buffering its first segment: wait for it.
-        assert!(!super::transcode_needs_restart(false, &Running, None, 0, 6));
+        // A run the fMP4 playlist started at the resume position (segment
+        // 541) is buffering: its own segments wait, segment 0 (Safari asks
+        // for it before seeking) or one far ahead restarts at once.
+        assert!(!super::transcode_needs_restart(
+            false, &Running, None, 541, 541, 6
+        ));
+        assert!(!super::transcode_needs_restart(
+            false, &Running, None, 541, 543, 6
+        ));
+        assert!(super::transcode_needs_restart(
+            false, &Running, None, 541, 0, 6
+        ));
+        assert!(super::transcode_needs_restart(
+            false, &Running, None, 541, 560, 6
+        ));
+        assert!(!super::transcode_needs_restart(
+            false, &Running, None, 0, 0, 6
+        ));
         // Inside the retained window (24 s at 6 s segments): wait.
         assert!(!super::transcode_needs_restart(
             false,
             &Running,
             Some(10),
+            0,
             14,
             6
         ));
@@ -2128,6 +2160,7 @@ mod tests {
             false,
             &Running,
             Some(10),
+            0,
             9,
             6
         ));
@@ -2135,6 +2168,7 @@ mod tests {
             false,
             &Running,
             Some(10),
+            0,
             15,
             6
         ));
@@ -2144,6 +2178,7 @@ mod tests {
             true,
             &Running,
             Some(10),
+            0,
             9,
             6
         ));
@@ -2151,6 +2186,7 @@ mod tests {
             true,
             &Running,
             Some(10),
+            0,
             15,
             6
         ));
