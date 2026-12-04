@@ -27,6 +27,7 @@ pub mod sdks {
     pub use remux_sdks::*;
 }
 mod addons;
+mod analytics;
 pub mod api;
 mod common;
 pub mod jellyfin_client;
@@ -253,12 +254,14 @@ pub async fn init_app(
     info!("starting remux {}", env!("CARGO_PKG_VERSION"));
     info!("config: {}", serde_json::to_string_pretty(&config).unwrap());
 
-    let conn = db::connect(
+    let conn = db::connect_with_mmap_size(
         config
             .database_url
             .as_deref()
             .expect("Config::resolve() must be called before init_app"),
         config.slow_query_threshold_ms,
+        config.sqlite_mmap_size,
+        config.sqlite_temp_store,
     )
     .await?;
 
@@ -299,6 +302,19 @@ pub async fn init_app(
             crate::playback::engine::detect_opencl_tonemap(device, &driver).await;
         tracing::info!(opencl_tonemap = opencl, "OpenCL tone mapping probed");
         crate::playback::hw_accel::set_opencl_tonemap_available(opencl);
+        if matches!(
+            enc_opts.hardware_acceleration_type,
+            Some(
+                remux_sdks::remux::HardwareAccelerationType::Qsv
+                    | remux_sdks::remux::HardwareAccelerationType::Vaapi
+            )
+        ) {
+            let hevc_10bit =
+                crate::playback::engine::detect_hevc_10bit_hw_decode(device, &driver)
+                    .await;
+            tracing::info!(hevc_10bit, "HEVC Main 10 hardware decode probed");
+            crate::playback::hw_accel::set_hevc_10bit_hw_decode(hevc_10bit);
+        }
         enc_opts.vaapi_driver = Some(driver);
         db::Settings::set_encoding_config(&conn, &enc_opts).await?;
     }
@@ -361,6 +377,10 @@ pub async fn init_app(
     ctx.signals
         .register(api::webhooks::WebhookSubscriber { ctx: ctx.clone() });
     ctx.signals
+        .register(services::playback_activity::PlaybackActivitySubscriber {
+            ctx: ctx.clone(),
+        });
+    ctx.signals
         .register(services::four_k_capability::FourKCapabilitySubscriber::new(
             ctx.clone(),
         ));
@@ -395,6 +415,8 @@ pub async fn init_app(
             .await?;
     }
 
+    analytics::spawn(ctx.clone());
+
     let state = AppState {
         ctx: ctx.clone(),
         tasks: task_service,
@@ -424,6 +446,7 @@ pub async fn init_app(
 
     let router = router
         .layer(on_error(log_api_error))
+        .layer(axum::middleware::from_fn(scope_request))
         .layer(
             tower_http::trace::TraceLayer::new_for_http()
                 .make_span_with(|_request: &axum::http::Request<axum::body::Body>| {
@@ -433,7 +456,12 @@ pub async fn init_app(
                     //     Some(q) => format!("{path}?{q}"),
                     //     None => path.to_string(),
                     // };
-                    tracing::info_span!("request", user = tracing::field::Empty)
+                    tracing::info_span!(
+                        "request",
+                        user = tracing::field::Empty,
+                        method = tracing::field::Empty,
+                        uri = tracing::field::Empty
+                    )
                 })
                 .on_request(|request: &axum::http::Request<axum::body::Body>, _span: &tracing::Span| {
                     let full = logging::loggable_uri(request.uri());
@@ -602,6 +630,15 @@ pub struct Config {
     /// Log queries that exceed this threshold in milliseconds. Defaults to 10 000 ms.
     #[serde(default = "default_slow_query_threshold_ms")]
     pub slow_query_threshold_ms: u64,
+    /// SQLite `mmap_size` in bytes (`SQLITE_MMAP_SIZE`). Defaults to 8 GiB; it
+    /// should be at least the size of the database file. `0` disables mmap.
+    #[serde(default = "default_sqlite_mmap_size")]
+    pub sqlite_mmap_size: u64,
+    /// SQLite `temp_store` (`SQLITE_TEMP_STORE`): `memory` (default) or `file`.
+    /// `file` lets large sorts spill to temp files in `SQLITE_TMPDIR` instead
+    /// of growing the heap. Any other value fails at startup.
+    #[serde(default)]
+    pub sqlite_temp_store: db::TempStore,
     /// Disable the DHT gossip socket. Useful when no Torznab sources are
     /// configured or when running in a restricted network environment.
     #[serde(default)]
@@ -640,6 +677,8 @@ pub struct Config {
     /// Base URL for remuxdb. When set, probe results are submitted after each live probe.
     #[serde(default = "default_remuxdb_url")]
     pub remuxdb_url: Option<String>,
+    /// Days of activity log kept (`ACTIVITY_LOG_RETENTION_DAYS`, default 90),
+    /// trimmed daily by Clean Cache Directory. `0` keeps every entry.
     #[serde(default = "default_activity_log_retention_days")]
     pub activity_log_retention_days: u32,
     #[serde(default = "default_jellyfin_version")]
@@ -660,6 +699,33 @@ pub struct Config {
     /// tracing spans to. `None` (the default) disables tracing export
     /// entirely — normal log output is unaffected either way.
     pub otlp_endpoint: Option<String>,
+    /// Anonymous analytics (`ANALYTICS_ENABLED`), sent once a day: server id, version,
+    /// OS/arch and the number of movies, series and tracks. On by default.
+    #[serde(default = "default_analytics_enabled")]
+    pub analytics_enabled: bool,
+    /// Where the analytics are sent (`ANALYTICS_ENDPOINT`).
+    #[serde(default = "default_analytics_endpoint")]
+    pub analytics_endpoint: String,
+}
+
+/// Off in this crate's unit tests, so they never ping the real endpoint.
+fn default_analytics_enabled() -> bool {
+    !cfg!(test)
+}
+
+fn default_analytics_endpoint() -> String {
+    "https://analytics.1632022.xyz/api/event".to_string()
+}
+
+impl Config {
+    /// The analytics endpoint, or `None` when analytics are off. Test and
+    /// benchmark harnesses (`disable_startup_tasks`) never send it.
+    pub fn analytics_url(&self) -> Option<String> {
+        (self.analytics_enabled && !self.disable_startup_tasks).then(|| {
+            self.analytics_endpoint
+                .clone()
+        })
+    }
 }
 
 fn default_jellyfin_version() -> String {
@@ -700,6 +766,10 @@ fn default_bgutil_script_path() -> std::path::PathBuf {
 
 fn default_slow_query_threshold_ms() -> u64 {
     10_000
+}
+
+fn default_sqlite_mmap_size() -> u64 {
+    db::DEFAULT_MMAP_SIZE
 }
 
 fn ensure_writable_directory(path: &std::path::Path) -> std::io::Result<()> {
@@ -805,6 +875,8 @@ impl Default for Config {
             port: default_port(),
             torrent_http_port: default_torrent_http_port_opt(),
             slow_query_threshold_ms: default_slow_query_threshold_ms(),
+            sqlite_mmap_size: default_sqlite_mmap_size(),
+            sqlite_temp_store: db::TempStore::default(),
             disable_dht: false,
             disable_startup_tasks: false,
             torrent_peer_port: default_torrent_peer_port(),
@@ -819,6 +891,8 @@ impl Default for Config {
             log_file_max_files: default_log_file_max_files(),
             log_file_retention_days: default_log_file_retention_days(),
             otlp_endpoint: None,
+            analytics_enabled: default_analytics_enabled(),
+            analytics_endpoint: default_analytics_endpoint(),
         }
         .resolve()
     }
@@ -957,6 +1031,60 @@ where
     Some(tracing_opentelemetry::layer().with_tracer(tracer))
 }
 
+/// Field formatter that is a distinct type per layer. Every `fmt` layer
+/// stores a span's formatted fields in the span's extensions keyed by the
+/// formatter type, so layers sharing one type share (and append to) a single
+/// string: the file layer would write the stdout layer's ANSI escapes, and a
+/// field recorded after span creation (`user`) would be appended once per
+/// layer. A separate `ID` per layer gives each its own copy.
+struct LayerFields<const ID: u8>;
+
+impl<'writer, const ID: u8> fmt::FormatFields<'writer> for LayerFields<ID> {
+    fn format_fields<R: tracing_subscriber::field::RecordFields>(
+        &self,
+        writer: fmt::format::Writer<'writer>,
+        fields: R,
+    ) -> std::fmt::Result {
+        fmt::format::DefaultFields::new().format_fields(writer, fields)
+    }
+
+    fn add_fields(
+        &self,
+        current: &'writer mut fmt::FormattedFields<Self>,
+        fields: &tracing::span::Record<'_>,
+    ) -> std::fmt::Result {
+        if !current
+            .fields
+            .is_empty()
+        {
+            current
+                .fields
+                .push(' ');
+        }
+        self.format_fields(current.as_writer(), fields)
+    }
+}
+
+/// Plain-text (no ANSI) layer for the rolling log file, with its own field
+/// formatter so it never reuses the stdout layer's coloured span fields.
+fn file_fmt_layer<S, W>(writer: W) -> impl tracing_subscriber::Layer<S>
+where
+    S: tracing::Subscriber + for<'span> tracing_subscriber::registry::LookupSpan<'span>,
+    W: for<'w> fmt::MakeWriter<'w> + 'static,
+{
+    fmt::layer()
+        .fmt_fields(LayerFields::<1>)
+        .with_ansi(false)
+        // Daily rolling filenames are UTC; explicit UTC timestamps keep
+        // entries immediately after midnight on the matching date.
+        .with_timer(fmt::time::ChronoUtc::new("%+".to_string()))
+        .with_target(true)
+        .with_line_number(true)
+        .with_file(false)
+        .compact()
+        .with_writer(writer)
+}
+
 /// `otlp_endpoint`: when set (e.g. `http://jaeger-collector:4317`), tracing spans are
 /// also exported via OTLP — see `Config::otlp_endpoint`. Gated by the same
 /// `RUST_LOG`/`EnvFilter` as normal log output, so raising the level to see
@@ -985,18 +1113,7 @@ pub fn setup_logging(
             .max_log_files(max_log_files)
             .build(dir);
         match appender {
-            Ok(appender) => Some(
-                fmt::layer()
-                    .with_ansi(false)
-                    // Daily rolling filenames are UTC; explicit UTC timestamps keep
-                    // entries immediately after midnight on the matching date.
-                    .with_timer(fmt::time::ChronoUtc::new("%+".to_string()))
-                    .with_target(true)
-                    .with_line_number(true)
-                    .with_file(false)
-                    .compact()
-                    .with_writer(appender),
-            ),
+            Ok(appender) => Some(file_fmt_layer(appender)),
             Err(error) => {
                 eprintln!("Remux file logging unavailable; continuing with stdout only: {error}");
                 None
@@ -1013,6 +1130,7 @@ pub fn setup_logging(
     // start emitting close events too, at whatever level it happens to be
     // instrumented at (often its default of INFO).
     let refresh_span_layer = fmt::layer()
+        .fmt_fields(LayerFields::<2>)
         .with_timer(fmt::time::ChronoLocal::new("%H:%M:%S".to_string()))
         .with_target(true)
         .with_line_number(true)
@@ -1036,9 +1154,43 @@ pub fn setup_logging(
         .ok(); // try_init + ok() so tests don't panic on repeated calls
 }
 
+tokio::task_local! {
+    /// Method and URI of the request being handled, so a server error can
+    /// name the request that failed without putting the URI on every log line.
+    static REQUEST: (axum::http::Method, axum::http::Uri);
+}
+
+async fn scope_request(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let current = (
+        request
+            .method()
+            .clone(),
+        request
+            .uri()
+            .clone(),
+    );
+    REQUEST
+        .scope(current, next.run(request))
+        .await
+}
+
+fn record_request_on_span() {
+    let _ = REQUEST.try_with(|(method, uri)| {
+        let span = tracing::Span::current();
+        span.record("method", tracing::field::display(method));
+        span.record("uri", tracing::field::display(logging::loggable_uri(uri)));
+    });
+}
+
 fn log_api_error(err: &axum_anyhow::ApiError) {
     let status = err.status();
     let is_server_error = status.is_server_error();
+    if is_server_error {
+        record_request_on_span();
+    }
     if let Some(cause) = err.error() {
         if is_server_error {
             error!(
@@ -1071,6 +1223,150 @@ fn log_api_error(err: &axum_anyhow::ApiError) {
             detail = %err.detail(),
             "api error"
         );
+    }
+}
+
+#[cfg(test)]
+mod api_error_log_tests {
+    use super::{log_api_error, scope_request};
+    use axum::http::StatusCode;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Capture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap()
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+        type Writer = Capture;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    #[test]
+    fn file_log_has_plain_fields_and_one_user() {
+        use super::{LayerFields, file_fmt_layer};
+        use tracing_subscriber::{fmt, layer::SubscriberExt};
+
+        let file = Capture::default();
+        // Same layer stack as `setup_logging`: an ANSI stdout layer, the
+        // file layer and the refresh-span layer all see the same spans.
+        let subscriber = tracing_subscriber::registry()
+            .with(
+                fmt::layer()
+                    .with_ansi(true)
+                    .with_writer(Capture::default())
+                    .compact(),
+            )
+            .with(file_fmt_layer(file.clone()))
+            .with(
+                fmt::layer()
+                    .fmt_fields(LayerFields::<2>)
+                    .with_ansi(true)
+                    .with_writer(Capture::default())
+                    .compact(),
+            );
+        tracing::subscriber::with_default(subscriber, || {
+            let span = tracing::info_span!("request", user = tracing::field::Empty);
+            let _guard = span.enter();
+            span.record("user", "alice");
+            tracing::info!("hello");
+        });
+        let out = String::from_utf8(
+            file.0
+                .lock()
+                .unwrap()
+                .clone(),
+        )
+        .unwrap();
+        assert!(!out.contains('\u{1b}'), "escape codes in file log: {out:?}");
+        assert_eq!(
+            out.matches("user=")
+                .count(),
+            1,
+            "{out:?}"
+        );
+    }
+
+    async fn logged(status: StatusCode) -> String {
+        use tower::ServiceExt;
+        use tracing::Instrument;
+
+        let capture = Capture::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(capture.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .finish();
+        let _default = tracing::subscriber::set_default(subscriber);
+        let router = axum::Router::new()
+            .route(
+                "/Items",
+                axum::routing::get(move || async move {
+                    let err = axum_anyhow::ApiError::builder()
+                        .status(status)
+                        .build();
+                    log_api_error(&err);
+                    err
+                }),
+            )
+            .layer(axum::middleware::from_fn(scope_request));
+        let request = axum::http::Request::builder()
+            .uri("/Items?ParentId=1&api_key=secret")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let span = tracing::info_span!(
+            "request",
+            user = tracing::field::Empty,
+            method = tracing::field::Empty,
+            uri = tracing::field::Empty
+        );
+        let response = router
+            .oneshot(request)
+            .instrument(span)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status);
+        String::from_utf8(
+            capture
+                .0
+                .lock()
+                .unwrap()
+                .clone(),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn server_errors_log_the_request_method_and_redacted_uri() {
+        let line = logged(StatusCode::INTERNAL_SERVER_ERROR).await;
+        assert!(line.contains("method=GET"), "{line}");
+        assert!(
+            line.contains("uri=/Items?ParentId=1&api_key=<redacted>"),
+            "{line}"
+        );
+        assert!(!line.contains("secret"), "{line}");
+    }
+
+    #[tokio::test]
+    async fn client_errors_do_not_log_the_request_uri() {
+        let line = logged(StatusCode::NOT_FOUND).await;
+        assert!(line.contains("api error"), "{line}");
+        assert!(!line.contains("uri="), "{line}");
     }
 }
 

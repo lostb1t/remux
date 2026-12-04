@@ -20,12 +20,18 @@ static ADDON_RATE_LIMITS: OnceLock<
     std::sync::Mutex<HashMap<Uuid, sdks::SharedRateLimit>>,
 > = OnceLock::new();
 
+/// Requests a second sent to TMDB, below the limit of about 50 a second it
+/// documents per IP address.
+pub(crate) const TMDB_REQUESTS_PER_SECOND: u32 = 40;
+
 /// TMDB clients are built in a few independent paths. They must still share
 /// one cooldown, otherwise concurrent metadata refreshes each evade a 429 by
-/// constructing their own client.
+/// constructing their own client. The same value paces them: a refresh fans
+/// out over items, seasons and languages at once, and those bursts are what
+/// drew TMDB's 429s and the retries after them.
 pub(crate) fn tmdb_rate_limit() -> sdks::SharedRateLimit {
     TMDB_RATE_LIMIT
-        .get_or_init(sdks::SharedRateLimit::new)
+        .get_or_init(|| sdks::SharedRateLimit::paced(TMDB_REQUESTS_PER_SECOND))
         .clone()
 }
 
@@ -338,6 +344,37 @@ impl HideConsole for std::process::Command {
 impl HideConsole for tokio::process::Command {
     fn hide_console(&mut self) -> &mut Self {
         self
+    }
+}
+
+#[cfg(test)]
+mod tmdb_pace_tests {
+    use super::*;
+
+    /// Five TMDB requests in a row take at least four slots. Other tests
+    /// share the pace, which only makes them take longer.
+    #[tokio::test]
+    async fn tmdb_requests_are_paced() {
+        let tmdb = httpmock::MockServer::start();
+        let providers = tmdb.mock(|when, then| {
+            when.path("/tv/1/watch/providers");
+            then.status(200)
+                .json_body(serde_json::json!({ "id": 1, "results": {} }));
+        });
+        let client = tmdb_client_from_config(&Default::default(), &tmdb.base_url())
+            .expect("tmdb client");
+
+        let started = std::time::Instant::now();
+        for _ in 0..5 {
+            client
+                .execute(sdks::tmdb::TvWatchProvidersEndpoint { series_id: 1 })
+                .await
+                .unwrap();
+        }
+
+        providers.assert_hits(5);
+        let slot = std::time::Duration::from_secs(1) / TMDB_REQUESTS_PER_SECOND;
+        assert!(started.elapsed() >= slot * 4, "{:?}", started.elapsed());
     }
 }
 

@@ -97,7 +97,8 @@ impl PlaybackContext {
 }
 
 /// Every client progress report, kept separate from PlaybackProgress because
-/// that signal intentionally represents pause transitions for integrations.
+/// that signal intentionally represents pause and resume transitions for
+/// integrations.
 #[derive(Debug, Clone)]
 pub struct PlaybackPosition {
     pub context: PlaybackContext,
@@ -172,9 +173,22 @@ pub struct RemoteCommandInfo {
     pub data: serde_json::Value,
 }
 
+/// A task finished running. Not sent for a task that was stopped.
+#[derive(Debug, Clone)]
+pub struct TaskCompletedInfo {
+    pub task_key: String,
+    pub task_name: String,
+    pub category: String,
+    pub status: crate::db::TaskResultStatus,
+    pub start_at: chrono::NaiveDateTime,
+    pub end_at: chrono::NaiveDateTime,
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub enum Event {
     PlaybackStarted(PlaybackContext),
+    /// A pause, or a resume of a paused playback, told apart by `is_paused`.
     PlaybackProgress(PlaybackContext),
     PlaybackPosition(PlaybackPosition),
     PlaybackStopped(PlaybackContext),
@@ -191,6 +205,7 @@ pub enum Event {
     RemotePlay(RemotePlayInfo),
     RemotePlaystate(RemotePlaystateInfo),
     RemoteCommand(RemoteCommandInfo),
+    TaskCompleted(TaskCompletedInfo),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -212,6 +227,7 @@ pub enum EventType {
     RemotePlay,
     RemotePlaystate,
     RemoteCommand,
+    TaskCompleted,
 }
 
 impl Event {
@@ -234,6 +250,7 @@ impl Event {
             Event::RemotePlay(_) => EventType::RemotePlay,
             Event::RemotePlaystate(_) => EventType::RemotePlaystate,
             Event::RemoteCommand(_) => EventType::RemoteCommand,
+            Event::TaskCompleted(_) => EventType::TaskCompleted,
         }
     }
 }
@@ -326,7 +343,7 @@ impl Signals {
     }
 }
 
-fn backoff_seconds(attempt: u32) -> u64 {
+pub(crate) fn backoff_seconds(attempt: u32) -> u64 {
     (30 * 2u64.pow(
         attempt
             .saturating_sub(1)

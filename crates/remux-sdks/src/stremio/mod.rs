@@ -97,6 +97,14 @@ pub struct Manifest {
     pub catalogs: Vec<Catalog>,
     pub id_prefixes: Option<Vec<String>>,
     pub logo: Option<String>,
+    pub behavior_hints: Option<ManifestBehaviorHints>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManifestBehaviorHints {
+    #[serde(default)]
+    pub epg_provider: bool,
 }
 
 impl Manifest {
@@ -258,6 +266,63 @@ impl Endpoint for CatalogEndpoint {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CatalogResponse {
     pub metas: Vec<Meta>,
+}
+
+#[derive(Debug, Clone)]
+pub struct GuideEndpoint {
+    pub catalog_id: String,
+    pub date: chrono::NaiveDate,
+    pub skip: Option<usize>,
+}
+
+impl Endpoint for GuideEndpoint {
+    type Output = GuideResponse;
+
+    fn path(&self) -> String {
+        let mut path = format!("/catalog/tv/{}/date={}", self.catalog_id, self.date);
+        if let Some(skip) = self.skip {
+            path.push_str(&format!("&skip={skip}"));
+        }
+        path.push_str(".json");
+        path
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GuideResponse {
+    pub metas_detailed: Vec<GuideChannel>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GuideChannel {
+    pub id: String,
+    #[serde(default)]
+    pub videos: Vec<GuideProgram>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GuideProgram {
+    pub id: String,
+    pub title: Option<String>,
+    pub name: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_guide_time")]
+    pub start_time: Option<DateTime<Utc>>,
+    #[serde(default, deserialize_with = "deserialize_guide_time")]
+    pub end_time: Option<DateTime<Utc>>,
+    pub overview: Option<String>,
+    pub thumbnail: Option<String>,
+    #[serde(default)]
+    pub genres: Vec<String>,
+}
+
+fn deserialize_guide_time<'de, D>(de: D) -> Result<Option<DateTime<Utc>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<serde_json::Value>::deserialize(de)?
+        .and_then(|value| serde_json::from_value(value).ok()))
 }
 
 // #[skip_serializing_none]
@@ -555,6 +620,12 @@ pub enum ReleaseInfo {
     Ongoing { start: i32 },
     /// Series has ended (e.g. `"2016-2025"`).
     Ended { start: i32, end: i32 },
+    /// A live TV listing that is on air now (`"LIVE"`), sent by addons that
+    /// give no `released` time.
+    Live,
+    /// A listing's start time, sent by addons that give no `released` time
+    /// (e.g. `"29 Nov 2026 · 10:30 UTC"` or an RFC 3339 timestamp).
+    StartsAt(DateTime<Utc>),
 }
 
 impl ReleaseInfo {
@@ -564,6 +635,32 @@ impl ReleaseInfo {
             _ => None,
         }
     }
+}
+
+/// A start time written as text: RFC 3339, or a day, month name, year and
+/// UTC time with any separator between date and time
+/// (`"29 Nov 2026 · 10:30 UTC"`).
+fn parse_release_datetime(s: &str) -> Option<DateTime<Utc>> {
+    let s = s.trim();
+    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
+        return Some(dt.with_timezone(&Utc));
+    }
+    let words: Vec<&str> = s
+        .split(|c: char| c.is_whitespace() || c == '·' || c == ',' || c == '|')
+        .filter(|w| !w.is_empty())
+        .collect();
+    let [day, month, year, time, rest @ ..] = words.as_slice() else {
+        return None;
+    };
+    if !matches!(rest, [] | ["UTC"] | ["GMT"] | ["Z"]) {
+        return None;
+    }
+    chrono::NaiveDateTime::parse_from_str(
+        &format!("{day} {month} {year} {time}"),
+        "%d %b %Y %H:%M",
+    )
+    .ok()
+    .map(|dt| dt.and_utc())
 }
 
 impl<'de> serde::Deserialize<'de> for ReleaseInfo {
@@ -580,6 +677,15 @@ impl<'de> serde::Deserialize<'de> for ReleaseInfo {
             Raw::Int(n) => return Ok(ReleaseInfo::Year(n)),
             Raw::Str(s) => s,
         };
+
+        if s.trim()
+            .eq_ignore_ascii_case("live")
+        {
+            return Ok(ReleaseInfo::Live);
+        }
+        if let Some(start) = parse_release_datetime(&s) {
+            return Ok(ReleaseInfo::StartsAt(start));
+        }
 
         // Normalize en dash (U+2013) and em dash (U+2014) to ASCII hyphen.
         let s = s
@@ -1121,6 +1227,19 @@ pub struct BehaviorHints {
     pub not_web_ready: Option<bool>,
     pub video_size: Option<i64>,
     pub media_info: Option<crate::remuxdb::MediaInfo>,
+    /// Stremio's `proxyHeaders`: headers a proxy should send when fetching
+    /// this stream's URL, and headers to forward from its response.
+    pub proxy_headers: Option<ProxyHeaders>,
+}
+
+#[skip_serializing_none]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyHeaders {
+    #[serde(default)]
+    pub request: HashMap<String, String>,
+    #[serde(default)]
+    pub response: HashMap<String, String>,
 }
 
 /// AIOStreams extension: torrent sub-object within `streamData`.
@@ -1568,6 +1687,34 @@ mod tests {
         let ri: ReleaseInfo = serde_json::from_str(r#""2016""#).unwrap();
         assert_eq!(ri, ReleaseInfo::Year(2016));
         assert_eq!(ri.end_year(), None);
+    }
+
+    #[test]
+    fn release_info_live() {
+        let ri: ReleaseInfo = serde_json::from_str(r#""LIVE""#).unwrap();
+        assert_eq!(ri, ReleaseInfo::Live);
+        let ri: ReleaseInfo = serde_json::from_str(r#"" live ""#).unwrap();
+        assert_eq!(ri, ReleaseInfo::Live);
+    }
+
+    #[test]
+    fn release_info_start_time() {
+        let at = |s: &str| {
+            serde_json::from_value::<ReleaseInfo>(serde_json::Value::String(s.into()))
+                .unwrap()
+        };
+        let expected = ReleaseInfo::StartsAt(
+            "2026-11-29T10:30:00Z"
+                .parse()
+                .unwrap(),
+        );
+        assert_eq!(at("29 Nov 2026 · 10:30 UTC"), expected);
+        assert_eq!(at("29 Nov 2026 10:30"), expected);
+        assert_eq!(at("2026-11-29T10:30:00Z"), expected);
+        assert_eq!(at("2026-11-29T11:30:00+01:00"), expected);
+        // Years and ranges stay what they were.
+        assert_eq!(at("2016"), ReleaseInfo::Year(2016));
+        assert_eq!(at("2016-"), ReleaseInfo::Ongoing { start: 2016 });
     }
 
     #[test]

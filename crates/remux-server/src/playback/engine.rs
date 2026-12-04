@@ -24,6 +24,35 @@ use super::{
     session::{SegmentContainer, TranscodeSession, TranscodeState},
 };
 
+/// Assumed source video bitrate when the probe couldn't tell (live feeds,
+/// failed probes). Hardware encoders treat `-b:v` as a target, so without
+/// this a high client cap (100+ Mbps on a LAN) would become the encode rate.
+const UNKNOWN_SOURCE_VIDEO_BITRATE: u32 = 5_000_000;
+
+/// Pick the video bitrate for a transcode: the lowest of the source bitrate
+/// (or `UNKNOWN_SOURCE_VIDEO_BITRATE` when unknown), the client's requested
+/// `VideoBitRate` and its `MaxStreamingBitrate`. Zero, negative and
+/// out-of-range values are treated as unknown.
+pub(crate) fn effective_video_bitrate(
+    source_bitrate: Option<i64>,
+    requested_bitrate: Option<i64>,
+    max_bitrate: Option<i64>,
+) -> u32 {
+    let known = |value: Option<i64>| {
+        value
+            .and_then(|value| u32::try_from(value).ok())
+            .filter(|&value| value > 0)
+    };
+    [
+        known(source_bitrate).unwrap_or(UNKNOWN_SOURCE_VIDEO_BITRATE),
+        known(requested_bitrate).unwrap_or(u32::MAX),
+        known(max_bitrate).unwrap_or(u32::MAX),
+    ]
+    .into_iter()
+    .min()
+    .unwrap_or(UNKNOWN_SOURCE_VIDEO_BITRATE)
+}
+
 pub async fn detect_hardware_acceleration() -> HardwareAccelerationType {
     let detected = probe_hw_accel().await;
     info!(hw_accel = ?detected, "Hardware acceleration detected");
@@ -136,6 +165,125 @@ pub async fn detect_opencl_tonemap(vaapi_device: &str, vaapi_driver: &str) -> bo
         Err(e) => {
             warn!("Could not probe OpenCL device: {e}");
             false
+        }
+    }
+}
+
+/// Probe whether the VAAPI device decodes HEVC Main 10, which Intel Gen9 and
+/// older GPUs can't. Encodes a few 10-bit frames with libx265 and decodes them
+/// with the same `-hwaccel vaapi` + `scale_vaapi` shape a transcode uses: when
+/// the GPU can't decode them, ffmpeg falls back to CPU frames that
+/// `scale_vaapi` rejects, and exits with an error. Returns true when the
+/// sample can't be made (no libx265), leaving hardware decode the default.
+pub async fn detect_hevc_10bit_hw_decode(
+    vaapi_device: &str,
+    vaapi_driver: &str,
+) -> bool {
+    use tokio::io::AsyncWriteExt;
+
+    let device = if vaapi_device.is_empty() {
+        "/dev/dri/renderD128"
+    } else {
+        vaapi_device
+    };
+    let driver_opt = if vaapi_driver.is_empty() {
+        String::new()
+    } else {
+        format!(",driver={vaapi_driver}")
+    };
+
+    let sample = match tokio::process::Command::new(crate::tools::ffmpeg())
+        .args([
+            "-v",
+            "error",
+            "-hide_banner",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=320x240:r=24",
+            "-frames:v",
+            "3",
+            "-c:v",
+            "libx265",
+            "-pix_fmt",
+            "yuv420p10le",
+            "-x265-params",
+            "log-level=none",
+            "-f",
+            "hevc",
+            "-",
+        ])
+        .hide_console()
+        .output()
+        .await
+    {
+        Ok(o)
+            if o.status
+                .success()
+                && !o
+                    .stdout
+                    .is_empty() =>
+        {
+            o.stdout
+        }
+        Ok(_) => return true,
+        Err(e) => {
+            warn!("Could not make an HEVC Main 10 sample: {e}");
+            return true;
+        }
+    };
+
+    let mut child = match tokio::process::Command::new(crate::tools::ffmpeg())
+        .args([
+            "-v",
+            "error",
+            "-hide_banner",
+            "-init_hw_device",
+            &format!("vaapi=va:{device}{driver_opt}"),
+            "-filter_hw_device",
+            "va",
+            "-hwaccel",
+            "vaapi",
+            "-hwaccel_output_format",
+            "vaapi",
+            "-f",
+            "hevc",
+            "-i",
+            "-",
+            "-vf",
+            "scale_vaapi=format=nv12",
+            "-f",
+            "null",
+            "-",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .hide_console()
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            warn!("Could not probe HEVC Main 10 hardware decode: {e}");
+            return true;
+        }
+    };
+    if let Some(mut stdin) = child
+        .stdin
+        .take()
+    {
+        let _ = stdin
+            .write_all(&sample)
+            .await;
+    }
+    match child
+        .wait()
+        .await
+    {
+        Ok(status) => status.success(),
+        Err(e) => {
+            warn!("Could not probe HEVC Main 10 hardware decode: {e}");
+            true
         }
     }
 }
@@ -450,6 +598,8 @@ fn hls_keyframe_args(
 /// Parameters for starting a new HLS transcode job.
 pub struct TranscodeParams {
     pub input_url: String,
+    /// The probe found the input to be HLS, whatever its URL says.
+    pub input_is_hls: bool,
     pub output_dir: PathBuf,
     pub video_codec: CodecTarget,
     pub audio_codec: CodecTarget,
@@ -477,9 +627,10 @@ pub struct TranscodeParams {
     /// HEVC sample-entry tag (`hvc1`/`hev1`) resolved from the client's
     /// DeviceProfile; see `DeviceProfileExt::hevc_copy_tag`.
     pub hevc_copy_tag: Option<String>,
-    /// Copied HEVC goes into MPEG-TS segments instead of fMP4; see
-    /// `SegmentContainer::for_codecs`.
-    pub hevc_in_ts: bool,
+    /// The segment container chosen from the client's profile, or `None`
+    /// for the HEVC rule of `SegmentContainer::for_codecs`; see
+    /// `TranscodeSession::segment_container`.
+    pub segment_container: Option<SegmentContainer>,
     /// Frame rate of the source video, used to size the GOP of encoders that
     /// ignore forced keyframes; see `hls_keyframe_args`.
     pub source_frame_rate: Option<f32>,
@@ -514,6 +665,7 @@ impl Default for TranscodeParams {
     fn default() -> Self {
         Self {
             input_url: String::new(),
+            input_is_hls: false,
             output_dir: PathBuf::new(),
             video_codec: CodecTarget::Copy,
             audio_codec: CodecTarget::Transcode("aac".into()),
@@ -533,7 +685,7 @@ impl Default for TranscodeParams {
             source_video_codec: None,
             source_audio_codec: None,
             hevc_copy_tag: None,
-            hevc_in_ts: false,
+            segment_container: None,
             source_frame_rate: None,
             accelerator: Box::new(NoAccel),
             source_video_range_type: None,
@@ -641,8 +793,9 @@ fn build_vaapi_main_video(
 
 /// True when the pipeline keeps frames in GPU memory end to end on QSV or
 /// plain VAAPI — both decode via `-hwaccel vaapi`. Only an explicit software
-/// tone map pulls frames onto the CPU; every other HDR treatment stays
-/// resident for scale/tone-map purposes. This is *not* the right check for
+/// tone map, or a source decoded in software because the GPU can't decode it
+/// (`Accelerator::decodes_in_software`), puts frames on the CPU; every other
+/// HDR treatment stays resident for scale/tone-map purposes. This is *not* the right check for
 /// subtitle burn-in GPU residency — `overlay_qsv` has no VAAPI equivalent, so
 /// that decision uses `Accelerator::supports_gpu_resident_overlay` instead,
 /// which stays QSV-only.
@@ -651,6 +804,7 @@ fn hw_gpu_resident(accel: &dyn Accelerator, treatment: HdrTreatment) -> bool {
         accel.as_type(),
         HardwareAccelerationType::Qsv | HardwareAccelerationType::Vaapi
     ) && treatment != HdrTreatment::SwTonemap
+        && !accel.decodes_in_software()
 }
 
 /// Build the main video processing chain for a CPU-based subtitle overlay.
@@ -728,6 +882,9 @@ fn is_hdr(range_type: Option<&VideoRangeType>) -> bool {
             | Some(VideoRangeType::Dovi)
             | Some(VideoRangeType::DoviWithHdr10)
             | Some(VideoRangeType::DoviWithHlg)
+            | Some(VideoRangeType::DoviWithEl)
+            | Some(VideoRangeType::DoviWithHdr10Plus)
+            | Some(VideoRangeType::DoviWithElHdr10Plus)
     )
 }
 
@@ -768,10 +925,20 @@ fn is_hls_input_url(input_url: &str) -> bool {
 /// can leave proxied master playlists waiting indefinitely before the first
 /// rendition is opened.
 pub(crate) fn ffmpeg_http_input_args(input_url: &str) -> &'static [&'static str] {
+    ffmpeg_http_input_args_for(input_url, false)
+}
+
+/// `ffmpeg_http_input_args`, for an input the probe already found to be HLS
+/// (`input_is_hls`) though its URL doesn't say so, such as a relay URL that
+/// redirects to the playlist.
+fn ffmpeg_http_input_args_for(
+    input_url: &str,
+    input_is_hls: bool,
+) -> &'static [&'static str] {
     match url::Url::parse(input_url) {
         Ok(url)
             if matches!(url.scheme(), "http" | "https")
-                && is_hls_input_url(input_url) =>
+                && (input_is_hls || is_hls_input_url(input_url)) =>
         {
             &["-http_persistent", "0"]
         }
@@ -787,8 +954,12 @@ pub(crate) fn ffmpeg_http_input_args(input_url: &str) -> &'static [&'static str]
     }
 }
 
-fn add_hls_extension_compat_args(args: &mut Vec<String>, input_url: &str) {
-    if is_hls_input_url(input_url) {
+fn add_hls_extension_compat_args(
+    args: &mut Vec<String>,
+    input_url: &str,
+    input_is_hls: bool,
+) {
+    if input_is_hls || is_hls_input_url(input_url) {
         args.extend([
             "-allowed_extensions".into(),
             "ALL".into(),
@@ -840,15 +1011,32 @@ pub(crate) fn build_hls_args(params: &TranscodeParams) -> Vec<String> {
     let video_encoder = VideoEncoder::for_target(&params.video_codec, accel);
     // fMP4 (fragmented MP4) is required for HEVC on iOS Safari per Apple's HLS
     // authoring specification.  MPEG-TS cannot carry HEVC correctly in HLS.
-    // Shared with TranscodeSession so segment paths and playlists agree.
-    let segment_container = SegmentContainer::for_codecs(
-        video_encoder.is_copy(),
-        params
+    // Other output goes in fMP4 when the client's profile prefers it. Shared
+    // with TranscodeSession so segment paths and playlists agree.
+    let segment_container = params
+        .segment_container
+        .unwrap_or_else(|| {
+            SegmentContainer::for_codecs(
+                video_encoder.is_copy(),
+                params
+                    .source_video_codec
+                    .as_deref(),
+                false,
+            )
+        });
+    let use_fmp4 = segment_container == SegmentContainer::Fmp4;
+    // The HEVC sample-entry tag and Dolby Vision handling below only apply to
+    // an HEVC copy into fMP4.
+    let is_hevc_copy = use_fmp4
+        && video_encoder.is_copy()
+        && params
             .source_video_codec
-            .as_deref(),
-        params.hevc_in_ts,
-    );
-    let is_hevc_copy = segment_container == SegmentContainer::Fmp4;
+            .as_deref()
+            .and_then(|s| {
+                s.parse::<VideoCodec>()
+                    .ok()
+            })
+            .is_some_and(|c| c.is_hevc());
 
     let ffmpeg_audio_codec = match params.audio_codec {
         CodecTarget::Copy => {
@@ -919,10 +1107,10 @@ pub(crate) fn build_hls_args(params: &TranscodeParams) -> Vec<String> {
         ]);
     }
 
-    add_hls_extension_compat_args(&mut args, &params.input_url);
+    add_hls_extension_compat_args(&mut args, &params.input_url, params.input_is_hls);
 
     args.extend(
-        ffmpeg_http_input_args(&params.input_url)
+        ffmpeg_http_input_args_for(&params.input_url, params.input_is_hls)
             .iter()
             .map(|s| (*s).into()),
     );
@@ -1127,13 +1315,10 @@ pub(crate) fn build_hls_args(params: &TranscodeParams) -> Vec<String> {
             ]);
             // Strip embedded Dolby Vision RPU NALs only when the source is actually DoVi;
             // dovi_rpu only supports hevc/av1 and will crash ffmpeg on any other codec.
-            let is_dovi = matches!(
-                params.source_video_range_type,
-                Some(VideoRangeType::Dovi)
-                    | Some(VideoRangeType::DoviWithHdr10)
-                    | Some(VideoRangeType::DoviWithHlg)
-                    | Some(VideoRangeType::DoviWithSdr)
-            );
+            let is_dovi = params
+                .source_video_range_type
+                .as_ref()
+                .is_some_and(VideoRangeType::is_dolby_vision);
             if is_dovi {
                 args.extend(["-bsf:v".into(), "dovi_rpu=strip=1".into()]);
             }
@@ -1182,7 +1367,7 @@ pub(crate) fn build_hls_args(params: &TranscodeParams) -> Vec<String> {
     let playlist = params
         .output_dir
         .join("main.m3u8");
-    let seg_ext = if is_hevc_copy { "m4s" } else { "ts" };
+    let seg_ext = if use_fmp4 { "m4s" } else { "ts" };
     let segment = params
         .output_dir
         .join(format!("segment_%05d.{}", seg_ext));
@@ -1230,8 +1415,9 @@ pub(crate) fn build_hls_args(params: &TranscodeParams) -> Vec<String> {
         ]);
     }
 
-    if is_hevc_copy {
+    if use_fmp4 {
         // Apple HLS spec: HEVC must be delivered in fMP4/CMAF segments, not MPEG-TS.
+        // Other video goes in fMP4 when the client prefers it.
         // Use just the filename for init; ffmpeg places it alongside the segments.
         //
         // -start_at_zero: shifts all timestamps so the first DTS = 0.
@@ -1376,6 +1562,12 @@ pub async fn start_transcode(
 
         loop {
             let args = build_hls_args(&params);
+            // Whether this run decodes on the GPU. Software tone mapping and a
+            // CPU subtitle overlay already decode on the CPU, so a failure
+            // there has no GPU decode to drop.
+            let hw_decoded = args
+                .iter()
+                .any(|a| a == "-hwaccel");
             debug!(
                 "ffmpeg args: {}",
                 crate::playback::probe::redact_urls_in(&args.join(" "))
@@ -1439,7 +1631,27 @@ pub async fn start_transcode(
                 .accelerator
                 .is_hw();
 
-            // If HW accel caused the failure, retry once with software encoding.
+            // If HW accel caused the failure, first retry with software decode
+            // and hardware encode (a source the GPU can't decode, which
+            // `hw_accel::for_source` didn't know about), then once with
+            // software encoding.
+            if !sw_fallback
+                && using_hw
+                && hw_decoded
+                && matches!(&result, Some(Ok(s)) if !s.success())
+                && params
+                    .accelerator
+                    .decode_in_software()
+            {
+                warn!(
+                    accel = ?params.accelerator.as_type(),
+                    stderr = stderr_out.trim(),
+                    "HW-accelerated transcode failed — retrying with software decoding"
+                );
+                let _ = tokio::fs::remove_dir_all(&params.output_dir).await;
+                let _ = tokio::fs::create_dir_all(&params.output_dir).await;
+                continue;
+            }
             if !sw_fallback
                 && using_hw
                 && matches!(&result, Some(Ok(s)) if !s.success())
@@ -1561,6 +1773,8 @@ pub async fn start_transcode(
 /// Parameters for a progressive (non-HLS) transcode that streams to stdout.
 pub struct ProgressiveTranscodeParams {
     pub input_url: String,
+    /// See `TranscodeParams::input_is_hls`.
+    pub input_is_hls: bool,
     pub container: String, // "mp4", "ts", "mkv", "webm"
     pub video_codec: CodecTarget,
     pub audio_codec: CodecTarget,
@@ -1714,8 +1928,9 @@ pub(crate) fn build_progressive_args(
         "-probesize".into(),
         "5000000".into(),
     ];
+    add_hls_extension_compat_args(&mut args, &params.input_url, params.input_is_hls);
     args.extend(
-        ffmpeg_http_input_args(&params.input_url)
+        ffmpeg_http_input_args_for(&params.input_url, params.input_is_hls)
             .iter()
             .map(|s| (*s).into()),
     );
@@ -2057,7 +2272,6 @@ pub fn generate_variant_playlist(
     let runtime_ticks = session.runtime_ticks;
     let segment_length = session.segment_length;
     let play_session_id = &session.id;
-    let start_time_secs = session.start_time_secs;
     let use_fmp4 = session.use_fmp4();
     // fMP4 segments require HLS version 7; standard TS segments need version 6.
     let version = if use_fmp4 { 7u32 } else { 6u32 };
@@ -2113,17 +2327,12 @@ pub fn generate_variant_playlist(
     buf.push_str(&format!("#EXT-X-VERSION:{}\n", version));
     buf.push_str(&format!("#EXT-X-TARGETDURATION:{}\n", target_duration));
     buf.push_str("#EXT-X-MEDIA-SEQUENCE:0\n");
-    // EXT-X-START is only useful for TS segments: for fMP4 the synthetic playlist
-    // always starts at segment_00000 (no -start_number offset) and the Jellyfin
-    // Web client drives seeking via video.currentTime. Emitting EXT-X-START for
-    // fMP4 causes hls.js to attempt an in-buffer MSE seek on the very first
-    // segment, which triggers a decode error in browsers playing HEVC 10-bit.
-    if start_time_secs > 0 && !use_fmp4 {
-        buf.push_str(&format!(
-            "#EXT-X-START:TIME-OFFSET={:.6},PRECISE=YES\n",
-            start_time_secs as f64
-        ));
-    }
+    // No EXT-X-START: this playlist always describes the whole title from
+    // segment 0, and the client seeks by requesting the segment at its resume
+    // position (that request starts ffmpeg there). A start offset in the
+    // playlist makes a client that honours it request a segment that does not
+    // exist yet, and one that ignores it request segment 0 first and then seek
+    // — restarting the transcode twice.
     if use_fmp4 {
         buf.push_str(&format!(
             "#EXT-X-MAP:URI=\"init.mp4?PlaySessionId={}\"\n",
@@ -2289,6 +2498,9 @@ pub fn generate_master_playlist(session: &TranscodeSession) -> String {
             Some(VideoRangeType::Hdr10)
             | Some(VideoRangeType::Hdr10Plus)
             | Some(VideoRangeType::DoviWithHdr10)
+            | Some(VideoRangeType::DoviWithEl)
+            | Some(VideoRangeType::DoviWithHdr10Plus)
+            | Some(VideoRangeType::DoviWithElHdr10Plus)
             | Some(VideoRangeType::Dovi) => ",VIDEO-RANGE=PQ",
             Some(VideoRangeType::Hlg) | Some(VideoRangeType::DoviWithHlg) => {
                 ",VIDEO-RANGE=HLG"
@@ -2686,6 +2898,7 @@ mod tests {
     fn default_progressive() -> ProgressiveTranscodeParams {
         ProgressiveTranscodeParams {
             input_url: "http://localhost/test.mkv".into(),
+            input_is_hls: false,
             container: "mp4".into(),
             video_codec: "copy".into(),
             audio_codec: "aac".into(),
@@ -2716,6 +2929,79 @@ mod tests {
             h264_crf: 23,
             normalize_audio_loudness: false,
         }
+    }
+
+    #[test]
+    fn requested_bitrate_is_used_when_source_bitrate_is_missing() {
+        let bitrate = Some(effective_video_bitrate(None, Some(4_000_000), None));
+        assert_eq!(bitrate, Some(4_000_000));
+
+        let hls_args = build_hls_args(&TranscodeParams {
+            video_codec: "libx264".into(),
+            accelerator: Box::new(qsv()),
+            video_bitrate: bitrate,
+            ..default_hls(PathBuf::from("/tmp/test_hls_missing_source_bitrate"))
+        });
+        assert_eq!(arg_after(&hls_args, "-b:v"), Some("4000000"));
+
+        let progressive_args = build_progressive_args(&ProgressiveTranscodeParams {
+            video_codec: "libx264".into(),
+            accelerator: Box::new(qsv()),
+            video_bitrate: bitrate,
+            ..default_progressive()
+        });
+        assert_eq!(arg_after(&progressive_args, "-b:v"), Some("4000000"));
+    }
+
+    #[test]
+    fn source_bitrate_and_streaming_cap_are_preserved() {
+        assert_eq!(
+            effective_video_bitrate(Some(8_000_000), Some(4_000_000), Some(3_000_000)),
+            3_000_000
+        );
+        assert_eq!(
+            effective_video_bitrate(Some(2_000_000), Some(4_000_000), Some(3_000_000)),
+            2_000_000
+        );
+        assert_eq!(
+            effective_video_bitrate(Some(2_000_000), None, None),
+            2_000_000
+        );
+        // A known source above the default keeps its own rate.
+        assert_eq!(
+            effective_video_bitrate(Some(20_000_000), None, Some(150_000_000)),
+            20_000_000
+        );
+    }
+
+    #[test]
+    fn unknown_source_bitrate_assumes_the_default() {
+        // A high LAN cap must not become the encode target.
+        assert_eq!(
+            effective_video_bitrate(None, None, Some(150_000_000)),
+            UNKNOWN_SOURCE_VIDEO_BITRATE
+        );
+        assert_eq!(
+            effective_video_bitrate(None, None, None),
+            UNKNOWN_SOURCE_VIDEO_BITRATE
+        );
+        // A lower client cap still wins.
+        assert_eq!(
+            effective_video_bitrate(None, Some(10_000_000), Some(1_500_000)),
+            1_500_000
+        );
+    }
+
+    #[test]
+    fn non_positive_bitrates_are_ignored() {
+        assert_eq!(
+            effective_video_bitrate(Some(0), Some(-1), Some(0)),
+            UNKNOWN_SOURCE_VIDEO_BITRATE
+        );
+        assert_eq!(
+            effective_video_bitrate(Some(2_000_000), Some(-1), None),
+            2_000_000
+        );
     }
 
     #[test]
@@ -2818,7 +3104,7 @@ mod tests {
         let args = build_hls_args(&TranscodeParams {
             video_codec: "copy".into(),
             source_video_codec: Some("hevc".into()),
-            hevc_in_ts: true,
+            segment_container: Some(SegmentContainer::Ts),
             ..default_hls(PathBuf::from("/tmp/test_hevc_ts"))
         });
 
@@ -2832,8 +3118,29 @@ mod tests {
         );
 
         let mut session = hevc_session("copy", None);
-        session.hevc_in_ts = true;
+        session.segment_container = Some(SegmentContainer::Ts);
         assert!(!session.use_fmp4());
+    }
+
+    #[test]
+    fn hls_transcode_for_an_fmp4_client_writes_fmp4_segments() {
+        let args = build_hls_args(&TranscodeParams {
+            video_codec: "h264".into(),
+            source_video_codec: Some("hevc".into()),
+            segment_container: Some(SegmentContainer::Fmp4),
+            ..default_hls(PathBuf::from("/tmp/test_h264_fmp4"))
+        });
+        assert_eq!(arg_after(&args, "-hls_segment_type"), Some("fmp4"));
+        assert_eq!(
+            arg_after(&args, "-hls_fmp4_init_filename"),
+            Some("init.mp4")
+        );
+        // The HEVC sample-entry tag is for an HEVC copy only.
+        assert_eq!(arg_after(&args, "-tag:v"), None);
+        assert!(
+            args.iter()
+                .any(|a| a.contains("segment_") && a.ends_with(".m4s"))
+        );
     }
 
     #[test]
@@ -3028,7 +3335,8 @@ mod tests {
             audio_stream_index: None,
             audio_channels: None,
             source_audio_index: None,
-            hevc_in_ts: false,
+            segment_container: None,
+            input_is_hls: false,
             subtitle_stream_index: None,
             burn_subtitle: false,
             segment_length: 6,
@@ -3047,6 +3355,7 @@ mod tests {
             source_audio_codec: Some("aac".into()),
             hevc_copy_tag: tag.map(str::to_string),
             source_video_profile: Some("Main 10".into()),
+            source_video_bit_depth: None,
             source_video_level: Some(120.0),
             source_video_range_type: None,
             source_video_width: None,
@@ -3242,7 +3551,7 @@ mod tests {
     }
 
     #[test]
-    fn resumed_vod_playlist_advertises_start_offset_and_full_seek_map() {
+    fn a_resumed_vod_playlist_is_still_the_full_one_from_zero() {
         let session = TranscodeSession {
             id: "play-session".into(),
             user_id: Uuid::nil(),
@@ -3258,7 +3567,8 @@ mod tests {
             audio_stream_index: None,
             audio_channels: None,
             source_audio_index: None,
-            hevc_in_ts: false,
+            segment_container: None,
+            input_is_hls: false,
             subtitle_stream_index: None,
             burn_subtitle: false,
             segment_length: 6,
@@ -3277,6 +3587,7 @@ mod tests {
             source_audio_codec: Some("aac".into()),
             hevc_copy_tag: None,
             source_video_profile: None,
+            source_video_bit_depth: None,
             source_video_level: None,
             source_video_range_type: None,
             source_video_width: None,
@@ -3288,7 +3599,7 @@ mod tests {
 
         let playlist = generate_variant_playlist(&session, "");
 
-        assert!(playlist.contains("#EXT-X-START:TIME-OFFSET=30.000000,PRECISE=YES"));
+        assert!(!playlist.contains("#EXT-X-START"));
         assert!(playlist.contains("segment_00000.ts?PlaySessionId=play-session&runtimeTicks=0&actualSegmentLengthTicks=60000000"));
         assert!(playlist.contains("segment_00005.ts?PlaySessionId=play-session&runtimeTicks=300000000&actualSegmentLengthTicks=60000000"));
     }
@@ -3607,6 +3918,7 @@ mod tests {
                 device: "/dev/dri/renderD128".into(),
                 driver: "iHD".into(),
                 opencl: false,
+                sw_decode: false,
             }),
             ..default_hls(dir)
         });
@@ -3650,6 +3962,7 @@ mod tests {
                 device: "/dev/dri/renderD128".into(),
                 driver: "iHD".into(),
                 opencl: false,
+                sw_decode: false,
             }),
             source_video_range_type: Some(VideoRangeType::Hdr10),
             enable_vpp_tonemapping: true,
@@ -3743,6 +4056,7 @@ mod tests {
                 device: "/dev/dri/renderD128".into(),
                 driver: String::new(), // AMD / unknown: no driver=
                 opencl: false,
+                sw_decode: false,
             }),
             ..default_hls(dir)
         });
@@ -3768,6 +4082,7 @@ mod tests {
                 vaapi_device: "/dev/dri/renderD128".into(),
                 vaapi_driver: "iHD".into(),
                 opencl: false,
+                sw_decode: false,
             }),
             ..default_hls(dir)
         });
@@ -3824,6 +4139,7 @@ mod tests {
             vaapi_device: "/dev/dri/renderD128".into(),
             vaapi_driver: "iHD".into(),
             opencl: false,
+            sw_decode: false,
         }
     }
 
@@ -3832,7 +4148,100 @@ mod tests {
             device: "/dev/dri/renderD128".into(),
             driver: "iHD".into(),
             opencl: false,
+            sw_decode: false,
         }
+    }
+
+    fn sw_decoding<A: Accelerator>(mut accel: A) -> Box<A> {
+        assert!(accel.decode_in_software());
+        Box::new(accel)
+    }
+
+    // #854: a source the GPU can't decode (10-bit H.264) is decoded and
+    // scaled on the CPU, then handed to the QSV encoder as NV12. `scale_vaapi`
+    // first in the chain can't take CPU frames, so it must not appear.
+    #[test]
+    fn hls_qsv_software_decode_scales_on_cpu_and_encodes_on_gpu() {
+        let args = build_hls_args(&TranscodeParams {
+            video_codec: "libx264".into(),
+            source_video_codec: Some("h264".into()),
+            accelerator: sw_decoding(qsv()),
+            max_width: Some(1280),
+            ..default_hls(PathBuf::from("/tmp/test_qsv_sw_decode"))
+        });
+        assert_qsv_sw_decode(&args);
+        assert!(has_pair(&args, "-filter_hw_device", "qs"), "{args:?}");
+        let vf = arg_after(&args, "-vf").expect("-vf missing");
+        assert!(vf.starts_with("scale='min(1280,iw)'"), "vf: {vf}");
+        assert!(vf.ends_with(",format=nv12"), "vf: {vf}");
+        assert!(!vf.contains("_vaapi") && !vf.contains("hwmap"), "vf: {vf}");
+        assert_eq!(arg_after(&args, "-c:v"), Some("h264_qsv"));
+    }
+
+    #[test]
+    fn hls_vaapi_software_decode_uploads_cpu_frames_for_the_encoder() {
+        let args = build_hls_args(&TranscodeParams {
+            video_codec: "libx264".into(),
+            source_video_codec: Some("h264".into()),
+            accelerator: sw_decoding(vaapi()),
+            ..default_hls(PathBuf::from("/tmp/test_vaapi_sw_decode"))
+        });
+        assert!(!has_pair(&args, "-hwaccel", "vaapi"), "{args:?}");
+        assert_eq!(arg_after(&args, "-vf"), Some("format=nv12,hwupload"));
+        assert_eq!(arg_after(&args, "-c:v"), Some("h264_vaapi"));
+    }
+
+    // HEVC Main 10 HDR on a GPU that can't decode it: the VPP tone map needs
+    // GPU frames, so tone mapping moves to tonemapx on the CPU.
+    #[test]
+    fn hls_qsv_software_decode_tone_maps_on_cpu() {
+        let args = build_hls_args(&TranscodeParams {
+            video_codec: "libx264".into(),
+            source_video_codec: Some("hevc".into()),
+            source_video_range_type: Some(VideoRangeType::Hdr10),
+            enable_vpp_tonemapping: true,
+            accelerator: sw_decoding(qsv()),
+            ..default_hls(PathBuf::from("/tmp/test_qsv_sw_decode_hdr"))
+        });
+        assert_qsv_sw_decode(&args);
+        let vf = arg_after(&args, "-vf").expect("-vf missing");
+        assert!(vf.contains("tonemapx"), "vf: {vf}");
+        assert!(!vf.contains("_vaapi"), "vf: {vf}");
+    }
+
+    #[test]
+    fn hls_qsv_software_decode_burns_subtitles_on_cpu() {
+        let args = build_hls_args(&TranscodeParams {
+            video_codec: "libx264".into(),
+            source_video_codec: Some("h264".into()),
+            burn_subtitle: true,
+            subtitle_stream_index: Some(2),
+            accelerator: sw_decoding(qsv()),
+            ..default_hls(PathBuf::from("/tmp/test_qsv_sw_decode_sub"))
+        });
+        assert_qsv_sw_decode(&args);
+        let fc = arg_after(&args, "-filter_complex").expect("-filter_complex missing");
+        assert!(
+            !fc.contains("overlay_qsv") && !fc.contains("_vaapi"),
+            "{fc}"
+        );
+        assert!(fc.contains("overlay"), "{fc}");
+    }
+
+    #[test]
+    fn progressive_qsv_software_decode_scales_on_cpu() {
+        let args = build_progressive_args(&ProgressiveTranscodeParams {
+            video_codec: "libx264".into(),
+            source_video_codec: Some("h264".into()),
+            accelerator: sw_decoding(qsv()),
+            max_width: Some(1280),
+            ..default_progressive()
+        });
+        assert_qsv_sw_decode(&args);
+        let vf = arg_after(&args, "-vf").expect("-vf missing");
+        assert!(!vf.contains("_vaapi"), "vf: {vf}");
+        assert!(vf.ends_with("format=nv12"), "vf: {vf}");
+        assert_eq!(arg_after(&args, "-c:v"), Some("h264_qsv"));
     }
 
     #[test]
@@ -4144,6 +4553,7 @@ mod tests {
     fn qsv_opencl() -> hw_accel::Qsv {
         hw_accel::Qsv {
             opencl: true,
+            sw_decode: false,
             ..qsv()
         }
     }
@@ -4285,6 +4695,7 @@ mod tests {
     fn vaapi_opencl() -> hw_accel::Vaapi {
         hw_accel::Vaapi {
             opencl: true,
+            sw_decode: false,
             ..vaapi()
         }
     }
@@ -4783,6 +5194,36 @@ mod tests {
         assert!(dash.contains(&"-reconnect"));
     }
 
+    /// Dispatcharr's channel URL redirects to its playlist, so only the probe
+    /// says the input is HLS.
+    #[test]
+    fn an_input_probed_as_hls_gets_the_hls_input_options_whatever_its_url() {
+        let input_url =
+            "http://100.66.144.82:9191/proxy/ts/stream/abc?output_format=hls";
+        let hls = build_hls_args(&TranscodeParams {
+            input_url: input_url.into(),
+            input_is_hls: true,
+            ..default_hls(PathBuf::from("/tmp/test_session"))
+        });
+        assert_eq!(arg_after(&hls, "-http_persistent"), Some("0"));
+        assert_eq!(arg_after(&hls, "-allowed_extensions"), Some("ALL"));
+        assert!(!args_contains(&hls, "-reconnect_streamed"));
+
+        let progressive = build_progressive_args(&ProgressiveTranscodeParams {
+            input_url: input_url.into(),
+            input_is_hls: true,
+            ..default_progressive()
+        });
+        assert_eq!(arg_after(&progressive, "-http_persistent"), Some("0"));
+        assert!(!args_contains(&progressive, "-reconnect_streamed"));
+
+        let unprobed = build_hls_args(&TranscodeParams {
+            input_url: input_url.into(),
+            ..default_hls(PathBuf::from("/tmp/test_session"))
+        });
+        assert!(args_contains(&unprobed, "-reconnect_streamed"));
+    }
+
     #[test]
     fn progressive_local_input_omits_reconnect_flags() {
         let args = build_progressive_args(&ProgressiveTranscodeParams {
@@ -4910,6 +5351,7 @@ mod tests {
                 vaapi_device: vaapi_device.clone(),
                 vaapi_driver: vaapi_driver.clone(),
                 opencl: false,
+                sw_decode: false,
             }) as Box<dyn Accelerator>
         };
 

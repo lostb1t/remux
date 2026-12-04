@@ -5,8 +5,9 @@ use axum::Json;
 use super::subtitles::{
     SidecarSubtitleRoute, SubtitleDedupSettings, append_external_subtitles,
     drop_unsupported_embedded_subtitles_with_external_match,
-    filter_external_subtitles_for_source, inject_sidecar_subtitles, provider_filename,
-    save_sidecar_subtitle_routes,
+    filter_external_subtitles_for_source, inject_sidecar_subtitles, local_sidecars,
+    provider_filename, push_local_sidecars, save_sidecar_subtitle_routes,
+    sidecar_block_start, without_sidecars,
 };
 use axum::{
     body::Body,
@@ -332,8 +333,7 @@ async fn items_playbackinfo_inner(
             .await?
             .context_not_found("not found")?;
     // The source that will play must be allowed, and so must the title in the
-    // URL when a MediaSourceId names something else (another title or one of
-    // its streams).
+    // URL when a MediaSourceId names something else (one of its streams).
     let title = match media_source_id {
         Some(source_id) if source_id != id => {
             MediaResolveService::resolve_item(id, &state.ctx).await?
@@ -553,6 +553,26 @@ async fn items_playbackinfo_inner(
         }
     );
     let probed = probed?;
+    // The files next to the video, numbered as a block right after each
+    // source's own streams, the same way the item lists them.
+    let local_subtitles = match subtitle_media.clone() {
+        Some(mut item) => {
+            state
+                .ctx
+                .addons
+                .fetch_local_subtitles(
+                    &mut item,
+                    &state.ctx,
+                    Some(
+                        session
+                            .user
+                            .id,
+                    ),
+                )
+                .await
+        }
+        None => Vec::new(),
+    };
     let item_runtime_seconds = subtitle_media
         .as_ref()
         .and_then(|item| item.runtime);
@@ -598,6 +618,8 @@ async fn items_playbackinfo_inner(
         external_subtitles,
     } in probed.results
     {
+        // Before any stream is dropped for the device, as the item does.
+        let sidecar_start = sidecar_block_start(&source);
         // Metadata-only torrent probes may not know the container duration yet.
         // Keep the authoritative Movie/Episode duration in PlaybackInfo so
         // clients do not treat a normal VOD source as an indefinite stream.
@@ -645,6 +667,33 @@ async fn items_playbackinfo_inner(
             );
         }
 
+        let external_subtitles = match sidecar_start {
+            Some(start) => {
+                let sidecars = local_sidecars(
+                    &local_subtitles,
+                    effective_stream
+                        .stream_info
+                        .as_ref()
+                        .and_then(|info| {
+                            info.filename
+                                .as_deref()
+                        }),
+                );
+                push_local_sidecars(
+                    &mut source,
+                    start,
+                    &sidecars,
+                    id,
+                    session
+                        .device
+                        .access_token
+                        .expose(),
+                );
+                without_sidecars(&external_subtitles, &sidecars)
+            }
+            None => external_subtitles,
+        };
+
         // Resolve default audio/subtitle stream indexes for this source. These are
         // per-request API values (never persisted); resolving before the transcode
         // decision and subtitle delivery means those consumers see the stream the
@@ -686,6 +735,25 @@ async fn items_playbackinfo_inner(
                 "rtsp".to_string(),
             ));
         }
+        // A live HLS playlist the client can't open itself is remuxed into
+        // our own HLS. Proxied as is, its relative segment URLs would resolve
+        // against our stream URL.
+        if cfg.is_live
+            && !source.is_passthrough()
+            && source
+                .container
+                .as_ref()
+                .is_some_and(|container| container.is_hls_input())
+            && effective_stream
+                .stream_info
+                .as_ref()
+                .and_then(|si| si.client_reachable_url())
+                .is_none()
+        {
+            transcode_reasons.insert(api::TranscodeReason::ContainerNotSupported(
+                "hls".to_string(),
+            ));
+        }
 
         debug!(
             stream_id = %stream.id,
@@ -693,15 +761,23 @@ async fn items_playbackinfo_inner(
             "playback decision"
         );
 
-        match build_transcode_decision(
-            &source,
-            &transcode_reasons,
-            effective_sub_idx,
-            &q,
-            &session,
-            &cfg,
-            allow_subtitle_extraction,
-        ) {
+        // A playlist the client plays itself has nothing to transcode from:
+        // ffmpeg can't read it either.
+        let decision = if source.is_passthrough() {
+            transcode_reasons = Default::default();
+            TranscodeDecision::DirectPlay
+        } else {
+            build_transcode_decision(
+                &source,
+                &transcode_reasons,
+                effective_sub_idx,
+                &q,
+                &session,
+                &cfg,
+                allow_subtitle_extraction,
+            )
+        };
+        match decision {
             TranscodeDecision::DirectPlay => {
                 // These are server capabilities, not the mode selected for this
                 // request. Keep permitted processing available so the client can
@@ -715,6 +791,9 @@ async fn items_playbackinfo_inner(
                 source.supports_direct_stream = true;
                 source.transcoding_url = None;
                 source.transcoding_container = None;
+                if source.is_passthrough() {
+                    source.supports_transcoding = false;
+                }
             }
             TranscodeDecision::Transcode(outcome) => outcome.apply_to(&mut source),
         }
@@ -1113,7 +1192,7 @@ async fn items_playbackinfo_inner(
     if session
         .device
         .is_4k_capable
-        != Some(true)
+        .is_none()
     {
         crate::services::four_k_capability::remember_sources(
             &state.ctx,
@@ -1444,7 +1523,9 @@ async fn videos_stream_inner(
         );
         return Ok(no_streams_response().into_response());
     };
-    let descriptor = si.descriptor;
+    let descriptor = si
+        .descriptor
+        .clone();
     let encoding_opts = crate::db::Settings::get_encoding_config(
         &state
             .ctx
@@ -1460,12 +1541,14 @@ async fn videos_stream_inner(
     let requested_audio_codec = q
         .audio_codec
         .clone();
-    let burn_subtitle_requested = q
-        .subtitle_method
-        .as_deref()
-        == Some("Encode")
-        && q.subtitle_stream_index
-            .is_some_and(|index| index >= 0);
+    let burn_subtitle_requested = crate::api::hls::burn_subtitle_requested(
+        requested_video_codec,
+        q.subtitle_method
+            .as_deref()
+            == Some("Encode")
+            && q.subtitle_stream_index
+                .is_some_and(|index| index >= 0),
+    );
     let source_audio = media
         .probe_data
         .as_ref()
@@ -1549,36 +1632,48 @@ async fn videos_stream_inner(
         || resolved_codecs.direct_play_only
     {
         record_served(ServedPlayback::Direct);
-        // If the producing addon has http_redirect_stream enabled, issue a 302
-        // directly to the stream URL instead of proxying bytes through remux —
-        // unless the URL's host is only reachable from remux's own network, in
-        // which case a client redirected there would just fail to connect.
-        if let (Some(addon_id), crate::stream::StreamDescriptor::Http { url, .. }) =
-            (si.addon_id, &descriptor)
-        {
-            // Fail closed: a URL we can't parse, or one with no host, is not
-            // confirmed reachable by the client either — treat it as internal
-            // rather than defaulting to allowing the redirect.
-            let host_is_internal = url::Url::parse(url)
-                .ok()
-                .and_then(|u| {
-                    u.host_str()
-                        .map(crate::stream::is_internal_host)
-                })
-                .unwrap_or(true);
-            if !host_is_internal
-                && state
+        // A live HLS playlist is only played statically when the client plays
+        // it itself (`ProbeOrigin::Passthrough`), or when it probed as HLS and
+        // the client can reach it, whatever its URL says. Proxied, its
+        // relative variant and segment URLs would resolve against our own URL.
+        if let Some(url) = si
+            .passthrough_hls_url()
+            .or_else(|| {
+                media
+                    .probes_as_hls()
+                    .then(|| si.client_reachable_url())
+                    .flatten()
+            })
+            && db::Media::get_by_id(
+                &state
                     .ctx
-                    .addons
-                    .get(addon_id)
-                    .map(|a| {
-                        a.row
-                            .http_redirect_stream
-                    })
-                    .unwrap_or(false)
-            {
-                return Ok(axum::response::Redirect::temporary(url).into_response());
-            }
+                    .db,
+                &id,
+            )
+            .await?
+            .is_some_and(|item| item.is_live())
+        {
+            return Ok(axum::response::Redirect::temporary(url).into_response());
+        }
+        // If the producing addon has http_redirect_stream enabled, issue a 302
+        // directly to the stream URL instead of proxying bytes through remux.
+        // Only a URL the client can open itself qualifies: `client_reachable_url`
+        // returns None for a host only remux can reach, for a stream carrying
+        // `notWebReady`, and for one whose request headers only remux would
+        // send. A client redirected to any of those either fails to connect or
+        // is rejected by the origin.
+        if let (Some(addon_id), Some(url)) = (si.addon_id, si.client_reachable_url())
+            && state
+                .ctx
+                .addons
+                .get(addon_id)
+                .map(|a| {
+                    a.row
+                        .http_redirect_stream
+                })
+                .unwrap_or(false)
+        {
+            return Ok(axum::response::Redirect::temporary(url).into_response());
         }
 
         let resp = if let Some(addon_id) = descriptor.addon_id() {
@@ -1732,8 +1827,14 @@ async fn videos_stream_inner(
         audio: FfmpegTrack::new(&audio_codec.clone(), source_audio_codec.as_deref()),
     });
 
+    let accelerator = hw_accel::for_source(
+        &encoding_opts,
+        source_video_codec.as_deref(),
+        source_video_stream.and_then(crate::playback::probe::stream_bit_depth),
+    );
     let params = crate::playback::engine::ProgressiveTranscodeParams {
         input_url: url,
+        input_is_hls: media.probes_as_hls(),
         container: container.clone(),
         video_codec: video_codec.clone(),
         audio_codec: audio_codec.clone(),
@@ -1744,13 +1845,14 @@ async fn videos_stream_inner(
         max_height: q
             .max_height
             .map(|v| v as u32),
-        video_bitrate: source_video_stream
-            .and_then(|s| s.bit_rate)
-            .map(|b| {
-                let source = b as u32;
-                q.video_bit_rate
-                    .map_or(source, |v| source.min(v as u32))
-            }),
+        video_bitrate: Some(crate::playback::engine::effective_video_bitrate(
+            media
+                .probe_data
+                .as_ref()
+                .and_then(|p| p.video_bitrate()),
+            q.video_bit_rate,
+            q.max_streaming_bitrate,
+        )),
         audio_bitrate: q
             .audio_bit_rate
             .map(|v| v as u32),
@@ -1773,7 +1875,7 @@ async fn videos_stream_inner(
         hevc_copy_tag: q
             .video_codec_tag
             .clone(),
-        accelerator: hw_accel::from_encoding_opts(&encoding_opts),
+        accelerator,
         source_video_range_type,
         enable_tonemapping: encoding_opts
             .enable_tonemapping
@@ -2827,7 +2929,7 @@ mod tests {
                 .into(),
             },
             resources: vec![ResourceType::Stream],
-            types: vec![],
+            types: None,
             enabled: true,
             priority: 0,
             system: false,
@@ -2884,26 +2986,22 @@ mod tests {
         );
     }
 
-    /// A stream URL whose host is only reachable from remux's own network
-    /// (here, a bare Docker-style hostname) must never be handed to the
-    /// client as a redirect target, even with `http_redirect_stream` enabled —
-    /// it falls back to proxying instead.
-    #[tokio::test]
-    async fn http_redirect_stream_skips_redirect_for_internal_host() {
+    /// A stream of an addon with `http_redirect_stream` on, for the redirect
+    /// tests. Returns the stream's id.
+    async fn redirect_addon_stream(
+        ctx: &crate::AppContext,
+        descriptor: crate::stream::StreamDescriptor,
+    ) -> uuid::Uuid {
         use crate::{addons::addon::Addon, stream};
         use chrono::Utc;
         use remux_sdks::{remux::AddonPresetRef, stremio::ResourceType};
         use uuid::Uuid;
 
-        let (server, guard, token) = authenticated_server().await;
-        let ctx = &guard.0;
         let now = Utc::now().naive_utc();
         let addon_id = Uuid::new_v4();
-        let stream_url = "http://internal-addon-service:1234/movie.mp4";
-
-        let addon = Addon {
+        Addon {
             id: addon_id,
-            name: "redirect-test-addon-internal".to_string(),
+            name: format!("redirect-test-addon-{addon_id}"),
             preset: AddonPresetRef {
                 kind: "stremio".to_string(),
                 config: serde_json::json!({
@@ -2912,7 +3010,7 @@ mod tests {
                 .into(),
             },
             resources: vec![ResourceType::Stream],
-            types: vec![],
+            types: None,
             enabled: true,
             priority: 0,
             system: false,
@@ -2923,22 +3021,20 @@ mod tests {
             service_filter: vec![],
             created_at: now,
             updated_at: now,
-        };
-        addon
-            .insert(&ctx.db)
-            .await
-            .unwrap();
-
+        }
+        .insert(&ctx.db)
+        .await
+        .unwrap();
         ctx.addons
             .reload(&ctx.db, &ctx.config)
             .await
             .unwrap();
 
         let mut media = crate::db::Media {
-            title: "Redirect Test Internal".to_string(),
+            title: "Redirect Test".to_string(),
             kind: crate::db::MediaKind::Stream,
             stream_info: Some(stream::StreamInfo {
-                descriptor: stream::StreamDescriptor::http(stream_url),
+                descriptor,
                 addon_id: Some(addon_id),
                 ..Default::default()
             }),
@@ -2950,9 +3046,26 @@ mod tests {
             .save(&ctx.db)
             .await
             .unwrap();
+        media.id
+    }
+
+    /// A stream URL whose host is only reachable from remux's own network
+    /// (here, a bare Docker-style hostname) must never be handed to the
+    /// client as a redirect target, even with `http_redirect_stream` enabled —
+    /// it falls back to proxying instead.
+    #[tokio::test]
+    async fn http_redirect_stream_skips_redirect_for_internal_host() {
+        let (server, guard, token) = authenticated_server().await;
+        let id = redirect_addon_stream(
+            &guard.0,
+            crate::stream::StreamDescriptor::http(
+                "http://internal-addon-service:1234/movie.mp4",
+            ),
+        )
+        .await;
 
         let resp = server
-            .get(&format!("/videos/{}/stream", media.id))
+            .get(&format!("/videos/{id}/stream"))
             .add_query_params([("Static", "true"), ("ApiKey", &token)])
             .expect_failure()
             .await;
@@ -2961,6 +3074,40 @@ mod tests {
             resp.status_code(),
             StatusCode::TEMPORARY_REDIRECT,
             "must not redirect a client to an internal-only host"
+        );
+    }
+
+    /// A stream whose addon asks for request headers is relayed, not
+    /// redirected: the client can't send those headers, so the origin would
+    /// refuse it. The host is public but doesn't resolve (`.example`), so the
+    /// relay fails without leaving the machine.
+    #[tokio::test]
+    async fn http_redirect_stream_skips_redirect_when_request_headers_are_needed() {
+        let (server, guard, token) = authenticated_server().await;
+        let id = redirect_addon_stream(
+            &guard.0,
+            crate::stream::StreamDescriptor::Http {
+                url: "https://cdn.remux-test.example/movie.mp4".to_string(),
+                request_headers: [(
+                    "Referer".to_string(),
+                    "https://addon.remux-test.example/".to_string(),
+                )]
+                .into(),
+                response_headers: Default::default(),
+            },
+        )
+        .await;
+
+        let resp = server
+            .get(&format!("/videos/{id}/stream"))
+            .add_query_params([("Static", "true"), ("ApiKey", &token)])
+            .expect_failure()
+            .await;
+
+        assert_ne!(
+            resp.status_code(),
+            StatusCode::TEMPORARY_REDIRECT,
+            "must not redirect a client to a stream that needs request headers"
         );
     }
 
@@ -3894,8 +4041,8 @@ mod tests {
         let info = playback_info(&first).await;
         assert_eq!(
             info["MediaSources"][0]["DefaultAudioStreamIndex"],
-            json!(null),
-            "nothing remembered and no preference: no default"
+            json!(1),
+            "nothing remembered and no preference: the first audio track"
         );
         let psid = info["PlaySessionId"]
             .as_str()
@@ -4400,6 +4547,60 @@ mod tests {
         );
     }
 
+    /// A Dispatcharr channel URL names no `.m3u8` but redirects to a playlist
+    /// with relative segment URLs. On a host only we reach, the browser can't
+    /// open it, and proxied its segments would resolve against our URL, so it
+    /// is remuxed into our own HLS.
+    #[tokio::test]
+    async fn a_live_hls_source_the_client_cannot_reach_is_remuxed_to_hls() {
+        let (server, guard, token) = authenticated_server().await;
+        // A loopback host stands in for a tailnet one: both are internal, and
+        // the cached probe is only reused while the source answers.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let addr = listener
+            .local_addr()
+            .unwrap();
+        tokio::spawn(async move {
+            let app = axum::Router::new().fallback(|| async { "#EXTM3U\n" });
+            axum::serve(listener, app)
+                .await
+                .unwrap();
+        });
+        let url = format!("http://{addr}/proxy/ts/stream/abc?output_format=hls");
+        let mut media = crate::integration_test::insert_test_source_with_container(
+            &guard.0,
+            crate::db::MediaKind::TvChannel,
+            VideoContainer::Other("hls".to_string()),
+        )
+        .await;
+        media.stream_info = Some(crate::stream::StreamInfo {
+            descriptor: crate::stream::StreamDescriptor::http(url),
+            ..Default::default()
+        });
+        media
+            .save(
+                &guard
+                    .0
+                    .db,
+            )
+            .await
+            .unwrap();
+
+        let body = playback_info(&server, &token, media.id, web_client_profile()).await;
+        let source = &body["MediaSources"][0];
+        assert_eq!(source["SupportsDirectPlay"], false, "{source}");
+        let transcoding_url = source["TranscodingUrl"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            transcoding_url.contains("/master.m3u8")
+                && transcoding_url.contains("VideoCodec=copy"),
+            "{source}"
+        );
+    }
+
     /// The same profile still direct plays a source it lists.
     #[tokio::test]
     async fn mp4_h264_aac_source_still_direct_plays_in_a_browser() {
@@ -4435,6 +4636,66 @@ mod tests {
         let body = playback_info(&server, &token, media.id, profile).await;
         let source = &body["MediaSources"][0];
         assert_eq!(source["SupportsDirectPlay"], true, "{source}");
+    }
+
+    /// The passthrough is only for the playlists ffmpeg refuses by mistake
+    /// (`is_rejected_master_playlist`): a live playlist that is simply
+    /// unreachable still fails, here rather than later in the player.
+    #[tokio::test]
+    async fn a_live_hls_playlist_that_cannot_be_reached_still_fails() {
+        let (server, guard, token) = authenticated_server().await;
+        let db = &guard
+            .0
+            .db;
+        // `.example` never resolves.
+        let playlist = "https://live.example/channel/master.m3u8";
+        let mut channel = crate::db::Media {
+            title: "Unreachable Channel".to_string(),
+            kind: crate::db::MediaKind::TvChannel,
+            ..Default::default()
+        };
+        channel
+            .save(db)
+            .await
+            .unwrap();
+        let mut stream = crate::db::Media {
+            title: "720p".to_string(),
+            kind: crate::db::MediaKind::Stream,
+            parent_id: Some(channel.id),
+            stream_info: Some(crate::stream::StreamInfo {
+                descriptor: crate::stream::StreamDescriptor::http(playlist),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        stream
+            .save(db)
+            .await
+            .unwrap();
+
+        server
+            .post(&format!("/items/{}/playbackinfo", channel.id))
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth_header_with_token(&token)).unwrap(),
+            )
+            .json(&json!({ "DeviceProfile": web_client_profile() }))
+            .expect_failure()
+            .await
+            .assert_status(StatusCode::INTERNAL_SERVER_ERROR);
+
+        // Played statically, which only a passthrough source is, a live HLS
+        // playlist is a redirect: proxied, its relative variant and segment
+        // URLs would resolve against our own URL.
+        let resp = server
+            .get(&format!(
+                "/videos/{}/stream?Static=true&ApiKey={token}",
+                channel.id
+            ))
+            .expect_failure()
+            .await;
+        resp.assert_status(StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(resp.header("location"), playlist);
     }
 
     /// `enable_direct_play: false` must force transcoding even with a matching
@@ -5053,9 +5314,9 @@ mod tests {
 
     /// `AudioLanguagePreference` set to a language not present in the source
     /// → nothing matches and no stream is flagged default, so
-    /// `DefaultAudioStreamIndex` is null.
+    /// `DefaultAudioStreamIndex` is the first audio track, as in Jellyfin.
     #[tokio::test]
-    async fn test_audio_language_preference_no_match_leaves_unset() {
+    async fn test_audio_language_preference_no_match_falls_back_to_first_audio() {
         let (server, guard, token) = authenticated_server().await;
         let auth = auth_header_with_token(&token);
         let media = insert_multilang_source(&guard.0).await;
@@ -5094,9 +5355,10 @@ mod tests {
 
         resp.assert_status_ok();
         let body: serde_json::Value = resp.json();
-        assert!(
-            body["MediaSources"][0]["DefaultAudioStreamIndex"].is_null(),
-            "With no German track present and no stream flagged default, DefaultAudioStreamIndex should be null"
+        assert_eq!(
+            body["MediaSources"][0]["DefaultAudioStreamIndex"].as_i64(),
+            Some(1),
+            "With no German track present and no stream flagged default, the first audio track is the default"
         );
     }
 
@@ -5567,9 +5829,10 @@ mod tests {
 
         resp.assert_status_ok();
         let body: serde_json::Value = resp.json();
-        assert!(
-            body["MediaSources"][0]["DefaultAudioStreamIndex"].is_null(),
-            "With RememberAudioSelections=false, audio track switch must not be recalled and nothing is flagged default"
+        assert_eq!(
+            body["MediaSources"][0]["DefaultAudioStreamIndex"].as_i64(),
+            Some(1),
+            "With RememberAudioSelections=false, the switch to track 2 is not recalled: the first audio track is the default"
         );
     }
 
@@ -5873,7 +6136,7 @@ mod tests {
                 config: serde_json::json!({}).into(),
             },
             resources: vec![ResourceType::Stream],
-            types: vec![],
+            types: None,
             enabled: true,
             priority: 0,
             system: false,
@@ -5999,7 +6262,7 @@ mod tests {
                 http::header::AUTHORIZATION,
                 HeaderValue::from_str(&auth).unwrap(),
             )
-            .json(&default_user_config())
+            .json(&user_config_with(json!({ "SubtitleMode": "Always" })))
             .await;
 
         let resp = server
@@ -6122,7 +6385,7 @@ mod tests {
                 HeaderValue::from_str(&auth).unwrap(),
             )
             .json(&user_config_with(
-                json!({ "SubtitleLanguagePreference": "" }),
+                json!({ "SubtitleLanguagePreference": "", "SubtitleMode": "Always" }),
             ))
             .await;
 
@@ -6197,7 +6460,7 @@ mod tests {
                 http::header::AUTHORIZATION,
                 HeaderValue::from_str(&auth).unwrap(),
             )
-            .json(&default_user_config())
+            .json(&user_config_with(json!({ "SubtitleMode": "Always" })))
             .await;
 
         let resp = server
@@ -6403,18 +6666,31 @@ mod tests {
             .await
             .unwrap();
         let stream_path = format!("/videos/{}/stream.mkv", hidden_stream.id);
-        let playback_info = |source: uuid::Uuid| {
+        let playback_info = |item: uuid::Uuid| {
             server
-                .post(&format!("/items/{}/playbackinfo", allowed.id))
+                .post(&format!("/items/{item}/playbackinfo"))
                 .add_header(http::header::AUTHORIZATION, auth.clone())
-                .json(&json!({ "MediaSourceId": source }))
+                .json(&json!({ "MediaSourceId": hidden_stream.id }))
         };
 
         set_age_limit(0).await;
-        playback_info(hidden_stream.id)
+        playback_info(hidden.id)
             .expect_failure()
             .await
             .assert_status(StatusCode::NOT_FOUND);
+        let body: serde_json::Value = playback_info(allowed.id)
+            .await
+            .json();
+        assert_eq!(
+            body["MediaSources"][0]["Id"],
+            json!(
+                allowed
+                    .id
+                    .simple()
+                    .to_string()
+            ),
+            "{body}"
+        );
         server
             .get(&stream_path)
             .add_header(http::header::AUTHORIZATION, auth.clone())
@@ -6424,7 +6700,7 @@ mod tests {
 
         // Once the limit allows the title, the same requests succeed.
         set_age_limit(16).await;
-        playback_info(hidden_stream.id)
+        playback_info(hidden.id)
             .await
             .assert_status_ok();
         server

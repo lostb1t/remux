@@ -1,6 +1,7 @@
 [
   {
     "name": "1080p 🎥 BluRay REMUX📊 31.9 Mbps[TB] ⚡⚙️ DebridAccount|torbox",
+    "service_id": "torbox",
     "filename": "Backrooms.2026.1080p.Remux.AVC.DTS-HD.MA.5.1-playBD.mkv",
     "probe_data": {
       "Bitrate": 31907162,
@@ -66,6 +67,7 @@
   },
   {
     "name": "1080p 🎥 BluRay REMUX📊 34.2 Mbps[TB] ⚡⚙️ StremThru",
+    "service_id": "torbox",
     "filename": "Backrooms.(2026).BDRemux.1080p.4xUkr.Eng.mkv",
     "probe_data": {
       "Bitrate": 34217107,
@@ -116,6 +118,7 @@
   },
   {
     "name": "1080p 🎥 BluRay REMUX📊 34.6 Mbps[AIO] ⚡⚙️ DS",
+    "service_id": "aiostreams",
     "filename": "Backrooms.2026.BluRay.1080p.ReMuX.AVC.DTS-HD.MA.5.1-RFX",
     "probe_data": {
       "Bitrate": 34606274,
@@ -180,6 +183,7 @@
   },
   {
     "name": "1080p 🎥 BluRay📊 18.5 Mbps[TB] ⚡⚙️ BitMagnet",
+    "service_id": "torbox",
     "filename": "Backrooms.2026.NORDiC.1080p.BluRay.x264-TRB.mkv",
     "probe_data": {
       "Bitrate": 18489698,
@@ -231,6 +235,7 @@
   },
   {
     "name": "1080p 🎥 BluRay📊 2.19 Mbps[TB] ⚡⚙️ Torrentio|EXT",
+    "service_id": "torbox",
     "filename": "Backrooms ( 2026 ) 1080p BRRip x265 DDP 5.1 [ Eng, Hin ] ESub.mkv",
     "probe_data": {
       "Bitrate": 2189076,
@@ -296,6 +301,7 @@
   },
   {
     "name": "1080p 🎥 BluRay📊 3.34 Mbps[TB] ⚡⚙️ Torrentio|1337x",
+    "service_id": "torbox",
     "filename": "Backrooms (2026) (1080p DS4K BluRay x265 10-bit HDR E-AC-3 5.1) [WeSLeY].mkv",
     "probe_data": {
       "Bitrate": 3354152,
@@ -443,6 +449,7 @@
   },
   {
     "name": "1080p 🎥 BluRay📊 8.59 Mbps[TB] ⚡⚙️ Torrentio|ThePirateBay",
+    "service_id": "torbox",
     "filename": "Backrooms 2026 1080p BluRay x265 SDR DDP 5 1 English - DarQ-HONE.mkv",
     "probe_data": {
       "Bitrate": 8594175,
@@ -508,6 +515,7 @@
   },
   {
     "name": "1080p 🎥 WEB-DL📊 1.45 Mbps[TB] ⏳⚙️ DebridAccount|alldebrid",
+    "service_id": "torbox",
     "filename": "Backrooms 2026 1080p MAX WEB-DL H264-NTb.exe",
     "probe_data": {
       "Bitrate": 1445373,
@@ -558,6 +566,7 @@
   },
   {
     "name": "1080p 🎥 WEB-DL📊 10.5 Mbps[TB] ⚡⚙️ StremThru|Knaben",
+    "service_id": "torbox",
     "filename": "Backrooms 2026 1080p WEB-DL-Ben The Men.mp4",
     "probe_data": {
       "Bitrate": 10529408,
@@ -1192,6 +1201,7 @@
   },
   {
     "name": "1080p 🎥 WEB-DL📊 11.2 Mbps[TB] ⚡⚙️ Torrentio|BestTorrents",
+    "service_id": "torbox",
     "filename": "Backrooms.2026.MULTi.1080p.WEB-DL.x264.DDP5.1.Atmos-R22.mkv",
     "probe_data": {
       "Bitrate": 11206328,
@@ -1328,6 +1338,7 @@
   },
   {
     "name": "1080p 🎥 WEB-DL📊 3.2 Mbps[TB] ⚡⚙️ Comet|DebridAccount|torbox",
+    "service_id": "torbox",
     "filename": "Backrooms.Um.Não-Lugar.2026.WEB-DL.1080p.x264.DUAL.5.1-STARCKFILMES.mkv",
     "service_cached": true,
     "probe_data": {
@@ -1393,6 +1404,7 @@
   },
   {
     "name": "1080p 🎥 WEB-DL📊 43.2 Kbps[TB] ⚡⚙️ Knaben",
+    "service_id": "torbox",
     "filename": "[TardS] Show in Backrooms (WEB 1080p) [659BC7F5].mp4",
     "probe_data": {
       "Bitrate": 43208,
@@ -1443,6 +1455,7 @@
   },
   {
     "name": "1080p 🎥 WEB-DL📊 7.36 Mbps[TB] ⚡⚙️ Torrentio|BluDV",
+    "service_id": "torbox",
     "filename": "Backrooms - Um Não-Lugar 2026 WEB-DL 1080p x264 FULLHD DUAL 5.1.mkv",
     "probe_data": {
       "Bitrate": 7356005,
@@ -1507,6 +1520,7 @@
   },
   {
     "name": "1080p 🎥 WEB-DL📊 9.51 Mbps[TB] ⚡⚙️ DMM",
+    "service_id": "torbox",
     "filename": "Backrooms 2026 Retail DKsubs 1080p WEB-DL H 264 DDP5 1 Atmos-ADDICTION.mkv",
     "probe_data": {
       "Bitrate": 9559273,
@@ -1623,6 +1637,7 @@
   },
   {
     "name": "1080p 🎥 WEB-DL📊 9.52 Mbps[TB] ⚡⚙️ Torrentio|TorrentGalaxy",
+    "service_id": "torbox",
     "filename": "Backrooms (2026) {tmdb-1083381} [AMZN][WEBDL-1080p][EAC3 Atmos 5.1][h264]-BYNDR.mkv",
     "probe_data": {
       "Bitrate": 9560636,
@@ -1723,6 +1738,7 @@
   },
   {
     "name": "1080p 🎥 WEBRip📊 2.63 Mbps[TB] ⚡⚙️ Torrentio|YTS",
+    "service_id": "torbox",
     "filename": "Backrooms.2026.1080p.WEBRip.x264.AAC5.1-[YTS.GG - YTS.BZ].mp4",
     "probe_data": {
       "Bitrate": 2638541,
@@ -1810,6 +1826,7 @@
   },
   {
     "name": "1080p 🎥 WEBRip📊 3.45 Mbps[TB] ⏳⚙️ Comet|StremThru",
+    "service_id": "torbox",
     "filename": "Backrooms 2026 MULTi VF2 1080p 10bit WEBRiP x265-BRM.mkv",
     "probe_data": {
       "Bitrate": 3447295,
@@ -1862,6 +1879,7 @@
   },
   {
     "name": "1080p 🎥 WEBRip📊 4.38 Mbps[TB] ⚡⚙️ Torrentio|Torrent9",
+    "service_id": "torbox",
     "filename": "Backrooms.2026.MULTi.VFQ.1080p.WEBRip.DD5.1.x264-BATGirl.mkv",
     "probe_data": {
       "Bitrate": 4397949,
@@ -2014,6 +2032,7 @@
   },
   {
     "name": "4K 10bit/HDR10/DV 🎥 BluRay📊 34.1 Mbps[TB] ⚡⚙️ DebridAccount|realdebrid",
+    "service_id": "torbox",
     "filename": "Backrooms 2026 CAN V2 BluRay 2160p DTS-HDMA5.1 DoVi HDR10 x265 10bit-NukeHD.mkv",
     "probe_data": {
       "Bitrate": 34141552,
@@ -2082,6 +2101,7 @@
   },
   {
     "name": "4K DV 🎥 WEB-DL📊 798 Kbps[TB] ⏳⚙️ Comet|Internet Archive",
+    "service_id": "torbox",
     "filename": "Backrooms.2026.2160p.iT.WEB-DL.DV.HDR10+[Ben_The_Men].ia.mp4",
     "probe_data": {
       "Bitrate": 798266,
@@ -2134,6 +2154,7 @@
   },
   {
     "name": "4K HDR 🎥 WEB-DL📊 25.8 Mbps[TB] ⚡⚙️ Torrentio|Cinecalidad",
+    "service_id": "torbox",
     "filename": "Backrooms.Sin.salida.2026.WEB-DL.4k.HDR-Dual-Lat.mkv",
     "probe_data": {
       "Bitrate": 25902155,
@@ -2287,6 +2308,7 @@
   },
   {
     "name": "4K HDR/DV 🎥 BluRay REMUX📊 91.3 Mbps[TB] ⚡⚙️ Torrentio|Rutor",
+    "service_id": "torbox",
     "filename": "Backrooms.2026.BDRemux.2160p.HDR-DV.mkv",
     "probe_data": {
       "Bitrate": 91278106,
@@ -2629,6 +2651,7 @@
   },
   {
     "name": "SD 🎥 HDRip📊 2.92 Mbps[TB] ⚡⚙️ Torrentio|Rutracker",
+    "service_id": "torbox",
     "filename": "Zakulise.realnosti.2026.AMZN.WEB-DLRip.AVC.mkv",
     "probe_data": {
       "Bitrate": 2933077,
@@ -2810,6 +2833,7 @@
   },
   {
     "name": "SD 📊 20.1 Mbps[TB] ⏳⚙️ TheRARBG",
+    "service_id": "torbox",
     "filename": "Escape the Backrooms",
     "probe_data": {
       "Bitrate": 20098970,
@@ -2844,6 +2868,7 @@
   },
   {
     "name": "SD 📊 3.11 Mbps[TB] ⚡⚙️ Comet|Torrentio|ThePirateBay",
+    "service_id": "torbox",
     "filename": "The Backrooms.avi",
     "probe_data": {
       "Bitrate": 3106925,
@@ -2878,6 +2903,7 @@
   },
   {
     "name": "SD 📊 34 Kbps[TB] ⏳⚙️ The Pirate Bay",
+    "service_id": "torbox",
     "filename": "True Backrooms",
     "probe_data": {
       "Bitrate": 33974,

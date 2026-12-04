@@ -14,17 +14,11 @@ jobs:
     if: false
     name: Bench
     runs-on: [self-hosted, Linux, X64]
-    env:
-      SCCACHE_GHA_ENABLED: "true"
-      RUSTC_WRAPPER: "sccache"
     steps:
       - uses: actions/checkout@v4
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
-
-      - name: Set up sccache
-        uses: mozilla-actions/sccache-action@v0.0.9
 
       - name: Run benchmarks
         run: cargo bench -p remux-server --bench shows --bench items -- --output-format bencher 2>&1 | tee output.txt

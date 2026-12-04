@@ -5,7 +5,7 @@ use libc;
 use std::{collections::HashSet, sync::Arc};
 use tracing::{info, warn};
 
-use super::{ProgressReporter, Task, TaskCategory, TaskService};
+use super::{LibraryChange, ProgressReporter, Task, TaskCategory, TaskService};
 use crate::AppContext;
 
 pub struct CleanTranscodeFolderTask;
@@ -33,7 +33,7 @@ impl Task for CleanTranscodeFolderTask {
         ctx: AppContext,
         _tasks: Arc<TaskService>,
         progress: ProgressReporter,
-    ) -> Result<()> {
+    ) -> Result<LibraryChange> {
         let active: HashSet<String> = ctx
             .sessions
             .active_session_ids()
@@ -126,6 +126,6 @@ impl Task for CleanTranscodeFolderTask {
         info!(deleted, "cleaned torrent sessions");
 
         progress.set(100.0);
-        Ok(())
+        Ok(LibraryChange::Unchanged)
     }
 }

@@ -1,41 +1,267 @@
 pub mod m3u;
+pub mod vod_versions;
 pub mod xmltv;
 pub mod xtream;
 
 pub use m3u::{M3uChannel, parse_m3u_stream};
-pub use xmltv::{EpgProgram, parse_xmltv};
+pub use xmltv::{EpgChannel, XmltvItem, parse_xmltv};
 pub use xtream::{
-    fetch_series_list, fetch_vod_streams, fetch_xtream_categories,
-    fetch_xtream_channels,
+    EpisodeEntry, SeriesEntry, VodEntry, fetch_series_entries, fetch_series_episodes,
+    fetch_series_list, fetch_vod_entries, fetch_vod_streams, fetch_vod_tmdb,
+    fetch_xtream_categories, fetch_xtream_channels,
 };
+
+use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
 use chrono::Utc;
 use futures::TryStreamExt;
 use tokio_util::io::{StreamReader, SyncIoBridge};
+use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 use uuid::Uuid;
 
 use crate::{AppContext, db, db::ProgramKind};
 
-/// Stream-parse an XMLTV EPG, match each programme to a channel by tvg_id,
-/// and upsert in batches of 2000.
+/// Lowercase, drop accents, keep letters and digits, and collapse everything
+/// else into single spaces, so "CNN HD" and "cnn-hd" compare equal, and so do
+/// "Canal Película" and "CANAL PELICULA".
+fn normalize_channel_name(name: &str) -> String {
+    name.nfkd()
+        .filter(|c| !is_combining_mark(*c))
+        .collect::<String>()
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Guide channels generated as filler ("Movie", "24/7 Programming") rather
+/// than a real schedule. They often share a real channel's display name.
+fn is_placeholder_guide_id(id: &str) -> bool {
+    let id = id.to_lowercase();
+    id.contains(".dummy.") || id.starts_with("evt.") || id.starts_with("247.")
+}
+
+/// Which guide channels feed which channels, from `match_guide_channels`.
+#[derive(Debug, Default)]
+struct GuideMatch {
+    /// Guide channel id -> the channels that take its programmes.
+    by_id: HashMap<String, Vec<Uuid>>,
+    /// Names shared by several guide channels: settled by the programmes,
+    /// since a guide channel without any can't be the one meant.
+    shared_names: Vec<SharedName>,
+    /// Guide channel id -> indexes into `shared_names`.
+    shared_by_id: HashMap<String, Vec<usize>>,
+}
+
+#[derive(Debug, Default)]
+struct SharedName {
+    channels: Vec<Uuid>,
+    /// The first candidate seen with programmes, and those programmes.
+    source: Option<String>,
+    programmes: Vec<xmltv::EpgProgram>,
+    /// A second candidate had programmes too: the name stays unmatched.
+    ambiguous: bool,
+}
+
+impl GuideMatch {
+    /// Add the rows of one programme to `out`, one per channel it feeds. A
+    /// programme of a shared name's candidate is held until the guide is read.
+    fn push_rows(&mut self, prog: xmltv::EpgProgram, out: &mut Vec<db::Media>) {
+        for &i in self
+            .shared_by_id
+            .get(&prog.channel_id)
+            .into_iter()
+            .flatten()
+        {
+            let shared = &mut self.shared_names[i];
+            if shared.ambiguous {
+                continue;
+            }
+            match &shared.source {
+                Some(source) if *source != prog.channel_id => {
+                    shared.ambiguous = true;
+                    shared.programmes = Vec::new();
+                }
+                _ => {
+                    shared.source = Some(
+                        prog.channel_id
+                            .clone(),
+                    );
+                    shared
+                        .programmes
+                        .push(prog.clone());
+                }
+            }
+        }
+        // Clone only for the extra targets; the last one takes the programme.
+        let Some((&last, rest)) = self
+            .by_id
+            .get(&prog.channel_id)
+            .and_then(|targets| targets.split_last())
+        else {
+            return;
+        };
+        for &channel_id in rest {
+            out.push(programme_media(channel_id, prog.clone()));
+        }
+        out.push(programme_media(last, prog));
+    }
+
+    /// Rows for the shared names that exactly one candidate had programmes for.
+    fn finish(self) -> Vec<db::Media> {
+        let mut rows = Vec::new();
+        for shared in self
+            .shared_names
+            .into_iter()
+            .filter(|s| !s.ambiguous)
+        {
+            for prog in shared.programmes {
+                for &channel_id in &shared.channels {
+                    rows.push(programme_media(channel_id, prog.clone()));
+                }
+            }
+        }
+        rows
+    }
+}
+
+/// Map each guide channel id to the channels that take its programmes.
+///
+/// A channel matches by its `tvg_id`: exactly, or else case-insensitively when
+/// that points at a single guide channel. A channel whose `tvg_id` is empty or
+/// not in the guide falls back to its name, when the normalised name equals a
+/// `<display-name>` of one guide channel. Placeholder schedules don't count
+/// when a real guide channel has the name too, and when several real ones
+/// share it, the one that turns out to carry programmes wins. Names still
+/// ambiguous stay unmatched. Without `<channel>` elements only the exact
+/// `tvg_id` match runs.
+fn match_guide_channels(
+    channels: &[(Uuid, Option<String>, String)],
+    guide: &[EpgChannel],
+) -> GuideMatch {
+    let guide_ids: HashSet<&str> = guide
+        .iter()
+        .map(|c| {
+            c.id.as_str()
+        })
+        .collect();
+    let mut by_lower: HashMap<String, HashSet<&str>> = HashMap::new();
+    let mut by_name: HashMap<String, HashSet<&str>> = HashMap::new();
+    for c in guide {
+        by_lower
+            .entry(c.id.to_lowercase())
+            .or_default()
+            .insert(&c.id);
+        for name in &c.display_names {
+            let key = normalize_channel_name(name);
+            if !key.is_empty() {
+                by_name
+                    .entry(key)
+                    .or_default()
+                    .insert(&c.id);
+            }
+        }
+    }
+    for ids in by_name.values_mut() {
+        if ids
+            .iter()
+            .any(|id| !is_placeholder_guide_id(id))
+        {
+            ids.retain(|id| !is_placeholder_guide_id(id));
+        }
+    }
+    let unique = |ids: Option<&HashSet<&str>>| {
+        ids.filter(|ids| ids.len() == 1)
+            .and_then(|ids| {
+                ids.iter()
+                    .next()
+                    .map(|id| id.to_string())
+            })
+    };
+
+    let mut matched = GuideMatch::default();
+    let mut shared_index: HashMap<String, usize> = HashMap::new();
+    for (id, tvg, title) in channels {
+        // The exact tvg_id always matches, as before, even when the guide
+        // lists no <channel> elements.
+        if let Some(t) = tvg
+            .as_deref()
+            .filter(|t| !t.is_empty())
+        {
+            matched
+                .by_id
+                .entry(t.to_string())
+                .or_default()
+                .push(*id);
+            if guide.is_empty() || guide_ids.contains(t) {
+                continue;
+            }
+        }
+        let name = normalize_channel_name(title);
+        let fallback = tvg
+            .as_deref()
+            .and_then(|t| {
+                unique(
+                    by_lower.get(
+                        &t.trim()
+                            .to_lowercase(),
+                    ),
+                )
+            })
+            .or_else(|| unique(by_name.get(&name)));
+        if let Some(guide_id) = fallback {
+            matched
+                .by_id
+                .entry(guide_id)
+                .or_default()
+                .push(*id);
+        } else if let Some(ids) = by_name
+            .get(&name)
+            .filter(|ids| ids.len() > 1)
+        {
+            let i = *shared_index
+                .entry(name)
+                .or_insert_with(|| {
+                    for guide_id in ids {
+                        matched
+                            .shared_by_id
+                            .entry(guide_id.to_string())
+                            .or_default()
+                            .push(
+                                matched
+                                    .shared_names
+                                    .len(),
+                            );
+                    }
+                    matched
+                        .shared_names
+                        .push(SharedName::default());
+                    matched
+                        .shared_names
+                        .len()
+                        - 1
+                });
+            matched.shared_names[i]
+                .channels
+                .push(*id);
+        }
+    }
+    matched
+}
+
+/// Stream-parse an XMLTV EPG, match each programme to channels by tvg_id or
+/// display name (see `match_guide_channels`), and upsert in batches of 500.
 pub async fn stream_import_epg(
     client: &reqwest::Client,
     url: &str,
-    channels: &[(Uuid, Option<String>)],
+    channels: &[(Uuid, Option<String>, String)],
     ctx: &AppContext,
 ) -> Result<usize> {
     if channels.is_empty() {
         return Ok(0);
     }
-
-    let tvg_map: std::collections::HashMap<String, Uuid> = channels
-        .iter()
-        .filter_map(|(id, tvg)| {
-            tvg.as_ref()
-                .map(|t| (t.clone(), *id))
-        })
-        .collect();
 
     let resp = client
         .get(url)
@@ -60,21 +286,21 @@ pub async fn stream_import_epg(
     let async_reader = StreamReader::new(byte_stream);
     let handle = tokio::runtime::Handle::current();
 
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<EpgProgram>(500);
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<XmltvItem>(500);
 
     let parse_handle = tokio::task::spawn_blocking(move || -> Result<()> {
         let sync_reader = SyncIoBridge::new_with_handle(async_reader, handle);
         if is_gzip {
             let gz = flate2::read::GzDecoder::new(sync_reader);
             let buf_reader = std::io::BufReader::with_capacity(256 * 1024, gz);
-            parse_xmltv(buf_reader, |prog| {
-                tx.blocking_send(prog)
+            parse_xmltv(buf_reader, |item| {
+                tx.blocking_send(item)
                     .ok();
             })
         } else {
             let buf_reader = std::io::BufReader::with_capacity(256 * 1024, sync_reader);
-            parse_xmltv(buf_reader, |prog| {
-                tx.blocking_send(prog)
+            parse_xmltv(buf_reader, |item| {
+                tx.blocking_send(item)
                     .ok();
             })
         }
@@ -87,40 +313,31 @@ pub async fn stream_import_epg(
     let mut batch: Vec<db::Media> = Vec::with_capacity(500);
     let mut total = 0usize;
 
-    while let Some(prog) = rx
+    // XMLTV lists every <channel> before the first <programme>, so the
+    // channel map is built once, when the first programme arrives.
+    let mut guide_channels: Vec<EpgChannel> = Vec::new();
+    let mut channel_map: Option<GuideMatch> = None;
+
+    while let Some(item) = rx
         .recv()
         .await
     {
-        let Some(&channel_id) = tvg_map.get(&prog.channel_id) else {
-            continue;
+        let prog = match item {
+            XmltvItem::Channel(ch) => {
+                if channel_map.is_none() {
+                    guide_channels.push(ch);
+                }
+                continue;
+            }
+            XmltvItem::Programme(prog) => prog,
         };
-        let prog_id = Uuid::new_v5(
-            &channel_id,
-            format!(
-                "{}{}",
-                prog.start
-                    .map(|d| d.to_string())
-                    .unwrap_or_default(),
-                prog.title
-            )
-            .as_bytes(),
-        );
-        let mut media = db::Media {
-            id: prog_id,
-            title: prog.title,
-            kind: db::MediaKind::TvProgram,
-            parent_id: Some(channel_id),
-            description: prog.description,
-            live_start: prog.start,
-            live_end: prog.end,
-            program_kind: prog.program_kind,
-            ..Default::default()
-        };
-        if let Some(poster_url) = prog.poster {
-            media.set_image(db::ImageKind::Primary, poster_url);
-        }
-        batch.push(media);
-        total += 1;
+        let before = batch.len();
+        channel_map
+            .get_or_insert_with(|| {
+                match_guide_channels(channels, &std::mem::take(&mut guide_channels))
+            })
+            .push_rows(prog, &mut batch);
+        total += batch.len() - before;
 
         if batch.len() >= 500 {
             db::Media::upsert(&ctx.db, &batch).await?;
@@ -128,10 +345,17 @@ pub async fn stream_import_epg(
         }
     }
 
-    if !batch.is_empty() {
-        db::Media::upsert(&ctx.db, &batch).await?;
-        drop(batch);
+    // The guide is read: a name shared by several guide channels goes to the
+    // one that had programmes.
+    let held = channel_map
+        .map(GuideMatch::finish)
+        .unwrap_or_default();
+    total += held.len();
+    batch.extend(held);
+    for chunk in batch.chunks(500) {
+        db::Media::upsert(&ctx.db, chunk).await?;
     }
+    drop(batch);
 
     parse_handle.await??;
 
@@ -146,7 +370,7 @@ pub async fn stream_import_epg(
             qb.push_bind(import_start);
             qb.push(" AND parent_id IN (");
             let mut sep = qb.separated(", ");
-            for (id, _) in chunk {
+            for (id, ..) in chunk {
                 sep.push_bind(*id);
             }
             qb.push(")");
@@ -170,7 +394,7 @@ pub async fn stream_import_epg(
             "DELETE FROM media WHERE kind = 'tv_program' AND live_end < datetime('now', '-1 day') AND parent_id IN (",
         );
         let mut sep = qb.separated(", ");
-        for (id, _) in chunk {
+        for (id, ..) in chunk {
             sep.push_bind(*id);
         }
         qb.push(")");
@@ -180,6 +404,38 @@ pub async fn stream_import_epg(
     }
 
     Ok(total)
+}
+
+/// Build the `tv_program` row for one guide programme on one channel.
+fn programme_media(channel_id: Uuid, prog: xmltv::EpgProgram) -> db::Media {
+    let prog_id = Uuid::new_v5(
+        &channel_id,
+        format!(
+            "{}{}",
+            prog.start
+                .map(|d| d.to_string())
+                .unwrap_or_default(),
+            prog.title
+        )
+        .as_bytes(),
+    );
+    let mut media = db::Media {
+        id: prog_id,
+        title: prog.title,
+        kind: db::MediaKind::TvProgram,
+        parent_id: Some(channel_id),
+        description: prog
+            .description
+            .and_then(|d| db::NonEmptyString::try_new(d).ok()),
+        live_start: prog.start,
+        live_end: prog.end,
+        program_kind: prog.program_kind,
+        ..Default::default()
+    };
+    if let Some(poster_url) = prog.poster {
+        media.set_image(db::ImageKind::Primary, poster_url);
+    }
+    media
 }
 
 /// Map a free-text category/group string to a `ProgramKind`.
@@ -316,7 +572,8 @@ mod tests {
                 .body(guide("Second"));
         });
         let client = reqwest::Client::new();
-        let channels = vec![(channel, Some("ch1".to_string()))];
+        let channels =
+            vec![(channel, Some("ch1".to_string()), "Channel 1".to_string())];
         let import = |path: &str| {
             let url = provider.url(path);
             let client = &client;
@@ -357,5 +614,258 @@ mod tests {
             1
         );
         assert_eq!(programmes(ctx, channel).await, vec!["Second"]);
+    }
+
+    fn channel(tvg: Option<&str>, title: &str) -> (Uuid, Option<String>, String) {
+        (Uuid::new_v4(), tvg.map(str::to_string), title.to_string())
+    }
+
+    fn guide_channel(id: &str, names: &[&str]) -> EpgChannel {
+        EpgChannel {
+            id: id.to_string(),
+            display_names: names
+                .iter()
+                .map(|n| n.to_string())
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn channels_without_a_known_tvg_id_match_by_display_name() {
+        let guide = [
+            guide_channel("cnn.us", &["CNN", "CNN US"]),
+            guide_channel("Revolt.us", &["Revolt"]),
+            guide_channel("bbcone.uk", &["BBC One"]),
+            guide_channel("bbcone.hd.uk", &["BBC One"]),
+            guide_channel("canaluno.co", &["Canal Uno"]),
+        ];
+        let exact = channel(Some("cnn.us"), "Anything");
+        let no_tvg = channel(None, "CNN US");
+        let empty_tvg = channel(Some(""), "canal-uno");
+        let unknown_tvg = channel(Some("cnn2.us"), "cnn");
+        let other_case = channel(Some("revolt.us"), "Something else");
+        let ambiguous = channel(None, "BBC One");
+        let no_match = channel(Some("nope.us"), "Nope");
+        let channels = [
+            exact.clone(),
+            no_tvg.clone(),
+            empty_tvg.clone(),
+            unknown_tvg.clone(),
+            other_case.clone(),
+            ambiguous,
+            no_match,
+        ];
+
+        let map = match_guide_channels(&channels, &guide).by_id;
+
+        assert_eq!(map["cnn.us"], vec![exact.0, no_tvg.0, unknown_tvg.0]);
+        assert_eq!(map["canaluno.co"], vec![empty_tvg.0]);
+        assert_eq!(map["Revolt.us"], vec![other_case.0]);
+        assert!(!map.contains_key("bbcone.uk") && !map.contains_key("bbcone.hd.uk"));
+        // Unknown ids are still tried verbatim, like before.
+        assert_eq!(map["nope.us"].len(), 1);
+        assert_eq!(map.len(), 6);
+    }
+
+    #[test]
+    fn a_guide_without_channel_elements_still_matches_exact_tvg_ids() {
+        let exact = channel(Some("ch1"), "Channel 1");
+        let map =
+            match_guide_channels(&[exact.clone(), channel(None, "Channel 2")], &[])
+                .by_id;
+        assert_eq!(map.len(), 1);
+        assert_eq!(map["ch1"], vec![exact.0]);
+    }
+
+    #[test]
+    fn names_match_without_accents() {
+        assert_eq!(
+            normalize_channel_name("Canal Película HD"),
+            normalize_channel_name("CANAL PELICULA hd")
+        );
+        let guide = [guide_channel("DePelicula.mx", &["De Película"])];
+        let plain = channel(None, "DE PELICULA");
+        let accented = channel(Some("unknown.mx"), "Télé Película");
+        let map = match_guide_channels(&[plain.clone(), accented], &guide).by_id;
+        assert_eq!(map["DePelicula.mx"], vec![plain.0]);
+    }
+
+    #[test]
+    fn placeholder_schedules_dont_make_a_name_ambiguous() {
+        let guide = [
+            guide_channel("Canal12.sv", &["Canal 12"]),
+            guide_channel("Movie.Dummy.us.identity.1", &["Canal 12"]),
+            guide_channel("247.canal12", &["Canal 12"]),
+            guide_channel("evt.filler.2", &["Filler"]),
+        ];
+        let real = channel(None, "Canal 12");
+        let filler_only = channel(None, "Filler");
+        let map = match_guide_channels(&[real.clone(), filler_only.clone()], &guide);
+        assert_eq!(map.by_id["Canal12.sv"], vec![real.0]);
+        // A placeholder that's the only one with the name still matches.
+        assert_eq!(map.by_id["evt.filler.2"], vec![filler_only.0]);
+        assert!(
+            map.shared_names
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_shared_name_goes_to_the_guide_channel_with_programmes() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let (news, sports) = (Uuid::new_v4(), Uuid::new_v4());
+        let rows: Vec<db::Media> = [(news, "Canal 12"), (sports, "Deportes")]
+            .into_iter()
+            .map(|(id, title)| db::Media {
+                id,
+                title: title.into(),
+                kind: db::MediaKind::TvChannel,
+                ..Default::default()
+            })
+            .collect();
+        db::Media::upsert(&ctx.db, &rows)
+            .await
+            .unwrap();
+        let provider = httpmock::MockServer::start();
+        provider.mock(|when, then| {
+            when.path("/guide.xml");
+            then.status(200)
+                .body(
+                    r#"<?xml version="1.0"?><tv>
+<channel id="Canal12.sv"><display-name>Canal 12</display-name></channel>
+<channel id="Canal12HD.sv"><display-name>Canal 12</display-name></channel>
+<channel id="Deportes.mx"><display-name>Deportes</display-name></channel>
+<channel id="Deportes.us"><display-name>Deportes</display-name></channel>
+<programme start="20990101120000 +0000" stop="20990101130000 +0000" channel="Canal12.sv"><title>Noticias</title></programme>
+<programme start="20990101120000 +0000" stop="20990101130000 +0000" channel="Deportes.mx"><title>Futbol</title></programme>
+<programme start="20990101130000 +0000" stop="20990101140000 +0000" channel="Canal12.sv"><title>Novela</title></programme>
+<programme start="20990101120000 +0000" stop="20990101130000 +0000" channel="Deportes.us"><title>Beisbol</title></programme>
+</tv>"#,
+                );
+        });
+        let channels = vec![
+            (news, None, "Canal 12".to_string()),
+            (sports, None, "Deportes".to_string()),
+        ];
+
+        let count = stream_import_epg(
+            &reqwest::Client::new(),
+            &provider.url("/guide.xml"),
+            &channels,
+            ctx,
+        )
+        .await
+        .unwrap();
+
+        // Canal12HD.sv has no programmes, so the name means Canal12.sv. Both
+        // Deportes guide channels have programmes, so that name stays unmatched.
+        assert_eq!(count, 2);
+        let mut titles = programmes(ctx, news).await;
+        titles.sort();
+        assert_eq!(titles, vec!["Noticias", "Novela"]);
+        assert!(
+            programmes(ctx, sports)
+                .await
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn import_attaches_programmes_by_display_name() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let named = Uuid::new_v4();
+        db::Media::upsert(
+            &ctx.db,
+            &[db::Media {
+                id: named,
+                title: "Telemundo 47 New York".into(),
+                kind: db::MediaKind::TvChannel,
+                ..Default::default()
+            }],
+        )
+        .await
+        .unwrap();
+        let provider = httpmock::MockServer::start();
+        provider.mock(|when, then| {
+            when.path("/guide.xml");
+            then.status(200)
+                .body(
+                    r#"<?xml version="1.0"?><tv>
+<channel id="TelemundoWNJU.us"><display-name>WNJU</display-name><display-name>TELEMUNDO 47 NEW YORK</display-name></channel>
+<programme start="20990101120000 +0000" stop="20990101130000 +0000" channel="TelemundoWNJU.us"><title>Noticias</title></programme>
+</tv>"#,
+                );
+        });
+        let channels = vec![(named, None, "Telemundo 47 New York".to_string())];
+
+        let count = stream_import_epg(
+            &reqwest::Client::new(),
+            &provider.url("/guide.xml"),
+            &channels,
+            ctx,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(count, 1);
+        assert_eq!(programmes(ctx, named).await, vec!["Noticias"]);
+    }
+
+    #[tokio::test]
+    async fn one_guide_channel_feeds_every_matching_channel() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let (hd, sd) = (Uuid::new_v4(), Uuid::new_v4());
+        let rows: Vec<db::Media> = [(hd, "News HD"), (sd, "News SD")]
+            .into_iter()
+            .map(|(id, title)| db::Media {
+                id,
+                title: title.into(),
+                kind: db::MediaKind::TvChannel,
+                ..Default::default()
+            })
+            .collect();
+        db::Media::upsert(&ctx.db, &rows)
+            .await
+            .unwrap();
+        let provider = httpmock::MockServer::start();
+        provider.mock(|when, then| {
+            when.path("/guide.xml");
+            then.status(200)
+                .body(
+                    r#"<?xml version="1.0"?><tv>
+<programme start="20990101120000 +0000" stop="20990101130000 +0000" channel="News.us"><title>Morning</title></programme>
+<programme start="20990101130000 +0000" stop="20990101140000 +0000" channel="News.us"><title>Noon</title></programme>
+</tv>"#,
+                );
+        });
+        let channels = vec![
+            (hd, Some("News.us".to_string()), "News HD".to_string()),
+            (sd, Some("News.us".to_string()), "News SD".to_string()),
+        ];
+
+        let count = stream_import_epg(
+            &reqwest::Client::new(),
+            &provider.url("/guide.xml"),
+            &channels,
+            ctx,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(count, 4);
+        for channel in [hd, sd] {
+            let mut titles = programmes(ctx, channel).await;
+            titles.sort();
+            assert_eq!(titles, vec!["Morning", "Noon"]);
+        }
     }
 }

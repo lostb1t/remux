@@ -109,6 +109,12 @@ pub async fn ws_handler(
     ws.on_upgrade(|socket| handle_socket(socket, state, session))
 }
 
+/// A user's updated account (policy, configuration, last login) goes to that
+/// user's own sockets and to admins, never to every connected client.
+fn receives_user_update(viewer: &db::User, user_id: Uuid) -> bool {
+    viewer.id == user_id || viewer.is_admin
+}
+
 async fn handle_socket(mut socket: WebSocket, state: AppState, session: AuthSession) {
     let my_device_id = session
         .device
@@ -173,7 +179,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, session: AuthSess
 
             result = event_rx.recv() => {
                 match result {
-                    Ok(WsEvent::UserUpdated(user_id)) => {
+                    Ok(WsEvent::UserUpdated(user_id)) if receives_user_update(&session.user, user_id) => {
                         if let Ok(Some(user)) = db::User::get_by_id(&state.ctx.db, &user_id).await {
                             let Ok(dto) = crate::api::users::user_dto(&state.ctx.db, &state.ctx.config.data_dir, user).await else {
                                 continue;
@@ -183,6 +189,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, session: AuthSess
                             }
                         }
                     }
+                    Ok(WsEvent::UserUpdated(_)) => {}
                     Ok(WsEvent::UserDeleted(user_id)) => {
                         if !send_msg(&mut socket, SessionMessageType::UserDeleted, Some(user_id.simple().to_string())).await {
                             return;
@@ -398,6 +405,20 @@ impl Subscriber for WebSocketSubscriber {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// GHSA-xxxr: another user's account update is not sent to a non-admin.
+    #[test]
+    fn only_the_user_and_admins_receive_a_user_update() {
+        let user = |is_admin| db::User {
+            id: Uuid::new_v4(),
+            is_admin,
+            ..Default::default()
+        };
+        let (alice, admin, bob) = (user(false), user(true), Uuid::new_v4());
+        assert!(super::receives_user_update(&alice, alice.id));
+        assert!(!super::receives_user_update(&alice, bob));
+        assert!(super::receives_user_update(&admin, bob));
+    }
 
     #[test]
     fn library_update_info_uses_jellyfin_message_shape() {

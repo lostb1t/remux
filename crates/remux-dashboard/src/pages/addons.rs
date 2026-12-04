@@ -55,6 +55,7 @@ pub fn AddonsPage(app_state: AppState) -> Element {
     let mut id_to_edit: Signal<Option<Uuid>> = use_signal(|| None);
     let mut edit_name_input = use_signal(String::new);
     let mut edit_is_default = use_signal(|| true);
+    let mut edit_enabled = use_signal(|| true);
     let mut create_is_default = use_signal(|| true);
     let mut edit_form_values: Signal<
         std::collections::HashMap<String, serde_json::Value>,
@@ -69,9 +70,9 @@ pub fn AddonsPage(app_state: AppState) -> Element {
     // Catalogs loaded for the addon being edited
     let mut edit_catalogs: Signal<Vec<AddonCatalogDto>> = use_signal(Vec::new);
     let mut edit_catalogs_loading = use_signal(|| false);
-    // Per-catalog overrides: catalog_id -> (enabled, max_items_str, tags_str)
+    // Per-catalog overrides: catalog_id -> (enabled, max_items_str, tags_str, collection)
     let mut edit_catalog_settings: Signal<
-        std::collections::HashMap<String, (bool, String, String)>,
+        std::collections::HashMap<String, (bool, String, String, bool)>,
     > = use_signal(std::collections::HashMap::new);
 
     let mut edit_http_redirect_stream = use_signal(|| false);
@@ -186,14 +187,15 @@ pub fn AddonsPage(app_state: AppState) -> Element {
                                     };
                                     let display_types = if is_user_tab {
                                         addon.supported_types_user.clone()
-                                    } else if addon.types.is_empty() {
-                                        addon.supported_types.clone()
                                     } else {
-                                        addon.types.clone()
+                                        addon.types.clone().unwrap_or_else(|| addon.supported_types.clone())
                                     };
 
                                     rsx! {
-                                        div { class: "addon-card", key: "{id_string}",
+                                        div {
+                                            class: "addon-card",
+                                            key: "{id_string}",
+                                            "data-muted": "{!addon.enabled}",
                                             div { class: "addon-card-header",
                                                 span { class: "addon-card-name", "{addon.name}" }
                                                 span { class: "addon-card-kind", "{addon.kind}" }
@@ -242,13 +244,15 @@ pub fn AddonsPage(app_state: AppState) -> Element {
                                                                     .map(|r| format!("{r}"))
                                                                     .collect();
                                                                 edit_resources.set(res_set);
-                                                                let type_set: std::collections::HashSet<String> = if a.types.is_empty() {
-                                                                    a.supported_types.iter().map(|t| format!("{t}")).collect()
-                                                                } else {
-                                                                    a.types.iter().map(|t| format!("{t}")).collect()
-                                                                };
+                                                                let type_set: std::collections::HashSet<String> = a.types
+                                                                    .as_ref()
+                                                                    .unwrap_or(&a.supported_types)
+                                                                    .iter()
+                                                                    .map(|t| format!("{t}"))
+                                                                    .collect();
                                                                 edit_types.set(type_set);
                                                                 edit_is_default.set(a.is_default);
+                                                                edit_enabled.set(a.enabled);
                                                                 edit_http_redirect_stream.set(a.http_redirect_stream);
                                                                 edit_subtitle_extraction.set(a.subtitle_extraction);
                                                                 edit_probe_on_scan.set(a.probe_on_scan);
@@ -263,7 +267,7 @@ pub fn AddonsPage(app_state: AppState) -> Element {
                                                                     spawn(async move {
                                                                         match c.execute(GetAddonCatalogs { id }).await {
                                                                             Ok(cats) => {
-                                                                                let settings: std::collections::HashMap<String, (bool, String, String)> = cats
+                                                                                let settings: std::collections::HashMap<String, (bool, String, String, bool)> = cats
                                                                                     .iter()
                                                                                     .map(|cat| (
                                                                                         cat.catalog_id.clone(),
@@ -271,6 +275,7 @@ pub fn AddonsPage(app_state: AppState) -> Element {
                                                                                             cat.enabled,
                                                                                             cat.max_items.map(|n| n.to_string()).unwrap_or_default(),
                                                                                             cat.tags.join(", "),
+                                                                                            cat.collection,
                                                                                         ),
                                                                                     ))
                                                                                     .collect();
@@ -548,6 +553,13 @@ pub fn AddonsPage(app_state: AppState) -> Element {
                                         oninput: move |e| edit_name_input.set(e.value()),
                                     }
                                 }
+                                div { class: "form-group",
+                                    ToggleRow {
+                                        label: "Enabled",
+                                        checked: *edit_enabled.read(),
+                                        on_change: move |v| edit_enabled.set(v),
+                                    }
+                                }
                                 if let Some(meta) = &edit_kind_meta {
                                     for opt in meta.options.iter().cloned() {
                                         AddonOptionField {
@@ -695,6 +707,7 @@ pub fn AddonsPage(app_state: AppState) -> Element {
                                                             th { "Enabled" }
                                                             th { "Max items" }
                                                             th { "Tags" }
+                                                            th { title: "Keep a manual collection with this catalog's items, in catalog order", "Collection" }
                                                         }
                                                     }
                                                     tbody {
@@ -704,10 +717,11 @@ pub fn AddonsPage(app_state: AppState) -> Element {
                                                                 let cid_toggle = cid.clone();
                                                                 let cid_max = cid.clone();
                                                                 let cid_tags = cid.clone();
-                                                                let (enabled, max_str, tags_str) = edit_catalog_settings.read()
+                                                                let cid_collection = cid.clone();
+                                                                let (enabled, max_str, tags_str, collection) = edit_catalog_settings.read()
                                                                     .get(&cid)
                                                                     .cloned()
-                                                                    .unwrap_or((false, String::new(), String::new()));
+                                                                    .unwrap_or((false, String::new(), String::new(), false));
                                                                 rsx! {
                                                                     tr {
                                                                         td { class: "catalog-name", "{cat.name}" }
@@ -743,6 +757,17 @@ pub fn AddonsPage(app_state: AppState) -> Element {
                                                                                     let mut map = edit_catalog_settings.write();
                                                                                     let entry = map.entry(cid_tags.clone()).or_default();
                                                                                     entry.2 = e.value();
+                                                                                },
+                                                                            }
+                                                                        }
+                                                                        td {
+                                                                            Switch {
+                                                                                checked: collection,
+                                                                                disabled: !enabled,
+                                                                                on_change: move |v| {
+                                                                                    let mut map = edit_catalog_settings.write();
+                                                                                    let entry = map.entry(cid_collection.clone()).or_default();
+                                                                                    entry.3 = v;
                                                                                 },
                                                                             }
                                                                         }
@@ -789,7 +814,7 @@ pub fn AddonsPage(app_state: AppState) -> Element {
                                             let catalog_updates: Vec<UpdateAddonCatalogRequest> = edit_catalog_settings
                                                 .read()
                                                 .iter()
-                                                .map(|(catalog_id, (enabled, max_str, tags_str))| {
+                                                .map(|(catalog_id, (enabled, max_str, tags_str, collection))| {
                                                     let tags: Vec<String> = tags_str
                                                         .split(',')
                                                         .map(|t| t.trim().to_string())
@@ -800,12 +825,14 @@ pub fn AddonsPage(app_state: AppState) -> Element {
                                                         enabled: *enabled,
                                                         max_items: max_str.trim().parse::<i64>().ok().filter(|&n| n > 0),
                                                         tags: Some(tags),
+                                                        collection: Some(*collection),
                                                     }
                                                 })
                                                 .collect();
                                             editing.set(true);
                                             let c = client.clone();
                                             let is_default = *edit_is_default.peek();
+                                            let enabled = *edit_enabled.peek();
                                             let http_redirect_stream = *edit_http_redirect_stream.peek();
                                             let subtitle_extraction = *edit_subtitle_extraction.peek();
                                             let probe_on_scan = *edit_probe_on_scan.peek();
@@ -821,7 +848,7 @@ pub fn AddonsPage(app_state: AppState) -> Element {
                                                     config: Some(config),
                                                     resources: Some(resources),
                                                     types: Some(types),
-                                                    enabled: None,
+                                                    enabled: Some(enabled),
                                                     priority: None,
                                                     is_default: Some(is_default),
                                                     http_redirect_stream: Some(http_redirect_stream),

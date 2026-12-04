@@ -81,7 +81,7 @@ fn mix_response(items: Vec<db::Media>) -> impl IntoResponse {
     let total = items.len() as i64;
     let dtos: Vec<api::BaseItemDto> = items
         .into_iter()
-        .map(|m| api::db_media_to_item(m, false))
+        .map(|m| api::db_media_to_item(m, false, &db::Translations::none()))
         .collect();
     Json(api::BaseItemDtoQueryResult {
         items: dtos,

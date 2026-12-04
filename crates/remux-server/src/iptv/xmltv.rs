@@ -1,5 +1,5 @@
 use anyhow::Result;
-use chrono::NaiveDateTime;
+use chrono::{NaiveDateTime, TimeDelta};
 use quick_xml::{events::Event, reader::Reader};
 use tracing::debug;
 
@@ -20,11 +20,25 @@ pub struct EpgProgram {
     pub poster: Option<String>,
 }
 
-/// Parse XMLTV from any buffered reader, calling `on_program` for each
-/// complete programme element. The full XML is never held in memory.
-pub fn parse_xmltv<R: std::io::BufRead, F: FnMut(EpgProgram)>(
+/// A `<channel>` entry from XMLTV: its id and every `<display-name>`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct EpgChannel {
+    pub id: String,
+    pub display_names: Vec<String>,
+}
+
+/// One complete element streamed out of an XMLTV document.
+#[derive(Debug, Clone)]
+pub enum XmltvItem {
+    Channel(EpgChannel),
+    Programme(EpgProgram),
+}
+
+/// Parse XMLTV from any buffered reader, calling `on_item` for each complete
+/// channel and programme element. The full XML is never held in memory.
+pub fn parse_xmltv<R: std::io::BufRead, F: FnMut(XmltvItem)>(
     input: R,
-    mut on_program: F,
+    mut on_item: F,
 ) -> Result<()> {
     let mut reader = Reader::from_reader(input);
     reader
@@ -32,6 +46,8 @@ pub fn parse_xmltv<R: std::io::BufRead, F: FnMut(EpgProgram)>(
         .trim_text(true);
 
     let mut current: Option<EpgProgram> = None;
+    let mut channel: Option<EpgChannel> = None;
+    let mut in_display_name = false;
     let mut in_title = false;
     let mut in_desc = false;
     let mut in_category = false;
@@ -65,6 +81,26 @@ pub fn parse_xmltv<R: std::io::BufRead, F: FnMut(EpgProgram)>(
                     }
                     current = Some(prog);
                 }
+                b"channel" if current.is_none() => {
+                    channel = Some(EpgChannel {
+                        id: e
+                            .attributes()
+                            .flatten()
+                            .find(|a| {
+                                a.key
+                                    .as_ref()
+                                    == b"id"
+                            })
+                            .map(|a| String::from_utf8_lossy(&a.value).into_owned())
+                            .unwrap_or_default(),
+                        display_names: Vec::new(),
+                    });
+                }
+                b"display-name" => {
+                    if channel.is_some() {
+                        in_display_name = true;
+                    }
+                }
                 b"title" => {
                     if current.is_some() {
                         in_title = true;
@@ -83,7 +119,15 @@ pub fn parse_xmltv<R: std::io::BufRead, F: FnMut(EpgProgram)>(
                 _ => {}
             },
             Ok(Event::Text(ref e)) => {
-                if let Some(ref mut prog) = current {
+                if in_display_name && let Some(ref mut ch) = channel {
+                    let name = e
+                        .unescape()
+                        .unwrap_or_default();
+                    if !name.is_empty() {
+                        ch.display_names
+                            .push(name.into_owned());
+                    }
+                } else if let Some(ref mut prog) = current {
                     let text = e
                         .unescape()
                         .unwrap_or_default()
@@ -107,6 +151,16 @@ pub fn parse_xmltv<R: std::io::BufRead, F: FnMut(EpgProgram)>(
                 .name()
                 .as_ref()
             {
+                b"display-name" => in_display_name = false,
+                b"channel" => {
+                    if let Some(ch) = channel.take()
+                        && !ch
+                            .id
+                            .is_empty()
+                    {
+                        on_item(XmltvItem::Channel(ch));
+                    }
+                }
                 b"title" => in_title = false,
                 b"desc" => in_desc = false,
                 b"category" => in_category = false,
@@ -126,7 +180,7 @@ pub fn parse_xmltv<R: std::io::BufRead, F: FnMut(EpgProgram)>(
                                 with_kind += 1;
                             }
                             total += 1;
-                            on_program(prog);
+                            on_item(XmltvItem::Programme(prog));
                         }
                     }
                 }
@@ -171,15 +225,109 @@ pub fn parse_xmltv<R: std::io::BufRead, F: FnMut(EpgProgram)>(
     Ok(())
 }
 
-/// Parse XMLTV datetime format: `20240101120000 +0000` or `20240101120000`
+/// Parse XMLTV datetime format: `20240101120000 +0000` or `20240101120000`,
+/// returned in UTC. A missing or malformed offset is taken as UTC.
 fn parse_xmltv_datetime(s: &str) -> Option<NaiveDateTime> {
-    let s = s.trim();
-    // Strip timezone offset (everything after a space)
-    let dt_part = s
-        .split_whitespace()
-        .next()?;
+    let mut parts = s.split_whitespace();
+    let dt_part = parts.next()?;
     // Try common formats
-    NaiveDateTime::parse_from_str(dt_part, "%Y%m%d%H%M%S")
+    let dt = NaiveDateTime::parse_from_str(dt_part, "%Y%m%d%H%M%S")
         .or_else(|_| NaiveDateTime::parse_from_str(dt_part, "%Y%m%d%H%M"))
-        .ok()
+        .ok()?;
+    let offset = parts
+        .next()
+        .and_then(parse_utc_offset)
+        .unwrap_or_default();
+    Some(dt - offset)
+}
+
+/// Parse an XMLTV `+HHMM` / `-HHMM` offset.
+fn parse_utc_offset(s: &str) -> Option<TimeDelta> {
+    let (sign, hhmm) = match s.split_at_checked(1)? {
+        ("+", rest) => (1, rest),
+        ("-", rest) => (-1, rest),
+        _ => return None,
+    };
+    if hhmm.len() != 4
+        || !hhmm
+            .bytes()
+            .all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let hours: i64 = hhmm[..2]
+        .parse()
+        .ok()?;
+    let minutes: i64 = hhmm[2..]
+        .parse()
+        .ok()?;
+    if hours > 14 || minutes > 59 {
+        return None;
+    }
+    Some(TimeDelta::minutes(sign * (hours * 60 + minutes)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_channels_with_every_display_name() {
+        let xml = r#"<?xml version="1.0"?><tv>
+<channel id="cnn.us"><display-name lang="en">CNN</display-name><display-name>CNN &amp; Friends</display-name><icon src="x.png"/></channel>
+<channel id=""><display-name>No id</display-name></channel>
+<programme start="20990101120000 +0000" channel="cnn.us"><title>News</title></programme>
+</tv>"#;
+        let mut channels = Vec::new();
+        let mut programmes = Vec::new();
+        parse_xmltv(xml.as_bytes(), |item| match item {
+            XmltvItem::Channel(c) => channels.push(c),
+            XmltvItem::Programme(p) => programmes.push(p.title),
+        })
+        .unwrap();
+
+        assert_eq!(
+            channels,
+            vec![EpgChannel {
+                id: "cnn.us".into(),
+                display_names: vec!["CNN".into(), "CNN & Friends".into()],
+            }]
+        );
+        assert_eq!(programmes, vec!["News"]);
+    }
+
+    fn dt(s: &str) -> NaiveDateTime {
+        NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S").unwrap()
+    }
+
+    #[test]
+    fn converts_programme_times_to_utc() {
+        assert_eq!(
+            parse_xmltv_datetime("20261203180000 -0500"),
+            Some(dt("2026-12-03 23:00:00"))
+        );
+        assert_eq!(
+            parse_xmltv_datetime("20261203010000 +0530"),
+            Some(dt("2026-12-02 19:30:00"))
+        );
+        assert_eq!(
+            parse_xmltv_datetime("20261203180000 +0000"),
+            Some(dt("2026-12-03 18:00:00"))
+        );
+    }
+
+    #[test]
+    fn missing_or_malformed_offset_is_utc() {
+        let utc = Some(dt("2026-12-03 18:00:00"));
+        assert_eq!(parse_xmltv_datetime("20261203180000"), utc);
+        assert_eq!(parse_xmltv_datetime("202612031800"), utc);
+        for bad in ["EST", "+5", "-05:00", "+2500", "+0560", "0500", "+-500"] {
+            assert_eq!(
+                parse_xmltv_datetime(&format!("20261203180000 {bad}")),
+                utc,
+                "{bad}"
+            );
+        }
+        assert_eq!(parse_xmltv_datetime("not a date +0000"), None);
+    }
 }

@@ -62,9 +62,11 @@ pub struct Series {
     pub vote_count: u32,
     pub external_ids: Option<super::ExternalIds>,
     pub credits: Option<super::Credits>,
+    pub aggregate_credits: Option<super::AggregateCredits>,
     pub images: Option<super::Images>,
     pub content_ratings: Option<SeriesContentRatings>,
     pub videos: Option<super::Videos>,
+    pub translations: Option<super::Translations>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -117,6 +119,21 @@ impl SeriesEndpoint {
         self.include_video_language = Some(languages.into());
         self
     }
+
+    /// Also fetches the overview in every language, for when the request's
+    /// `language` has none.
+    pub fn with_translations(mut self) -> Self {
+        self.append_to_response
+            .push("translations".to_string());
+        self
+    }
+
+    /// Also fetches the cast of every episode, not only the latest season's.
+    pub fn with_aggregate_credits(mut self) -> Self {
+        self.append_to_response
+            .push("aggregate_credits".to_string());
+        self
+    }
 }
 
 impl Endpoint for SeriesEndpoint {
@@ -146,15 +163,19 @@ pub struct Season {
     pub external_ids: Option<super::ExternalIds>,
 }
 
+#[skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SeasonEndpoint {
+    #[serde(skip)]
     pub series_id: i64,
+    #[serde(skip)]
     pub season_number: i64,
 
     // #[builder(default = "en")]
     pub language: Option<String>,
 
     //#[builder(default = "Some(vec![\"images\".to_string(), \"external_ids\".to_string()])")]
+    #[serde(serialize_with = "serialize_comma_opt")]
     pub append_to_response: Option<Vec<String>>,
 }
 
@@ -165,6 +186,10 @@ impl Endpoint for SeasonEndpoint {
 
     fn path(&self) -> String {
         format!("tv/{}/season/{}", self.series_id, self.season_number)
+    }
+
+    fn query_params(&self) -> impl serde::Serialize + '_ {
+        self
     }
 }
 
@@ -256,6 +281,9 @@ impl Endpoint for EpisodeEndpoint {
 pub struct SeriesSearchResult {
     pub id: i64,
     pub name: String,
+    pub original_name: Option<String>,
+    #[serde(default)]
+    pub original_language: Option<String>,
     #[serde(default, deserialize_with = "crate::deserialize_option_naive_date")]
     pub first_air_date: Option<NaiveDate>,
     pub poster_path: Option<String>,
@@ -270,6 +298,7 @@ pub struct SeriesSearchResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchTvEndpoint {
     pub query: String,
+    pub language: Option<String>,
 }
 
 impl Endpoint for SearchTvEndpoint {
@@ -410,6 +439,47 @@ impl From<std::collections::HashMap<String, serde_json::Value>>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn season_endpoint_sends_its_language() {
+        let ep = SeasonEndpoint {
+            series_id: 1,
+            season_number: 2,
+            language: Some("de".into()),
+            append_to_response: None,
+        };
+        assert_eq!(ep.path(), "tv/1/season/2");
+        assert_eq!(ep.query(), vec![("language".to_string(), "de".to_string())]);
+        let ep = SeasonEndpoint {
+            language: None,
+            ..ep
+        };
+        assert!(
+            ep.query()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn tv_search_sends_its_language_only_when_set() {
+        let ep = SearchTvEndpoint {
+            query: "dark".into(),
+            language: Some("de".into()),
+        };
+        assert_eq!(ep.path(), "search/tv");
+        assert_eq!(
+            ep.query(),
+            vec![
+                ("query".to_string(), "dark".to_string()),
+                ("language".to_string(), "de".to_string()),
+            ]
+        );
+        let ep = SearchTvEndpoint {
+            language: None,
+            ..ep
+        };
+        assert_eq!(ep.query(), vec![("query".to_string(), "dark".to_string())]);
+    }
 
     #[test]
     fn episode_id_batches_keep_only_the_appended_episodes() {

@@ -44,6 +44,14 @@ pub struct UserFilter {
 }
 
 impl User {
+    /// The admin turned this account off (`Policy.IsDisabled`): it can't sign
+    /// in, and the tokens it already has stop working.
+    pub fn is_disabled(&self) -> bool {
+        self.policy
+            .as_ref()
+            .is_some_and(|p| p.is_disabled)
+    }
+
     pub async fn save(&mut self, db: &SqlitePool) -> Result<()> {
         sqlx::query(
             r#"
@@ -100,7 +108,18 @@ impl User {
         id: &Uuid,
         config: &crate::api::UserConfiguration,
     ) -> Result<()> {
-        let json = sqlx::types::Json(config.clone());
+        let mut config = config.clone();
+        if config
+            .remux
+            .is_none()
+        {
+            let stored = Self::get_by_id(db, id)
+                .await?
+                .and_then(|u| u.configuration)
+                .map(|c| c.0);
+            config.keep_remux_extension_from(stored.as_ref());
+        }
+        let json = sqlx::types::Json(config);
         sqlx::query(r#"UPDATE users SET configuration = ?1 WHERE id = ?2"#)
             .bind(&json)
             .bind(id)
@@ -550,6 +569,38 @@ pub(super) async fn load_ancestor_ext(
 }
 
 impl UserMediaState {
+    /// The rows `user_id` already has for `media_ids`, keyed by media id. A
+    /// cheap first look for bulk writers: it skips the identity match
+    /// [`Self::get_or_new`] does, so a missing entry is not proof of no state.
+    pub async fn get_many_by_media_ids(
+        db: &SqlitePool,
+        user_id: Uuid,
+        media_ids: &[Uuid],
+    ) -> Result<HashMap<Uuid, Self>> {
+        let mut out = HashMap::with_capacity(media_ids.len());
+        for chunk in media_ids.chunks(super::media::SQLITE_VAR_LIMIT - 1) {
+            let mut qb = sqlx::QueryBuilder::new(
+                "SELECT * FROM user_media_state WHERE user_id = ",
+            );
+            qb.push_bind(user_id);
+            qb.push(" AND media_id IN (");
+            let mut list = qb.separated(", ");
+            for id in chunk {
+                list.push_bind(*id);
+            }
+            qb.push(")");
+            let rows: Vec<Self> = qb
+                .build_query_as()
+                .fetch_all(db)
+                .await?;
+            out.extend(
+                rows.into_iter()
+                    .map(|row| (row.media_id, row)),
+            );
+        }
+        Ok(out)
+    }
+
     pub async fn get_by_user_and_media(
         db: &SqlitePool,
         user: &User,
@@ -564,6 +615,34 @@ impl UserMediaState {
         .await?;
 
         Ok(row)
+    }
+
+    /// Moves every user's state of `old_id` to the episode `new` it was
+    /// renumbered to, under `new`'s identity: keeping the old one would let
+    /// `remap_orphaned_for` hand it to whatever episode takes the old number.
+    pub async fn move_rows(
+        db: &SqlitePool,
+        old_id: Uuid,
+        new: &super::Media,
+        series_ext: &super::ExternalIds,
+    ) -> Result<()> {
+        let media_raw = new
+            .identity_raw(Some(series_ext))
+            .identity_key();
+        let rows: Vec<Self> =
+            sqlx::query_as("SELECT * FROM user_media_state WHERE media_id = ?")
+                .bind(old_id)
+                .fetch_all(db)
+                .await?;
+        for row in rows {
+            let user_id = row.user_id;
+            let row = Self {
+                media_raw: media_raw.clone(),
+                ..row
+            };
+            Self::merge_rows(db, user_id, row, new.id).await?;
+        }
+        Ok(())
     }
 
     /// Moves `old_row` (currently sitting under some other `media_id`) onto
@@ -1539,10 +1618,8 @@ impl JellyfinDisplayPrefs {
             r#"
             INSERT INTO jellyfin_display_prefs (id, user_id, client, data)
             VALUES (?1, ?2, ?3, ?4)
-            ON CONFLICT(id) DO UPDATE SET
-                user_id = excluded.user_id,
-                client  = excluded.client,
-                data    = excluded.data
+            ON CONFLICT(id, user_id, client) DO UPDATE SET
+                data = excluded.data
             "#,
         )
         .bind(&self.id)

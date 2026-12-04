@@ -496,6 +496,8 @@ impl StreamGroup {
                         NumericOp::NotEq => s != *value,
                         NumericOp::Gt => s > *value,
                         NumericOp::Lt => s < *value,
+                        NumericOp::Gte => s >= *value,
+                        NumericOp::Lte => s <= *value,
                     }),
                 },
                 // Unknown addon (None) passes through, consistent with Size/
@@ -554,6 +556,8 @@ impl StreamGroup {
                             NumericOp::NotEq => b != *value,
                             NumericOp::Gt => b > *value,
                             NumericOp::Lt => b < *value,
+                            NumericOp::Gte => b >= *value,
+                            NumericOp::Lte => b <= *value,
                         }),
                     }
                 }
@@ -630,6 +634,7 @@ impl StreamGroup {
         db: &SqlitePool,
         group_id: &Uuid,
         parent_id: &Uuid,
+        scope: Option<std::sync::Arc<[Uuid]>>,
     ) -> Result<Vec<Media>> {
         let group = Self::get_by_id(db, group_id)
             .await?
@@ -637,6 +642,7 @@ impl StreamGroup {
         let mut parent = Media::get_by_id(db, parent_id)
             .await?
             .ok_or_else(|| anyhow::anyhow!("parent item not found"))?;
+        parent.stream_scope = scope;
         let raw = parent
             .streams(db)
             .await?;
@@ -651,9 +657,10 @@ impl StreamGroup {
         db: &SqlitePool,
         current_group_id: &Uuid,
         parent_id: &Uuid,
+        scope: Option<std::sync::Arc<[Uuid]>>,
     ) -> Result<Vec<Media>> {
         Ok(
-            Self::streams_per_group_after(db, current_group_id, parent_id)
+            Self::streams_per_group_after(db, current_group_id, parent_id, scope)
                 .await?
                 .into_iter()
                 .flatten()
@@ -668,11 +675,13 @@ impl StreamGroup {
         db: &SqlitePool,
         current_group_id: &Uuid,
         parent_id: &Uuid,
+        scope: Option<std::sync::Arc<[Uuid]>>,
     ) -> Result<Vec<Vec<Media>>> {
         let groups = Self::list_enabled(db).await?;
         let mut parent = Media::get_by_id(db, parent_id)
             .await?
             .ok_or_else(|| anyhow::anyhow!("parent item not found"))?;
+        parent.stream_scope = scope;
         let raw = parent
             .streams(db)
             .await?;
@@ -860,7 +869,7 @@ fn dimensions_in(raw: &str) -> Option<(u32, u32)> {
 
 /// Resolution class a frame width belongs to. Heights vary with the aspect
 /// ratio and cropping, widths do not.
-fn resolution_class_for_width(width: u32) -> Option<&'static str> {
+pub(crate) fn resolution_class_for_width(width: u32) -> Option<&'static str> {
     match width {
         3700.. => Some("2160p"),
         1850.. => Some("1080p"),

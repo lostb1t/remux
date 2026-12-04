@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use anyhow::Context;
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Path, State, rejection::JsonRejection},
     http::header,
     response::IntoResponse,
 };
@@ -35,13 +35,59 @@ use super::{
     shows::{livetv_view_item, next_up_candidates},
 };
 
+async fn active_metadata_languages(
+    state: &AppState,
+) -> std::collections::BTreeSet<remux_sdks::remux::MetadataLanguage> {
+    let server = db::Settings::get_config_or_default(
+        &state
+            .ctx
+            .db,
+    )
+    .await;
+    db::active_metadata_languages(
+        &state
+            .ctx
+            .db,
+        server
+            .preferred_metadata_language
+            .as_deref(),
+    )
+    .await
+    .unwrap_or_default()
+}
+
+/// After a configuration save: when it makes a metadata language active,
+/// run a full metadata refresh to fetch it.
+async fn after_metadata_language_change(
+    state: &AppState,
+    before: &std::collections::BTreeSet<remux_sdks::remux::MetadataLanguage>,
+) {
+    state
+        .ctx
+        .store
+        .delete(crate::addons::tmdb::TRANSLATION_LANGUAGES_CACHE_KEY);
+    let after = active_metadata_languages(state).await;
+    let added: Vec<_> = after
+        .difference(before)
+        .collect();
+    if !added.is_empty() {
+        tracing::info!(languages = ?added, "new metadata language selected, refreshing metadata");
+        let _ = state
+            .tasks
+            .run_task("RefreshAllMeta")
+            .await;
+    }
+}
+
 #[post("/users/{user_id}/configuration")]
 pub async fn user_configuration_update(
     State(state): State<AppState>,
     session: auth::AuthSession,
     Path(user_id): Path<Uuid>,
-    Json(mut payload): Json<api::UserConfiguration>,
+    payload: std::result::Result<Json<api::UserConfiguration>, JsonRejection>,
 ) -> Result<impl IntoResponse> {
+    let Json(mut payload) =
+        payload.context_bad_request("Invalid user configuration")?;
     require_self_or_admin(user_id, &session)?;
     let target_id = user_id;
     normalize_ordered_views(
@@ -52,6 +98,7 @@ pub async fn user_configuration_update(
         &mut payload,
     )
     .await?;
+    let languages_before = active_metadata_languages(&state).await;
     db::User::save_configuration(
         &state
             .ctx
@@ -60,6 +107,7 @@ pub async fn user_configuration_update(
         &payload,
     )
     .await?;
+    after_metadata_language_change(&state, &languages_before).await;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -73,8 +121,10 @@ pub async fn user_configuration_update(
 pub async fn user_configuration_legacy(
     State(state): State<AppState>,
     session: auth::AuthSession,
-    Json(mut payload): Json<api::UserConfiguration>,
+    payload: std::result::Result<Json<api::UserConfiguration>, JsonRejection>,
 ) -> Result<impl IntoResponse> {
+    let Json(mut payload) =
+        payload.context_bad_request("Invalid user configuration")?;
     let target_id = session
         .user
         .id;
@@ -86,6 +136,7 @@ pub async fn user_configuration_legacy(
         &mut payload,
     )
     .await?;
+    let languages_before = active_metadata_languages(&state).await;
     db::User::save_configuration(
         &state
             .ctx
@@ -94,6 +145,7 @@ pub async fn user_configuration_legacy(
         &payload,
     )
     .await?;
+    after_metadata_language_change(&state, &languages_before).await;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -111,6 +163,8 @@ pub async fn get_display_preferences(
     Query(q): Query<DisplayPrefQuery>,
 ) -> Result<impl IntoResponse> {
     let user = if let Some(user_id) = q.user_id {
+        // Only that user or an admin reads or changes their preferences.
+        require_self_or_admin(user_id, &session)?;
         db::User::get_by_id(
             &state
                 .ctx
@@ -175,6 +229,8 @@ pub async fn update_display_preferences(
     Json(payload): Json<api::DisplayPreferencesDto>,
 ) -> Result<impl IntoResponse> {
     let user = if let Some(user_id) = q.user_id {
+        // Only that user or an admin reads or changes their preferences.
+        require_self_or_admin(user_id, &session)?;
         db::User::get_by_id(
             &state
                 .ctx
@@ -206,6 +262,15 @@ pub async fn update_display_preferences(
         .await?;
 
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// A disabled account can't sign in (`Policy.IsDisabled`), as in Jellyfin.
+fn require_enabled(user: &User) -> Result<()> {
+    if user.is_disabled() {
+        return Err(anyhow::anyhow!("user account is disabled")
+            .context_unauthorized("User account has been disabled."));
+    }
+    Ok(())
 }
 
 fn require_self_or_admin(target_id: Uuid, session: &auth::AuthSession) -> Result<()> {
@@ -303,25 +368,41 @@ pub async fn users_authenticatebyname(
     auth_header: auth::JellyfinAuthHeader,
     Json(data): Json<api::AuthenticateUserByName>,
 ) -> Result<impl IntoResponse> {
+    let username = data
+        .username
+        .as_deref()
+        .unwrap_or("");
+    // As in Jellyfin, this sign-in logs out the device's sessions that
+    // existed when it started, and sign-ins that overlap it keep theirs.
+    let earlier_tokens = auth::Device::tokens_at_sign_in(
+        &state
+            .ctx
+            .db,
+        username,
+        auth_header
+            .device_id
+            .as_deref(),
+    )
+    .await?;
     let user = User::authenticate(
         &state
             .ctx
             .db,
-        data.username
-            .as_deref()
-            .unwrap_or(""),
+        username,
         data.pw
             .as_deref()
             .unwrap_or(""),
     )
     .await?
     .context_unauthorized("not found")?;
+    require_enabled(&user)?;
     let device = auth::Device::new_from_header(auth_header, &user)?;
     device
-        .save(
+        .save_sign_in(
             &state
                 .ctx
                 .db,
+            &earlier_tokens,
         )
         .await?;
 
@@ -357,6 +438,7 @@ pub async fn authenticate_with_quickconnect(
     )
     .await?
     .context_unauthorized("User not found")?;
+    require_enabled(&user)?;
 
     let device = auth::Device {
         id: auth_header
@@ -1243,6 +1325,7 @@ pub async fn change_password(
                 .name,
         ),
         None,
+        None,
     )
     .await
     {
@@ -1295,8 +1378,9 @@ pub async fn update_user(
     State(state): State<AppState>,
     session: auth::AuthSession,
     Path(user_id): Path<Uuid>,
-    Json(payload): Json<api::UserDto>,
+    payload: std::result::Result<Json<api::UserDto>, JsonRejection>,
 ) -> Result<impl IntoResponse> {
+    let Json(payload) = payload.context_bad_request("Invalid user")?;
     require_self_or_admin(user_id, &session)?;
     let mut user = db::User::get_by_id(
         &state
@@ -1327,14 +1411,21 @@ pub async fn update_user(
                 })
                 .unwrap_or_default();
         }
+        config.keep_remux_extension_from(
+            user.configuration
+                .as_ref()
+                .map(|c| &c.0),
+        );
         user.configuration = Some(sqlx::types::Json(config));
     }
+    let languages_before = active_metadata_languages(&state).await;
     user.save(
         &state
             .ctx
             .db,
     )
     .await?;
+    after_metadata_language_change(&state, &languages_before).await;
     state
         .ctx
         .signals
@@ -1413,6 +1504,7 @@ pub async fn users_items_get(
     session: auth::AuthSession,
     Path((_user_id, id)): Path<(Uuid, Uuid)>,
     Query(q): Query<api::GetItemsQuery>,
+    Query(single): Query<super::items::SingleItemQuery>,
 ) -> Result<impl IntoResponse> {
     return Ok(Json(
         item(
@@ -1421,6 +1513,7 @@ pub async fn users_items_get(
             id,
             q.fields
                 .as_deref(),
+            !single.remux_skip_sources,
         )
         .await?
         .context_not_found("item not found")?,
@@ -1766,9 +1859,18 @@ pub async fn userviews(
         }
     }
 
+    // Library, collection and folder names in the reader's metadata language.
+    let translations = session
+        .translations(
+            &state
+                .ctx
+                .db,
+            &libraries,
+        )
+        .await;
     let mut items = libraries
         .into_iter()
-        .map(|m| api::db_media_to_item(m, false))
+        .map(|m| api::db_media_to_item(m, false, &translations))
         .collect::<Vec<api::BaseItemDto>>();
 
     // Inject a synthetic Live TV view if any enabled channels exist
@@ -1779,7 +1881,12 @@ pub async fn userviews(
     let count = items.len() as i64;
     let result = ItemsQueryResultBuilder::with_dtos(session, items, count)
         .with_client_patches()
-        .build();
+        .build(
+            &state
+                .ctx
+                .db,
+        )
+        .await;
     Ok(Json(api::BaseItemDtoQueryResult {
         items: result.items,
         total_record_count: result.total_count,
@@ -1871,7 +1978,12 @@ async fn resume_items(
         .await?
         .with_permissions()
         .with_client_patches()
-        .build();
+        .build(
+            &state
+                .ctx
+                .db,
+        )
+        .await;
     let mut total = result.total_count;
     let mut items = result.items;
     if unified {
@@ -1928,11 +2040,16 @@ async fn resume_items(
                     *term = format!("local:{term}");
                 }
             }
-            let next_up = get_items(state, session, query, false)
+            let next_up = get_items(state.clone(), session, query, false)
                 .await?
                 .with_permissions()
                 .with_client_patches()
-                .build()
+                .build(
+                    &state
+                        .ctx
+                        .db,
+                )
+                .await
                 .items;
             if q.enable_total_record_count
                 .unwrap_or(true)
@@ -2177,8 +2294,9 @@ pub async fn upload_user_image(
 #[post("/users/{user_id}/images/{image_type}")]
 pub async fn upload_user_image_legacy(
     State(state): State<AppState>,
-    _session: auth::AuthSession,
-    Path((user_id, _image_type)): Path<(Uuid, String)>,
+    // Only that user or an admin, and only a user that exists.
+    auth::TargetUser(user): auth::TargetUser,
+    Path((_, _image_type)): Path<(Uuid, String)>,
     image: crate::api::image::JellyfinImage,
 ) -> Result<impl IntoResponse> {
     upload_avatar_for(
@@ -2186,7 +2304,7 @@ pub async fn upload_user_image_legacy(
             .ctx
             .config
             .data_dir,
-        &user_id,
+        &user.id,
         image,
     )
     .await
@@ -2197,8 +2315,9 @@ pub async fn upload_user_image_legacy(
 #[post("/users/{user_id}/images/{image_type}/{index}")]
 pub async fn upload_user_image_indexed(
     State(state): State<AppState>,
-    _session: auth::AuthSession,
-    Path((user_id, _image_type, _index)): Path<(Uuid, String, usize)>,
+    // Only that user or an admin, and only a user that exists.
+    auth::TargetUser(user): auth::TargetUser,
+    Path((_, _image_type, _index)): Path<(Uuid, String, usize)>,
     image: crate::api::image::JellyfinImage,
 ) -> Result<impl IntoResponse> {
     upload_avatar_for(
@@ -2206,7 +2325,7 @@ pub async fn upload_user_image_indexed(
             .ctx
             .config
             .data_dir,
-        &user_id,
+        &user.id,
         image,
     )
     .await
@@ -2238,15 +2357,16 @@ pub async fn delete_user_image(
 #[delete("/users/{user_id}/images/{image_type}")]
 pub async fn delete_user_image_legacy(
     State(state): State<AppState>,
-    _session: auth::AuthSession,
-    Path((user_id, _image_type)): Path<(Uuid, String)>,
+    // Only that user or an admin, and only a user that exists.
+    auth::TargetUser(user): auth::TargetUser,
+    Path((_, _image_type)): Path<(Uuid, String)>,
 ) -> Result<impl IntoResponse> {
     delete_avatar_for(
         &state
             .ctx
             .config
             .data_dir,
-        &user_id,
+        &user.id,
     )
     .await
     .context_internal("failed to delete avatar")?;
@@ -2256,15 +2376,16 @@ pub async fn delete_user_image_legacy(
 #[delete("/users/{user_id}/images/{image_type}/{index}")]
 pub async fn delete_user_image_indexed(
     State(state): State<AppState>,
-    _session: auth::AuthSession,
-    Path((user_id, _image_type, _index)): Path<(Uuid, String, usize)>,
+    // Only that user or an admin, and only a user that exists.
+    auth::TargetUser(user): auth::TargetUser,
+    Path((_, _image_type, _index)): Path<(Uuid, String, usize)>,
 ) -> Result<impl IntoResponse> {
     delete_avatar_for(
         &state
             .ctx
             .config
             .data_dir,
-        &user_id,
+        &user.id,
     )
     .await
     .context_internal("failed to delete avatar")?;
@@ -2296,6 +2417,184 @@ mod e2e_tests {
     };
     use http::header::HeaderValue;
     use serde_json::json;
+
+    const OTHER_DEVICE: &str = "MediaBrowser Client=\"Test\", Device=\"Other\", DeviceId=\"other-device\", Version=\"1.0.0\"";
+
+    async fn sign_in(
+        server: &axum_test::TestServer,
+        auth_header: &'static str,
+    ) -> String {
+        let resp = server
+            .post("/users/authenticatebyname")
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_static(auth_header),
+            )
+            .json(&json!({ "Username": "test", "Pw": "test" }))
+            .await;
+        resp.assert_status_ok();
+        resp.json::<serde_json::Value>()["AccessToken"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    async fn assert_token_works(server: &axum_test::TestServer, token: &str) {
+        server
+            .get("/users/me")
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth_header_with_token(token)).unwrap(),
+            )
+            .await
+            .assert_status_ok();
+    }
+
+    async fn assert_token_rejected(server: &axum_test::TestServer, token: &str) {
+        server
+            .get("/users/me")
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth_header_with_token(token)).unwrap(),
+            )
+            .expect_failure()
+            .await
+            .assert_status(StatusCode::UNAUTHORIZED);
+    }
+
+    /// Sequential sign-ins: each one replaces the device's earlier token, as
+    /// in Jellyfin and before.
+    #[tokio::test]
+    async fn sign_in_replaces_the_devices_earlier_token() {
+        let (server, _guard, a) = authenticated_server().await;
+        let b = sign_in(&server, AUTH_HEADER).await;
+        assert_token_rejected(&server, &a).await;
+        assert_token_works(&server, &b).await;
+    }
+
+    async fn logout(server: &axum_test::TestServer, token: &str) {
+        server
+            .post("/sessions/logout")
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth_header_with_token(token)).unwrap(),
+            )
+            .await
+            .assert_status(StatusCode::NO_CONTENT);
+    }
+
+    async fn parallel_sign_ins(
+        server: &axum_test::TestServer,
+        n: usize,
+    ) -> Vec<String> {
+        futures::future::join_all((0..n).map(|_| sign_in(server, AUTH_HEADER))).await
+    }
+
+    /// Several sign-ins from one device at once (a client starting several
+    /// components, or retrying) each get their own row and a token that
+    /// works, as in Jellyfin, while the token from before them is revoked.
+    /// The next sign-in ends them all.
+    #[tokio::test]
+    async fn overlapping_sign_ins_all_keep_working_tokens() {
+        let (server, guard, first) = authenticated_server().await;
+        let tokens = parallel_sign_ins(&server, 5).await;
+        for token in &tokens {
+            assert_token_works(&server, token).await;
+        }
+        assert_token_rejected(&server, &first).await;
+        let rows: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM devices WHERE id = 'test-device'")
+                .fetch_one(
+                    &guard
+                        .0
+                        .db,
+                )
+                .await
+                .unwrap();
+        assert_eq!(rows, 5);
+
+        let next = sign_in(&server, AUTH_HEADER).await;
+        for token in &tokens {
+            assert_token_rejected(&server, token).await;
+        }
+        assert_token_works(&server, &next).await;
+    }
+
+    /// Logging out ends that sign-in only, as in Jellyfin: the device's
+    /// overlapping sign-ins keep working.
+    #[tokio::test]
+    async fn logout_ends_only_its_own_sign_in() {
+        let (server, _guard, _first) = authenticated_server().await;
+        let tokens = parallel_sign_ins(&server, 2).await;
+        logout(&server, &tokens[0]).await;
+        assert_token_rejected(&server, &tokens[0]).await;
+        assert_token_works(&server, &tokens[1]).await;
+        logout(&server, &tokens[1]).await;
+        assert_token_rejected(&server, &tokens[1]).await;
+    }
+
+    /// Revoking a device ends all of its sign-ins and leaves other devices
+    /// alone.
+    #[tokio::test]
+    async fn revoking_a_device_ends_all_its_sign_ins() {
+        let (server, _guard, _first) = authenticated_server().await;
+        let tokens = parallel_sign_ins(&server, 3).await;
+        let admin = sign_in(&server, OTHER_DEVICE).await;
+        server
+            .delete("/devices")
+            .add_query_param("id", "test-device")
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth_header_with_token(&admin)).unwrap(),
+            )
+            .await
+            .assert_status_success();
+        for token in &tokens {
+            assert_token_rejected(&server, token).await;
+        }
+        assert_token_works(&server, &admin).await;
+    }
+
+    /// A device with several sign-ins is listed once, in the device list and
+    /// in the sessions.
+    #[tokio::test]
+    async fn device_with_several_sign_ins_is_listed_once() {
+        let (server, _guard, _first) = authenticated_server().await;
+        let tokens = parallel_sign_ins(&server, 3).await;
+        let auth = HeaderValue::from_str(&auth_header_with_token(&tokens[0])).unwrap();
+        let devices = server
+            .get("/devices")
+            .add_header(http::header::AUTHORIZATION, auth.clone())
+            .await
+            .json::<serde_json::Value>();
+        let listed = devices["Items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| d["Id"] == "test-device")
+            .count();
+        assert_eq!(listed, 1, "{devices}");
+        let sessions = server
+            .get("/sessions")
+            .add_header(http::header::AUTHORIZATION, auth)
+            .await
+            .json::<serde_json::Value>();
+        let listed = sessions
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|s| s["DeviceId"] == "test-device")
+            .count();
+        assert_eq!(listed, 1, "{sessions}");
+    }
+
+    #[tokio::test]
+    async fn sign_in_on_one_device_leaves_other_devices_alone() {
+        let (server, _guard, _a) = authenticated_server().await;
+        let other = sign_in(&server, OTHER_DEVICE).await;
+        sign_in(&server, AUTH_HEADER).await;
+        assert_token_works(&server, &other).await;
+    }
 
     #[tokio::test]
     async fn unified_resume_regression() {
@@ -2634,6 +2933,73 @@ mod e2e_tests {
         assert_eq!(body["ScrollDirection"], "Horizontal");
         assert_eq!(body["SortOrder"], "Ascending");
         assert_eq!(body["CustomPrefs"]["chromecastVersion"], "stable");
+    }
+
+    #[tokio::test]
+    async fn display_preferences_are_kept_per_user() {
+        let (server, _ctx, token) = authenticated_server().await;
+        let admin = auth_header_with_token(&token);
+
+        server
+            .post("/users/new")
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&admin).unwrap(),
+            )
+            .json(&json!({ "Name": "other", "Password": "pw" }))
+            .await;
+        let login = server
+            .post("/users/authenticatebyname")
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_static(AUTH_HEADER),
+            )
+            .json(&json!({ "Username": "other", "Pw": "pw" }))
+            .await;
+        let other = auth_header_with_token(
+            login.json::<serde_json::Value>()["AccessToken"]
+                .as_str()
+                .unwrap(),
+        );
+
+        // Both save the same id; the second save must not take the first one's row.
+        for (auth, first) in [(&admin, "resume"), (&other, "smalllibrarytiles")] {
+            server
+                .post("/displaypreferences/usersettings")
+                .add_header(
+                    http::header::AUTHORIZATION,
+                    HeaderValue::from_str(auth).unwrap(),
+                )
+                .add_query_params(&[("client", "emby")])
+                .json(&json!({
+                    "Id": "usersettings",
+                    "RememberIndexing": false,
+                    "PrimaryImageHeight": 250,
+                    "PrimaryImageWidth": 250,
+                    "ScrollDirection": "Horizontal",
+                    "ShowBackdrop": true,
+                    "RememberSorting": false,
+                    "SortOrder": "Ascending",
+                    "ShowSidebar": false,
+                    "Client": "emby",
+                    "CustomPrefs": { "homesection0": first }
+                }))
+                .await
+                .assert_status(StatusCode::NO_CONTENT);
+        }
+
+        for (auth, first) in [(&admin, "resume"), (&other, "smalllibrarytiles")] {
+            let body: serde_json::Value = server
+                .get("/displaypreferences/usersettings")
+                .add_header(
+                    http::header::AUTHORIZATION,
+                    HeaderValue::from_str(auth).unwrap(),
+                )
+                .add_query_params(&[("client", "emby")])
+                .await
+                .json();
+            assert_eq!(body["CustomPrefs"]["homesection0"], first);
+        }
     }
 
     #[tokio::test]
@@ -3990,6 +4356,91 @@ mod e2e_tests {
         assert_eq!(body["Configuration"]["SubtitleMode"], "Always");
     }
 
+    /// GHSA-9p6g: display preferences named by `user_id` are only read or
+    /// changed by that user or an admin.
+    #[tokio::test]
+    async fn only_the_user_or_an_admin_uses_display_preferences() {
+        let (server, _ctx, token) = authenticated_server().await;
+        let header = |token: &str| {
+            HeaderValue::from_str(&auth_header_with_token(token)).unwrap()
+        };
+        let mut ids = vec![];
+        let mut tokens = vec![];
+        for name in ["alice", "bob"] {
+            let created = server
+                .post("/users/new")
+                .add_header(http::header::AUTHORIZATION, header(&token))
+                .json(&json!({ "Name": name, "Password": "pw" }))
+                .await;
+            ids.push(
+                created.json::<serde_json::Value>()["Id"]
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+            );
+            let login = server
+                .post("/users/authenticatebyname")
+                .add_header(
+                    http::header::AUTHORIZATION,
+                    HeaderValue::from_static(AUTH_HEADER),
+                )
+                .json(&json!({ "Username": name, "Pw": "pw" }))
+                .await;
+            tokens.push(
+                login.json::<serde_json::Value>()["AccessToken"]
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+            );
+        }
+        let (alice, bob, bob_id) = (&tokens[0], &tokens[1], &ids[1]);
+        let own = "/displaypreferences/usersettings?client=emby";
+        let bobs = format!("{own}&user_id={bob_id}");
+
+        // Bob saves his own preferences.
+        let mut prefs = server
+            .get(own)
+            .add_header(http::header::AUTHORIZATION, header(bob))
+            .await
+            .json::<serde_json::Value>();
+        prefs["SortBy"] = json!("PremiereDate");
+        server
+            .post(own)
+            .add_header(http::header::AUTHORIZATION, header(bob))
+            .json(&prefs)
+            .await
+            .assert_status(http::StatusCode::NO_CONTENT);
+
+        // Alice can neither read nor overwrite them.
+        server
+            .get(&bobs)
+            .add_header(http::header::AUTHORIZATION, header(alice))
+            .expect_failure()
+            .await
+            .assert_status(http::StatusCode::UNAUTHORIZED);
+        prefs["SortBy"] = json!("DateCreated");
+        server
+            .post(&bobs)
+            .add_header(http::header::AUTHORIZATION, header(alice))
+            .json(&prefs)
+            .expect_failure()
+            .await
+            .assert_status(http::StatusCode::UNAUTHORIZED);
+        let after = server
+            .get(own)
+            .add_header(http::header::AUTHORIZATION, header(bob))
+            .await
+            .json::<serde_json::Value>();
+        assert_eq!(after["SortBy"], "PremiereDate");
+
+        // An admin still can.
+        server
+            .get(&bobs)
+            .add_header(http::header::AUTHORIZATION, header(&token))
+            .await
+            .assert_status_ok();
+    }
+
     #[tokio::test]
     async fn user_configuration_non_admin_cannot_update_other_user() {
         let (server, _ctx, admin_token) = authenticated_server().await;
@@ -4520,6 +4971,73 @@ mod e2e_tests {
         );
     }
 
+    /// GHSA-3hq2: a disabled account can't sign in, and a token it already
+    /// has stops working, as in Jellyfin.
+    #[tokio::test]
+    async fn a_disabled_user_cannot_sign_in_or_use_a_token() {
+        let (server, ctx, token) = authenticated_server().await;
+        let admin = HeaderValue::from_str(&auth_header_with_token(&token)).unwrap();
+        server
+            .post("/users/new")
+            .add_header(http::header::AUTHORIZATION, admin.clone())
+            .json(&json!({ "Name": "kid", "Password": "pw" }))
+            .await;
+        let sign_in = || {
+            server
+                .post("/users/authenticatebyname")
+                .add_header(
+                    http::header::AUTHORIZATION,
+                    HeaderValue::from_static(AUTH_HEADER),
+                )
+                .json(&json!({ "Username": "kid", "Pw": "pw" }))
+        };
+        let kid_token = sign_in()
+            .await
+            .json::<serde_json::Value>()["AccessToken"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let kid = HeaderValue::from_str(&auth_header_with_token(&kid_token)).unwrap();
+        server
+            .get("/users/me")
+            .add_header(http::header::AUTHORIZATION, kid.clone())
+            .await
+            .assert_status_ok();
+
+        let mut user = db::User::get_by_username(
+            &ctx.0
+                .db,
+            "kid",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let mut policy = user
+            .policy
+            .clone()
+            .map(|p| p.0)
+            .unwrap_or_default();
+        policy.is_disabled = true;
+        user.policy = Some(sqlx::types::Json(policy));
+        user.save(
+            &ctx.0
+                .db,
+        )
+        .await
+        .unwrap();
+
+        server
+            .get("/users/me")
+            .add_header(http::header::AUTHORIZATION, kid)
+            .expect_failure()
+            .await
+            .assert_status(http::StatusCode::UNAUTHORIZED);
+        sign_in()
+            .expect_failure()
+            .await
+            .assert_status(http::StatusCode::UNAUTHORIZED);
+    }
+
     #[tokio::test]
     async fn a_non_admin_cannot_favorite_for_someone_else() {
         let (server, ctx, token) = authenticated_server().await;
@@ -4567,6 +5085,93 @@ mod e2e_tests {
             .expect_failure()
             .await;
         assert_eq!(resp.status_code(), http::StatusCode::FORBIDDEN);
+    }
+
+    /// GHSA-hm68: a user's avatar can only be changed or removed by that
+    /// user or an admin, and only for a user that exists.
+    #[tokio::test]
+    async fn only_the_user_or_an_admin_changes_an_avatar() {
+        const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+        let (server, _ctx, token) = authenticated_server().await;
+        let header = |token: &str| {
+            HeaderValue::from_str(&auth_header_with_token(token)).unwrap()
+        };
+        let mut ids = vec![];
+        let mut tokens = vec![];
+        for name in ["alice", "bob"] {
+            let created = server
+                .post("/users/new")
+                .add_header(http::header::AUTHORIZATION, header(&token))
+                .json(&json!({ "Name": name, "Password": "pw" }))
+                .await;
+            ids.push(
+                created.json::<serde_json::Value>()["Id"]
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+            );
+            let login = server
+                .post("/users/authenticatebyname")
+                .add_header(
+                    http::header::AUTHORIZATION,
+                    HeaderValue::from_static(AUTH_HEADER),
+                )
+                .json(&json!({ "Username": name, "Pw": "pw" }))
+                .await;
+            tokens.push(
+                login.json::<serde_json::Value>()["AccessToken"]
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+            );
+        }
+        let (alice, bob) = (&tokens[0], &ids[1]);
+
+        for path in [
+            format!("/users/{bob}/images/primary"),
+            format!("/users/{bob}/images/primary/0"),
+        ] {
+            server
+                .post(&path)
+                .add_header(http::header::AUTHORIZATION, header(alice))
+                .text(PNG)
+                .expect_failure()
+                .await
+                .assert_status(http::StatusCode::FORBIDDEN);
+            server
+                .delete(&path)
+                .add_header(http::header::AUTHORIZATION, header(alice))
+                .expect_failure()
+                .await
+                .assert_status(http::StatusCode::FORBIDDEN);
+        }
+        server
+            .get(&format!("/users/{bob}/images/primary"))
+            .expect_failure()
+            .await
+            .assert_status(http::StatusCode::NOT_FOUND);
+
+        // Her own avatar, and an admin for anyone.
+        server
+            .post(&format!("/users/{}/images/primary", ids[0]))
+            .add_header(http::header::AUTHORIZATION, header(alice))
+            .text(PNG)
+            .await
+            .assert_status(http::StatusCode::NO_CONTENT);
+        server
+            .post(&format!("/users/{bob}/images/primary"))
+            .add_header(http::header::AUTHORIZATION, header(&token))
+            .text(PNG)
+            .await
+            .assert_status(http::StatusCode::NO_CONTENT);
+        // No file for a user that doesn't exist.
+        server
+            .post(&format!("/users/{}/images/primary", uuid::Uuid::new_v4()))
+            .add_header(http::header::AUTHORIZATION, header(&token))
+            .text(PNG)
+            .expect_failure()
+            .await
+            .assert_status(http::StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
@@ -4951,6 +5556,50 @@ mod e2e_tests {
         assert!(state.watchlist && state.ignored);
         assert_eq!(state.watchlisted_at, Some(added));
         assert!(state.play_count > 0);
+    }
+
+    /// `LastPlayedDate` is served as UTC, so marking an item played must store
+    /// UTC too. Storing local time put manual marks hours off on servers with a
+    /// non-UTC `TZ` (an hour in the future under `TZ=Europe/Berlin`).
+    #[tokio::test]
+    async fn mark_played_stores_utc() {
+        use chrono::Utc;
+        let (_server, guard, _token) = authenticated_server().await;
+        let db = &guard
+            .0
+            .db;
+        let user: db::User = sqlx::query_as("SELECT * FROM users LIMIT 1")
+            .fetch_one(db)
+            .await
+            .unwrap();
+        let mut media = db::Media {
+            id: Uuid::new_v4(),
+            title: "Clock".into(),
+            kind: db::MediaKind::Movie,
+            external_ids: db::ExternalIds {
+                imdb: db::NonEmptyString::try_new("tt3300011".to_string()).ok(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        media
+            .save(db)
+            .await
+            .unwrap();
+        let state = media
+            .mark_played(db, &user, false, None)
+            .await
+            .unwrap();
+        let played_at = state
+            .played_at
+            .expect("marking played sets played_at");
+        let drift = (played_at - Utc::now().naive_utc())
+            .num_seconds()
+            .abs();
+        assert!(
+            drift < 60,
+            "played_at {played_at} is {drift}s away from UTC now"
+        );
     }
 
     #[tokio::test]

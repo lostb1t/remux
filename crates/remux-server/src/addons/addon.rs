@@ -14,6 +14,9 @@ pub struct CatalogState {
     pub max_items: Option<i64>,
     #[serde(default)]
     pub tags: Vec<String>,
+    /// Keep a manual collection in sync with this catalog (items and order).
+    #[serde(default)]
+    pub collection: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
@@ -25,9 +28,9 @@ pub struct Addon {
     #[sqlx(json)]
     pub resources: Vec<remux_sdks::stremio::ResourceType>,
     /// Content types the user has enabled for this addon (e.g. `"movie"`, `"series"`).
-    /// Empty means all types are enabled.
+    /// `None` means every type the addon supports, empty means none.
     #[sqlx(json)]
-    pub types: Vec<MediaKind>,
+    pub types: Option<Vec<MediaKind>>,
     pub enabled: bool,
     pub priority: i64,
     pub created_at: NaiveDateTime,

@@ -133,6 +133,7 @@ pub enum MediaTrackerEvent {
     PlaybackStart {
         position_ticks: i64,
     },
+    /// Sent only when playback pauses or resumes, never for plain progress.
     PlaybackProgress {
         position_ticks: i64,
         is_paused: bool,
@@ -195,6 +196,9 @@ pub struct MediaTrackerTarget {
     pub series: Option<Box<MediaTrackerTarget>>,
     pub season: Option<i64>,
     pub episode: Option<i64>,
+    /// Seconds, when known. Providers that track progress as a percentage
+    /// need it to turn a position into one.
+    pub runtime_secs: Option<i64>,
 }
 
 /// Whether any id here is one a media tracker could key on. `ExternalIds`
@@ -418,8 +422,19 @@ pub trait MediaTrackerAddon: AddonKind + Send + Sync {
         &self,
         _creds: &MediaTrackerCredentials,
         _ctx: &MediaTrackerCtx,
-    ) -> MediaTrackerResult<Vec<RemoteWatch>> {
+    ) -> MediaTrackerResult<RemoteHistory> {
         Err(MediaTrackerError::unsupported("history import"))
+    }
+
+    /// A cheap token that changes whenever anything `import_history` reads
+    /// changes, so a scheduled import can skip a user with nothing new. `None`
+    /// when the provider offers no such thing, which means always import.
+    async fn activity_marker(
+        &self,
+        _creds: &MediaTrackerCredentials,
+        _ctx: &MediaTrackerCtx,
+    ) -> MediaTrackerResult<Option<String>> {
+        Ok(None)
     }
 
     /// `None` for a full sweep.
@@ -451,11 +466,25 @@ pub trait MediaTrackerAddon: AddonKind + Send + Sync {
     }
 }
 
+/// What `import_history` read from a provider.
+#[derive(Debug, Clone, Default)]
+pub struct RemoteHistory {
+    pub watches: Vec<RemoteWatch>,
+    /// Whether `watches` is everything the provider has. `false` when the
+    /// read stopped early (a page cap, say): such a list can still add
+    /// watched state, but an item missing from it says nothing.
+    pub complete: bool,
+}
+
 /// One item's user data read back from a provider, by `import_history` and
 /// `pull_changes`.
 #[derive(Debug, Clone)]
 pub struct RemoteWatch {
     pub ids: db::ExternalIds,
+    /// The provider's own id for the movie, or for the series of an
+    /// episode, when it has one. It names the item on the provider however
+    /// the item matches the library.
+    pub provider_id: Option<String>,
     pub season: Option<i64>,
     pub episode: Option<i64>,
     pub watched: bool,
@@ -625,6 +654,7 @@ mod tests {
             series: None,
             season: None,
             episode: None,
+            runtime_secs: None,
         }
     }
 
@@ -718,6 +748,7 @@ mod tests {
     #[test]
     fn remote_user_data_can_carry_a_favourite_on_its_own() {
         let watch = RemoteWatch {
+            provider_id: None,
             ids: db::ExternalIds {
                 tmdb: Some(603),
                 ..Default::default()
@@ -739,6 +770,7 @@ mod tests {
     #[test]
     fn remote_user_data_can_carry_a_rating_on_its_own() {
         let watch = RemoteWatch {
+            provider_id: None,
             ids: db::ExternalIds {
                 tmdb: Some(603),
                 ..Default::default()

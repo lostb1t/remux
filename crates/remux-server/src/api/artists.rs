@@ -20,10 +20,15 @@ async fn artists_response(
     let start_index = q
         .start_index
         .unwrap_or_default();
-    let result = get_items(state, session, q, true)
+    let result = get_items(state.clone(), session, q, true)
         .await?
         .with_client_patches()
-        .build();
+        .build(
+            &state
+                .ctx
+                .db,
+        )
+        .await;
     Ok(Json(serde_json::json!({
         "Items": result.serialized_items(),
         "TotalRecordCount": result.total_count,
@@ -63,7 +68,11 @@ pub async fn get_artist_by_name(
     )
     .await?
     .context_not_found("Artist not found")?;
-    Ok(Json(api::db_media_to_item(artist, false)))
+    Ok(Json(api::db_media_to_item(
+        artist,
+        false,
+        &db::Translations::none(),
+    )))
 }
 
 /// `/Artists/AlbumArtists` — same as `/Artists` for our purposes.

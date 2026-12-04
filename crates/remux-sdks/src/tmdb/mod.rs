@@ -8,10 +8,14 @@
 use crate::Endpoint;
 use serde::{Deserialize, Serialize};
 
+pub mod changes;
+pub use changes::*;
 pub mod movie;
 pub use movie::*;
 pub mod series;
 pub use series::*;
+pub mod translations;
+pub use translations::*;
 
 pub trait IdSetter {
     fn id(self, id: i64) -> Self;
@@ -75,6 +79,47 @@ pub fn default_append_to_response() -> Vec<String> {
         "release_dates".to_string(),
         "content_ratings".to_string(),
     ]
+}
+
+/// `append_to_response=translations`: the title and overview in each language
+/// TMDB has them in.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct Translations {
+    #[serde(default)]
+    pub translations: Vec<Translation>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct Translation {
+    #[serde(default)]
+    pub iso_639_1: String,
+    #[serde(default)]
+    pub iso_3166_1: String,
+    #[serde(default)]
+    pub data: TranslationData,
+}
+
+/// Movies carry `title`, series carry `name`; either is empty when the
+/// translated title equals the original.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct TranslationData {
+    pub title: Option<String>,
+    pub name: Option<String>,
+    pub overview: Option<String>,
+}
+
+impl Translations {
+    /// The first non-empty overview in `language` (ISO 639-1), from the
+    /// language's home country first, then any other.
+    pub fn overview(&self, language: &str) -> Option<remux_utils::NonEmptyString> {
+        self.in_language(language, None)
+            .find_map(|t| {
+                t.data
+                    .overview
+                    .clone()
+                    .and_then(|o| remux_utils::NonEmptyString::try_new(o).ok())
+            })
+    }
 }
 
 /// `append_to_response=videos`: trailers, teasers, clips and the like.
@@ -271,6 +316,34 @@ pub struct Credits {
     pub crew: Vec<CrewMember>,
 }
 
+/// `append_to_response=aggregate_credits` on a series: everyone who was
+/// in any episode, not only the latest season's cast that `credits` has.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct AggregateCredits {
+    #[serde(default)]
+    pub cast: Vec<AggregateCastMember>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct AggregateCastMember {
+    pub id: i64,
+    pub name: String,
+    pub profile_path: Option<String>,
+    #[serde(default)]
+    pub roles: Vec<AggregateRole>,
+    #[serde(default)]
+    pub total_episode_count: i64,
+    #[serde(default)]
+    pub order: i32,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct AggregateRole {
+    pub character: Option<String>,
+    #[serde(default)]
+    pub episode_count: i64,
+}
+
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct ExternalIds {
     pub imdb_id: Option<String>,
@@ -446,6 +519,65 @@ impl Endpoint for PersonDetailsEndpoint {
 
     fn path(&self) -> String {
         format!("person/{}", self.person_id)
+    }
+}
+
+/// Whether a person credit is a movie or a TV show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CreditMediaType {
+    Movie,
+    Tv,
+    #[serde(other)]
+    Other,
+}
+
+/// One title in a person's `combined_credits`, as cast or crew. Movies carry
+/// `title`/`release_date`, TV shows `name`/`first_air_date`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct PersonCredit {
+    pub id: i64,
+    pub media_type: CreditMediaType,
+    pub title: Option<String>,
+    pub name: Option<String>,
+    #[serde(default, deserialize_with = "crate::deserialize_option_naive_date")]
+    pub release_date: Option<chrono::NaiveDate>,
+    #[serde(default, deserialize_with = "crate::deserialize_option_naive_date")]
+    pub first_air_date: Option<chrono::NaiveDate>,
+    pub poster_path: Option<String>,
+    pub popularity: Option<f64>,
+    #[serde(default)]
+    pub genre_ids: Vec<i64>,
+    #[serde(default)]
+    pub adult: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct PersonCombinedCredits {
+    #[serde(default)]
+    pub cast: Vec<PersonCredit>,
+    #[serde(default)]
+    pub crew: Vec<PersonCredit>,
+}
+
+/// `GET /person/{person_id}/combined_credits`, titles in `language` when set.
+#[serde_with::skip_serializing_none]
+#[derive(Debug, Clone, Serialize)]
+pub struct PersonCombinedCreditsEndpoint {
+    #[serde(skip)]
+    pub person_id: i64,
+    pub language: Option<String>,
+}
+
+impl Endpoint for PersonCombinedCreditsEndpoint {
+    type Output = PersonCombinedCredits;
+
+    fn path(&self) -> String {
+        format!("person/{}/combined_credits", self.person_id)
+    }
+
+    fn query_params(&self) -> impl serde::Serialize + '_ {
+        self
     }
 }
 

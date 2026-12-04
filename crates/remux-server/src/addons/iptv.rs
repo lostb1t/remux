@@ -1,19 +1,67 @@
 use anyhow::Result;
 use async_trait::async_trait;
-use futures::Stream;
+use futures::{Stream, StreamExt};
 use remux_sdks::stremio::MediaType as StremioMediaType;
 use std::{pin::Pin, sync::Arc};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use super::{
     AddonCapabilities, AddonKind, AddonMetadata, AddonOption, AddonOptionType,
-    AddonPreset, AddonPresetRegistration, CatalogAddon, CatalogInfo, MediaKind,
-    ProgressReporter, ResourceType, StreamAddon,
+    AddonPreset, AddonPresetRegistration, AddonSelectOption, CatalogAddon, CatalogInfo,
+    MediaKind, ProgressReporter, ResourceType, StreamAddon,
 };
-use crate::{AppContext, db, iptv};
+use crate::{AppContext, db, iptv, iptv::vod_versions::VodVersions};
 
 const IPTV_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+/// How many `get_series_info` requests a refresh keeps in flight, and how
+/// many provider reads one stream request starts at most.
+const SERIES_INFO_CONCURRENCY: usize = 4;
+
+/// How long a stream request waits for the provider reads it needs.
+const READ_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How long before a provider read on request is tried again, so a failing
+/// provider isn't asked on every request.
+const READ_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+/// What a stream request reads from the provider when its index can't
+/// answer yet.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum ProviderRead {
+    /// A series' episodes (`get_series_info`).
+    Episodes(String),
+    /// A VOD movie's details (`get_vod_info`), for its TMDB id.
+    VodDetails(String),
+}
+
+/// A provider read on request, shared by every request that needs it:
+/// `true` when its answer was stored.
+type SharedRead = futures::future::Shared<futures::future::BoxFuture<'static, bool>>;
+
+/// (add-on, read) -> the read and when it started, kept
+/// [`READ_RETRY_AFTER`]. Requests meanwhile wait on the same read, or get its
+/// result at once when it finished, so each is made once and a failed read
+/// is not repeated before then.
+static PROVIDER_READS: std::sync::LazyLock<
+    std::sync::Mutex<
+        std::collections::HashMap<
+            (Uuid, ProviderRead),
+            (std::time::Instant, SharedRead),
+        >,
+    >,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Shared by every provider request. Playlists and VOD lists can be large,
+/// so like the per-fetch client this replaces it sets no overall timeout.
+static IPTV_CLIENT: std::sync::LazyLock<reqwest::Client> =
+    std::sync::LazyLock::new(|| {
+        reqwest::Client::builder()
+            .user_agent(IPTV_USER_AGENT)
+            .build()
+            .unwrap_or_default()
+    });
 
 // ---------------------------------------------------------------------------
 // IptvM3uPreset
@@ -62,6 +110,9 @@ impl AddonPreset for IptvM3uPreset {
                     kind: AddonOptionType::Url,
                 },
                 enable_new_channels_option(),
+                enable_new_channels_groups_option(),
+                enable_new_channels_skip_groups_option(),
+                channel_order_option(),
             ],
         }
     }
@@ -81,9 +132,8 @@ impl AddonPreset for IptvM3uPreset {
             .as_str()
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        let enable_new_channels = cfg["enable_new_channels"]
-            .as_bool()
-            .unwrap_or(false);
+        let new_channels = NewChannels::from_cfg(cfg);
+        let provider_order = provider_order(cfg);
 
         let addon = Arc::new(IptvAddon {
             addon_id,
@@ -94,7 +144,10 @@ impl AddonPreset for IptvM3uPreset {
             is_xtream: false,
             sync_vod: false,
             sync_series: false,
-            enable_new_channels,
+            vod_as_streams: false,
+            new_channels,
+            provider_order,
+            vod_versions: VodVersions::default(),
         });
         Ok(AddonCapabilities {
             kind: Some(addon.clone()),
@@ -128,7 +181,8 @@ impl AddonPreset for IptvXstreamPreset {
                 .to_string(),
             icon: None,
             supported_resources: vec![AddonMetadata::simple_resource(ResourceType::Stream), AddonMetadata::simple_resource(ResourceType::Catalog)],
-            supported_types: vec![MediaKind::TvChannel],
+            // Movie, Episode: VOD offered as versions of library items (`vod_as_streams`).
+            supported_types: vec![MediaKind::TvChannel, MediaKind::Movie, MediaKind::Episode],
             supported_resources_user: vec![],
             supported_types_user: vec![],
             options: vec![
@@ -160,6 +214,17 @@ impl AddonPreset for IptvXstreamPreset {
                     kind: AddonOptionType::Password,
                 },
                 AddonOption {
+                    id: "epg_url".to_string(),
+                    name: "EPG URL".to_string(),
+                    description: Some(
+                        "Optional XMLTV EPG URL. Leave empty to use the provider's own guide (xmltv.php)."
+                            .to_string(),
+                    ),
+                    required: false,
+                    default: None,
+                    kind: AddonOptionType::Url,
+                },
+                AddonOption {
                     id: "sync_vod".to_string(),
                     name: "Import VOD movies".to_string(),
                     description: Some("Fetch and import VOD movies from this provider.".to_string()),
@@ -175,8 +240,27 @@ impl AddonPreset for IptvXstreamPreset {
                     default: Some(serde_json::Value::Bool(false)),
                     kind: AddonOptionType::Boolean,
                 },
+                AddonOption {
+                    id: "vod_as_streams".to_string(),
+                    name: "Offer VOD as media streams".to_string(),
+                    description: Some(
+                        "Offer this provider's VOD movies and series episodes as extra \
+                         versions of the matching library movies and episodes, matched by \
+                         TMDB id, else by exact title and year. Read by Refresh IPTV."
+                            .to_string(),
+                    ),
+                    required: false,
+                    default: Some(serde_json::Value::Bool(false)),
+                    kind: AddonOptionType::Boolean,
+                },
                 enable_new_channels_option(),
-            ],
+                enable_new_channels_groups_option(),
+                enable_new_channels_skip_groups_option(),
+                channel_order_option(),
+            ]
+            .into_iter()
+            .chain(VodVersions::options())
+            .collect(),
         }
     }
 
@@ -202,26 +286,35 @@ impl AddonPreset for IptvXstreamPreset {
             .ok_or_else(|| anyhow::anyhow!("iptv-xtream: password is required"))?
             .to_string();
 
+        let epg_url = cfg["epg_url"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let sync_vod = cfg["sync_vod"]
             .as_bool()
             .unwrap_or(false);
         let sync_series = cfg["sync_series"]
             .as_bool()
             .unwrap_or(false);
-        let enable_new_channels = cfg["enable_new_channels"]
+        let vod_as_streams = cfg["vod_as_streams"]
             .as_bool()
             .unwrap_or(false);
+        let new_channels = NewChannels::from_cfg(cfg);
+        let provider_order = provider_order(cfg);
 
         let addon = Arc::new(IptvAddon {
             addon_id,
             m3u_url: server_url,
-            epg_url: None,
+            epg_url,
             xtream_username: Some(username),
             xtream_password: Some(password),
             is_xtream: true,
             sync_vod,
             sync_series,
-            enable_new_channels,
+            vod_as_streams,
+            new_channels,
+            provider_order,
+            vod_versions: VodVersions::from_cfg(cfg),
         });
         Ok(AddonCapabilities {
             kind: Some(addon.clone()),
@@ -255,6 +348,136 @@ fn enable_new_channels_option() -> AddonOption {
     }
 }
 
+fn enable_new_channels_groups_option() -> AddonOption {
+    AddonOption {
+        id: "enable_new_channels_groups".to_string(),
+        name: "Only enable new channels in these groups".to_string(),
+        description: Some(
+            "With Enable new channels on, only new channels whose group matches \
+             one of these are enabled. `*` matches any text, e.g. `Sports*`. \
+             Not case-sensitive. Leave empty for every group."
+                .to_string(),
+        ),
+        required: false,
+        default: None,
+        kind: AddonOptionType::StringList,
+    }
+}
+
+fn enable_new_channels_skip_groups_option() -> AddonOption {
+    AddonOption {
+        id: "enable_new_channels_skip_groups".to_string(),
+        name: "Never enable new channels in these groups".to_string(),
+        description: Some(
+            "With Enable new channels on, new channels whose group matches one \
+             of these stay disabled, e.g. `Adult*`. Not case-sensitive."
+                .to_string(),
+        ),
+        required: false,
+        default: None,
+        kind: AddonOptionType::StringList,
+    }
+}
+
+fn channel_order_option() -> AddonOption {
+    let choice = |label: &str, value: &str| AddonSelectOption {
+        label: label.to_string(),
+        value: value.to_string(),
+    };
+    AddonOption {
+        id: "channel_order".to_string(),
+        name: "Channel order".to_string(),
+        description: Some(
+            "How channels without a manual order are listed. Number: by channel \
+             number. Provider: in the provider's order (the playlist order for \
+             M3U; category order, then channel number for Xtream)."
+                .to_string(),
+        ),
+        required: false,
+        default: Some(serde_json::Value::String("number".to_string())),
+        kind: AddonOptionType::Select {
+            options: vec![choice("Number", "number"), choice("Provider", "provider")],
+        },
+    }
+}
+
+fn provider_order(cfg: &serde_json::Value) -> bool {
+    cfg["channel_order"].as_str() == Some("provider")
+}
+
+/// Which live channels are saved enabled the first time they are imported:
+/// the `enable_new_channels` switch, narrowed by optional group patterns.
+#[derive(Debug)]
+pub(crate) struct NewChannels {
+    enabled: bool,
+    groups: Vec<GroupPattern>,
+    skip_groups: Vec<GroupPattern>,
+}
+
+impl NewChannels {
+    fn from_cfg(cfg: &serde_json::Value) -> Self {
+        Self {
+            enabled: cfg["enable_new_channels"]
+                .as_bool()
+                .unwrap_or(false),
+            groups: GroupPattern::list(&cfg["enable_new_channels_groups"]),
+            skip_groups: GroupPattern::list(&cfg["enable_new_channels_skip_groups"]),
+        }
+    }
+
+    /// Without group patterns this is just the switch. A channel without a
+    /// group matches no pattern, so it is only enabled when the include list
+    /// is empty.
+    fn enables(&self, group: Option<&str>) -> bool {
+        let matches = |patterns: &[GroupPattern]| {
+            group.is_some_and(|g| {
+                patterns
+                    .iter()
+                    .any(|p| p.matches(g))
+            })
+        };
+        self.enabled
+            && (self
+                .groups
+                .is_empty()
+                || matches(&self.groups))
+            && !matches(&self.skip_groups)
+    }
+}
+
+/// A group name matched case-insensitively as a whole, where `*` stands for
+/// any text.
+#[derive(Debug)]
+struct GroupPattern(regex::Regex);
+
+impl GroupPattern {
+    fn parse(pattern: &str) -> Option<Self> {
+        let pattern = pattern.trim();
+        if pattern.is_empty() {
+            return None;
+        }
+        let pattern = regex::escape(pattern).replace(r"\*", ".*");
+        regex::Regex::new(&format!("(?i)^{pattern}$"))
+            .ok()
+            .map(Self)
+    }
+
+    fn list(value: &serde_json::Value) -> Vec<Self> {
+        value
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str())
+            .filter_map(Self::parse)
+            .collect()
+    }
+
+    fn matches(&self, group: &str) -> bool {
+        self.0
+            .is_match(group.trim())
+    }
+}
+
 pub(crate) struct IptvAddon {
     pub(crate) addon_id: Uuid,
     /// M3U URL for M3U addons; Xtream server base URL for Xtream addons.
@@ -266,8 +489,15 @@ pub(crate) struct IptvAddon {
     pub(crate) is_xtream: bool,
     pub(crate) sync_vod: bool,
     pub(crate) sync_series: bool,
-    /// Save live channels as enabled the first time they are imported.
-    pub(crate) enable_new_channels: bool,
+    /// Offer VOD movies as stream versions of the matching library movies.
+    pub(crate) vod_as_streams: bool,
+    /// Which live channels are saved enabled the first time they are imported.
+    pub(crate) new_channels: NewChannels,
+    /// Channel order is Provider: channels are listed in the provider's
+    /// order instead of by channel number.
+    pub(crate) provider_order: bool,
+    /// How the VOD copies are filtered, named, collapsed and ordered.
+    pub(crate) vod_versions: VodVersions,
 }
 
 impl IptvAddon {
@@ -275,6 +505,346 @@ impl IptvAddon {
         self.addon_id
             .simple()
             .to_string()
+    }
+
+    fn credentials(&self) -> (&str, &str) {
+        (
+            self.xtream_username
+                .as_deref()
+                .unwrap_or(""),
+            self.xtream_password
+                .as_deref()
+                .unwrap_or(""),
+        )
+    }
+
+    async fn refresh_vod(&self, ctx: &AppContext) -> Result<usize> {
+        let (user, pass) = self.credentials();
+        // On a failed fetch the previous list stays in place.
+        let entries =
+            iptv::fetch_vod_entries(&IPTV_CLIENT, &self.m3u_url, user, pass).await?;
+        // An unchanged list is not written again.
+        let changed = db::IptvVod::replace(&ctx.db, self.addon_id, &entries).await?;
+        Ok(if changed { entries.len() } else { 0 })
+    }
+
+    /// Store the provider's series list in the add-on's index, and read the
+    /// episodes again of the series read before that the provider changed
+    /// since. Other series have their episodes read the first time one is
+    /// asked for ([`Self::episode_streams`]). Returns how many episodes were
+    /// read.
+    async fn refresh_series(&self, ctx: &AppContext) -> Result<usize> {
+        let (user, pass) = self.credentials();
+        let listed =
+            iptv::fetch_series_entries(&IPTV_CLIENT, &self.m3u_url, user, pass).await?;
+        db::IptvSeries::save_list(&ctx.db, self.addon_id, &listed).await?;
+        let changed =
+            db::IptvSeries::changed_since_read(&ctx.db, self.addon_id).await?;
+
+        let mut results = futures::stream::iter(changed)
+            .map(|series| async move {
+                let episodes = iptv::fetch_series_episodes(
+                    &IPTV_CLIENT,
+                    &self.m3u_url,
+                    user,
+                    pass,
+                    &series.series_id,
+                )
+                .await;
+                (series, episodes)
+            })
+            .buffer_unordered(SERIES_INFO_CONCURRENCY);
+        let (mut read, mut failed, mut episodes) = (0, 0, 0);
+        while let Some((series, result)) = results
+            .next()
+            .await
+        {
+            match result {
+                Ok(eps) => {
+                    db::IptvSeries::save_episodes(
+                        &ctx.db,
+                        self.addon_id,
+                        &series,
+                        &eps,
+                    )
+                    .await?;
+                    read += 1;
+                    episodes += eps.len();
+                }
+                // Keeps what was read before; retried next refresh.
+                Err(e) => {
+                    failed += 1;
+                    debug!(series = %series.series_id, error = %crate::playback::probe::redact_urls_in(&e.to_string()), "failed to read Xtream series episodes");
+                }
+            }
+        }
+        info!(addon = %self.addon_id, listed = listed.len(), read, failed, episodes, "refreshed Xtream series");
+        Ok(episodes)
+    }
+
+    /// Make the given provider reads on request, for library item
+    /// `media_id`. A read already made (or being made) in the last
+    /// [`READ_RETRY_AFTER`] is not made again; the request waits on it
+    /// instead. At most [`SERIES_INFO_CONCURRENCY`] new reads start per
+    /// request, and the request waits at most [`READ_WAIT`]. A slower read
+    /// still completes; if it stores anything, `media_id`'s recorded fetch
+    /// from this add-on is forgotten, so the next request asks again instead
+    /// of keeping the earlier answer for the stream TTL.
+    async fn read_now<T>(
+        &self,
+        media_id: Uuid,
+        wanted: Vec<T>,
+        key: impl Fn(&T) -> ProviderRead,
+        start: impl Fn(T) -> SharedRead,
+    ) {
+        use futures::FutureExt;
+        let now = std::time::Instant::now();
+        let reads: Vec<SharedRead> = {
+            let mut reads = PROVIDER_READS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            reads.retain(|_, (at, _)| now.duration_since(*at) < READ_RETRY_AFTER);
+            let mut started = 0;
+            wanted
+                .into_iter()
+                .filter_map(|item| {
+                    let key = (self.addon_id, key(&item));
+                    if let Some((_, read)) = reads.get(&key) {
+                        return Some(read.clone());
+                    }
+                    if started == SERIES_INFO_CONCURRENCY {
+                        return None;
+                    }
+                    started += 1;
+                    let read = start(item);
+                    reads.insert(key, (now, read.clone()));
+                    Some(read)
+                })
+                .collect()
+        };
+        if reads.is_empty() {
+            return;
+        }
+        let all = futures::future::join_all(reads.clone());
+        if tokio::time::timeout(READ_WAIT, all)
+            .await
+            .is_err()
+        {
+            let addon_id = self.addon_id;
+            tokio::spawn(futures::future::join_all(reads).map(move |done| {
+                if done
+                    .into_iter()
+                    .any(|stored| stored)
+                {
+                    db::Media::forget_stream_fetch(media_id, addon_id);
+                }
+            }));
+        }
+    }
+
+    /// Start reading one series' episodes in its own task, so it completes
+    /// whoever waits on it.
+    fn spawn_episode_read(
+        &self,
+        ctx: &AppContext,
+        series: db::SeriesRead,
+    ) -> SharedRead {
+        use futures::FutureExt;
+        let (db, addon_id) = (
+            ctx.db
+                .clone(),
+            self.addon_id,
+        );
+        let (user, pass) = self.credentials();
+        let (server, user, pass) = (
+            self.m3u_url
+                .clone(),
+            user.to_owned(),
+            pass.to_owned(),
+        );
+        let task = tokio::spawn(async move {
+            let read = async {
+                let episodes = iptv::fetch_series_episodes(
+                    &IPTV_CLIENT,
+                    &server,
+                    &user,
+                    &pass,
+                    &series.series_id,
+                )
+                .await?;
+                db::IptvSeries::save_episodes(&db, addon_id, &series, &episodes)
+                    .await?;
+                anyhow::Ok(episodes.len())
+            };
+            match read.await {
+                Ok(episodes) => {
+                    debug!(addon = %addon_id, series = %series.series_id, episodes, "read Xtream series episodes on request");
+                    true
+                }
+                Err(e) => {
+                    debug!(addon = %addon_id, series = %series.series_id, error = %crate::playback::probe::redact_urls_in(&e.to_string()), "failed to read Xtream series episodes");
+                    false
+                }
+            }
+        });
+        task.map(|done| done.unwrap_or(false))
+            .boxed()
+            .shared()
+    }
+
+    /// The add-on's copies of a library episode, from its own index: one
+    /// indexed query. Only when the episode is missing and its series'
+    /// episodes were never read, or are out of date, are they read from the
+    /// provider first. The series comes from the request (the stream path
+    /// loads it as the episode's grandparent); the add-on never reads the
+    /// library.
+    async fn episode_streams(
+        &self,
+        media: &db::Media,
+        ctx: &AppContext,
+    ) -> Result<Vec<crate::stream::StreamInfo>> {
+        let (Some(season), Some(episode)) = (media.parent_idx, media.idx) else {
+            return Ok(vec![]);
+        };
+        let Some(series) = media
+            .grandparent
+            .as_deref()
+            .filter(|gp| gp.kind == db::MediaKind::Series)
+        else {
+            debug!(episode = %media.id, "episode has no series loaded; no IPTV versions");
+            return Ok(vec![]);
+        };
+        let tmdb = series
+            .external_ids
+            .tmdb;
+        let year = series
+            .released_at
+            .map(|d| chrono::Datelike::year(&d));
+        let find = || {
+            db::IptvSeries::find_episode(
+                &ctx.db,
+                self.addon_id,
+                tmdb,
+                &series.title,
+                year,
+                season,
+                episode,
+            )
+        };
+        let mut found = find().await?;
+        if found
+            .versions
+            .is_empty()
+            && !found
+                .stale
+                .is_empty()
+        {
+            self.read_now(
+                media.id,
+                std::mem::take(&mut found.stale),
+                |series| {
+                    ProviderRead::Episodes(
+                        series
+                            .series_id
+                            .clone(),
+                    )
+                },
+                |series| self.spawn_episode_read(ctx, series),
+            )
+            .await;
+            // Whatever was stored in time, also when another read is slower.
+            found = find().await?;
+        }
+        Ok(self
+            .vod_versions
+            .apply(found.versions))
+    }
+
+    /// Start reading one VOD movie's details in its own task, so it
+    /// completes whoever waits on it, and store the TMDB id they give (or
+    /// that they give none).
+    fn spawn_vod_details_read(&self, ctx: &AppContext, vod_id: String) -> SharedRead {
+        use futures::FutureExt;
+        let (db, addon_id) = (
+            ctx.db
+                .clone(),
+            self.addon_id,
+        );
+        let (user, pass) = self.credentials();
+        let (server, user, pass) = (
+            self.m3u_url
+                .clone(),
+            user.to_owned(),
+            pass.to_owned(),
+        );
+        let task = tokio::spawn(async move {
+            let read = async {
+                let tmdb =
+                    iptv::fetch_vod_tmdb(&IPTV_CLIENT, &server, &user, &pass, &vod_id)
+                        .await?;
+                let stored =
+                    db::IptvVod::save_details_tmdb(&db, addon_id, &vod_id, tmdb)
+                        .await?;
+                anyhow::Ok((tmdb, stored))
+            };
+            match read.await {
+                Ok((tmdb, stored)) => {
+                    debug!(addon = %addon_id, vod = %vod_id, ?tmdb, "read Xtream VOD details on request");
+                    stored
+                }
+                Err(e) => {
+                    debug!(addon = %addon_id, vod = %vod_id, error = %crate::playback::probe::redact_urls_in(&e.to_string()), "failed to read Xtream VOD details");
+                    false
+                }
+            }
+        });
+        task.map(|done| done.unwrap_or(false))
+            .boxed()
+            .shared()
+    }
+
+    /// The add-on's VOD copies of a library movie, from the index Refresh
+    /// IPTV fills: one indexed query. Only copies that match by title and
+    /// year alone, the list giving no TMDB id, have their details read from
+    /// the provider first (once per copy, ever), so a same-named film with
+    /// another id is not offered as a version.
+    async fn vod_streams(
+        &self,
+        media: &db::Media,
+        ctx: &AppContext,
+    ) -> Result<Vec<crate::stream::StreamInfo>> {
+        let year = media
+            .released_at
+            .map(|d| chrono::Datelike::year(&d));
+        let find = || {
+            db::IptvVod::find(
+                &ctx.db,
+                self.addon_id,
+                media
+                    .external_ids
+                    .tmdb,
+                &media.title,
+                year,
+            )
+        };
+        let mut found = find().await?;
+        if !found
+            .unconfirmed
+            .is_empty()
+        {
+            self.read_now(
+                media.id,
+                std::mem::take(&mut found.unconfirmed),
+                |vod_id| ProviderRead::VodDetails(vod_id.clone()),
+                |vod_id| self.spawn_vod_details_read(ctx, vod_id),
+            )
+            .await;
+            // Whatever was stored in time, also when another read is slower.
+            found = find().await?;
+        }
+        Ok(self
+            .vod_versions
+            .apply(found.versions))
     }
 }
 
@@ -350,18 +920,39 @@ impl AddonKind for IptvAddon {
             types: vec![],
             id_prefixes: None,
         };
+        let mut types = vec![StremioMediaType::Tv];
+        if self.is_xtream && self.vod_as_streams {
+            // Stream requests are routed by these types, so VOD versions of
+            // movies and episodes ("series" covers episodes) need them too.
+            types.extend([StremioMediaType::Movie, StremioMediaType::Series]);
+        }
         Ok(Some((
             vec![
                 make_ref(ResourceType::Stream),
                 make_ref(ResourceType::Catalog),
             ],
-            vec![StremioMediaType::Tv],
+            types,
         )))
     }
 }
 
 #[async_trait]
 impl CatalogAddon for IptvAddon {
+    async fn refresh_stream_index(&self, ctx: &AppContext) -> Result<usize> {
+        if !(self.is_xtream && self.vod_as_streams) {
+            // Switched off: drop what an earlier refresh stored.
+            db::IptvVod::clear(&ctx.db, self.addon_id).await?;
+            return Ok(0);
+        }
+        let movies = self
+            .refresh_vod(ctx)
+            .await;
+        let episodes = self
+            .refresh_series(ctx)
+            .await;
+        Ok(movies? + episodes?)
+    }
+
     async fn catalog_list(&self, _ctx: &AppContext) -> Result<Vec<CatalogInfo>> {
         Ok(vec![CatalogInfo {
             provider_catalog_id: "all".to_string(),
@@ -382,12 +973,16 @@ impl CatalogAddon for IptvAddon {
             return Ok(None);
         }
 
-        let client = reqwest::Client::builder()
-            .user_agent(IPTV_USER_AGENT)
-            .build()?;
+        let client = &*IPTV_CLIENT;
         let source_id = self.source_id();
         let addon_id = self.addon_id;
-        let enabled = self.enable_new_channels;
+        let enabled = |ch: &iptv::M3uChannel| {
+            self.new_channels
+                .enables(
+                    ch.group
+                        .as_deref(),
+                )
+        };
 
         let mut items: Vec<db::Media> = if self.is_xtream {
             let user = self
@@ -399,25 +994,29 @@ impl CatalogAddon for IptvAddon {
                 .as_deref()
                 .unwrap_or("");
 
-            let category_kinds =
-                iptv::fetch_xtream_categories(&client, &self.m3u_url, user, pass).await;
-            debug!(
-                categories = category_kinds.len(),
-                "fetched Xtream categories"
-            );
-
-            match iptv::fetch_xtream_channels(
-                &client,
+            let categories = iptv::fetch_xtream_categories(
+                client,
                 &self.m3u_url,
                 user,
                 pass,
-                &category_kinds,
+                "get_live_categories",
+            )
+            .await;
+            debug!(categories = categories.len(), "fetched Xtream categories");
+
+            match iptv::fetch_xtream_channels(
+                client,
+                &self.m3u_url,
+                user,
+                pass,
+                &categories,
+                self.provider_order,
             )
             .await
             {
                 Ok(channels) => channels
                     .iter()
-                    .map(|ch| channel_to_media(ch, addon_id, &source_id, enabled))
+                    .map(|ch| channel_to_media(ch, addon_id, &source_id, enabled(ch)))
                     .collect(),
                 Err(e) => {
                     warn!(error = %e, "failed to fetch Xtream channels");
@@ -433,9 +1032,19 @@ impl CatalogAddon for IptvAddon {
             let channels = iptv::parse_m3u_stream(resp).await?;
             channels
                 .iter()
-                .map(|ch| channel_to_media(ch, addon_id, &source_id, enabled))
+                .map(|ch| channel_to_media(ch, addon_id, &source_id, enabled(ch)))
                 .collect()
         };
+        // Number leaves it unset, which also clears a position stored while
+        // the add-on was on Provider.
+        if self.provider_order {
+            for (position, media) in items
+                .iter_mut()
+                .enumerate()
+            {
+                media.channel_position = Some(position as i64);
+            }
+        }
 
         // For Xtream: optionally append VOD and series as TvChannel items.
         if self.is_xtream {
@@ -450,13 +1059,22 @@ impl CatalogAddon for IptvAddon {
 
             if self.sync_vod {
                 debug!("fetching Xtream VOD streams");
+                let categories = iptv::fetch_xtream_categories(
+                    client,
+                    &self.m3u_url,
+                    user,
+                    pass,
+                    "get_vod_categories",
+                )
+                .await;
                 match iptv::fetch_vod_streams(
-                    &client,
+                    client,
                     &self.m3u_url,
                     user,
                     pass,
                     addon_id,
                     &source_id,
+                    &categories,
                 )
                 .await
                 {
@@ -467,13 +1085,22 @@ impl CatalogAddon for IptvAddon {
 
             if self.sync_series {
                 debug!("fetching Xtream series");
+                let categories = iptv::fetch_xtream_categories(
+                    client,
+                    &self.m3u_url,
+                    user,
+                    pass,
+                    "get_series_categories",
+                )
+                .await;
                 match iptv::fetch_series_list(
-                    &client,
+                    client,
                     &self.m3u_url,
                     user,
                     pass,
                     addon_id,
                     &source_id,
+                    &categories,
                 )
                 .await
                 {
@@ -490,15 +1117,32 @@ impl CatalogAddon for IptvAddon {
 #[async_trait]
 impl StreamAddon for IptvAddon {
     fn supports(&self, media: &db::Media) -> bool {
-        media.kind == db::MediaKind::TvChannel
+        match media.kind {
+            db::MediaKind::TvChannel => true,
+            db::MediaKind::Movie | db::MediaKind::Episode => self.vod_as_streams,
+            _ => false,
+        }
     }
 
     async fn get_streams(
         &self,
         media: &db::Media,
-        _ctx: &AppContext,
+        ctx: &AppContext,
         _id_prefixes: Option<&[String]>,
     ) -> Result<Vec<crate::stream::StreamInfo>> {
+        match media.kind {
+            db::MediaKind::Movie => {
+                return self
+                    .vod_streams(media, ctx)
+                    .await;
+            }
+            db::MediaKind::Episode => {
+                return self
+                    .episode_streams(media, ctx)
+                    .await;
+            }
+            _ => {}
+        }
         let Some(ref si) = media.stream_info else {
             return Ok(vec![]);
         };
@@ -533,6 +1177,60 @@ mod tests {
             assert_eq!(option.default, Some(serde_json::Value::Bool(false)));
             assert!(!option.required);
         }
+    }
+
+    #[tokio::test]
+    async fn imported_vod_movies_play_from_the_movie_path() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let provider = httpmock::MockServer::start();
+        for (action, body) in [
+            ("get_live_categories", json!([])),
+            ("get_live_streams", json!([])),
+            (
+                "get_vod_streams",
+                json!([{ "name": "Heat", "stream_id": 7, "container_extension": "mkv" }]),
+            ),
+        ] {
+            provider.mock(|when, then| {
+                when.path("/player_api.php")
+                    .query_param("action", action);
+                then.status(200)
+                    .json_body(body);
+            });
+        }
+        let cfg = json!({
+            "server_url": provider.base_url(),
+            "username": "user",
+            "password": "pass",
+            "sync_vod": true,
+        });
+        let urls: Vec<String> = IptvXstreamPreset
+            .from_cfg(Uuid::new_v4(), &cfg, &crate::Config::default())
+            .unwrap()
+            .catalog
+            .unwrap()
+            .catalog_stream(ctx, "all")
+            .await
+            .unwrap()
+            .unwrap()
+            .filter_map(|m| async move {
+                match m
+                    .stream_info?
+                    .descriptor
+                {
+                    crate::stream::StreamDescriptor::Http { url, .. } => Some(url),
+                    _ => None,
+                }
+            })
+            .collect()
+            .await;
+        assert_eq!(
+            urls,
+            [format!("{}/movie/user/pass/7.mkv", provider.base_url())]
+        );
     }
 
     #[tokio::test]
@@ -626,6 +1324,7 @@ mod tests {
             enabled: true,
             max_items: None,
             tags: vec![],
+            collection: false,
         };
         db::Media {
             id: collection_id,
@@ -698,5 +1397,195 @@ mod tests {
         assert!(!enabled(3).await);
         assert!(!enabled(1).await);
         assert!(enabled(2).await);
+    }
+
+    #[test]
+    fn both_presets_offer_the_group_lists_empty_by_default() {
+        for meta in [IptvM3uPreset.metadata(), IptvXstreamPreset.metadata()] {
+            let ids: Vec<&str> = meta
+                .options
+                .iter()
+                .map(|o| {
+                    o.id.as_str()
+                })
+                .collect();
+            let switch = ids
+                .iter()
+                .position(|id| *id == "enable_new_channels")
+                .unwrap();
+            assert_eq!(
+                ids[switch + 1..switch + 3],
+                [
+                    "enable_new_channels_groups",
+                    "enable_new_channels_skip_groups"
+                ],
+                "{} should list the group options right after the switch",
+                meta.id
+            );
+            for option in &meta.options[switch + 1..switch + 3] {
+                assert!(matches!(option.kind, AddonOptionType::StringList));
+                assert_eq!(option.default, None);
+                assert!(!option.required);
+            }
+        }
+    }
+
+    #[test]
+    fn group_patterns_match_whole_names_with_wildcards() {
+        let matches = |pattern: &str, group: &str| {
+            GroupPattern::parse(pattern)
+                .unwrap()
+                .matches(group)
+        };
+        assert!(matches("News", "news"));
+        assert!(matches(" News ", "NEWS"));
+        assert!(!matches("News", "News HD"));
+        assert!(!matches("News", "World News"));
+        assert!(matches("Sports*", "Sports"));
+        assert!(matches("Sports*", "sports | HD"));
+        assert!(!matches("Sports*", "US Sports"));
+        assert!(matches("*Sports", "US Sports"));
+        assert!(matches("*sport*", "UK: Sports HD"));
+        assert!(matches("UK*HD", "UK: Sports HD"));
+        assert!(!matches("UK*HD", "UK: Sports"));
+        assert!(!matches("a*a", "a"));
+        assert!(matches("*", "anything"));
+        assert!(matches("UK (HD)", "uk (hd)"));
+        assert!(!matches("U.K", "UxK"));
+        assert!(GroupPattern::parse("  ").is_none());
+    }
+
+    #[test]
+    fn group_lists_narrow_the_switch() {
+        let new_channels = |cfg: serde_json::Value| NewChannels::from_cfg(&cfg);
+        let groups = [Some("Sports HD"), Some("News"), Some("Adult XXX"), None];
+        let enabled = |n: NewChannels| {
+            groups
+                .iter()
+                .map(|g| n.enables(*g))
+                .collect::<Vec<_>>()
+        };
+
+        // No lists, or empty ones: just the switch, as before.
+        assert_eq!(
+            enabled(new_channels(json!({}))),
+            [false, false, false, false]
+        );
+        assert_eq!(
+            enabled(new_channels(json!({ "enable_new_channels": true }))),
+            [true, true, true, true]
+        );
+        assert_eq!(
+            enabled(new_channels(json!({
+                "enable_new_channels": true,
+                "enable_new_channels_groups": [""],
+                "enable_new_channels_skip_groups": [],
+            }))),
+            [true, true, true, true]
+        );
+        // The lists never enable anything with the switch off.
+        assert_eq!(
+            enabled(new_channels(json!({
+                "enable_new_channels": false,
+                "enable_new_channels_groups": ["Sports*"],
+            }))),
+            [false, false, false, false]
+        );
+        assert_eq!(
+            enabled(new_channels(json!({
+                "enable_new_channels": true,
+                "enable_new_channels_groups": ["Sports*", "news"],
+            }))),
+            [true, true, false, false]
+        );
+        assert_eq!(
+            enabled(new_channels(json!({
+                "enable_new_channels": true,
+                "enable_new_channels_skip_groups": ["Adult*"],
+            }))),
+            [true, true, false, true]
+        );
+        assert_eq!(
+            enabled(new_channels(json!({
+                "enable_new_channels": true,
+                "enable_new_channels_groups": ["*"],
+                "enable_new_channels_skip_groups": ["News"],
+            }))),
+            [true, false, true, false]
+        );
+    }
+
+    #[tokio::test]
+    async fn fetched_channels_follow_the_group_lists() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let provider = httpmock::MockServer::start();
+        provider.mock(|when, then| {
+            when.path("/list.m3u");
+            then.status(200)
+                .body(concat!(
+                    "#EXTM3U\n",
+                    "#EXTINF:-1 group-title=\"Sports HD\",Sports 1\nhttp://stream/1\n",
+                    "#EXTINF:-1 group-title=\"News\",News 1\nhttp://stream/2\n",
+                    "#EXTINF:-1 group-title=\"Adult\",Adult 1\nhttp://stream/3\n",
+                ));
+        });
+        let config = crate::Config::default();
+        let enabled = |extra: serde_json::Value| {
+            let mut cfg = json!({
+                "url": format!("{}/list.m3u", provider.base_url()),
+                "enable_new_channels": true,
+            });
+            cfg.as_object_mut()
+                .unwrap()
+                .extend(
+                    extra
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                );
+            let caps = IptvM3uPreset
+                .from_cfg(Uuid::new_v4(), &cfg, &config)
+                .unwrap();
+            async move {
+                caps.catalog
+                    .unwrap()
+                    .catalog_stream(ctx, "all")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .map(|m| (m.title, m.enabled))
+                    .collect::<Vec<_>>()
+                    .await
+            }
+        };
+        let row = |title: &str, on: bool| (title.to_string(), on);
+
+        assert_eq!(
+            enabled(json!({})).await,
+            [
+                row("Sports 1", true),
+                row("News 1", true),
+                row("Adult 1", true)
+            ]
+        );
+        assert_eq!(
+            enabled(json!({ "enable_new_channels_groups": ["sports*", "News"] })).await,
+            [
+                row("Sports 1", true),
+                row("News 1", true),
+                row("Adult 1", false)
+            ]
+        );
+        assert_eq!(
+            enabled(json!({ "enable_new_channels_skip_groups": ["Adult*"] })).await,
+            [
+                row("Sports 1", true),
+                row("News 1", true),
+                row("Adult 1", false)
+            ]
+        );
     }
 }
