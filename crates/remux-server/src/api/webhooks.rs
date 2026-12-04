@@ -827,6 +827,132 @@ async fn deliver_http(
     Ok(())
 }
 
+/// Settings key holding the highest `media` rowid already looked at for
+/// `ItemAdded`. Rowids grow with every insert and an upsert keeps a row's
+/// rowid, so "rowid above the mark" is exactly "inserted since the last pass"
+/// (unlike `created_at`, which is set when the row is built and can be older
+/// than the insert).
+const ITEM_ADDED_MARK_KEY: &str = "webhook_item_added_rowid";
+/// Most `ItemAdded` calls one pass sends. A first import of a large catalog
+/// adds thousands of titles at once; past this the rest are skipped (and
+/// logged) instead of flooding the receiver.
+const ITEM_ADDED_BATCH_LIMIT: usize = 100;
+/// Top-level kinds: a new series is announced once, not per season/episode.
+const ITEM_ADDED_KINDS: [db::MediaKind; 3] = [
+    db::MediaKind::Movie,
+    db::MediaKind::Series,
+    db::MediaKind::Album,
+];
+/// One pass at a time, so two quick library changes can't announce the same
+/// rows twice.
+static ITEM_ADDED_PASS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Runs after every library change (task runs that changed something, item
+/// edits): sends `ItemAdded` for each top-level item inserted since the last
+/// pass. The mark always advances, also when no webhook selects the event,
+/// so turning it on later doesn't replay the existing library. Webhooks with
+/// an empty event list (which otherwise get every event) don't get it: it can
+/// be a burst, so it has to be selected explicitly.
+async fn announce_added_items(ctx: &AppContext) -> anyhow::Result<()> {
+    let _pass = ITEM_ADDED_PASS
+        .lock()
+        .await;
+    let db = &ctx.db;
+    let newest: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(rowid), 0) FROM media")
+        .fetch_one(db)
+        .await?;
+    let mark = db::Settings::get(db, ITEM_ADDED_MARK_KEY)
+        .await?
+        .and_then(|v| {
+            v.parse::<i64>()
+                .ok()
+        });
+    if mark != Some(newest) {
+        db::Settings::set(db, ITEM_ADDED_MARK_KEY, &newest.to_string()).await?;
+    }
+    // First pass ever: start from here. A mark above the newest rowid means
+    // the table was rebuilt (VACUUM can renumber rowids): restart from here.
+    let Some(mark) = mark.filter(|m| *m <= newest) else {
+        return Ok(());
+    };
+    if mark == newest {
+        return Ok(());
+    }
+    let configs: Vec<Webhook> = Webhook::list(db)
+        .await?
+        .into_iter()
+        .filter(|c| {
+            c.enabled
+                && c.events
+                    .contains(&WebhookEvent::ItemAdded)
+        })
+        .collect();
+    if configs.is_empty() {
+        return Ok(());
+    }
+    let mut query = sqlx::QueryBuilder::new("SELECT id FROM media WHERE rowid > ");
+    query
+        .push_bind(mark)
+        .push(" AND rowid <= ")
+        .push_bind(newest)
+        .push(" AND kind IN (");
+    let mut kinds = query.separated(", ");
+    for kind in ITEM_ADDED_KINDS {
+        kinds.push_bind(kind.to_string());
+    }
+    query
+        .push(") ORDER BY rowid LIMIT ")
+        .push_bind((ITEM_ADDED_BATCH_LIMIT + 1) as i64);
+    let mut ids: Vec<Uuid> = query
+        .build_query_scalar()
+        .fetch_all(db)
+        .await?;
+    if ids.len() > ITEM_ADDED_BATCH_LIMIT {
+        ids.truncate(ITEM_ADDED_BATCH_LIMIT);
+        tracing::warn!(
+            limit = ITEM_ADDED_BATCH_LIMIT,
+            "more items were added than one ItemAdded pass sends; the rest are skipped"
+        );
+    }
+    for id in ids {
+        let Some(media) = db::Media::get_by_id(db, &id).await? else {
+            continue;
+        };
+        for config in &configs {
+            if !config
+                .media_types
+                .is_empty()
+                && !config
+                    .media_types
+                    .iter()
+                    .any(|kind| {
+                        kind.eq_ignore_ascii_case(
+                            &media
+                                .kind
+                                .to_string(),
+                        )
+                    })
+            {
+                continue;
+            }
+            let context = event_context(
+                ctx,
+                WebhookEvent::ItemAdded,
+                None,
+                Some(media.clone()),
+                json!({}),
+            )
+            .await?;
+            if let Err(error) =
+                send_webhook(config, WebhookEvent::ItemAdded, context).await
+            {
+                tracing::warn!(webhook_id=%config.id, event=%WebhookEvent::ItemAdded, %error, "webhook delivery failed");
+            }
+        }
+    }
+    Ok(())
+}
+
 pub struct WebhookSubscriber {
     pub ctx: crate::AppContext,
 }
@@ -875,6 +1001,90 @@ mod tests {
         )
         .unwrap();
         assert_eq!(body, "<a href='https://example.com/item'>Open item</a>");
+    }
+
+    fn hook(url: String, events: Vec<WebhookEvent>) -> Webhook {
+        config_from(
+            crate::common::get_uuid(),
+            SaveWebhook {
+                name: "hook".into(),
+                enabled: Some(true),
+                destination: WebhookDestination::Http(HttpWebhookConfig {
+                    url,
+                    headers: HashMap::new(),
+                }),
+                events,
+                user_ids: vec![],
+                media_types: vec![],
+                template: "{{NotificationType}} {{ItemType}} {{Name}}".into(),
+                fields: HashMap::new(),
+                send_all_properties: false,
+                trim_whitespace: false,
+                skip_empty_body: false,
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn item_added_is_sent_once_per_new_top_level_item() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let mock = MockServer::start_async().await;
+        let added = mock
+            .mock_async(|when, then| {
+                when.method(POST)
+                    .path("/added")
+                    .body_contains("ItemAdded");
+                then.status(204);
+            })
+            .await;
+        let catch_all = mock
+            .mock_async(|when, then| {
+                when.method(POST)
+                    .path("/all");
+                then.status(204);
+            })
+            .await;
+        hook(mock.url("/added"), vec![WebhookEvent::ItemAdded])
+            .save(&ctx.db)
+            .await
+            .unwrap();
+        // An empty event list means "every event", but not this one.
+        hook(mock.url("/all"), vec![])
+            .save(&ctx.db)
+            .await
+            .unwrap();
+
+        // An item that existed before the first pass is never announced.
+        crate::integration_test::seed_movie(ctx).await;
+        announce_added_items(ctx)
+            .await
+            .unwrap();
+        added
+            .assert_hits_async(0)
+            .await;
+
+        // A series with a season and an episode is one item.
+        crate::integration_test::seed_episode(ctx).await;
+        announce_added_items(ctx)
+            .await
+            .unwrap();
+        added
+            .assert_hits_async(1)
+            .await;
+
+        // Nothing new: nothing sent again.
+        announce_added_items(ctx)
+            .await
+            .unwrap();
+        added
+            .assert_hits_async(1)
+            .await;
+        catch_all
+            .assert_hits_async(0)
+            .await;
     }
 
     #[tokio::test]
@@ -930,6 +1140,7 @@ impl Subscriber for WebhookSubscriber {
             EventType::UserUpdated,
             EventType::UserDeleted,
             EventType::TaskCompleted,
+            EventType::LibraryChanged,
         ]
     }
     async fn handle(&self, event: Event) -> anyhow::Result<()> {
@@ -991,6 +1202,7 @@ impl Subscriber for WebhookSubscriber {
             Event::TaskCompleted(i) => {
                 (WebhookEvent::TaskCompleted, None, None, task_context(&i))
             }
+            Event::LibraryChanged => return announce_added_items(&self.ctx).await,
             _ => return Ok(()),
         };
         let configs = Webhook::list(
