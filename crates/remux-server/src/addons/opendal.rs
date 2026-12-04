@@ -480,7 +480,8 @@ impl CatalogAddon for OpendalAddon {
             OpendalKind::Episode => {
                 sqlx::query_as::<_, (String, Option<String>)>(
                     "SELECT DISTINCT imdb_id, title FROM opendal_files \
-                     WHERE addon_id = ? AND media_kind = 'episode' AND imdb_id IS NOT NULL",
+                     WHERE addon_id = ? AND media_kind = 'episode' AND imdb_id IS NOT NULL \
+                     AND (season IS NOT NULL OR episode IS NOT NULL)",
                 )
                 .bind(self.addon_id)
                 .fetch_all(&ctx.db)
@@ -1194,6 +1195,39 @@ fn stem_without_ext(name: &str) -> String {
     }
 }
 
+/// Whether a video file belongs to the other video kind, so a movie addon and a
+/// series addon can share one root that holds both. A series addon leaves out a
+/// file with neither a season nor an episode number (a movie: it could never be
+/// matched to an episode, but its title would still add a series to the
+/// catalog); a movie addon leaves out a file with both (an episode).
+fn is_other_kind(media_kind: OpendalKind, name: &str) -> bool {
+    let stem = std::path::Path::new(name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(name);
+    match media_kind {
+        OpendalKind::Episode => {
+            let parsed = hunch::hunch(stem);
+            parsed
+                .season()
+                .is_none()
+                && parsed
+                    .episode()
+                    .is_none()
+        }
+        OpendalKind::Movie => {
+            let parsed = hunch::hunch(stem);
+            parsed
+                .season()
+                .is_some()
+                && parsed
+                    .episode()
+                    .is_some()
+        }
+        OpendalKind::Track | OpendalKind::Subtitle => false,
+    }
+}
+
 fn movie_title_from_stem(
     stem: &str,
     parsed_title: Option<&str>,
@@ -1645,6 +1679,10 @@ async fn scan_addon(
                 continue;
             }
 
+            if is_other_kind(media_kind, &name) {
+                debug!(path, kind = %media_kind, "opendal: video is not of this addon's kind, skipping");
+                continue;
+            }
             let row_id = common::get_stable_uuid(format!("{}:{}", addon.id, path));
             seen_ids.push(row_id);
 
@@ -4013,6 +4051,92 @@ mod tests {
     // ---------------------------------------------------------------------------
 
     #[tokio::test]
+    async fn opendal_mixed_root_each_kind_indexes_only_its_own_videos() {
+        let dir = tempfile::tempdir().unwrap();
+        for rel in [
+            "[imdbid-tt0094012] Spaceballs (1987)/Spaceballs.1987.1080p.BluRay.mkv",
+            "[imdbid-tt0903747] Breaking Bad/Season 01/Breaking.Bad.S01E01.720p.BluRay.mkv",
+            "[imdbid-tt0903747] Breaking Bad/Season 01/Breaking.Bad.1x02.720p.BluRay.mkv",
+        ] {
+            let full = dir
+                .path()
+                .join(rel);
+            std::fs::create_dir_all(
+                full.parent()
+                    .unwrap(),
+            )
+            .unwrap();
+            std::fs::write(&full, b"fake").unwrap();
+        }
+
+        let (_, guard) = new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+
+        let (shows, shows_row) = make_local_addon(ctx, dir.path(), "episode").await;
+        shows
+            .refresh_index(ctx, &shows_row, noop_progress())
+            .await
+            .unwrap();
+        let (movies, movies_row) = make_local_addon(ctx, dir.path(), "movie").await;
+        movies
+            .refresh_index(ctx, &movies_row, noop_progress())
+            .await
+            .unwrap();
+
+        let rows = |id: Uuid| {
+            sqlx::query_scalar::<_, String>(
+                "SELECT imdb_id FROM opendal_files WHERE addon_id = ? ORDER BY path",
+            )
+            .bind(id)
+            .fetch_all(&ctx.db)
+        };
+        assert_eq!(
+            rows(shows_row.id)
+                .await
+                .unwrap(),
+            vec!["tt0903747", "tt0903747"],
+            "the series addon must leave the movie out"
+        );
+        assert_eq!(
+            rows(movies_row.id)
+                .await
+                .unwrap(),
+            vec!["tt0094012"],
+            "the movie addon must leave the episodes out"
+        );
+
+        // A movie indexed as an episode before this fix must not add a series
+        // to the catalog until the next scan of its folder removes it.
+        sqlx::query(
+            "INSERT INTO opendal_files (id, addon_id, media_kind, path, name, title, imdb_id, scanned_at) \
+             VALUES (?, ?, 'episode', 'Old/Old.Movie.2001.mkv', 'Old.Movie.2001.mkv', 'Old Movie', 'tt0000001', '2026-01-01')",
+        )
+        .bind(Uuid::new_v4())
+        .bind(shows_row.id)
+        .execute(&ctx.db)
+        .await
+        .unwrap();
+        let series: Vec<db::Media> = shows
+            .catalog_stream(ctx, "files")
+            .await
+            .unwrap()
+            .unwrap()
+            .collect()
+            .await;
+        let imdbs: Vec<_> = series
+            .iter()
+            .filter_map(|s| {
+                s.external_ids
+                    .imdb
+                    .as_deref()
+            })
+            .collect();
+        assert_eq!(imdbs, vec!["tt0903747"]);
+    }
+
+    #[tokio::test]
     async fn opendal_local_skips_thumbnail_jpg() {
         let rel_path = "3 Body Problem (2024) [imdb-tt13016388]/3 Body Problem (2024) - S01E01 - Countdown [HDTV-2160p][EAC3 5.1][h265] [imdb-tt13016388]-thumb.jpg";
 
@@ -4883,18 +5007,18 @@ mod tests {
     #[tokio::test]
     async fn opendal_movie_scan_asks_a_missing_tmdb_id_once() {
         let dir = tempfile::tempdir().unwrap();
-        for e in 1..=3 {
+        for quality in ["720p", "1080p", "2160p"] {
             let full = dir
                 .path()
                 .join(format!(
-                    "Some Show (2005) [tmdbid-2710]/Season 01/Some.Show.S01E0{e}.mkv"
+                    "Some Movie (2005) [tmdbid-2710]/Some.Movie.2005.{quality}.mkv"
                 ));
             std::fs::create_dir_all(
                 full.parent()
                     .unwrap(),
             )
             .unwrap();
-            std::fs::write(&full, b"fake ep").unwrap();
+            std::fs::write(&full, b"fake").unwrap();
         }
 
         let tmdb = httpmock::MockServer::start();
