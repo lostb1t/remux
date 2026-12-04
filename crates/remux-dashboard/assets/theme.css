@@ -263,6 +263,9 @@ html, body {
   padding: 1px 6px;
 }
 
+/* Keep "12:40 / 26:00" together when the now-playing line wraps. */
+.session-position { white-space: nowrap; }
+
 .session-playing {
   font-family: var(--font-mono);
   font-size: .7rem;
