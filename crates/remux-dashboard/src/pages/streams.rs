@@ -9,9 +9,10 @@ use remux_sdks::remux::{
     common_audio_languages, format_bitrate_rule, format_size_rule, language_label,
     AddonDto, CreateStreamGroup, CreateStreamGroupRequest, DeleteStreamGroup,
     FilterMatchMode, GetStreamGroupPreview, GetSystemConfiguration, ListAddons,
-    ListStreamGroups, NumericOp, ServerConfiguration, SetOp, StreamCodec, StreamFilter,
-    StreamGroupDto, StreamGroupPreviewDto, StreamQuality, StreamResolution, StreamRule,
-    UpdateStreamGroup, UpdateStreamGroupRequest, UpdateSystemConfiguration,
+    ListStreamGroups, NumericOp, ServerConfiguration, SetOp, SortMediaSourcesMode,
+    StreamCodec, StreamFilter, StreamGroupDto, StreamGroupPick, StreamGroupPreviewDto,
+    StreamQuality, StreamResolution, StreamRule, UpdateStreamGroup,
+    UpdateStreamGroupRequest, UpdateSystemConfiguration,
 };
 use uuid::Uuid;
 
@@ -443,6 +444,8 @@ pub fn StreamGroupsCard(app_state: AppState) -> Element {
     let mut edit_priority = use_signal(|| 0_i64);
     let mut edit_enabled = use_signal(|| true);
     let mut edit_hidden = use_signal(|| false);
+    let mut edit_pick_count = use_signal(|| 0_u8);
+    let mut edit_pick_order: Signal<Option<SortMediaSourcesMode>> = use_signal(|| None);
     let mut editing = use_signal(|| false);
 
     // Delete modal state
@@ -740,6 +743,8 @@ pub fn StreamGroupsCard(app_state: AppState) -> Element {
                                                     edit_priority.set(group.priority);
                                                     edit_enabled.set(group.enabled);
                                                     edit_hidden.set(group.hidden);
+                                                    edit_pick_count.set(group.pick.map_or(0, |p| p.count));
+                                                    edit_pick_order.set(group.pick.and_then(|p| p.order));
                                                     id_to_edit.set(Some(gid));
                                                 },
                                                 "Edit"
@@ -794,6 +799,7 @@ pub fn StreamGroupsCard(app_state: AppState) -> Element {
                                                         priority: group.priority,
                                                         enabled: group.enabled,
                                                         hidden: group.hidden,
+                                                        pick: group.pick,
                                                     },
                                                 )
                                             })
@@ -939,6 +945,7 @@ pub fn StreamGroupsCard(app_state: AppState) -> Element {
                                                 name,
                                                 filter,
                                                 priority: new_prio,
+                                                pick: None,
                                             },
                                         }).await {
                                             Ok(_) => {
@@ -995,6 +1002,41 @@ pub fn StreamGroupsCard(app_state: AppState) -> Element {
                                 on_change: move |v| edit_hidden.set(v),
                             }
                         }
+                        FormGroup { label: "List as picks",
+                            div { style: "display:flex;align-items:center;gap:6px",
+                                input {
+                                    r#type: "number",
+                                    class: "select-input",
+                                    style: "width:70px",
+                                    min: "0",
+                                    max: "{StreamGroupPick::MAX_COUNT}",
+                                    value: "{edit_pick_count}",
+                                    onchange: move |e| {
+                                        edit_pick_count.set(
+                                            e.value().parse::<u8>().unwrap_or(0).min(StreamGroupPick::MAX_COUNT),
+                                        );
+                                    },
+                                }
+                                select {
+                                    class: "select-input",
+                                    style: "flex:1",
+                                    disabled: *edit_pick_count.read() == 0,
+                                    value: edit_pick_order.read().map_or("List".to_string(), |m| m.to_string()),
+                                    onchange: move |e| {
+                                        edit_pick_order.set(e.value().parse::<SortMediaSourcesMode>().ok());
+                                    },
+                                    option { value: "List", "List order" }
+                                    option { value: "Disabled", "Addon order" }
+                                    option { value: "Best", "Best" }
+                                    option { value: "Quality", "Quality" }
+                                    option { value: "Compatibility", "Compatibility" }
+                                    option { value: "AddonOrder", "Ready, then addon order" }
+                                }
+                            }
+                            div { style: "font-size:.72rem;color:var(--text-muted);margin-top:4px",
+                                "0 keeps one entry for the whole group. A higher number lists that many matches themselves, ranked by the chosen order, and leaves the other matches in the list."
+                            }
+                        }
                     }
                     div { class: "modal-footer",
                         button {
@@ -1019,6 +1061,11 @@ pub fn StreamGroupsCard(app_state: AppState) -> Element {
                                     let prio = *edit_priority.peek();
                                     let enabled = *edit_enabled.peek();
                                     let hidden = *edit_hidden.peek();
+                                    let pick = StreamGroupPick {
+                                        count: *edit_pick_count.peek(),
+                                        order: *edit_pick_order.peek(),
+                                    }
+                                    .normalized();
                                     spawn(async move {
                                         match c.execute(UpdateStreamGroup {
                                             id,
@@ -1028,6 +1075,7 @@ pub fn StreamGroupsCard(app_state: AppState) -> Element {
                                                 priority: prio,
                                                 enabled,
                                                 hidden,
+                                                pick,
                                             },
                                         }).await {
                                             Ok(_) => {

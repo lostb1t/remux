@@ -196,7 +196,8 @@ impl StreamService {
     /// streams — the same steps PlaybackInfo applies before its transcode
     /// decision. Leaves the order alone with sorting disabled, fewer than two
     /// sources, or stream-group representatives (admin-authored order) unless
-    /// `include_groups`.
+    /// `include_groups`. A list holding a pick group's sources always keeps
+    /// its order, since the picks sit where the admin placed them.
     ///
     /// Returns the subtitle-extraction flags it looked up (empty when it did
     /// not rank), so callers need not query them again.
@@ -223,6 +224,13 @@ impl StreamService {
     ) -> std::collections::HashMap<Uuid, bool> {
         if ranking.mode == remux_sdks::remux::SortMediaSourcesMode::Disabled
             || sources.len() < 2
+            || sources
+                .iter()
+                .any(|source| {
+                    source
+                        .pick_group
+                        .is_some()
+                })
             || (!include_groups
                 && sources
                     .iter()
@@ -264,6 +272,55 @@ impl StreamService {
             (info, allow_subtitle_extraction)
         });
         extraction
+    }
+
+    /// Ranks `sources` (in the addons' order) for this request, then lays them
+    /// out by the enabled stream groups (see [`db::StreamGroup::lay_out`]).
+    /// Each pick group order other than the list's own costs one more ranking
+    /// pass; without pick groups this is the plain rank-then-group.
+    pub async fn rank_and_group(
+        db: &sqlx::SqlitePool,
+        mut sources: Vec<db::Media>,
+        ranking: Option<SourceRankingContext<'_>>,
+        prefs: DefaultStreamPrefs<'_>,
+        show_ungrouped: bool,
+    ) -> Vec<db::Media> {
+        let groups = db::StreamGroup::list_enabled(db)
+            .await
+            .unwrap_or_default();
+        let mut orders: Vec<(remux_sdks::remux::SortMediaSourcesMode, Vec<db::Media>)> =
+            vec![];
+        for mode in groups
+            .iter()
+            .filter_map(|group| {
+                group
+                    .pick
+                    .and_then(|pick| pick.order)
+            })
+        {
+            if orders
+                .iter()
+                .any(|(m, _)| *m == mode)
+            {
+                continue;
+            }
+            let mut ordered = sources.clone();
+            if mode != remux_sdks::remux::SortMediaSourcesMode::Disabled {
+                let Some(ranking) = ranking else { continue };
+                Self::rank_media_sources(
+                    db,
+                    &mut ordered,
+                    SourceRankingContext { mode, ..ranking },
+                    prefs,
+                )
+                .await;
+            }
+            orders.push((mode, ordered));
+        }
+        if let Some(ranking) = ranking {
+            Self::rank_media_sources(db, &mut sources, ranking, prefs).await;
+        }
+        db::StreamGroup::lay_out(&groups, sources, &orders, show_ungrouped)
     }
 
     pub fn new(cfg: StreamServiceConfig) -> Self {
@@ -365,14 +422,13 @@ impl StreamService {
 
         // Best first before grouping, so a group's representative (its first
         // match) is its best stream for this device.
-        let raw = self
-            .ranked(raw, ranking, prefs)
-            .await;
-        let streams = db::StreamGroup::filter_sources(
+        let streams = Self::rank_and_group(
             &self
                 .ctx
                 .db,
             raw,
+            ranking,
+            prefs,
             self.show_ungrouped,
         )
         .await;
