@@ -1,3 +1,14 @@
+## [0.43.1](https://github.com/lostb1t/remux/compare/v0.43.0...v0.43.1) (2026-12-05)
+
+
+### Bug Fixes
+
+* **addons:** leave the other kind's videos out when a movie and a series WebDAV addon share a root ([#883](https://github.com/lostb1t/remux/issues/883)) ([ee6d2c6](https://github.com/lostb1t/remux/commit/ee6d2c601894453b2297a0088045fff142a6bf3b))
+* **hls:** give a client the segment container it asks for, such as fMP4 ([#886](https://github.com/lostb1t/remux/issues/886)) ([b4780e0](https://github.com/lostb1t/remux/commit/b4780e0f919229d124f26f3f1bae86cfd041b552))
+* **hls:** start a recorded transcode on its first segment request ([#832](https://github.com/lostb1t/remux/issues/832)) ([12b71eb](https://github.com/lostb1t/remux/commit/12b71ebb242a2a6045f5dc46211a5772845bc2fa)), closes [#848](https://github.com/lostb1t/remux/issues/848)
+* let Jellyfin for Android start playback when no version is picked (fixes [#892](https://github.com/lostb1t/remux/issues/892), fixes [#893](https://github.com/lostb1t/remux/issues/893)) ([#894](https://github.com/lostb1t/remux/issues/894)) ([f09ebcb](https://github.com/lostb1t/remux/commit/f09ebcbb4ec823f9ad4e29cc0956f3ae1e2240ef))
+* show a season without a date of its own once an episode is released ([#725](https://github.com/lostb1t/remux/issues/725)) ([267e2d6](https://github.com/lostb1t/remux/commit/267e2d670b49a59874ee1ad5d4c2a75af894e65b))
+
 # [0.43.0](https://github.com/lostb1t/remux/compare/v0.42.0...v0.43.0) (2026-12-04)
 
 
