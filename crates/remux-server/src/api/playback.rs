@@ -815,6 +815,21 @@ async fn items_playbackinfo_inner(
             }
             TranscodeDecision::Transcode(outcome) => outcome.apply_to(&mut source),
         }
+        if !cfg.is_live {
+            apply_recording_in_progress(
+                &state
+                    .ctx
+                    .db,
+                &mut source,
+                &effective_stream,
+                session
+                    .device
+                    .access_token
+                    .expose(),
+                q.start_time_ticks,
+            )
+            .await;
+        }
 
         let torrent = state
             .ctx
@@ -1217,6 +1232,63 @@ static NO_STREAMS_VIDEO: &[u8] = include_bytes!("../../assets/no-streams.mp4");
 /// The placeholder source PlaybackInfo answers with when an item has nothing
 /// to play: a short "no streams" clip, so the client shows something instead
 /// of an endless spinner.
+/// A recording still in progress (an HLS EVENT playlist without an end, see
+/// `playback::recording`) plays from its own playlist through us rather than
+/// through ffmpeg, which would start it at the live edge. Its runtime is what's
+/// recorded so far, so clients don't present it as live TV. Its probe isn't
+/// kept: taken mid-recording, it would give the finished recording the length
+/// it had then.
+async fn apply_recording_in_progress(
+    db: &sqlx::SqlitePool,
+    source: &mut api::MediaSourceInfo,
+    stream: &db::Media,
+    token: &str,
+    start_time_ticks: Option<i64>,
+) {
+    use crate::playback::recording;
+    let Some(descriptor) = stream
+        .stream_info
+        .as_ref()
+        .map(|si| &si.descriptor)
+        .filter(|descriptor| {
+            recording::may_be_recording(
+                descriptor,
+                source
+                    .container
+                    .as_ref()
+                    .is_some_and(|c| c.is_hls_input()),
+            )
+        })
+    else {
+        return;
+    };
+    let playlist = match recording::fetch(descriptor).await {
+        Ok(playlist) if playlist.is_growing() => playlist,
+        Ok(_) => return,
+        Err(error) => {
+            debug!(id = %stream.id, error = %error, "not a recording in progress");
+            return;
+        }
+    };
+    if let Err(error) = db::Media::clear_probe_data(db, &stream.id).await {
+        warn!(id = %stream.id, error = %error, "failed to clear a recording's probe");
+    }
+    let start = start_time_ticks
+        .map_or(String::new(), |ticks| format!("&StartTimeTicks={ticks}"));
+    source.supports_direct_play = false;
+    source.supports_direct_stream = false;
+    source.supports_transcoding = true;
+    source.transcoding_url = Some(format!(
+        "/videos/{}/recording/playlist.m3u8?ApiKey={}{start}",
+        stream.id,
+        urlencoding::encode(token),
+    ));
+    source.transcoding_container = Some("ts".to_string());
+    source.transcoding_sub_protocol = "hls".to_string();
+    source.is_infinite_stream = false;
+    source.run_time_ticks = Some((playlist.recorded_secs() * 10_000_000.0) as i64);
+}
+
 fn no_streams_source(id: Uuid) -> api::MediaSourceInfo {
     api::MediaSourceInfo {
         id,
@@ -4702,6 +4774,105 @@ mod tests {
                 && transcoding_url.contains("VideoCodec=copy"),
             "{source}"
         );
+    }
+
+    /// A recording still in progress (an EVENT playlist without an end) plays
+    /// from its own playlist through us, starting at the beginning, with its
+    /// segments proxied; not through ffmpeg, which starts it at the live edge.
+    #[tokio::test]
+    async fn a_recording_in_progress_plays_from_its_own_playlist() {
+        let (server, guard, token) = authenticated_server().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let addr = listener
+            .local_addr()
+            .unwrap();
+        tokio::spawn(async move {
+            let app = axum::Router::new()
+                .route(
+                    "/rec/index.m3u8",
+                    axum::routing::get(|| async {
+                        "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:EVENT\n#EXT-X-TARGETDURATION:6\n\
+                         #EXTINF:6.0,\nseg0.ts\n#EXTINF:6.0,\nseg1.ts\n"
+                    }),
+                )
+                .route(
+                    "/rec/seg1.ts",
+                    axum::routing::get(|| async { "second segment" }),
+                );
+            axum::serve(listener, app)
+                .await
+                .unwrap();
+        });
+        let mut media = crate::integration_test::insert_test_source_with_container(
+            &guard.0,
+            crate::db::MediaKind::Stream,
+            VideoContainer::Other("hls".to_string()),
+        )
+        .await;
+        media.stream_info = Some(crate::stream::StreamInfo {
+            descriptor: crate::stream::StreamDescriptor::http(format!(
+                "http://{addr}/rec/index.m3u8"
+            )),
+            ..Default::default()
+        });
+        media
+            .save(
+                &guard
+                    .0
+                    .db,
+            )
+            .await
+            .unwrap();
+
+        let body = playback_info(&server, &token, media.id, web_client_profile()).await;
+        let source = &body["MediaSources"][0];
+        assert_eq!(source["SupportsDirectPlay"], false, "{source}");
+        assert_eq!(source["RunTimeTicks"], 120_000_000, "{source}");
+        // Taken mid-recording, the probe would outlive it with this length.
+        let stored = crate::db::Media::get_by_id(
+            &guard
+                .0
+                .db,
+            &media.id,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            stored
+                .probe_data
+                .is_none()
+        );
+        let url = source["TranscodingUrl"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            url.starts_with(&format!("/videos/{}/recording/playlist.m3u8", media.id)),
+            "{source}"
+        );
+
+        let playlist = server
+            .get(&url)
+            .await
+            .text();
+        assert!(
+            playlist.contains("#EXT-X-START:TIME-OFFSET=0.000"),
+            "{playlist}"
+        );
+        assert!(!playlist.contains("#EXT-X-ENDLIST"), "{playlist}");
+        let segment = playlist
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .nth(1)
+            .unwrap();
+        let resp = server
+            .get(&format!("/videos/{}/recording/{segment}", media.id))
+            .await;
+        resp.assert_status_ok();
+        assert_eq!(resp.text(), "second segment");
     }
 
     /// The same profile still direct plays a source it lists.
