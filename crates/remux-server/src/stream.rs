@@ -757,7 +757,7 @@ fn is_aiostreams_error_clip(url: &reqwest::Url) -> bool {
 const ARCHIVE_MAGIC: &[&[u8]] =
     &[b"Rar!\x1a\x07", b"7z\xbc\xaf\x27\x1c", b"PK\x03\x04"];
 
-static STREAM_PROXY_CLIENT: std::sync::LazyLock<reqwest::Client> =
+pub(crate) static STREAM_PROXY_CLIENT: std::sync::LazyLock<reqwest::Client> =
     std::sync::LazyLock::new(|| {
         reqwest::Client::builder()
             .user_agent("remux-server/1.0")
