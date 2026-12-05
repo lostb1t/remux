@@ -35,13 +35,16 @@ enum CatalogScope {
     /// only fills `opendal_files`; the items themselves reach the library
     /// through that addon's catalog import.
     IndexedAddons,
+    /// Only this addon, if it keeps a file index (`RescanAddons`).
+    Addon(Uuid),
 }
 
 impl CatalogScope {
-    fn includes(self, has_index: bool) -> bool {
+    fn includes(self, addon_id: Uuid, has_index: bool) -> bool {
         match self {
             Self::All => true,
             Self::IndexedAddons => has_index,
+            Self::Addon(id) => id == addon_id && has_index,
         }
     }
 }
@@ -79,6 +82,9 @@ async fn plan_catalogs(ctx: &AppContext, scope: CatalogScope) -> CatalogPlan {
     let mut work: Vec<(crate::addons::ResolvedCatalog, usize)> = Vec::new();
     for (runtime, available) in &addons {
         if !scope.includes(
+            runtime
+                .row
+                .id,
             runtime
                 .index
                 .is_some(),
@@ -811,6 +817,146 @@ impl Task for RefreshIndexesTask {
     }
 }
 
+/// Which part of an addon a requested rescan covers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RescanScope {
+    /// The addon's whole index.
+    Whole,
+    /// Only these paths (validated against the addon's configured paths).
+    Paths(Vec<String>),
+}
+
+impl RescanScope {
+    /// Widens `self` to also cover `other`: paths are merged, and anything
+    /// merged with `Whole` is `Whole`.
+    pub(crate) fn merge(&mut self, other: Self) {
+        match (&mut *self, other) {
+            (Self::Whole, _) => {}
+            (_, Self::Whole) => *self = Self::Whole,
+            (Self::Paths(mine), Self::Paths(theirs)) => {
+                for path in theirs {
+                    if !mine.contains(&path) {
+                        mine.push(path);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Addons whose rescan was requested (by the addon rescan endpoint) and not
+/// yet picked up by `RescanAddons`.
+static RESCAN_QUEUE: std::sync::Mutex<Vec<(Uuid, RescanScope)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Queues `addon_id` for the next `RescanAddons` run, merged with any rescan
+/// of it already queued.
+pub(crate) fn queue_rescan(addon_id: Uuid, scope: RescanScope) {
+    let mut queue = RESCAN_QUEUE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match queue
+        .iter_mut()
+        .find(|(id, _)| *id == addon_id)
+    {
+        Some((_, queued)) => queued.merge(scope),
+        None => queue.push((addon_id, scope)),
+    }
+}
+
+fn take_queued_rescans() -> Vec<(Uuid, RescanScope)> {
+    std::mem::take(
+        &mut *RESCAN_QUEUE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()),
+    )
+}
+
+/// `RefreshIndexes` for only the addons queued by the rescan endpoint: each
+/// one's file index, then that addon's own catalogs. Other addons are not
+/// touched. Without queued addons it does nothing.
+pub struct RescanAddonsTask;
+
+#[async_trait]
+impl Task for RescanAddonsTask {
+    fn key(&self) -> &str {
+        "RescanAddons"
+    }
+    fn name(&self) -> &str {
+        "Rescan Addons"
+    }
+    fn description(&self) -> &str {
+        "Rescans the file index of the addons whose rescan was requested through the addon rescan endpoint, and imports their new files. Does nothing when no rescan is queued."
+    }
+    fn short_description(&self) -> &str {
+        "Rescans addons that asked for it"
+    }
+    fn category(&self) -> TaskCategory {
+        TaskCategory::Library
+    }
+
+    async fn run(
+        &self,
+        ctx: AppContext,
+        _tasks: Arc<TaskService>,
+        progress: ProgressReporter,
+    ) -> Result<LibraryChange> {
+        let mut change = LibraryChange::Unchanged;
+        loop {
+            let ids = take_queued_rescans();
+            if ids.is_empty() {
+                break;
+            }
+            for (id, scope) in ids {
+                change |= rescan_addon(&ctx, id, &scope, progress.clone()).await?;
+            }
+        }
+        Ok(change)
+    }
+}
+
+/// Rescans one addon's file index (all of it, or only the paths in `scope`)
+/// and imports its catalogs.
+pub(crate) async fn rescan_addon(
+    ctx: &AppContext,
+    addon_id: Uuid,
+    scope: &RescanScope,
+    progress: ProgressReporter,
+) -> Result<LibraryChange> {
+    let Some(runtime) = ctx
+        .addons
+        .get(addon_id)
+        .filter(|r| {
+            r.row
+                .enabled
+                && r.index
+                    .is_some()
+        })
+    else {
+        return Ok(LibraryChange::Unchanged);
+    };
+    let addons = vec![runtime];
+    let paths = match scope {
+        RescanScope::Whole => None,
+        RescanScope::Paths(paths) => Some(paths.as_slice()),
+    };
+    let plan = plan_catalogs(ctx, CatalogScope::Addon(addon_id)).await;
+    let index_estimate = ctx
+        .addons
+        .estimate_index_items_of(ctx, &addons)
+        .await;
+    let item_progress =
+        ItemProgress::new(progress, (index_estimate + plan.total_items).max(1));
+    let (index_actual, index_change) = ctx
+        .addons
+        .refresh_indexes_of(ctx, addons, paths, &item_progress, 0)
+        .await?;
+    let (_, catalog_change) =
+        import_catalogs(ctx, &plan, &item_progress, index_actual).await?;
+    invalidate_collection_images(ctx).await;
+    Ok(index_change | catalog_change)
+}
+
 /// Phase 3 of `RefreshLibrary` on its own: the metadata pass (the titles
 /// the age rules pick plus the ones TMDB lists as changed), without scanning
 /// file indexes or importing catalogs. It shares the TMDB changes marker
@@ -1427,14 +1573,22 @@ mod tests {
 
     #[test]
     fn scope_all_includes_every_addon() {
-        assert!(CatalogScope::All.includes(true));
-        assert!(CatalogScope::All.includes(false));
+        assert!(CatalogScope::All.includes(Uuid::nil(), true));
+        assert!(CatalogScope::All.includes(Uuid::nil(), false));
     }
 
     #[test]
     fn scope_indexed_only_includes_addons_with_an_index() {
-        assert!(CatalogScope::IndexedAddons.includes(true));
-        assert!(!CatalogScope::IndexedAddons.includes(false));
+        assert!(CatalogScope::IndexedAddons.includes(Uuid::nil(), true));
+        assert!(!CatalogScope::IndexedAddons.includes(Uuid::nil(), false));
+    }
+
+    #[test]
+    fn scope_addon_includes_only_that_indexed_addon() {
+        let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        assert!(CatalogScope::Addon(a).includes(a, true));
+        assert!(!CatalogScope::Addon(a).includes(a, false));
+        assert!(!CatalogScope::Addon(a).includes(b, true));
     }
 
     fn stremio_manifest(id_prefixes: &[&str]) -> serde_json::Value {
