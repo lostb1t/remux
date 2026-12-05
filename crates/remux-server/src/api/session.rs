@@ -797,27 +797,29 @@ pub(crate) async fn build_session_list(
             None
         };
 
-        // Load the source being played directly by media_source_id.
+        // Load the source being played: the release PlaybackInfo selected,
+        // else the reported media_source_id. The reported id alone can be the
+        // item's own, as auto-play answers stamp it on the first source.
         // The source has probe_data with MediaStreams from ffprobe.
-        let mut source_media = if let Some(msid) = ps.and_then(|p| {
-            p.media_source_id
-                .as_ref()
+        let mut source_media = match ps.and_then(|p| {
+            crate::services::StreamService::played_release(
+                &state.ctx,
+                &p.play_session_id,
+                p.item_id,
+                p.media_source_id
+                    .as_deref(),
+            )
         }) {
-            if let Ok(source_id) = msid.parse::<Uuid>() {
-                db::Media::get_by_id(
-                    &state
-                        .ctx
-                        .db,
-                    &source_id,
-                )
-                .await
-                .ok()
-                .flatten()
-            } else {
-                None
-            }
-        } else {
-            None
+            Some(source_id) => db::Media::get_by_id(
+                &state
+                    .ctx
+                    .db,
+                &source_id,
+            )
+            .await
+            .ok()
+            .flatten(),
+            None => None,
         };
 
         // Fallback: if media_source_id didn't yield probe data, try the first
@@ -850,6 +852,17 @@ pub(crate) async fn build_session_list(
                         source_media = Some(s);
                     }
                 }
+            }
+        }
+
+        // The played source stands in for the stub sources, so the
+        // now-playing item's source is the version being played.
+        if let (Some(m), Some(source)) = (media.as_mut(), source_media.as_ref()) {
+            if m.sources
+                .is_none()
+                && source.parent_id == Some(m.id)
+            {
+                m.sources = Some(vec![source.clone()]);
             }
         }
 
@@ -2566,6 +2579,100 @@ mod e2e_tests {
             Some(item)
         );
         assert!(!stopped(&ts).await);
+    }
+
+    /// A movie with two sources; returns it and the second source's id.
+    async fn movie_with_two_sources(ctx: &AppContext) -> (crate::db::Media, Uuid) {
+        let movie = seed_movie(ctx).await;
+        let mut second = None;
+        for (idx, title) in ["1080p WEB-DL", "2160p BluRay"]
+            .into_iter()
+            .enumerate()
+        {
+            let mut source = insert_test_source(ctx).await;
+            source.id = Uuid::new_v4();
+            source.title = title.to_string();
+            source.parent_id = Some(movie.id);
+            source.idx = Some(idx as i64);
+            source
+                .save(&ctx.db)
+                .await
+                .unwrap();
+            second = Some(source.id);
+        }
+        (movie, second.unwrap())
+    }
+
+    /// The now-playing item's source is the version being played, not a stub.
+    #[tokio::test]
+    async fn sessions_show_the_played_source() {
+        let (server, guard, token) = authenticated_server().await;
+        let ctx = &guard.0;
+        let auth = auth_header_with_token(&token);
+        let (movie, played) = movie_with_two_sources(ctx).await;
+
+        let start = json!({
+            "ItemId": movie.id,
+            "MediaSourceId": played.simple().to_string(),
+            "PlayMethod": "DirectPlay",
+        });
+        report(&server, &auth, "/sessions/playing", start).await;
+
+        let sources = device_session(&server, &auth)
+            .await
+            .now_playing_item
+            .and_then(|i| i.media_sources)
+            .unwrap();
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].id, movie.id);
+        assert_eq!(
+            sources[0]
+                .name
+                .as_deref(),
+            Some("2160p BluRay")
+        );
+        assert!(
+            !sources[0]
+                .media_streams
+                .is_empty()
+        );
+    }
+
+    /// An auto-play answer stamps the item's id on the first source, so the
+    /// client reports that; the release PlaybackInfo selected is shown.
+    #[tokio::test]
+    async fn sessions_show_the_release_selected_for_an_auto_play() {
+        let (server, guard, token) = authenticated_server().await;
+        let ctx = &guard.0;
+        let auth = auth_header_with_token(&token);
+        let (movie, selected) = movie_with_two_sources(ctx).await;
+        ctx.store
+            .save(
+                crate::store_keys::session_selected_stream("autoplay", movie.id),
+                selected,
+                std::time::Duration::from_secs(60),
+            );
+
+        let start = json!({
+            "ItemId": movie.id,
+            "MediaSourceId": movie.id.simple().to_string(),
+            "PlaySessionId": "autoplay",
+            "PlayMethod": "DirectPlay",
+        });
+        report(&server, &auth, "/sessions/playing", start).await;
+
+        let sources = device_session(&server, &auth)
+            .await
+            .now_playing_item
+            .and_then(|i| i.media_sources)
+            .unwrap();
+        assert_eq!(sources.len(), 1);
+        assert_eq!(
+            sources[0]
+                .name
+                .as_deref(),
+            Some("2160p BluRay")
+        );
     }
 
     /// jellyfin-web's audio switch during a transcode: new PlaySessionId and
