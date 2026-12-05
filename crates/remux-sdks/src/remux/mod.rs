@@ -4686,6 +4686,48 @@ pub enum FilterRule {
     Upcoming {
         value: bool,
     },
+    /// Recommends titles for the requesting user from what they played
+    /// lately (their play history, including history a media tracker
+    /// imported; an episode counts as its series) and their favorites. Those
+    /// titles give a weight to each attribute of `dimension` they carry: a
+    /// title counts by how much the user liked it (their own rating, else
+    /// its rating; ignored titles not at all), double as a favorite, more
+    /// when newer, and a series by how much of it was played; an attribute
+    /// counts more the fewer titles share it (the rarity weight Similar
+    /// uses). Attributes most of the library has are dropped and only the
+    /// strongest are kept. A title of the same kind as one of those plays
+    /// matches when it shares enough of them (in `genre` mode, also a person
+    /// in common), the user may see it and hasn't played it; its rating,
+    /// weighted by its vote count, scales its score. The best `limit`
+    /// matches are kept. The collection lists them best first unless it or
+    /// the client picks another sort. Every field has a default, so
+    /// `{"field": "for_you", "dimension": "director"}` is a full rule.
+    /// Without a requesting user nothing matches.
+    ForYou {
+        #[serde(default)]
+        dimension: ForYouDimension,
+        /// How many of the most recent distinct plays to start from
+        /// (default 50), plus up to as many favorites.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seeds: Option<u32>,
+        /// Ignore plays older than this many days.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window_days: Option<u32>,
+        /// How many of the strongest attributes to keep (default 12, 4 for
+        /// genres).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        top_attributes: Option<u32>,
+        /// Drop attributes carried by more than this share (0-1) of the
+        /// titles of a kind.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_share: Option<f64>,
+        /// How many of the kept attributes a title must share.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_overlap: Option<u32>,
+        /// How many of the best matches to keep; 0 keeps them all.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+    },
 }
 
 /// Whether all rules must match (AND) or any rule must match (OR).
@@ -4695,6 +4737,20 @@ pub enum FilterMatchMode {
     #[default]
     All,
     Any,
+}
+
+/// Which attribute of a title a `ForYou` rule recommends by.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForYouDimension {
+    #[default]
+    Genre,
+    /// The top-billed cast.
+    Actor,
+    /// Directors, and the creators of series.
+    Director,
+    Writer,
+    Studio,
 }
 
 impl FilterRule {
@@ -4727,8 +4783,21 @@ impl CollectionFilter {
                         | FilterRule::Favorite { .. }
                         | FilterRule::Watchlist { .. }
                         | FilterRule::Played { .. }
+                        | FilterRule::ForYou { .. }
                 )
             })
+    }
+
+    /// The first `ForYou` rule in the filter. A collection with one lists its
+    /// matches best first unless it or the client chose another order.
+    pub fn for_you_rule(&self) -> Option<&FilterRule> {
+        self.groups
+            .iter()
+            .flat_map(|g| {
+                g.rules
+                    .iter()
+            })
+            .find(|r| matches!(r, FilterRule::ForYou { .. }))
     }
 
     /// Whether every item this filter returns is upcoming, which makes the
@@ -10811,8 +10880,54 @@ mod tests {
         assert!(with(FilterRule::Watchlist { value: true }).is_per_user());
         assert!(with(FilterRule::Favorite { value: true }).is_per_user());
         assert!(with(FilterRule::Played { value: false }).is_per_user());
+        assert!(
+            with(FilterRule::ForYou {
+                dimension: ForYouDimension::Genre,
+                seeds: None,
+                window_days: None,
+                top_attributes: None,
+                max_share: None,
+                min_overlap: None,
+                limit: None,
+            })
+            .is_per_user()
+        );
         assert!(!with(FilterRule::HasTrailer { value: true }).is_per_user());
         assert!(!CollectionFilter::default().is_per_user());
+    }
+
+    #[test]
+    fn for_you_rule_needs_only_its_field() {
+        let rule: FilterRule = serde_json::from_str(r#"{"field":"for_you"}"#).unwrap();
+        assert_eq!(
+            rule,
+            FilterRule::ForYou {
+                dimension: ForYouDimension::Genre,
+                seeds: None,
+                window_days: None,
+                top_attributes: None,
+                max_share: None,
+                min_overlap: None,
+                limit: None,
+            }
+        );
+        let rule: FilterRule = serde_json::from_str(
+            r#"{"field":"for_you","dimension":"director","seeds":5}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(&rule).unwrap(),
+            serde_json::json!({"field": "for_you", "dimension": "director", "seeds": 5})
+        );
+        let filter = CollectionFilter {
+            groups: vec![FilterGroup {
+                rules: vec![rule.clone()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(filter.for_you_rule(), Some(&rule));
+        assert_eq!(CollectionFilter::default().for_you_rule(), None);
     }
 
     #[test]
