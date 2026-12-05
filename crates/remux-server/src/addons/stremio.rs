@@ -2328,6 +2328,7 @@ async fn stremio_streams(
                 subtitles: s
                     .subtitles
                     .clone(),
+                languages: s.audio_languages(),
                 binge_group: s
                     .behavior_hints
                     .as_ref()

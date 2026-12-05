@@ -8114,6 +8114,58 @@ pub fn common_audio_languages() -> &'static [(&'static str, &'static str)] {
     ]
 }
 
+/// ISO 639-2/B code for a language named in English, as add-ons report the
+/// audio languages of a release (e.g. AIOStreams' `parsedFile.languages`:
+/// "English", "Spanish", "Latino", "Portuguese (Brazil)"). Regional variants
+/// map to their base language ("Latino" is Latin American Spanish). Labels that
+/// are not a single language ("Multi", "Dual Audio", "Dubbed", "Original",
+/// "Unknown") and unknown names return `None`.
+pub fn language_code_from_name(name: &str) -> Option<&'static str> {
+    let name = name.trim();
+    if let Some((code, _)) = common_audio_languages()
+        .iter()
+        .find(|(_, label)| label.eq_ignore_ascii_case(name))
+    {
+        return Some(code);
+    }
+    const OTHER: &[(&str, &str)] = &[
+        ("Latino", "spa"),
+        ("Portuguese (Brazil)", "por"),
+        ("Bengali", "ben"),
+        ("Bulgarian", "bul"),
+        ("Croatian", "hrv"),
+        ("Czech", "cze"),
+        ("Danish", "dan"),
+        ("Dutch", "dut"),
+        ("Estonian", "est"),
+        ("Finnish", "fin"),
+        ("Greek", "gre"),
+        ("Gujarati", "guj"),
+        ("Hungarian", "hun"),
+        ("Indonesian", "ind"),
+        ("Kannada", "kan"),
+        ("Latvian", "lav"),
+        ("Lithuanian", "lit"),
+        ("Malay", "may"),
+        ("Malayalam", "mal"),
+        ("Marathi", "mar"),
+        ("Norwegian", "nor"),
+        ("Persian", "per"),
+        ("Punjabi", "pan"),
+        ("Serbian", "srp"),
+        ("Slovak", "slo"),
+        ("Slovenian", "slv"),
+        ("Swedish", "swe"),
+        ("Tamil", "tam"),
+        ("Telugu", "tel"),
+        ("Thai", "tha"),
+    ];
+    OTHER
+        .iter()
+        .find(|(label, _)| label.eq_ignore_ascii_case(name))
+        .map(|(_, code)| *code)
+}
+
 pub fn normalize_lang_code(code: &str) -> String {
     match code
         .to_ascii_lowercase()
@@ -8192,7 +8244,9 @@ pub enum StreamRule {
     },
     /// Audio track language (ISO 639-2/B code, e.g. "rus", "eng"). Matches if any
     /// audio stream in `probe_data` has a listed language. A stream with no probe
-    /// data passes the rule so unprobed sources are not silently dropped.
+    /// data is judged on the audio languages its add-on reports for the release
+    /// instead; when it has neither, it passes the rule so unprobed sources are
+    /// not silently dropped. Probe data, when present, wins.
     AudioLanguage {
         op: SetOp,
         values: Vec<String>,
@@ -9654,6 +9708,19 @@ mod tests {
         assert_eq!(language_label("fra"), "French");
         assert_eq!(language_label("deu"), "German");
         assert_eq!(language_label("xxx"), "xxx");
+    }
+
+    #[test]
+    fn language_code_from_name_maps_addon_language_names() {
+        assert_eq!(language_code_from_name("English"), Some("eng"));
+        assert_eq!(language_code_from_name("spanish"), Some("spa"));
+        assert_eq!(language_code_from_name("Latino"), Some("spa"));
+        assert_eq!(language_code_from_name("Portuguese (Brazil)"), Some("por"));
+        assert_eq!(language_code_from_name("French"), Some("fre"));
+        assert_eq!(language_code_from_name("Dutch"), Some("dut"));
+        for label in ["Multi", "Dual Audio", "Dubbed", "Original", "Unknown", ""] {
+            assert_eq!(language_code_from_name(label), None, "{label}");
+        }
     }
 
     #[test]
