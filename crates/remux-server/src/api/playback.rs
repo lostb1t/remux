@@ -354,6 +354,24 @@ async fn items_playbackinfo_inner(
         }
     }
 
+    // A series or season has no media of its own: Jellyfin answers with no
+    // sources. Looking streams up by the series' id would ask addons for the
+    // bare series IMDb id and can return episodes of another show (#892).
+    // Clients play a series through its episodes (NextUp, then Episodes).
+    if title.is_none()
+        && matches!(media.kind, db::MediaKind::Series | db::MediaKind::Season)
+    {
+        return Ok(Json(api::PlaybackInfoResponse {
+            media_sources: vec![no_streams_source(id)],
+            play_session_id: Some(
+                Uuid::new_v4()
+                    .simple()
+                    .to_string(),
+            ),
+            ..Default::default()
+        }));
+    }
+
     let mut service = StreamService::new(StreamServiceConfig {
         ctx: state
             .ctx
@@ -1158,32 +1176,7 @@ async fn items_playbackinfo_inner(
     }
 
     let _error_code = if media_sources.is_empty() {
-        media_sources.push(api::MediaSourceInfo {
-            id,
-            e_tag: id,
-            name: Some("No streams found".to_string()),
-            protocol: api::MediaProtocol::File,
-            supports_direct_play: true,
-            supports_direct_stream: true,
-            supports_transcoding: true,
-            path: Some("/videos/no-streams".to_string()),
-            run_time_ticks: Some(10 * 3600 * 10_000_000),
-            container: Some(VideoContainer::Mp4),
-            bitrate: Some(100),
-            size: Some(NO_STREAMS_VIDEO.len() as i64),
-            formats: Some(vec![]),
-            required_http_headers: Some(std::collections::HashMap::new()),
-            media_streams: vec![api::MediaStream {
-                type_: api::MediaStreamType::Video,
-                codec: Some("h264".to_string()),
-                is_default: true,
-                index: 0,
-                width: Some(640),
-                height: Some(360),
-                ..Default::default()
-            }],
-            ..Default::default()
-        });
+        media_sources.push(no_streams_source(id));
         Some(api::PlaybackErrorCode::NoCompatibleStream)
     } else {
         None
@@ -1220,6 +1213,38 @@ async fn items_playbackinfo_inner(
 }
 
 static NO_STREAMS_VIDEO: &[u8] = include_bytes!("../../assets/no-streams.mp4");
+
+/// The placeholder source PlaybackInfo answers with when an item has nothing
+/// to play: a short "no streams" clip, so the client shows something instead
+/// of an endless spinner.
+fn no_streams_source(id: Uuid) -> api::MediaSourceInfo {
+    api::MediaSourceInfo {
+        id,
+        e_tag: id,
+        name: Some("No streams found".to_string()),
+        protocol: api::MediaProtocol::File,
+        supports_direct_play: true,
+        supports_direct_stream: true,
+        supports_transcoding: true,
+        path: Some("/videos/no-streams".to_string()),
+        run_time_ticks: Some(10 * 3600 * 10_000_000),
+        container: Some(VideoContainer::Mp4),
+        bitrate: Some(100),
+        size: Some(NO_STREAMS_VIDEO.len() as i64),
+        formats: Some(vec![]),
+        required_http_headers: Some(std::collections::HashMap::new()),
+        media_streams: vec![api::MediaStream {
+            type_: api::MediaStreamType::Video,
+            codec: Some("h264".to_string()),
+            is_default: true,
+            index: 0,
+            width: Some(640),
+            height: Some(360),
+            ..Default::default()
+        }],
+        ..Default::default()
+    }
+}
 
 fn no_streams_response() -> http::Response<Body> {
     http::Response::builder()
@@ -3757,6 +3782,84 @@ mod tests {
                 "SupportsDirectPlay": true,
             }]
         }));
+    }
+
+    /// Jellyfin for Android sends `"MediaSourceId": ""` when nothing was
+    /// picked, which is every Play (#893). That is an unset id, not a 422.
+    #[tokio::test]
+    async fn an_empty_media_source_id_plays_the_item() {
+        let (server, guard, token) = authenticated_server().await;
+        let auth = auth_header_with_token(&token);
+        let media = insert_test_source(&guard.0).await;
+
+        let resp = server
+            .post(&format!("/items/{}/playbackinfo", media.id))
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth).unwrap(),
+            )
+            .json(&json!({ "MediaSourceId": "", "MaxStreamingBitrate": 17337461 }))
+            .await;
+
+        resp.assert_status_ok();
+        resp.assert_json_contains(&json!({
+            "MediaSources": [{ "Id": media.id.simple().to_string() }]
+        }));
+    }
+
+    /// A series has no media of its own, as in Jellyfin: its streams are never
+    /// looked up by the series' id, which can match another show (#892).
+    #[tokio::test]
+    async fn a_series_has_no_streams_of_its_own() {
+        let (server, guard, token) = authenticated_server().await;
+        let auth = auth_header_with_token(&token);
+        let now = chrono::Utc::now().naive_utc();
+        let mut series = crate::db::Media {
+            title: "Spider-Man".to_string(),
+            kind: crate::db::MediaKind::Series,
+            external_ids: crate::db::ExternalIds {
+                imdb: Some(
+                    crate::db::NonEmptyString::try_new("tt0112175".to_string())
+                        .unwrap(),
+                ),
+                ..Default::default()
+            },
+            // A stream the series must not hand out.
+            stream_info: Some(crate::stream::StreamInfo {
+                descriptor: crate::stream::StreamDescriptor::Local(
+                    "test-fixture.mp4".into(),
+                ),
+                ..Default::default()
+            }),
+            created_at: now,
+            updated_at: now,
+            ..Default::default()
+        };
+        series
+            .save(
+                &guard
+                    .0
+                    .db,
+            )
+            .await
+            .unwrap();
+
+        let resp = server
+            .post(&format!("/items/{}/playbackinfo", series.id))
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth).unwrap(),
+            )
+            .json(&json!({}))
+            .await;
+
+        resp.assert_status_ok();
+        let body: serde_json::Value = resp.json();
+        let sources = body["MediaSources"]
+            .as_array()
+            .unwrap();
+        assert_eq!(sources.len(), 1, "{body}");
+        assert_eq!(sources[0]["Path"], "/videos/no-streams", "{body}");
     }
 
     /// A trailer row plays its own URL, like a source that is its own item.

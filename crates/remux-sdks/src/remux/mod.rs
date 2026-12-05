@@ -2029,6 +2029,31 @@ where
     deserialize_bool_from_anything(d)
 }
 
+/// An optional id that a client may send as an empty string when it has none:
+/// Jellyfin for Android sends `"MediaSourceId": ""` on every Play. Jellyfin
+/// reads an empty id as unset, so an empty or blank value is `None` here too;
+/// any other value must be a UUID. `#[query]` adds it to every `Option<Uuid>`.
+pub fn deserialize_option_uuid_empty_as_none<'de, D>(
+    d: D,
+) -> Result<Option<Uuid>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    match Option::<String>::deserialize(d)? {
+        Some(s)
+            if !s
+                .trim()
+                .is_empty() =>
+        {
+            s.trim()
+                .parse::<Uuid>()
+                .map(Some)
+                .map_err(serde::de::Error::custom)
+        }
+        _ => Ok(None),
+    }
+}
+
 pub fn deserialize_option_bool_from_anything<'de, D>(
     d: D,
 ) -> Result<Option<bool>, D::Error>
@@ -2508,7 +2533,6 @@ pub struct ProfileCondition {
 #[query]
 #[derive(Default, Debug, Deserialize, Clone)]
 #[serde(default)]
-#[serde_as]
 pub struct PlaybackInfoQuery {
     pub user_id: Option<String>,
     #[serde(default, deserialize_with = "deserialize_option_number_from_string")]
@@ -2521,7 +2545,6 @@ pub struct PlaybackInfoQuery {
     pub subtitle_stream_index: Option<i64>,
     #[serde(default, deserialize_with = "deserialize_option_number_from_string")]
     pub max_audio_channels: Option<i64>,
-    #[serde_as(deserialize_as = "serde_with::DefaultOnError")]
     pub media_source_id: Option<Uuid>,
     pub live_stream_id: Option<String>,
     pub auto_open_live_stream: Option<bool>,
@@ -9071,6 +9094,40 @@ impl Endpoint for RegenerateCollectionImage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Jellyfin for Android sends `"MediaSourceId": ""` on every Play (#893).
+    #[test]
+    fn playback_info_reads_an_empty_media_source_id_as_unset() {
+        let q: PlaybackInfoQuery = serde_json::from_str(
+            r#"{"MaxStreamingBitrate":17337461,"MediaSourceId":"","UserId":"x"}"#,
+        )
+        .unwrap();
+        assert_eq!(q.media_source_id, None);
+        assert_eq!(q.max_streaming_bitrate, Some(17337461));
+
+        let id = Uuid::new_v4();
+        let q: PlaybackInfoQuery =
+            serde_json::from_str(&format!(r#"{{"MediaSourceId":"{}"}}"#, id.simple()))
+                .unwrap();
+        assert_eq!(q.media_source_id, Some(id));
+
+        let q: PlaybackInfoQuery =
+            serde_json::from_str(r#"{"MediaSourceId":null}"#).unwrap();
+        assert_eq!(q.media_source_id, None);
+        assert!(
+            serde_json::from_str::<PlaybackInfoQuery>(r#"{"MediaSourceId":"nope"}"#)
+                .is_err()
+        );
+    }
+
+    /// Every `Option<Uuid>` of a `#[query]` struct reads an empty value as
+    /// unset, in a query string too.
+    #[test]
+    fn query_reads_an_empty_uuid_as_unset() {
+        let q: PlaybackInfoQuery =
+            serde_urlencoded::from_str("MediaSourceId=&UserId=x").unwrap();
+        assert_eq!(q.media_source_id, None);
+    }
 
     #[test]
     fn duotone_layout_round_trips() {
