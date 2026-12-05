@@ -974,6 +974,51 @@ mod test {
     use serde_json::json;
 
     #[tokio::test]
+    async fn metrics_memory_requires_admin() {
+        let (server, _ctx) = new_test_server()
+            .await
+            .unwrap();
+        let response = server
+            .get("/remux/metrics/memory")
+            .expect_failure()
+            .await;
+        assert_eq!(response.status_code(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[cfg(feature = "jemalloc")]
+    #[tokio::test]
+    async fn metrics_memory_reports_allocator_stats() {
+        let (server, _ctx, token) = authenticated_server().await;
+        let auth = auth_header_with_token(&token);
+        let resp = server
+            .get("/remux/metrics/memory")
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth).unwrap(),
+            )
+            .await;
+        resp.assert_status_ok();
+        let body: serde_json::Value = resp.json();
+        assert!(
+            body["Allocated"]
+                .as_u64()
+                .unwrap()
+                > 0
+        );
+        assert!(
+            body["Resident"]
+                .as_u64()
+                .unwrap()
+                > 0
+        );
+        assert!(
+            body["Retained"]
+                .as_u64()
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
     async fn web_manifest_test() {
         let (server, _ctx) = new_test_server()
             .await

@@ -32,6 +32,7 @@ pub mod api;
 mod common;
 pub mod jellyfin_client;
 pub use common::stable_media_uuid;
+pub mod alloc_stats;
 pub mod db;
 #[cfg(feature = "desktop")]
 pub mod embedded_static;
