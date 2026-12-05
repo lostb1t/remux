@@ -3,6 +3,7 @@
 
 pub mod addon;
 pub mod betterposters;
+pub mod catalog_window;
 pub mod deezer;
 pub mod eclipse;
 pub mod introdb;
@@ -66,6 +67,8 @@ pub struct CatalogInfo {
     pub collection_media_kind: Option<db::CollectionMediaKind>,
     /// The MediaKind of items this specific catalog yields.
     pub media_kind: Option<db::MediaKind>,
+    /// Days of the year the catalog is in season; `None` is all year.
+    pub window: Option<catalog_window::YearlyWindow>,
 }
 
 impl CatalogInfo {
@@ -80,6 +83,7 @@ impl CatalogInfo {
             default_max_items: None,
             collection_media_kind: None,
             media_kind: None,
+            window: None,
         }
     }
 }
@@ -103,6 +107,20 @@ pub struct ResolvedCatalog {
     pub tags: Vec<String>,
     /// Keep a manual collection in sync with this catalog.
     pub collection: bool,
+    /// Days of the year the catalog is in season; `None` is all year.
+    pub window: Option<catalog_window::YearlyWindow>,
+}
+
+impl ResolvedCatalog {
+    /// Whether the catalog is in season on `date`. An out-of-season catalog
+    /// is not imported and its members are dropped.
+    pub fn in_season(&self, date: chrono::NaiveDate) -> bool {
+        catalog_window::in_season(
+            self.window
+                .as_ref(),
+            date,
+        )
+    }
 }
 
 /// Whether a catalog stream ran to a genuine end. A source flips it to
@@ -1378,6 +1396,7 @@ impl AddonRuntime {
                     name: info.name,
                     media_kind: info.media_kind,
                     collection_media_kind: info.collection_media_kind,
+                    window: info.window,
                 }
             })
             .collect())
