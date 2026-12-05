@@ -17,6 +17,7 @@ use crate::{AppContext, db};
 use remux_sdks::remux::TaskTriggerInfoType;
 use strum_macros::{Display, EnumString};
 
+mod backup_database;
 pub(crate) mod catalog_import_shared;
 mod clean_cache_directory;
 mod clean_transcode_folder;
@@ -36,6 +37,7 @@ mod refresh_iptv;
 mod refresh_library;
 mod refresh_popularity;
 pub use crate::common::ProgressReporter;
+use backup_database::BackupDatabaseTask;
 use clean_cache_directory::CleanCacheDirectoryTask;
 use clean_transcode_folder::CleanTranscodeFolderTask;
 use clear_cache::ClearCacheTask;
@@ -361,6 +363,9 @@ impl TaskService {
 
         service
             .register_task(Arc::new(ClearCacheTask))
+            .await?;
+        service
+            .register_task(Arc::new(BackupDatabaseTask))
             .await?;
         service
             .register_task(Arc::new(CleanTranscodeFolderTask))
