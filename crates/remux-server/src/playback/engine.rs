@@ -595,6 +595,17 @@ fn hls_keyframe_args(
     args
 }
 
+/// Audio bitrate when the client asks for none, as Jellyfin sizes it
+/// (`EncodingHelper.GetAudioBitrateParam`): 640 kbps for 5.1 and up, else
+/// 128 kbps per channel.
+fn default_audio_bitrate(channels: Option<u32>) -> u32 {
+    match channels {
+        Some(c) if c >= 6 => 640_000,
+        Some(c) if c > 0 => c * 128_000,
+        _ => 128_000,
+    }
+}
+
 /// Parameters for starting a new HLS transcode job.
 pub struct TranscodeParams {
     pub input_url: String,
@@ -1353,7 +1364,7 @@ pub(crate) fn build_hls_args(params: &TranscodeParams) -> Vec<String> {
     } else {
         let audio_bitrate = params
             .audio_bitrate
-            .unwrap_or(128_000);
+            .unwrap_or_else(|| default_audio_bitrate(params.audio_channels));
         args.extend(["-b:a".into(), audio_bitrate.to_string()]);
         if let Some(ch) = params.audio_channels {
             args.extend(["-ac".into(), ch.to_string()]);
@@ -3660,6 +3671,23 @@ mod tests {
 
         assert_eq!(arg_after(&args, "-b:a"), Some("192000"));
         assert_eq!(arg_after(&args, "-ac"), Some("2"));
+    }
+
+    #[test]
+    fn hls_audio_bitrate_follows_channels_when_not_requested() {
+        let bitrate = |channels| {
+            let args = build_hls_args(&TranscodeParams {
+                audio_channels: channels,
+                ..default_hls(PathBuf::from("/tmp/test_audio_default"))
+            });
+            arg_after(&args, "-b:a").map(str::to_string)
+        };
+
+        assert_eq!(bitrate(Some(6)).as_deref(), Some("640000"));
+        assert_eq!(bitrate(Some(8)).as_deref(), Some("640000"));
+        assert_eq!(bitrate(Some(2)).as_deref(), Some("256000"));
+        assert_eq!(bitrate(Some(1)).as_deref(), Some("128000"));
+        assert_eq!(bitrate(None).as_deref(), Some("128000"));
     }
 
     #[test]
