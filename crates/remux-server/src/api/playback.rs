@@ -815,7 +815,17 @@ async fn items_playbackinfo_inner(
             }
             TranscodeDecision::Transcode(outcome) => outcome.apply_to(&mut source),
         }
-        if !cfg.is_live {
+        // The recording's own segments reach the client unchanged, so only a
+        // client that plays them as they are gets them: one that needs a
+        // codec, bitrate or track change keeps the transcode.
+        if !cfg.is_live
+            && transcode_reasons
+                .0
+                .iter()
+                .all(|reason| {
+                    matches!(reason, api::TranscodeReason::ContainerNotSupported(_))
+                })
+        {
             apply_recording_in_progress(
                 &state
                     .ctx
@@ -1263,7 +1273,7 @@ async fn apply_recording_in_progress(
         return;
     };
     let playlist = match recording::fetch(descriptor).await {
-        Ok(playlist) if playlist.is_growing() => playlist,
+        Ok(playlist) if playlist.is_playable_recording() => playlist,
         Ok(_) => return,
         Err(error) => {
             debug!(id = %stream.id, error = %error, "not a recording in progress");
@@ -6971,6 +6981,15 @@ mod tests {
             .expect_failure()
             .await
             .assert_status(StatusCode::NOT_FOUND);
+        // Nor as a recording: refused before anything upstream is fetched.
+        for file in ["playlist.m3u8", "0.ts"] {
+            server
+                .get(&format!("/videos/{}/recording/{file}", hidden_stream.id))
+                .add_header(http::header::AUTHORIZATION, auth.clone())
+                .expect_failure()
+                .await
+                .assert_status(StatusCode::NOT_FOUND);
+        }
 
         // Once the limit allows the title, the same requests succeed.
         set_age_limit(16).await;

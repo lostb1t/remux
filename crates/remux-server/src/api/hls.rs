@@ -2083,19 +2083,25 @@ async fn hls_segment_inner(
     serve_file_with_length(&segment_path, content_type, if_none_match.as_deref()).await
 }
 
-/// The HTTP stream behind a stream row, for a recording in progress.
+/// The HTTP stream behind a stream row, for a recording in progress, unless
+/// the user's policy hides its title.
 async fn recording_descriptor(
     state: &AppState,
+    user: &db::User,
     id: Uuid,
 ) -> Result<crate::stream::StreamDescriptor> {
-    let stream = db::Media::get_by_id(
-        &state
-            .ctx
-            .db,
-        &id,
-    )
-    .await?
-    .context_not_found("stream not found")?;
+    let db = &state
+        .ctx
+        .db;
+    let stream = db::Media::get_by_id(db, &id)
+        .await?
+        .context_not_found("stream not found")?;
+    if stream
+        .is_hidden_by_policy(db, user)
+        .await?
+    {
+        return Err(anyhow::anyhow!("not found").context_not_found("not found"));
+    }
     stream
         .stream_info
         .map(|si| si.descriptor)
@@ -2113,7 +2119,7 @@ pub async fn recording_playlist(
     Path(id): Path<Uuid>,
     Query(q): Query<api::HlsVideoQuery>,
 ) -> Result<impl IntoResponse> {
-    let descriptor = recording_descriptor(&state, id).await?;
+    let descriptor = recording_descriptor(&state, &auth.user, id).await?;
     let playlist = crate::playback::recording::fetch(&descriptor)
         .await
         .map_err(|e| {
@@ -2129,6 +2135,7 @@ pub async fn recording_playlist(
             .access_token
             .expose(),
     );
+    crate::playback::recording::remember(id, playlist);
     Ok(Response::builder()
         .status(StatusCode::OK)
         .header("Content-Type", "application/vnd.apple.mpegurl")
@@ -2142,20 +2149,16 @@ pub async fn recording_playlist(
 #[get("/videos/{id}/recording/{segment_file}")]
 pub async fn recording_segment(
     State(state): State<AppState>,
-    _auth: auth::AuthSession,
+    auth: auth::AuthSession,
     Path((id, segment_file)): Path<(Uuid, String)>,
     headers: axum::http::HeaderMap,
 ) -> Result<impl IntoResponse> {
     let segment = crate::playback::recording::Segment::parse(&segment_file)
         .context_not_found("unknown segment")?;
-    let descriptor = recording_descriptor(&state, id).await?;
-    let playlist = crate::playback::recording::fetch(&descriptor)
+    let descriptor = recording_descriptor(&state, &auth.user, id).await?;
+    let url = crate::playback::recording::segment_url(id, &descriptor, segment)
         .await
-        .map_err(|e| {
-            e.context_bad_request("failed to fetch the recording's playlist")
-        })?;
-    let url = playlist
-        .segment_url(segment)
+        .map_err(|e| e.context_bad_request("failed to fetch the recording's playlist"))?
         .context_not_found("segment not in the playlist")?;
     let crate::stream::StreamDescriptor::Http {
         request_headers, ..

@@ -10,10 +10,15 @@
 //! what's recorded so far, follows the playlist as it grows, and treats it as
 //! an ordinary video once the recording ends.
 
-use std::time::Duration;
+use std::{
+    collections::HashMap,
+    sync::{Arc, LazyLock, Mutex},
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, Result, bail};
 use url::Url;
+use uuid::Uuid;
 
 use crate::stream::StreamDescriptor;
 
@@ -35,6 +40,12 @@ impl MediaPlaylist {
         is_growing(&self.body)
     }
 
+    /// Whether we can play the recording through [`rewrite`]: still going, and
+    /// not encrypted, since its key URIs aren't proxied.
+    pub fn is_playable_recording(&self) -> bool {
+        self.is_growing() && !is_encrypted(&self.body)
+    }
+
     /// Seconds recorded so far: the sum of the segment durations.
     pub fn recorded_secs(&self) -> f64 {
         recorded_secs(&self.body)
@@ -44,10 +55,11 @@ impl MediaPlaylist {
     /// [`rewrite`]).
     pub fn segment_url(&self, segment: Segment) -> Option<Url> {
         let uri = match segment {
-            Segment::Init => self
+            Segment::Init(n) => self
                 .body
                 .lines()
-                .find_map(map_uri)?,
+                .filter_map(map_uri)
+                .nth(n)?,
             Segment::Media(n) => segment_uris(&self.body).nth(n)?,
         };
         self.url
@@ -59,8 +71,9 @@ impl MediaPlaylist {
 /// A segment of the rewritten playlist.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Segment {
-    /// The `#EXT-X-MAP` initialization section of an fMP4 playlist.
-    Init,
+    /// The nth `#EXT-X-MAP` initialization section of an fMP4 playlist: a
+    /// new one may follow a discontinuity.
+    Init(usize),
     /// The nth media segment, counted from the start of the playlist. An
     /// EVENT playlist only ever appends, so the count stays stable.
     Media(usize),
@@ -68,13 +81,16 @@ pub enum Segment {
 
 impl Segment {
     /// Parses the file name the rewritten playlist gives a segment:
-    /// `init.mp4`, or its index with the upstream extension, as in `12.ts`.
+    /// `init0.mp4`, or its index with the upstream extension, as in `12.ts`.
     pub fn parse(file: &str) -> Option<Self> {
         let stem = file
             .split_once('.')
             .map_or(file, |(stem, _)| stem);
-        if stem == "init" {
-            return Some(Self::Init);
+        if let Some(n) = stem.strip_prefix("init") {
+            return n
+                .parse()
+                .ok()
+                .map(Self::Init);
         }
         stem.parse()
             .ok()
@@ -135,6 +151,25 @@ fn map_uri(line: &str) -> Option<&str> {
     Some(&attrs[start..start + len])
 }
 
+/// Whether segments are encrypted: an `#EXT-X-KEY` with a method other than
+/// `NONE`.
+fn is_encrypted(body: &str) -> bool {
+    body.lines()
+        .filter_map(|line| {
+            line.trim()
+                .strip_prefix("#EXT-X-KEY:")
+        })
+        .any(|attrs| !attrs.contains("METHOD=NONE"))
+}
+
+/// Whether a master playlist has renditions in playlists of their own, such as
+/// a separate audio track: the variant alone would play without them.
+fn has_separate_renditions(body: &str) -> bool {
+    body.lines()
+        .map(str::trim)
+        .any(|line| line.starts_with("#EXT-X-MEDIA:") && line.contains("URI=\""))
+}
+
 fn is_master(body: &str) -> bool {
     body.lines()
         .any(|line| {
@@ -164,6 +199,7 @@ pub fn rewrite(body: &str, start_secs: f64, token: &str) -> String {
     let token = urlencoding::encode(token);
     let mut out = String::with_capacity(body.len() + body.len() / 2);
     let mut n = 0usize;
+    let mut maps = 0usize;
     for line in body.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with("#EXT-X-START:") {
@@ -173,8 +209,9 @@ pub fn rewrite(body: &str, start_secs: f64, token: &str) -> String {
             let ext = extension(uri);
             out.push_str(&trimmed.replace(
                 &format!("URI=\"{uri}\""),
-                &format!("URI=\"init{ext}?ApiKey={token}\""),
+                &format!("URI=\"init{maps}{ext}?ApiKey={token}\""),
             ));
+            maps += 1;
         } else if !trimmed.is_empty() && !trimmed.starts_with('#') {
             let ext = extension(trimmed);
             out.push_str(&format!("{n}{ext}?ApiKey={token}"));
@@ -206,6 +243,9 @@ pub async fn fetch(descriptor: &StreamDescriptor) -> Result<MediaPlaylist> {
     };
     let mut playlist = fetch_one(url, request_headers).await?;
     if is_master(&playlist.body) {
+        if has_separate_renditions(&playlist.body) {
+            bail!("master playlist with separate renditions");
+        }
         let variant = segment_uris(&playlist.body)
             .next()
             .context("master playlist without variants")?;
@@ -244,6 +284,51 @@ async fn fetch_one(
         bail!("not an HLS playlist");
     }
     Ok(MediaPlaylist { url, body })
+}
+
+/// How long a fetched playlist answers segment requests. The player reloads
+/// the playlist about every segment duration, so the segment it asks for is
+/// almost always in the copy it was just served.
+const RECENT_TTL: Duration = Duration::from_secs(30);
+
+/// The last playlist fetched for each recording, by stream id.
+static RECENT: LazyLock<Mutex<HashMap<Uuid, (Instant, Arc<MediaPlaylist>)>>> =
+    LazyLock::new(Default::default);
+
+/// Keeps a just-fetched playlist for the recording's segment requests.
+pub fn remember(id: Uuid, playlist: MediaPlaylist) {
+    let now = Instant::now();
+    let mut recent = RECENT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    recent.retain(|_, (at, _)| now.duration_since(*at) < RECENT_TTL);
+    recent.insert(id, (now, Arc::new(playlist)));
+}
+
+fn recent(id: Uuid) -> Option<Arc<MediaPlaylist>> {
+    let recent = RECENT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    recent
+        .get(&id)
+        .filter(|(at, _)| at.elapsed() < RECENT_TTL)
+        .map(|(_, playlist)| playlist.clone())
+}
+
+/// The upstream URL of a recording's segment: from the playlist last served
+/// for it, or, for a segment that one doesn't name yet, a fresh fetch.
+pub async fn segment_url(
+    id: Uuid,
+    descriptor: &StreamDescriptor,
+    segment: Segment,
+) -> Result<Option<Url>> {
+    if let Some(url) = recent(id).and_then(|playlist| playlist.segment_url(segment)) {
+        return Ok(Some(url));
+    }
+    let playlist = fetch(descriptor).await?;
+    let url = playlist.segment_url(segment);
+    remember(id, playlist);
+    Ok(url)
 }
 
 /// Whether a stream may be a recording in progress, worth fetching its
@@ -363,27 +448,65 @@ mod tests {
     }
 
     #[test]
-    fn an_fmp4_init_section_is_proxied_too() {
-        let body = GROWING.replace(
-            "#EXT-X-MEDIA-SEQUENCE:0\n",
-            "#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-MAP:URI=\"init.mp4\"\n",
-        );
+    fn each_fmp4_init_section_is_proxied_as_its_own() {
+        let body = GROWING
+            .replace(
+                "#EXT-X-MEDIA-SEQUENCE:0\n",
+                "#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-MAP:URI=\"init.mp4\"\n",
+            )
+            .replace(
+                "#EXTINF:4.5,\n",
+                "#EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI=\"init-b.mp4\"\n#EXTINF:4.5,\n",
+            );
         let out = rewrite(&body, 0.0, "t");
-        assert!(out.contains("#EXT-X-MAP:URI=\"init.mp4?ApiKey=t\""));
+        assert!(out.contains("#EXT-X-MAP:URI=\"init0.mp4?ApiKey=t\""));
+        assert!(out.contains("#EXT-X-MAP:URI=\"init1.mp4?ApiKey=t\""));
+        let p = playlist(&body);
         assert_eq!(
-            playlist(&body)
-                .segment_url(Segment::Init)
+            p.segment_url(Segment::Init(0))
                 .unwrap()
                 .as_str(),
             "http://dispatcharr.lan/rec/42/init.mp4"
         );
+        assert_eq!(
+            p.segment_url(Segment::Init(1))
+                .unwrap()
+                .as_str(),
+            "http://dispatcharr.lan/rec/42/init-b.mp4"
+        );
+    }
+
+    #[test]
+    fn an_encrypted_recording_is_not_played_through_us() {
+        let body = GROWING.replace(
+            "#EXT-X-MEDIA-SEQUENCE:0\n",
+            "#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"\n",
+        );
+        assert!(!playlist(&body).is_playable_recording());
+        let clear = GROWING.replace(
+            "#EXT-X-MEDIA-SEQUENCE:0\n",
+            "#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-KEY:METHOD=NONE\n",
+        );
+        assert!(playlist(&clear).is_playable_recording());
+    }
+
+    #[test]
+    fn only_a_rendition_with_its_own_playlist_counts_as_separate() {
+        let separate = "#EXTM3U\n\
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"en\",URI=\"audio.m3u8\"\n\
+            #EXT-X-STREAM-INF:BANDWIDTH=1,AUDIO=\"a\"\nvideo.m3u8\n";
+        assert!(has_separate_renditions(separate));
+        let muxed = "#EXTM3U\n\
+            #EXT-X-MEDIA:TYPE=CLOSED-CAPTIONS,GROUP-ID=\"cc\",NAME=\"cc\",INSTREAM-ID=\"CC1\"\n\
+            #EXT-X-STREAM-INF:BANDWIDTH=1\nvideo.m3u8\n";
+        assert!(!has_separate_renditions(muxed));
     }
 
     #[test]
     fn segment_file_names_parse() {
         assert_eq!(Segment::parse("12.ts"), Some(Segment::Media(12)));
         assert_eq!(Segment::parse("3"), Some(Segment::Media(3)));
-        assert_eq!(Segment::parse("init.mp4"), Some(Segment::Init));
+        assert_eq!(Segment::parse("init1.mp4"), Some(Segment::Init(1)));
         assert_eq!(Segment::parse("playlist.m3u8"), None);
     }
 }
