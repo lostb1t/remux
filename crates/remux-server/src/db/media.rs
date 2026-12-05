@@ -7275,18 +7275,11 @@ impl Media {
         })
     }
 
-    /// The movies and series `RefreshLibrary` refreshes on this run.
-    ///
-    /// With `changed` (the TMDB ids TMDB reports as edited since the last
-    /// run), the titles in that list are picked as well as the ones the age
-    /// rules below pick, each once.
-    pub async fn get_refreshable(
-        db: &SqlitePool,
-        limit: u32,
-        after_id: Option<Uuid>,
-        total_count: bool,
-        changed: Option<&TmdbChanges>,
-    ) -> Result<(Vec<Self>, Option<u32>)> {
+    /// The `WHERE` clause picking the titles a metadata pass refreshes, for
+    /// `get_refreshable` and `refreshable_ids_stalest_first`. Binds the
+    /// movie and series kinds, then, with `changed`, the listed movie ids,
+    /// the listed series ids and `refreshed_before` (`TmdbChanges::SQL`).
+    fn refreshable_where(changed: bool) -> String {
         // The missing-digital-date branch used to retry forever with no cutoff:
         // TMDB's release_dates data often has no Digital/Physical/TV entry at
         // all for a title (especially older ones), so `digital_released_at`
@@ -7320,14 +7313,8 @@ impl Media {
         const EPISODE_AIRS_IN_DAYS: u32 = 1;
         const EPISODE_AIRED_DAYS: u32 = 2;
         const MOVIE_RELEASE_WINDOW_DAYS: u32 = 30;
-        let changed_binds = changed
-            .map(|c| (c.movies_json(), c.series_json(), c.refreshed_before_sql()));
-        let changed_clause = if changed.is_some() {
-            TmdbChanges::SQL
-        } else {
-            ""
-        };
-        let where_clause = format!(
+        let changed_clause = if changed { TmdbChanges::SQL } else { "" };
+        format!(
             r#"
         WHERE kind IN (?, ?)
           AND (
@@ -7370,7 +7357,24 @@ impl Media {
               )
             )
           )"#
-        );
+        )
+    }
+
+    /// The movies and series `RefreshLibrary` refreshes on this run.
+    ///
+    /// With `changed` (the TMDB ids TMDB reports as edited since the last
+    /// run), the titles in that list are picked as well as the ones the age
+    /// rules below pick, each once.
+    pub async fn get_refreshable(
+        db: &SqlitePool,
+        limit: u32,
+        after_id: Option<Uuid>,
+        total_count: bool,
+        changed: Option<&TmdbChanges>,
+    ) -> Result<(Vec<Self>, Option<u32>)> {
+        let changed_binds = changed
+            .map(|c| (c.movies_json(), c.series_json(), c.refreshed_before_sql()));
+        let where_clause = Self::refreshable_where(changed.is_some());
         let where_clause = where_clause.as_str();
 
         let total = if total_count {
@@ -7449,6 +7453,68 @@ impl Media {
         .execute(db)
         .await?;
         Ok(())
+    }
+
+    /// The ids of up to `limit` titles `get_refreshable` would pick, in the
+    /// order a capped pass refreshes them: the titles TMDB listed first, then
+    /// never-refreshed ones, then the longest unrefreshed. A pass that stops
+    /// at `limit` so leaves the most recently refreshed titles for the next
+    /// run, which spreads the refreshes of titles that fell due together
+    /// (say, every series that hasn't ended, a week after one full pass).
+    pub async fn refreshable_ids_stalest_first(
+        db: &SqlitePool,
+        changed: Option<&TmdbChanges>,
+        limit: u32,
+    ) -> Result<Vec<Uuid>> {
+        let listed_first = if changed.is_some() {
+            format!("(0 {}) DESC, ", TmdbChanges::SQL)
+        } else {
+            String::new()
+        };
+        let sql = format!(
+            "SELECT id FROM media {} ORDER BY {listed_first}refreshed_at IS NOT NULL, \
+             datetime(refreshed_at), id LIMIT ?",
+            Self::refreshable_where(changed.is_some())
+        );
+        let mut q = sqlx::query_scalar::<_, Uuid>(&sql)
+            .bind(MediaKind::Movie)
+            .bind(MediaKind::Series);
+        if let Some(c) = changed {
+            let (m, s, before) =
+                (c.movies_json(), c.series_json(), c.refreshed_before_sql());
+            q = q
+                .bind(m.clone())
+                .bind(s.clone())
+                .bind(before.clone())
+                .bind(m)
+                .bind(s)
+                .bind(before);
+        }
+        Ok(q.bind(limit)
+            .fetch_all(db)
+            .await?)
+    }
+
+    /// The movie and series rows with these ids, in no particular order.
+    pub async fn get_refreshable_rows(
+        db: &SqlitePool,
+        ids: &[Uuid],
+    ) -> Result<Vec<Self>> {
+        let mut out = Vec::with_capacity(ids.len());
+        for chunk in ids.chunks(SQLITE_VAR_LIMIT) {
+            let mut qb = sqlx::QueryBuilder::new("SELECT * FROM media WHERE id IN (");
+            let mut list = qb.separated(", ");
+            for id in chunk {
+                list.push_bind(*id);
+            }
+            qb.push(")");
+            out.extend(
+                qb.build_query_as::<Self>()
+                    .fetch_all(db)
+                    .await?,
+            );
+        }
+        Ok(out)
     }
 
     /// The TMDB ids of the titles in `changed` that are still not refreshed
@@ -13567,6 +13633,170 @@ mod tests {
     /// Non-ended series and no-digital-date movies used to be re-selected
     /// every night. They now back off to a weekly refresh unless a change is
     /// plausible (recent add, nearby episode / release date).
+    /// Saves a series that hasn't ended, with one episode aired 100 days
+    /// ago, last refreshed `refreshed_days_ago` (never with `None`).
+    async fn save_dormant_series(
+        db: &SqlitePool,
+        imdb: &str,
+        refreshed_days_ago: Option<i64>,
+    ) -> Uuid {
+        let now = chrono::Utc::now().naive_utc();
+        let days = chrono::Duration::days;
+        let ext = |imdb: String| ExternalIds {
+            imdb: Some(NonEmptyString::try_new(imdb).unwrap()),
+            ..Default::default()
+        };
+        let id = uuid::Uuid::from(&MediaIdRaw {
+            kind: MediaKind::Series,
+            external_ids: ext(imdb.into()),
+            season: None,
+            episode: None,
+        });
+        Media {
+            id,
+            title: imdb.to_string(),
+            kind: MediaKind::Series,
+            external_ids: ext(imdb.into()),
+            status: Some(MediaStatus::Continuing),
+            created_at: now - days(300),
+            refreshed_at: refreshed_days_ago.map(|d| now - days(d)),
+            ..Default::default()
+        }
+        .save(db)
+        .await
+        .unwrap();
+        Media {
+            id: uuid::Uuid::from(&MediaIdRaw {
+                kind: MediaKind::Episode,
+                external_ids: ext(format!("{imdb}0")),
+                season: Some(1),
+                episode: Some(1),
+            }),
+            title: format!("{imdb} ep"),
+            kind: MediaKind::Episode,
+            external_ids: ext(format!("{imdb}0")),
+            parent_id: Some(id),
+            grandparent_id: Some(id),
+            idx: Some(1),
+            parent_idx: Some(1),
+            released_at: Some(now - days(100)),
+            created_at: now - days(300),
+            refreshed_at: Some(now - days(2)),
+            ..Default::default()
+        }
+        .save(db)
+        .await
+        .unwrap();
+        id
+    }
+
+    #[tokio::test]
+    async fn refreshable_ids_stalest_first_puts_listed_then_never_then_oldest() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        let now = chrono::Utc::now().naive_utc();
+        let stale_8 = save_dormant_series(db, "tt9992008", Some(8)).await;
+        let stale_20 = save_dormant_series(db, "tt9992020", Some(20)).await;
+        let never = save_dormant_series(db, "tt9992000", None).await;
+        let stale_12 = save_dormant_series(db, "tt9992012", Some(12)).await;
+        // Refreshed 3 days ago and not due by age: picked because TMDB
+        // listed it.
+        let ext = ExternalIds {
+            imdb: Some(NonEmptyString::try_new("tt9992100".to_string()).unwrap()),
+            tmdb: Some(2100),
+            ..Default::default()
+        };
+        let listed = uuid::Uuid::from(&MediaIdRaw {
+            kind: MediaKind::Movie,
+            external_ids: ext.clone(),
+            season: None,
+            episode: None,
+        });
+        Media {
+            id: listed,
+            title: "listed".into(),
+            kind: MediaKind::Movie,
+            external_ids: ext,
+            created_at: now - chrono::Duration::days(300),
+            refreshed_at: Some(now - chrono::Duration::days(3)),
+            ..Default::default()
+        }
+        .save(db)
+        .await
+        .unwrap();
+        let changed = TmdbChanges {
+            movies: [2100].into(),
+            series: Default::default(),
+            refreshed_before: now - chrono::Duration::hours(1),
+        };
+
+        let all = Media::refreshable_ids_stalest_first(db, Some(&changed), 100)
+            .await
+            .unwrap();
+        assert_eq!(all, vec![listed, never, stale_20, stale_12, stale_8]);
+        let capped = Media::refreshable_ids_stalest_first(db, Some(&changed), 3)
+            .await
+            .unwrap();
+        assert_eq!(capped, vec![listed, never, stale_20]);
+        let unlisted = Media::refreshable_ids_stalest_first(db, None, 100)
+            .await
+            .unwrap();
+        assert_eq!(unlisted, vec![never, stale_20, stale_12, stale_8]);
+        let rows = Media::get_refreshable_rows(db, &capped)
+            .await
+            .unwrap();
+        assert_eq!(
+            rows.iter()
+                .map(|m| m.id)
+                .collect::<std::collections::HashSet<_>>(),
+            capped
+                .iter()
+                .copied()
+                .collect()
+        );
+    }
+
+    /// Series that fell due on the same day (one full pass refreshed them
+    /// all a week ago) are spread over the next runs instead of all landing
+    /// on one.
+    #[tokio::test]
+    async fn a_capped_pass_spreads_titles_that_fell_due_together() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        for n in 0..10 {
+            save_dormant_series(db, &format!("tt99930{n:02}"), Some(8)).await;
+        }
+        let (_, due) = Media::get_refreshable(db, 0, None, true, None)
+            .await
+            .unwrap();
+        assert_eq!(due, Some(10));
+
+        let mut per_run = Vec::new();
+        for _ in 0..4 {
+            let ids = Media::refreshable_ids_stalest_first(db, None, 4)
+                .await
+                .unwrap();
+            per_run.push(ids.len());
+            for id in ids {
+                sqlx::query("UPDATE media SET refreshed_at = ? WHERE id = ?")
+                    .bind(chrono::Utc::now().naive_utc())
+                    .bind(id)
+                    .execute(db)
+                    .await
+                    .unwrap();
+            }
+        }
+        assert_eq!(per_run, [4, 4, 2, 0]);
+    }
+
     #[tokio::test]
     async fn get_refreshable_backs_off_dormant_items() {
         let (_server, guard) = crate::integration_test::new_test_server()

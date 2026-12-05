@@ -774,6 +774,11 @@ pub struct ServerConfiguration {
     pub filter_by_digital_release_date: bool,
     #[default(0_i64)]
     pub digital_release_buffer_days: i64,
+    /// Most titles one metadata refresh pass (Refresh Library) refreshes:
+    /// the ones TMDB lists as changed first, then the longest unrefreshed;
+    /// the rest wait for the next run. 0 (default) refreshes every title due.
+    #[default(Some(0_i64))]
+    pub metadata_refresh_max_items: Option<i64>,
     pub tmdb_api_key: Option<String>,
     pub subtitle_languages: Option<Vec<String>>,
     #[default(Some(false))]
