@@ -99,6 +99,9 @@ pub(crate) struct DefaultStreamPrefs<'a> {
     pub remembered_audio: Option<i64>,
     pub remembered_subtitle: Option<i64>,
     pub remembered_languages: &'a remux_sdks::remux::RememberedLanguages,
+    /// The torrent info hash the user last got another episode of this
+    /// season from; its release ranks first among equally fit sources.
+    pub season_release: Option<&'a str>,
 }
 
 pub(crate) struct StreamServiceConfig {
@@ -187,15 +190,21 @@ impl StreamService {
     /// feasible for it (only ever true for a local source) — the one place
     /// that per-source flag is applied, so every caller ranks the same way.
     /// Stable: sources the key ranks equal keep their input order, which
-    /// `SortMediaSourcesMode::AddonOrder` relies on.
+    /// `SortMediaSourcesMode::AddonOrder` relies on. The items `same_release`
+    /// marks rank first among those with the same fit, readiness and cost.
     pub fn rank_sources<T>(
         items: &mut [T],
         ranking: crate::device_profile::SourceRankingContext<'_>,
+        same_release: impl Fn(&T) -> bool,
         describe: impl Fn(&T) -> (api::MediaSourceInfo, bool),
     ) {
         items.sort_by_cached_key(|item| {
             let (info, allow_subtitle_extraction) = describe(item);
-            std::cmp::Reverse(ranking.sort_key(&info, allow_subtitle_extraction))
+            std::cmp::Reverse(
+                ranking
+                    .sort_key(&info, allow_subtitle_extraction)
+                    .with_same_release(ranking.mode, same_release(item)),
+            )
         });
     }
 
@@ -268,7 +277,21 @@ impl StreamService {
             return Default::default();
         }
         let extraction = Self::subtitle_extraction_by_id(db, sources).await;
-        Self::rank_sources(sources, ranking, |source| {
+        let same_release = |source: &db::Media| {
+            prefs
+                .season_release
+                .zip(
+                    source
+                        .stream_info
+                        .as_ref()
+                        .and_then(|si| {
+                            si.torrent_info_hash
+                                .as_deref()
+                        }),
+                )
+                .is_some_and(|(season, own)| season.eq_ignore_ascii_case(own))
+        };
+        Self::rank_sources(sources, ranking, same_release, |source| {
             let allow_subtitle_extraction = extraction
                 .get(&source.id)
                 .copied()
@@ -2320,6 +2343,7 @@ mod tests {
             remembered_audio: None,
             remembered_subtitle: None,
             remembered_languages: &Default::default(),
+            season_release: None,
         };
         let ranking = SourceRankingContext {
             mode: remux_sdks::remux::SortMediaSourcesMode::Compatibility,
@@ -2388,6 +2412,7 @@ mod tests {
             remembered_audio: None,
             remembered_subtitle: None,
             remembered_languages: &Default::default(),
+            season_release: None,
         };
         let ranking = SourceRankingContext {
             mode: remux_sdks::remux::SortMediaSourcesMode::Compatibility,
@@ -2471,6 +2496,7 @@ mod tests {
             remembered_audio: None,
             remembered_subtitle: None,
             remembered_languages: &Default::default(),
+            season_release: None,
         };
         let candidates = vec![low.clone(), high.clone()];
         let order = async |candidates: Vec<db::Media>, ranking| {
@@ -2519,6 +2545,109 @@ mod tests {
             order(grouped, Some(ranking)).await,
             vec![low.id, high.id],
             "group order is admin-authored and never re-ranked"
+        );
+    }
+
+    /// An episode from the torrent the user got another episode of the
+    /// season from ranks first among sources that fit, are ready and cost
+    /// alike, but never above a ready one, and not in Quality mode.
+    #[tokio::test]
+    async fn rank_media_sources_keeps_a_season_on_one_torrent() {
+        use crate::integration_test::{authenticated_server, insert_test_source};
+
+        let (_server, guard, _token) = authenticated_server().await;
+        let ctx = &guard.0;
+        let release = |mut media: db::Media, filename: &str, hash: &str| {
+            media.probe_data = None;
+            let si = media
+                .stream_info
+                .as_mut()
+                .unwrap();
+            si.filename = Some(filename.to_string());
+            si.torrent_info_hash = Some(hash.to_string());
+            media
+        };
+        let other = release(
+            insert_test_source(ctx).await,
+            "Show.S01E02.2160p.BluRay.x265-GROUP.mkv",
+            "aaaa",
+        );
+        let pack = release(
+            insert_test_source(ctx).await,
+            "Show.S01.1080p.WEB-DL.x264-GROUP.mkv",
+            "BBBB",
+        );
+        let ranking = SourceRankingContext {
+            mode: remux_sdks::remux::SortMediaSourcesMode::Best,
+            device_profile: None,
+            is_4k_capable: true,
+            subtitle_mode: Default::default(),
+            explicit_subtitle_index: None,
+            max_bitrate: None,
+        };
+        let user_cfg = api::UserConfiguration::default();
+        let order = async |mut sources: Vec<db::Media>,
+                           ranking: SourceRankingContext<'_>,
+                           season_release: Option<&str>| {
+            let prefs = DefaultStreamPrefs {
+                user_cfg: &user_cfg,
+                server_metadata_language: None,
+                original_language: None,
+                requested_audio: None,
+                requested_subtitle: None,
+                remembered_audio: None,
+                remembered_subtitle: None,
+                remembered_languages: &Default::default(),
+                season_release,
+            };
+            StreamService::rank_media_sources(&ctx.db, &mut sources, ranking, prefs)
+                .await;
+            sources
+                .into_iter()
+                .map(|s| s.id)
+                .collect::<Vec<_>>()
+        };
+        let both = vec![other.clone(), pack.clone()];
+
+        assert_eq!(
+            order(both.clone(), ranking, None).await,
+            vec![other.id, pack.id],
+            "without a season pick the better release wins"
+        );
+        assert_eq!(
+            order(both.clone(), ranking, Some("bbbb")).await,
+            vec![pack.id, other.id],
+            "the season's torrent wins among sources that play alike"
+        );
+        let addon_order = SourceRankingContext {
+            mode: remux_sdks::remux::SortMediaSourcesMode::AddonOrder,
+            ..ranking
+        };
+        assert_eq!(
+            order(both.clone(), addon_order, Some("bbbb")).await,
+            vec![pack.id, other.id],
+            "addon order also keeps the season's torrent"
+        );
+        let quality = SourceRankingContext {
+            mode: remux_sdks::remux::SortMediaSourcesMode::Quality,
+            ..ranking
+        };
+        assert_eq!(
+            order(both.clone(), quality, Some("bbbb")).await,
+            vec![other.id, pack.id],
+            "quality mode ranks the source alone"
+        );
+
+        let mut cached = other.clone();
+        cached
+            .stream_info
+            .as_mut()
+            .unwrap()
+            .service_cached = Some(true);
+        assert_eq!(
+            order(vec![pack.clone(), cached.clone()], ranking, Some("bbbb")).await,
+            vec![cached.id, pack.id],
+            "a ready release still beats the season's torrent"
         );
     }
 

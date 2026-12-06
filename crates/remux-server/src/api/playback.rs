@@ -63,6 +63,8 @@ struct SourceExtras {
     /// probe fallback. Recorded for the source that plays so every playback
     /// endpoint serves the stream this answer describes.
     effective_stream_id: Uuid,
+    /// The torrent the probed stream is a file of.
+    effective_release: Option<String>,
     /// Background extraction to start if this ends up the source that plays.
     /// Never started for the other candidates: on a remote source it reads
     /// the whole file.
@@ -154,16 +156,12 @@ pub async fn items_playbackinfo_get(
 async fn load_saved_selections(
     db: &sqlx::SqlitePool,
     user_id: &uuid::Uuid,
-    media_id: &uuid::Uuid,
+    media: Option<&crate::db::Media>,
 ) -> (
     Option<i64>,
     Option<i64>,
     remux_sdks::remux::RememberedLanguages,
 ) {
-    let media = crate::db::Media::get_by_id(db, media_id)
-        .await
-        .ok()
-        .flatten();
     let Some(media) = media else {
         return (None, None, Default::default());
     };
@@ -228,19 +226,37 @@ struct SourceSelection {
     saved_languages: remux_sdks::remux::RememberedLanguages,
     /// The user's bitrate limit, which caps any device's.
     bitrate_limit: Option<i64>,
+    /// The item's season, when it is an episode.
+    season_id: Option<Uuid>,
+    /// The torrent the user was last given another episode of the season
+    /// from.
+    season_release: Option<String>,
 }
 
 impl SourceSelection {
     async fn load(
-        db: &sqlx::SqlitePool,
+        ctx: &crate::AppContext,
         user: &db::User,
         id: Uuid,
         item_language: Option<String>,
         probe_cfg: &api::ServerConfiguration,
         subtitle_mode: remux_sdks::remux::EmbeddedSubtitleHandling,
     ) -> Self {
+        let db = &ctx.db;
+        let item = db::Media::get_by_id(db, &id)
+            .await
+            .ok()
+            .flatten();
         let (saved_audio, saved_subtitle, saved_languages) =
-            load_saved_selections(db, &user.id, &id).await;
+            load_saved_selections(db, &user.id, item.as_ref()).await;
+        let season_id = item
+            .filter(|item| item.kind == db::MediaKind::Episode)
+            .and_then(|item| item.parent_id);
+        let season_release = season_id.and_then(|season| {
+            ctx.store
+                .get::<String>(crate::store_keys::season_release(user.id, season))
+                .map(|hash| hash.to_string())
+        });
         Self {
             sort_mode: probe_cfg
                 .sort_media_sources
@@ -272,6 +288,21 @@ impl SourceSelection {
             saved_subtitle,
             saved_languages,
             bitrate_limit: user.bitrate_limit(),
+            season_id,
+            season_release,
+        }
+    }
+
+    /// Keeps the torrent the user was given this episode from (`hash`) as the
+    /// one the season's other episodes rank first, for a week.
+    fn remember_release(&self, ctx: &crate::AppContext, hash: Option<&str>) {
+        if let (Some(season), Some(hash)) = (self.season_id, hash) {
+            ctx.store
+                .save(
+                    crate::store_keys::season_release(self.user_id, season),
+                    hash.to_string(),
+                    std::time::Duration::from_secs(7 * 24 * 3600),
+                );
         }
     }
 
@@ -334,6 +365,9 @@ impl SourceSelection {
             remembered_audio: self.saved_audio,
             remembered_subtitle: self.saved_subtitle,
             remembered_languages: &self.saved_languages,
+            season_release: self
+                .season_release
+                .as_deref(),
         }
     }
 }
@@ -558,9 +592,7 @@ async fn items_playbackinfo_inner(
     // The user's sort mode, stream filter, preferences and remembered tracks,
     // shared with a download's selection.
     let selection = SourceSelection::load(
-        &state
-            .ctx
-            .db,
+        &state.ctx,
         &session.user,
         id,
         selected_source_language.clone(),
@@ -1071,6 +1103,7 @@ async fn items_playbackinfo_inner(
             external_subtitles,
             stream_id: stream.id,
             effective_stream_id: effective_stream.id,
+            effective_release: torrent_info_hash(&effective_stream).map(str::to_string),
             subtitle_prefetch,
         });
         media_sources.push(source);
@@ -1144,6 +1177,12 @@ async fn items_playbackinfo_inner(
             specific_stream_requested,
             extras.stream_id,
             extras.effective_stream_id,
+        );
+        selection.remember_release(
+            &state.ctx,
+            extras
+                .effective_release
+                .as_deref(),
         );
     }
     if let Some(prefetch) = source_extras
@@ -1403,7 +1442,7 @@ async fn download_source(
         .ok()
         .flatten();
     let selection = SourceSelection::load(
-        &ctx.db,
+        ctx,
         user,
         id,
         item_language,
@@ -1427,6 +1466,7 @@ async fn download_source(
         .probe_first(ranking, prefs)
         .await?
         .ok_or_else(|| anyhow!("no source is ready for download: {id}"))?;
+    selection.remember_release(ctx, torrent_info_hash(&source));
     ctx.store
         .save(
             pick_key,
@@ -1434,6 +1474,15 @@ async fn download_source(
             std::time::Duration::from_secs(24 * 3600),
         );
     Ok(source)
+}
+
+/// The torrent `source` is a file of, if known.
+fn torrent_info_hash(source: &db::Media) -> Option<&str> {
+    source
+        .stream_info
+        .as_ref()?
+        .torrent_info_hash
+        .as_deref()
 }
 
 /// A debrid release the service doesn't hold yet.
@@ -2388,6 +2437,72 @@ mod tests {
         insert_test_source, insert_test_source_of_kind,
         insert_test_source_with_external_subtitle, new_test_server,
     };
+
+    /// The torrent one episode was served from is what the season's other
+    /// episodes rank first for that user, and only for them.
+    #[tokio::test]
+    async fn selection_remembers_the_torrent_per_user_and_season() {
+        use super::SourceSelection;
+        use crate::{db, integration_test::seed_episode};
+
+        let (_server, guard, _token) = authenticated_server().await;
+        let ctx = &guard.0;
+        let user = db::User::get_by_username(&ctx.db, "test")
+            .await
+            .unwrap()
+            .unwrap();
+        let first = seed_episode(ctx).await;
+        let mut second = db::Media {
+            title: "The Detail".into(),
+            kind: db::MediaKind::Episode,
+            parent_id: first.parent_id,
+            grandparent_id: first.grandparent_id,
+            idx: Some(2),
+            parent_idx: Some(1),
+            ..Default::default()
+        };
+        second
+            .save(&ctx.db)
+            .await
+            .unwrap();
+        let movie = insert_test_source(ctx).await;
+        let cfg = crate::api::ServerConfiguration::default();
+        let load = async |user: &db::User, id| {
+            SourceSelection::load(ctx, user, id, None, &cfg, Default::default()).await
+        };
+
+        assert_eq!(
+            load(&user, second.id)
+                .await
+                .season_release,
+            None
+        );
+        load(&user, first.id)
+            .await
+            .remember_release(ctx, Some("abc123"));
+        assert_eq!(
+            load(&user, second.id)
+                .await
+                .prefs(None, None)
+                .season_release,
+            Some("abc123"),
+            "a sibling ranks the season's torrent first"
+        );
+        let other_user = db::User {
+            id: uuid::Uuid::new_v4(),
+            ..user.clone()
+        };
+        assert_eq!(
+            load(&other_user, second.id)
+                .await
+                .season_release,
+            None
+        );
+
+        let selection = load(&user, movie.id).await;
+        selection.remember_release(ctx, Some("abc123"));
+        assert_eq!(selection.season_id, None, "a movie has no season");
+    }
 
     #[tokio::test]
     async fn bitrate_test_returns_exactly_the_requested_size() {
