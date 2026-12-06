@@ -167,6 +167,10 @@ impl User {
         Ok(results)
     }
 
+    /// The user with this name, ignoring case as Jellyfin does
+    /// (`UserManager.GetUserByName`). If users whose names differ only in case
+    /// already exist, the exact match wins. SQLite's `NOCASE` folds ASCII
+    /// letters only.
     pub async fn get_by_username(
         db: &SqlitePool,
         username: &str,
@@ -175,7 +179,9 @@ impl User {
             r#"
         SELECT *
         FROM users
-        WHERE username = ?1
+        WHERE username = ?1 COLLATE NOCASE
+        ORDER BY username = ?1 DESC
+        LIMIT 1
         "#,
         )
         .bind(username)
