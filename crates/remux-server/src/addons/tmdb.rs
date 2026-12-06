@@ -1519,7 +1519,9 @@ fn build_person_relations(
             .as_str()
         {
             "Director" => Some(db::RelationRole::Director),
-            "Writer" | "Screenplay" | "Author" => Some(db::RelationRole::Writer),
+            "Writer" | "Screenplay" | "Teleplay" | "Author" => {
+                Some(db::RelationRole::Writer)
+            }
             "Producer" | "Executive Producer" | "Co-Producer" => {
                 Some(db::RelationRole::Producer)
             }
@@ -1564,6 +1566,36 @@ fn build_person_relations(
         }
     }
     relations
+}
+
+/// An episode's credits from its season answer: the guest stars, and the
+/// directors and writers (each person once per role). The season lists every
+/// crew job; the rest (editors, producers, ...) would add rows nobody shows.
+fn episode_credits(ep: &sdks::tmdb::Episode) -> sdks::tmdb::Credits {
+    let mut seen = std::collections::HashSet::new();
+    let crew = ep
+        .crew
+        .iter()
+        .flatten()
+        .filter(|c| {
+            match c
+                .job
+                .as_str()
+            {
+                "Director" => seen.insert((c.id, "Director")),
+                "Writer" | "Screenplay" | "Teleplay" => seen.insert((c.id, "Writer")),
+                _ => false,
+            }
+        })
+        .cloned()
+        .collect();
+    sdks::tmdb::Credits {
+        cast: ep
+            .guest_stars
+            .clone()
+            .unwrap_or_default(),
+        crew,
+    }
 }
 
 fn build_genre_relations(
@@ -2392,15 +2424,14 @@ async fn fetch_tmdb_meta(
                     return Ok(None);
                 };
                 let mut patch = db::Media::from(ep);
-                if let Some(guest_stars) = ep
-                    .guest_stars
-                    .as_ref()
-                    .filter(|g| !g.is_empty())
+                let credits = episode_credits(ep);
+                if !credits
+                    .cast
+                    .is_empty()
+                    || !credits
+                        .crew
+                        .is_empty()
                 {
-                    let credits = sdks::tmdb::Credits {
-                        cast: guest_stars.clone(),
-                        crew: vec![],
-                    };
                     patch.relations = Some(build_person_relations(media.id, &credits));
                 }
                 for lang in translation_languages(ctx, config)
@@ -5214,6 +5245,93 @@ mod tests {
         assert_eq!(
             credited_actors(&pilot),
             vec![(8, Some("Ann".to_string())), (7, Some("Paul".to_string()))]
+        );
+        assert!(
+            two.relations
+                .is_none()
+        );
+    }
+
+    /// An episode's directors and writers come from the season answer its
+    /// refresh already reads; other crew jobs are left out.
+    #[tokio::test]
+    async fn episodes_get_their_directors_and_writers() {
+        let tmdb = httpmock::MockServer::start();
+        tmdb.mock(|when, then| {
+            when.path("/tv/2004/season/1");
+            then.status(200)
+                .json_body(serde_json::json!({
+                    "id": 1,
+                    "name": "Season 1",
+                    "season_number": 1,
+                    "episodes": [
+                        {
+                            "id": 11, "name": "Pilot", "episode_number": 1, "season_number": 1,
+                            "crew": [
+                                { "id": 21, "name": "Dana", "job": "Director", "department": "Directing" },
+                                { "id": 22, "name": "Wes", "job": "Writer", "department": "Writing" },
+                                { "id": 22, "name": "Wes", "job": "Screenplay", "department": "Writing" },
+                                { "id": 23, "name": "Tess", "job": "Teleplay", "department": "Writing" },
+                                { "id": 24, "name": "Ed", "job": "Editor", "department": "Editing" },
+                                { "id": 25, "name": "Pat", "job": "Producer", "department": "Production" }
+                            ]
+                        },
+                        { "id": 12, "name": "Two", "episode_number": 2, "season_number": 1, "crew": [] }
+                    ]
+                }));
+        });
+        let guard = ctx_with_tmdb(&tmdb).await;
+        let series = db::Media {
+            kind: db::MediaKind::Series,
+            title: "Show".to_string(),
+            external_ids: db::ExternalIds {
+                tmdb: Some(2004),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let episode = |idx| db::Media {
+            kind: db::MediaKind::Episode,
+            title: "Episode".to_string(),
+            parent_idx: Some(1),
+            idx: Some(idx),
+            grandparent: Some(std::sync::Arc::new(series.clone())),
+            ..Default::default()
+        };
+        let pilot = TmdbAddon
+            .meta_fetch(&episode(1), &guard.0, &Default::default())
+            .await
+            .unwrap()
+            .expect("episode patch");
+        let two = TmdbAddon
+            .meta_fetch(&episode(2), &guard.0, &Default::default())
+            .await
+            .unwrap()
+            .expect("episode patch");
+
+        let mut crew: Vec<_> = pilot
+            .relations
+            .iter()
+            .flatten()
+            .map(|(rel, person)| {
+                (
+                    person
+                        .external_ids
+                        .tmdb
+                        .unwrap(),
+                    rel.role
+                        .unwrap(),
+                )
+            })
+            .collect();
+        crew.sort_by_key(|(id, _)| *id);
+        assert_eq!(
+            crew,
+            vec![
+                (21, db::RelationRole::Director),
+                (22, db::RelationRole::Writer),
+                (23, db::RelationRole::Writer),
+            ]
         );
         assert!(
             two.relations
