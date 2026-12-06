@@ -543,9 +543,16 @@ pub(crate) struct IptvAddon {
 }
 
 /// Each Xtream add-on's account `max_connections`, as its provider last
-/// reported it to Refresh IPTV.
-static PROVIDER_MAX_STREAMS: std::sync::LazyLock<dashmap::DashMap<Uuid, usize>> =
-    std::sync::LazyLock::new(dashmap::DashMap::new);
+/// reported it to Refresh IPTV (`None`: not reported yet). Saved in the
+/// settings table so it holds across restarts; this caches it.
+static PROVIDER_MAX_STREAMS: std::sync::LazyLock<
+    dashmap::DashMap<Uuid, Option<usize>>,
+> = std::sync::LazyLock::new(dashmap::DashMap::new);
+
+/// The settings key the provider's limit for `addon_id` is saved under.
+fn provider_max_streams_key(addon_id: Uuid) -> String {
+    format!("iptv_max_connections:{}", addon_id.simple())
+}
 
 impl IptvAddon {
     pub(crate) fn source_id(&self) -> String {
@@ -993,7 +1000,12 @@ impl CatalogAddon for IptvAddon {
                 iptv::fetch_max_connections(&IPTV_CLIENT, &self.m3u_url, user, pass)
                     .await
             {
-                PROVIDER_MAX_STREAMS.insert(self.addon_id, max);
+                let key = provider_max_streams_key(self.addon_id);
+                if let Err(e) = db::Settings::set(&ctx.db, &key, &max.to_string()).await
+                {
+                    warn!("iptv: saving the provider's connection limit failed: {e}");
+                }
+                PROVIDER_MAX_STREAMS.insert(self.addon_id, Some(max));
             }
         }
         if !(self.is_xtream && self.vod_as_streams) {
@@ -1181,16 +1193,28 @@ impl StreamAddon for IptvAddon {
         }
     }
 
-    fn max_concurrent_streams(&self) -> Option<usize> {
+    async fn max_concurrent_streams(&self, ctx: &AppContext) -> Option<usize> {
         if self.max_streams > 0 {
             return Some(self.max_streams);
         }
         if !self.provider_max_streams {
             return None;
         }
-        PROVIDER_MAX_STREAMS
-            .get(&self.addon_id)
-            .map(|max| *max)
+        if let Some(max) = PROVIDER_MAX_STREAMS.get(&self.addon_id) {
+            return *max;
+        }
+        // First ask since start: the value the last refresh saved.
+        let key = provider_max_streams_key(self.addon_id);
+        let max = db::Settings::get(&ctx.db, &key)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|v| {
+                v.parse()
+                    .ok()
+            });
+        PROVIDER_MAX_STREAMS.insert(self.addon_id, max);
+        max
     }
 
     async fn get_streams(

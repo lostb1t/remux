@@ -82,7 +82,11 @@ pub async fn fetch_max_connections(
     password: &str,
 ) -> Option<usize> {
     let base = server.trim_end_matches('/');
-    let url = format!("{base}/player_api.php?username={username}&password={password}");
+    let url = format!(
+        "{base}/player_api.php?username={}&password={}",
+        urlencoding::encode(username),
+        urlencoding::encode(password)
+    );
     let info: serde_json::Value = client
         .get(&url)
         .send()
