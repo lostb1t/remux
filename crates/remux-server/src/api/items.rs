@@ -2697,7 +2697,7 @@ async fn item_for_user(
         explicit_subtitle_index: None,
         // MaxStaticBitrate is the most this device takes of a file as it is,
         // which is what picking a version asks; the streaming cap is the
-        // transcode's.
+        // transcode's. The user's bitrate limit caps both, as in PlaybackInfo.
         max_bitrate: persisted_device_profile
             .as_ref()
             .and_then(|p| {
@@ -2709,7 +2709,14 @@ async fn item_for_user(
                 .into_iter()
                 .flatten()
                 .min()
-            }),
+            })
+            .into_iter()
+            .chain(
+                session
+                    .user
+                    .bitrate_limit(),
+            )
+            .min(),
     };
     let sort_groups = server_config
         .stream_groups_auto_sort
