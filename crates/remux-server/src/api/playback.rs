@@ -1254,6 +1254,164 @@ fn no_streams_response() -> http::Response<Body> {
         .unwrap()
 }
 
+/// What a request with no source to serve gets: a player plays the
+/// placeholder clip, a download gets 503 with `Retry-After` so it tries again
+/// later instead of keeping the clip as the file.
+fn no_source_response(download: bool) -> axum::response::Response {
+    if download {
+        return (
+            http::StatusCode::SERVICE_UNAVAILABLE,
+            [(http::header::RETRY_AFTER, "60")],
+            "no source is ready for download yet",
+        )
+            .into_response();
+    }
+    no_streams_response().into_response()
+}
+
+/// The release a download without a selected source serves: the one
+/// PlaybackInfo would play first, ranked by the user's sort mode without a
+/// device profile (a download is the file itself) and probed with the same
+/// fallback. Kept as the device's pick, so range requests and resumes get the
+/// same file without selecting again. Releases the debrid service doesn't
+/// hold yet are left out: opening one adds it to the account and serves a
+/// placeholder clip, which the download would save as the file.
+async fn download_source(
+    ctx: &crate::AppContext,
+    id: Uuid,
+    user: &db::User,
+    device_key: Option<&str>,
+) -> anyhow::Result<db::Media> {
+    let media = MediaResolveService::resolve_item(id, ctx)
+        .await?
+        .ok_or_else(|| anyhow!("not found: {id}"))?;
+    let pick_key = crate::store_keys::device_stream(
+        id,
+        &device_key
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                user.id
+                    .to_string()
+            }),
+    );
+    if let Some(sid) = ctx
+        .store
+        .get::<Uuid>(&pick_key)
+        .map(|sid| *sid)
+        && let Some(source) = db::Media::get_by_id(&ctx.db, &sid)
+            .await
+            .ok()
+            .flatten()
+            .filter(|s| s.parent_id == Some(media.id) && !is_uncached_debrid(s))
+    {
+        return Ok(source);
+    }
+
+    let probe_cfg = db::Settings::get_config_or_default(&ctx.db).await;
+    let encoding_cfg = db::Settings::get_encoding_config(&ctx.db)
+        .await
+        .unwrap_or_default();
+    let mut service = StreamService::new(StreamServiceConfig {
+        ctx: ctx.clone(),
+        item_id: id,
+        requested_id: None,
+        show_ungrouped: probe_cfg
+            .stream_groups_show_ungrouped
+            .unwrap_or(true),
+        stream_filter: user
+            .policy
+            .as_ref()
+            .and_then(|p| {
+                p.stream_filter
+                    .clone()
+            }),
+        user_id: Some(user.id),
+    });
+    let sort_mode = probe_cfg
+        .sort_media_sources
+        .unwrap_or_default();
+    let ranking = (sort_mode != remux_sdks::remux::SortMediaSourcesMode::Disabled)
+        .then(|| {
+            SourceRankingContext {
+                mode: sort_mode,
+                device_profile: None,
+                // Served as is, so a 4K file is not downscaled.
+                is_4k_capable: true,
+                subtitle_mode: encoding_cfg
+                    .subtitle_mode
+                    .unwrap_or_default(),
+                explicit_subtitle_index: None,
+                max_bitrate: None,
+            }
+        });
+    let user_cfg = user
+        .configuration
+        .as_ref()
+        .map(|c| {
+            c.0.clone()
+        })
+        .unwrap_or_default();
+    let (saved_audio, saved_subtitle, saved_languages) =
+        load_saved_selections(&ctx.db, &user.id, &id).await;
+    let original_language = playback_original_language(
+        None,
+        media
+            .inherited_original_language(&ctx.db)
+            .await
+            .ok()
+            .flatten(),
+    );
+    let prefs = crate::services::DefaultStreamPrefs {
+        user_cfg: &user_cfg,
+        server_metadata_language: probe_cfg
+            .preferred_metadata_language
+            .as_deref(),
+        original_language: original_language.as_deref(),
+        requested_audio: None,
+        requested_subtitle: None,
+        remembered_audio: saved_audio,
+        remembered_subtitle: saved_subtitle,
+        remembered_languages: &saved_languages,
+    };
+    service
+        .load(media, ranking, prefs)
+        .await?;
+    service
+        .streams
+        .retain(|s| !is_uncached_debrid(s));
+    let source = service
+        .probe_first(ranking, prefs)
+        .await?
+        .ok_or_else(|| anyhow!("no source is ready for download: {id}"))?;
+    ctx.store
+        .save(
+            pick_key,
+            source.id,
+            std::time::Duration::from_secs(24 * 3600),
+        );
+    Ok(source)
+}
+
+/// A debrid release the service doesn't hold yet.
+fn is_uncached_debrid(source: &db::Media) -> bool {
+    source
+        .stream_info
+        .as_ref()
+        .is_some_and(|si| {
+            !si.descriptor
+                .is_local()
+                && !matches!(
+                    si.descriptor,
+                    crate::stream::StreamDescriptor::Opendal { .. }
+                )
+                && si.service_cached != Some(true)
+                && (si.service_cached == Some(false)
+                    || si
+                        .service_id
+                        .is_some())
+        })
+}
+
 #[get("/videos/no-streams")]
 pub async fn videos_no_streams() -> impl IntoResponse {
     no_streams_response()
@@ -1309,6 +1467,7 @@ pub async fn items_file(
         ),
         id,
         q,
+        true,
     )
     .await?
     .into_response();
@@ -1377,7 +1536,7 @@ pub async fn audio_stream(
     Query(q): Query<api::VideoStreamQuery>,
 ) -> Result<impl IntoResponse> {
     let (user_id, device_id) = best_effort_caller(&state, &jfauth).await;
-    videos_stream_inner(headers, state, user_id, device_id, id, q).await
+    videos_stream_inner(headers, state, user_id, device_id, id, q, false).await
 }
 
 #[get("/audio/{id}/stream.{container}")]
@@ -1394,7 +1553,7 @@ pub async fn audio_stream_by_container(
         q.container = Some(container);
     }
     let (user_id, device_id) = best_effort_caller(&state, &jfauth).await;
-    videos_stream_inner(headers, state, user_id, device_id, id, q).await
+    videos_stream_inner(headers, state, user_id, device_id, id, q, false).await
 }
 
 #[get("/videos/{id}/stream")]
@@ -1406,7 +1565,7 @@ pub async fn videos_stream(
     Query(q): Query<api::VideoStreamQuery>,
 ) -> Result<impl IntoResponse> {
     let (user_id, device_id) = best_effort_caller(&state, &jfauth).await;
-    videos_stream_inner(headers, state, user_id, device_id, id, q).await
+    videos_stream_inner(headers, state, user_id, device_id, id, q, false).await
 }
 
 #[get("/videos/{id}/stream.{container}")]
@@ -1423,7 +1582,7 @@ pub async fn videos_stream_by_container(
         q.container = Some(container);
     }
     let (user_id, device_id) = best_effort_caller(&state, &jfauth).await;
-    videos_stream_inner(headers, state, user_id, device_id, id, q).await
+    videos_stream_inner(headers, state, user_id, device_id, id, q, false).await
 }
 
 /// A Matroska source can be served unchanged when the requested output is
@@ -1464,6 +1623,7 @@ async fn videos_stream_inner(
     device_id: Option<String>,
     id: Uuid,
     q: api::VideoStreamQuery,
+    download: bool,
 ) -> Result<impl IntoResponse> {
     let user = if let Some(user_id) = user_id {
         db::User::get_by_id(
@@ -1499,27 +1659,35 @@ async fn videos_stream_inner(
             .as_deref(),
     );
     let requested_id = selected.or(media_source_id);
-    let media = StreamService::lookup(
-        &state.ctx,
-        id,
-        requested_id,
-        q.device_id
-            .as_deref(),
-        user_id,
-    )
-    .await;
+    let device_key = q
+        .device_id
+        .as_deref();
+    // A download without a selected source serves what PlaybackInfo would
+    // play first.
+    let media = match (download, requested_id, user.as_ref()) {
+        (true, None, Some(user)) => {
+            download_source(&state.ctx, id, user, device_key.or(device_id.as_deref()))
+                .await
+        }
+        _ => {
+            StreamService::lookup(&state.ctx, id, requested_id, device_key, user_id)
+                .await
+        }
+    };
 
     // Both fallthroughs serve the no-streams placeholder with HTTP 200 (the
-    // client plays a blank clip). Log why, or the failure is invisible.
+    // client plays a blank clip), or a retryable error to a download, which
+    // would save the clip as the file. Log why, or the failure is invisible.
     let media = match media {
         Ok(m) => m,
         Err(e) => {
             tracing::warn!(
                 item = %id,
                 media_source = ?q.media_source_id,
-                "stream lookup failed; serving no-streams placeholder: {e:#}"
+                download,
+                "stream lookup failed; serving no source: {e:#}"
             );
-            return Ok(no_streams_response().into_response());
+            return Ok(no_source_response(download));
         }
     };
     // Refuse streams of a title the user's policy hides. A request without a
@@ -1544,9 +1712,10 @@ async fn videos_stream_inner(
         tracing::warn!(
             item = %id,
             media = %media.id,
-            "resolved media has no stream_info; serving no-streams placeholder"
+            download,
+            "resolved media has no stream_info; serving no source"
         );
-        return Ok(no_streams_response().into_response());
+        return Ok(no_source_response(download));
     };
     let descriptor = si
         .descriptor
@@ -2779,7 +2948,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn download_without_playback_info_skips_an_error_clip_release() {
+    async fn stream_without_playback_info_skips_an_error_clip_release() {
         let upstream = httpmock::MockServer::start();
         let mut blocked = upstream.mock(|when, then| {
             when.method(httpmock::Method::GET)
@@ -2843,9 +3012,9 @@ mod tests {
                 .unwrap();
             episode.id
         };
-        let download = async |id: uuid::Uuid| {
+        let stream = async |id: uuid::Uuid| {
             server
-                .get(&format!("/items/{id}/download"))
+                .get(&format!("/videos/{id}/stream?Static=true"))
                 .add_header(
                     http::header::AUTHORIZATION,
                     HeaderValue::from_str(&auth_header_with_token(&token)).unwrap(),
@@ -2855,7 +3024,7 @@ mod tests {
 
         // The first release now resolves to the clip.
         let episode = item_with("tt0306414", ["/blocked", "/release.mkv"]).await;
-        let response = download(episode).await;
+        let response = stream(episode).await;
         response.assert_status_ok();
         assert_eq!(response.text(), "release");
 
@@ -2868,7 +3037,7 @@ mod tests {
             then.status(200)
                 .body("first release");
         });
-        let response = download(episode).await;
+        let response = stream(episode).await;
         response.assert_status_ok();
         assert_eq!(response.text(), "release");
 
@@ -2882,9 +3051,188 @@ mod tests {
                 .body("slow release");
         });
         let episode = item_with("tt0000002", ["/slow", "/release.mkv"]).await;
-        let response = download(episode).await;
+        let response = stream(episode).await;
         response.assert_status_ok();
         assert_eq!(response.text(), "slow release");
+    }
+
+    /// An episode whose releases are `(path, cached)` in stored order, each
+    /// from the debrid service `torbox`.
+    async fn episode_with_debrid_releases(
+        ctx: &crate::AppContext,
+        upstream: &httpmock::MockServer,
+        imdb: &str,
+        releases: &[(&str, bool)],
+    ) -> (uuid::Uuid, Vec<uuid::Uuid>) {
+        let episode = crate::integration_test::seed_episode_with(
+            ctx,
+            crate::db::ExternalIds {
+                imdb: crate::db::NonEmptyString::try_new(imdb.to_string()).ok(),
+                ..Default::default()
+            },
+        )
+        .await;
+        let mut ids = Vec::new();
+        for (idx, (path, cached)) in releases
+            .iter()
+            .enumerate()
+        {
+            let mut source = insert_test_source(ctx).await;
+            let si = source
+                .stream_info
+                .as_mut()
+                .unwrap();
+            si.descriptor = crate::stream::StreamDescriptor::http(upstream.url(*path));
+            si.service_id = Some("torbox".to_string());
+            si.service_cached = Some(*cached);
+            source
+                .save(&ctx.db)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE media SET parent_id = ?, idx = ? WHERE id = ?")
+                .bind(episode.id)
+                .bind(idx as i64)
+                .bind(source.id)
+                .execute(&ctx.db)
+                .await
+                .unwrap();
+            ids.push(source.id);
+        }
+        sqlx::query("UPDATE media SET streams_refreshed_at = ? WHERE id = ?")
+            .bind(chrono::Utc::now().naive_utc() - chrono::Duration::seconds(30))
+            .bind(episode.id)
+            .execute(&ctx.db)
+            .await
+            .unwrap();
+        (episode.id, ids)
+    }
+
+    #[tokio::test]
+    async fn download_without_playback_info_keeps_one_cached_release() {
+        let upstream = httpmock::MockServer::start();
+        let uncached = upstream.mock(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path("/uncached.mkv");
+            then.status(200)
+                .body("uncached");
+        });
+        for (path, body) in [("/a.mkv", "cached a"), ("/b.mkv", "cached b")] {
+            upstream.mock(|when, then| {
+                when.method(httpmock::Method::GET)
+                    .path(path);
+                then.status(200)
+                    .body(body);
+            });
+        }
+
+        let (server, guard, token) = authenticated_server().await;
+        let ctx = &guard.0;
+        let (episode, ids) = episode_with_debrid_releases(
+            ctx,
+            &upstream,
+            "tt0000003",
+            &[("/uncached.mkv", false), ("/a.mkv", true), ("/b.mkv", true)],
+        )
+        .await;
+        let download = async || {
+            server
+                .get(&format!("/items/{episode}/download"))
+                .add_header(
+                    http::header::AUTHORIZATION,
+                    HeaderValue::from_str(&auth_header_with_token(&token)).unwrap(),
+                )
+                .await
+        };
+
+        // The first cached release, ahead of the uncached one listed first,
+        // which is never opened: that would add it to the debrid account.
+        let response = download().await;
+        response.assert_status_ok();
+        assert_eq!(response.text(), "cached a");
+
+        // A refresh that lists the other cached release first still gets the
+        // same file.
+        for (id, idx) in [(ids[2], 0), (ids[0], 1), (ids[1], 2)] {
+            sqlx::query("UPDATE media SET idx = ? WHERE id = ?")
+                .bind(idx)
+                .bind(id)
+                .execute(&ctx.db)
+                .await
+                .unwrap();
+        }
+        let response = download().await;
+        response.assert_status_ok();
+        assert_eq!(response.text(), "cached a");
+        assert_eq!(uncached.hits(), 0);
+    }
+
+    #[tokio::test]
+    async fn download_without_a_ready_release_answers_retry_later() {
+        let upstream = httpmock::MockServer::start();
+        let uncached = upstream.mock(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path("/uncached.mkv");
+            then.status(200)
+                .body("uncached");
+        });
+
+        let (server, guard, token) = authenticated_server().await;
+        let ctx = &guard.0;
+        let auth = auth_header_with_token(&token);
+        let get = async |path: String| {
+            server
+                .get(&path)
+                .add_header(
+                    http::header::AUTHORIZATION,
+                    HeaderValue::from_str(&auth).unwrap(),
+                )
+                .expect_failure()
+                .await
+        };
+
+        // Only an uncached release: a download is told to come back, and the
+        // release is not opened.
+        let (episode, _) = episode_with_debrid_releases(
+            ctx,
+            &upstream,
+            "tt0000004",
+            &[("/uncached.mkv", false)],
+        )
+        .await;
+        let response = get(format!("/items/{episode}/download")).await;
+        response.assert_status(StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response
+                .headers()
+                .get(http::header::RETRY_AFTER)
+                .and_then(|v| v
+                    .to_str()
+                    .ok()),
+            Some("60")
+        );
+        assert_eq!(uncached.hits(), 0);
+
+        // No release at all: the same for a download, while a player still
+        // gets the placeholder clip.
+        let (episode, _) =
+            episode_with_debrid_releases(ctx, &upstream, "tt0000005", &[]).await;
+        get(format!("/items/{episode}/download"))
+            .await
+            .assert_status(StatusCode::SERVICE_UNAVAILABLE);
+        let response = server
+            .get(&format!("/videos/{episode}/stream?Static=true"))
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth).unwrap(),
+            )
+            .await;
+        response.assert_status_ok();
+        assert_eq!(
+            response
+                .as_bytes()
+                .len(),
+            super::NO_STREAMS_VIDEO.len()
+        );
     }
 
     #[test]

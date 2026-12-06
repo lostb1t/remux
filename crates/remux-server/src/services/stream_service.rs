@@ -136,6 +136,33 @@ fn quality_ordered_probe_pool(streams: &[db::Media]) -> Vec<db::Media> {
     pool
 }
 
+/// The probe settings PlaybackInfo and a download probe with.
+struct ProbeLimits {
+    timeout: u64,
+    timeout_p2p: u64,
+    auto_next: bool,
+    max_retries: usize,
+}
+
+impl From<&api::ServerConfiguration> for ProbeLimits {
+    fn from(cfg: &api::ServerConfiguration) -> Self {
+        Self {
+            timeout: cfg
+                .probe_timeout_secs
+                .unwrap_or(20) as u64,
+            timeout_p2p: cfg
+                .probe_timeout_p2p_secs
+                .unwrap_or(60) as u64,
+            auto_next: cfg
+                .auto_next_stream_on_probe_fail
+                .unwrap_or(true),
+            max_retries: cfg
+                .max_probe_fallback_streams
+                .unwrap_or(3) as usize,
+        }
+    }
+}
+
 /// A track PlaybackInfo listed for a session.
 #[derive(Clone)]
 struct AdvertisedTrack {
@@ -902,6 +929,74 @@ impl StreamService {
         (candidates, extraction)
     }
 
+    /// The release auto-play would play, as [`Self::probe_candidates`] picks
+    /// it: the first candidate in PlaybackInfo order, probed with the same
+    /// fallback over the probe pool. `None` without candidates. For a request
+    /// that serves bytes instead of listing sources, such as a download.
+    pub async fn probe_first(
+        &self,
+        ranking: Option<SourceRankingContext<'_>>,
+        prefs: DefaultStreamPrefs<'_>,
+    ) -> anyhow::Result<Option<db::Media>> {
+        let mut sel = self.select_streams();
+        let (candidates, _) = self
+            .rank_candidates(std::mem::take(&mut sel.candidates), ranking, prefs)
+            .await;
+        let Some(first) = candidates
+            .into_iter()
+            .next()
+        else {
+            return Ok(None);
+        };
+        let probe_cfg = db::Settings::get_config_or_default(
+            &self
+                .ctx
+                .db,
+        )
+        .await;
+        let limits = ProbeLimits::from(&probe_cfg);
+        let port = self
+            .ctx
+            .config
+            .port;
+        let url = first
+            .stream_info
+            .as_ref()
+            .map(|si| {
+                si.descriptor
+                    .server_input(first.id, port)
+            });
+        let timeout = if first
+            .stream_info
+            .as_ref()
+            .is_some_and(|si| si.is_p2p())
+        {
+            limits.timeout_p2p
+        } else {
+            limits.timeout
+        };
+        let (_, effective, _) = probe_stream(
+            &first,
+            url,
+            false,
+            timeout,
+            limits.auto_next,
+            limits.max_retries,
+            &sel.probe_pool,
+            sel.restrict_resolution,
+            port,
+            &self
+                .ctx
+                .db,
+            &self
+                .ctx
+                .store,
+        )
+        .await
+        .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        Ok(Some(effective))
+    }
+
     /// Probe all stream candidates and return stamped results.
     ///
     /// Internally calls `select_streams()`, loads probe config, then invokes `probe_stream`
@@ -933,18 +1028,12 @@ impl StreamService {
                 .db,
         )
         .await;
-        let timeout = probe_cfg
-            .probe_timeout_secs
-            .unwrap_or(20) as u64;
-        let timeout_p2p = probe_cfg
-            .probe_timeout_p2p_secs
-            .unwrap_or(60) as u64;
-        let auto_next = probe_cfg
-            .auto_next_stream_on_probe_fail
-            .unwrap_or(true);
-        let max_retries = probe_cfg
-            .max_probe_fallback_streams
-            .unwrap_or(3) as usize;
+        let ProbeLimits {
+            timeout,
+            timeout_p2p,
+            auto_next,
+            max_retries,
+        } = ProbeLimits::from(&probe_cfg);
         let port = self
             .ctx
             .config
