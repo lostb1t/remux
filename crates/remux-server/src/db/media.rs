@@ -6795,12 +6795,33 @@ impl Media {
                     .collect();
             }
             if !smart_coll_data.is_empty() {
-                // A `ForYou` rule reads its pool from FOR_YOU_POOLS, so rank
-                // each such collection's rules for the user first; otherwise
-                // it would always look empty.
+                // A `ForYou` rule reads its pool from FOR_YOU_POOLS. To only
+                // decide whether to hide a collection, ranking is not needed:
+                // with a seed the user almost always has matches, so it is
+                // listed (empty in the rare case all were played); without
+                // one the pool is empty and the rule matches nothing. A count
+                // that is reported ranks the pool first.
                 let mut coll_pools = Vec::with_capacity(smart_coll_data.len());
-                for (_, kinds, sf) in &smart_coll_data {
+                let mut seeded = vec![false; smart_coll_data.len()];
+                for (n, (_, kinds, sf)) in smart_coll_data
+                    .iter()
+                    .enumerate()
+                {
                     let pools = match (filter.user_id, sf) {
+                        (Some(user_id), Some(sf))
+                            if existence_only
+                                && sf
+                                    .for_you_rule()
+                                    .is_some() =>
+                        {
+                            seeded[n] = for_you_has_seed(db, &user_id, sf)
+                                .await
+                                .unwrap_or_else(|e| {
+                                    warn!("failed to look up For You seeds: {e}");
+                                    true
+                                });
+                            None
+                        }
                         (Some(user_id), Some(sf))
                             if sf
                                 .for_you_rule()
@@ -6838,6 +6859,10 @@ impl Media {
                     }
                     qb.push("SELECT ");
                     qb.push_bind(*id);
+                    if seeded[n] {
+                        qb.push(", 1");
+                        continue;
+                    }
                     // Only deciding whether to hide an empty collection: stop at
                     // the first member instead of counting them all.
                     qb.push(if existence_only {
@@ -11066,6 +11091,9 @@ const FOR_YOU_TOP_PEOPLE: usize = 12;
 const FOR_YOU_POPULARITY_WEIGHT: f64 = 0.02;
 /// A favorite shapes the `ForYou` taste this many times as much as a play.
 const FOR_YOU_FAVORITE_WEIGHT: f64 = 2.0;
+/// A play or favorite the user liked this much (0-10) or less doesn't shape
+/// the `ForYou` taste.
+const FOR_YOU_LIKING_FLOOR: f64 = 4.0;
 /// A played series counts fully once this many of its episodes (or all of a
 /// shorter one) were played; one episode of a long series barely counts.
 const FOR_YOU_FULL_SERIES_EPISODES: i64 = 10;
@@ -11196,7 +11224,9 @@ fn for_you_seed_weight(
     } else {
         1.0
     };
-    ((liking - 4.0) / 4.0).max(0.0) * favorite * completion.clamp(0.0, 1.0)
+    ((liking - FOR_YOU_LIKING_FLOOR) / (8.0 - FOR_YOU_LIKING_FLOOR)).max(0.0)
+        * favorite
+        * completion.clamp(0.0, 1.0)
 }
 
 /// For each of `ids`, how many titles of `kind` carry it through
@@ -11368,12 +11398,13 @@ async fn rank_by_attributes(
     } else {
         ""
     };
+    // The rating is computed once per candidate in a materialized CTE (a
+    // flattened subquery would repeat its json_extract for each use).
     let rating = for_you_rating_sql("m");
     let mut qb = sqlx::QueryBuilder::new(format!(
-        "SELECT h.id, h.s * {rating} * {rating} / {:.2}, \
-         COALESCE(mm.popularity_all_time, 0.0) \
-         FROM (SELECT mr.left_media_id AS id, SUM(CASE mr.right_media_id",
-        FOR_YOU_PRIOR_RATING * FOR_YOU_PRIOR_RATING
+        "WITH c AS MATERIALIZED (SELECT h.id, h.s, {rating} AS rating, \
+         COALESCE(mm.popularity_all_time, 0.0) AS popularity \
+         FROM (SELECT mr.left_media_id AS id, SUM(CASE mr.right_media_id"
     ));
     for (id, w) in weights {
         qb.push(" WHEN ");
@@ -11419,7 +11450,11 @@ async fn rank_by_attributes(
         push_policy_conditions(&mut qb, restrictions);
         qb.push(")");
     }
-    qb.push(" ORDER BY 2 DESC, 3 DESC, h.id");
+    qb.push(format!(
+        ") SELECT id, s * rating * rating / {:.2}, popularity FROM c \
+         ORDER BY 2 DESC, 3 DESC, id",
+        FOR_YOU_PRIOR_RATING * FOR_YOU_PRIOR_RATING
+    ));
     // The popularity prior is added below (SQLite here has no ln()). It is
     // small, so the best few times `limit` by the rest hold the top `limit`.
     if limit != usize::MAX {
@@ -11556,6 +11591,52 @@ async fn for_you_seeds(
     }
     seeds.retain(|s| s.weight > 0.0);
     Ok(seeds)
+}
+
+/// Whether `user_id` has a seed for any `ForYou` rule in `rules`: a play in
+/// the rule's window, or a favorite, of a title they didn't ignore and liked
+/// above `FOR_YOU_LIKING_FLOOR` (a seed weight above 0, see
+/// `for_you_seeds`). One `user_media_state` lookup that stops at the first
+/// hit, so deciding whether to list a `ForYou` collection doesn't rank it.
+async fn for_you_has_seed(
+    db: &SqlitePool,
+    user_id: &Uuid,
+    rules: &sdks::remux::CollectionFilter,
+) -> Result<bool> {
+    let Some(window_days) = rules
+        .groups
+        .iter()
+        .flat_map(|g| {
+            g.rules
+                .iter()
+        })
+        .filter_map(ForYouParams::from_rule)
+        .map(|p| p.window_days)
+        .max()
+    else {
+        return Ok(false);
+    };
+    let since = Utc::now().naive_utc() - Duration::days(window_days as i64);
+    let rating = for_you_rating_sql("m");
+    let found: bool = sqlx::query_scalar(&format!(
+        "SELECT EXISTS (SELECT 1 FROM user_media_state ums \
+           CROSS JOIN media p ON p.id = ums.media_id \
+           CROSS JOIN media m ON m.id = \
+             CASE WHEN p.kind = 'episode' THEN p.grandparent_id ELSE p.id END \
+           LEFT JOIN user_media_state su ON su.user_id = ?1 AND su.media_id = m.id \
+           WHERE ums.user_id = ?1 \
+             AND ((ums.play_count > 0 \
+                 AND COALESCE(ums.last_played_at, ums.played_at) >= ?2) \
+               OR (ums.favorite = 1 AND p.kind IN ('movie', 'series'))) \
+             AND m.kind IN ('movie', 'series') \
+             AND COALESCE(su.ignored, 0) = 0 \
+             AND COALESCE(NULLIF(su.rating, 0), {rating}) > {FOR_YOU_LIKING_FLOOR:.1})"
+    ))
+    .bind(user_id)
+    .bind(since)
+    .fetch_one(db)
+    .await?;
+    Ok(found)
 }
 
 /// The (title, attribute) pairs of `dimension` the `titles` carry.
@@ -16904,7 +16985,8 @@ mod tests {
 
     /// A smart collection with a `ForYou` rule is listed for a user it has
     /// items for, even when empty collections are hidden (the emptiness
-    /// check ranks the pool too), and hidden for one it has none for.
+    /// check only asks whether the user has a seed), and hidden for one
+    /// with no plays.
     #[tokio::test]
     async fn for_you_collections_are_listed_when_they_have_items() {
         let (_server, guard) = crate::integration_test::new_test_server()
@@ -16956,6 +17038,80 @@ mod tests {
         };
         assert!(listed(uid).await);
         assert!(!listed(uuid::Uuid::new_v4()).await);
+    }
+
+    /// A seed is a play in the window or a favorite the user liked above the
+    /// floor: a new user, a disliked play and a play older than the window
+    /// have none; a favorite or a longer window gives one.
+    #[tokio::test]
+    async fn for_you_has_seed_needs_a_liked_recent_play_or_favorite() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        let (uid, ids) = for_you_library(db).await;
+        let rules = |window_days| remux_sdks::remux::CollectionFilter {
+            groups: vec![remux_sdks::remux::FilterGroup {
+                rules: vec![remux_sdks::remux::FilterRule::ForYou {
+                    dimension: remux_sdks::remux::ForYouDimension::Genre,
+                    seeds: None,
+                    window_days,
+                    top_attributes: None,
+                    max_share: None,
+                    min_overlap: None,
+                    limit: None,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let has_seed = |user, window_days| {
+            let rules = rules(window_days);
+            async move {
+                for_you_has_seed(db, &user, &rules)
+                    .await
+                    .unwrap()
+            }
+        };
+        assert!(has_seed(uid, None).await);
+        assert!(!has_seed(uuid::Uuid::new_v4(), None).await);
+        // Without a ForYou rule there is nothing to seed.
+        assert!(
+            !for_you_has_seed(
+                db,
+                &uid,
+                &remux_sdks::remux::CollectionFilter::default()
+            )
+            .await
+            .unwrap()
+        );
+
+        // A play the user rated 3 counts nothing.
+        let other = uuid::Uuid::new_v4();
+        insert_user_state(db, other, ids["Seen"], 1, false).await;
+        sqlx::query("UPDATE user_media_state SET rating = 3 WHERE user_id = ?")
+            .bind(other)
+            .execute(db)
+            .await
+            .unwrap();
+        assert!(!has_seed(other, None).await);
+        // A favorite does, played or not.
+        insert_user_state(db, other, ids["Unrelated"], 0, true).await;
+        assert!(has_seed(other, None).await);
+
+        // A play 400 days ago is outside the default 365-day window.
+        let old = uuid::Uuid::new_v4();
+        insert_user_state(db, old, ids["Seen"], 1, false).await;
+        sqlx::query("UPDATE user_media_state SET played_at = ? WHERE user_id = ?")
+            .bind(Utc::now().naive_utc() - Duration::days(400))
+            .bind(old)
+            .execute(db)
+            .await
+            .unwrap();
+        assert!(!has_seed(old, None).await);
+        assert!(has_seed(old, Some(500)).await);
     }
 
     /// An attribute's weight is the summed weight of the plays carrying it
