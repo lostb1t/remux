@@ -11310,6 +11310,24 @@ fn filter_rule_to_sql(
             };
             Some((sql, false))
         }
+        R::ReleasedWithin { days } => {
+            // Same effective release date and NULL handling as Upcoming:
+            // an item with no date is not within the window, rather than
+            // unknown, so the comparison is wrapped in IFNULL.
+            let days = (*days).max(0);
+            let sql = format!(
+                "IFNULL(COALESCE(media.digital_released_at, media.released_at) > datetime('now', '-{days} days') \
+                 AND COALESCE(media.digital_released_at, media.released_at) <= datetime('now'), 0)"
+            );
+            Some((sql, false))
+        }
+        R::AddedWithin { days } => {
+            let days = (*days).max(0);
+            Some((
+                format!("media.created_at > datetime('now', '-{days} days')"),
+                false,
+            ))
+        }
         R::Upcoming { value } => {
             let episode = upcoming_episode_sql(user_id);
             // Only dates still to come. A movie that is out in cinemas but has
@@ -15851,6 +15869,85 @@ mod tests {
             assert!(not_upcoming.contains(&title.to_string()), "{title}");
         }
         assert!(!not_upcoming.contains(&"Digital next month".to_string()));
+    }
+
+    /// ReleasedWithin matches on the effective release date (digital first,
+    /// else theatrical) inside the moving window: future releases and
+    /// undated items never match, however wide the window.
+    #[tokio::test]
+    async fn released_within_filter_matches_recent_releases_only() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        let uid = uuid::Uuid::new_v4();
+
+        let rows = [
+            ("Recent theatrical", Some(-30), None, true),
+            ("Recent digital", Some(-400), Some(-10), true),
+            ("Old theatrical", Some(-800), None, false),
+            ("Future release", Some(30), None, false),
+            ("No date", None, None, false),
+        ];
+        for (i, (title, released, digital, _)) in rows
+            .iter()
+            .enumerate()
+        {
+            let mut m = media_row(MediaKind::Movie, title, &format!("tt99930{:02}", i));
+            m.released_at = released.map(days_from_now);
+            m.digital_released_at = digital.map(days_from_now);
+            m.save(db)
+                .await
+                .unwrap();
+        }
+
+        let titles = filter_rule_titles(
+            db,
+            remux_sdks::remux::FilterRule::ReleasedWithin { days: 730 },
+            uid,
+        )
+        .await;
+        for (title, _, _, expected) in &rows {
+            assert_eq!(titles.contains(&title.to_string()), *expected, "{title}");
+        }
+    }
+
+    /// AddedWithin matches on the row's created_at inside the moving
+    /// window; the release date is irrelevant.
+    #[tokio::test]
+    async fn added_within_filter_matches_recently_added_only() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        let uid = uuid::Uuid::new_v4();
+
+        let mut fresh = media_row(MediaKind::Movie, "Added last week", "tt9993101");
+        fresh.created_at = days_from_now(-7);
+        fresh.released_at = Some(days_from_now(-3650));
+        fresh
+            .save(db)
+            .await
+            .unwrap();
+        let mut stale = media_row(MediaKind::Movie, "Added last year", "tt9993102");
+        stale.created_at = days_from_now(-400);
+        stale.released_at = Some(days_from_now(-30));
+        stale
+            .save(db)
+            .await
+            .unwrap();
+
+        let titles = filter_rule_titles(
+            db,
+            remux_sdks::remux::FilterRule::AddedWithin { days: 30 },
+            uid,
+        )
+        .await;
+        assert_eq!(titles, vec!["Added last week".to_string()]);
     }
 
     /// An episode is upcoming when it is the first not-yet-aired one of a
