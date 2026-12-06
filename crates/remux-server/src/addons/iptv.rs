@@ -13,7 +13,7 @@ use super::{
 };
 use crate::{AppContext, db, iptv, iptv::vod_versions::VodVersions};
 
-pub(crate) const IPTV_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const IPTV_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 /// How many `get_series_info` requests a refresh keeps in flight, and how
 /// many provider reads one stream request starts at most.
@@ -53,9 +53,9 @@ static PROVIDER_READS: std::sync::LazyLock<
     >,
 > = std::sync::LazyLock::new(Default::default);
 
-/// Shared by every provider request. Playlists and VOD lists can be large,
-/// so like the per-fetch client this replaces it sets no overall timeout.
-static IPTV_CLIENT: std::sync::LazyLock<reqwest::Client> =
+/// Shared by every provider request, guide downloads included. Playlists, VOD
+/// lists and guides can be large, so it sets no overall timeout.
+pub(crate) static IPTV_CLIENT: std::sync::LazyLock<reqwest::Client> =
     std::sync::LazyLock::new(|| {
         reqwest::Client::builder()
             .user_agent(IPTV_USER_AGENT)
