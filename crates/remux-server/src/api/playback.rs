@@ -209,6 +209,129 @@ fn playback_original_language(
     item_language.or(selected_source_language)
 }
 
+/// What PlaybackInfo and a download choose a source by, apart from the
+/// device: the server's sort mode and stream-group setting, and the user's
+/// stream filter, playback preferences and remembered tracks for the item. In
+/// one place, so a download keeps serving what PlaybackInfo would play first.
+struct SourceSelection {
+    sort_mode: remux_sdks::remux::SortMediaSourcesMode,
+    subtitle_mode: remux_sdks::remux::EmbeddedSubtitleHandling,
+    show_ungrouped: bool,
+    stream_filter: Option<remux_sdks::remux::StreamFilter>,
+    user_id: Uuid,
+    user_cfg: api::UserConfiguration,
+    server_metadata_language: Option<String>,
+    /// The item's own language, as ranking judges tracks by.
+    original_language: Option<String>,
+    saved_audio: Option<i64>,
+    saved_subtitle: Option<i64>,
+    saved_languages: remux_sdks::remux::RememberedLanguages,
+}
+
+impl SourceSelection {
+    async fn load(
+        db: &sqlx::SqlitePool,
+        user: &db::User,
+        id: Uuid,
+        item_language: Option<String>,
+        probe_cfg: &api::ServerConfiguration,
+        subtitle_mode: remux_sdks::remux::EmbeddedSubtitleHandling,
+    ) -> Self {
+        let (saved_audio, saved_subtitle, saved_languages) =
+            load_saved_selections(db, &user.id, &id).await;
+        Self {
+            sort_mode: probe_cfg
+                .sort_media_sources
+                .unwrap_or_default(),
+            subtitle_mode,
+            show_ungrouped: probe_cfg
+                .stream_groups_show_ungrouped
+                .unwrap_or(true),
+            stream_filter: user
+                .policy
+                .as_ref()
+                .and_then(|p| {
+                    p.stream_filter
+                        .clone()
+                }),
+            user_id: user.id,
+            user_cfg: user
+                .configuration
+                .as_ref()
+                .map(|c| {
+                    c.0.clone()
+                })
+                .unwrap_or_default(),
+            server_metadata_language: probe_cfg
+                .preferred_metadata_language
+                .clone(),
+            original_language: playback_original_language(None, item_language),
+            saved_audio,
+            saved_subtitle,
+            saved_languages,
+        }
+    }
+
+    fn service(
+        &self,
+        ctx: &crate::AppContext,
+        item_id: Uuid,
+        requested_id: Option<Uuid>,
+    ) -> StreamService {
+        StreamService::new(StreamServiceConfig {
+            ctx: ctx.clone(),
+            item_id,
+            requested_id,
+            show_ungrouped: self.show_ungrouped,
+            stream_filter: self
+                .stream_filter
+                .clone(),
+            user_id: Some(self.user_id),
+        })
+    }
+
+    /// The ranking for a device, or `None` when sorting is off (addon order).
+    fn ranking<'a>(
+        &self,
+        device_profile: Option<&'a api::DeviceProfile>,
+        is_4k_capable: bool,
+        explicit_subtitle_index: Option<i64>,
+        max_bitrate: Option<i64>,
+    ) -> Option<SourceRankingContext<'a>> {
+        (self.sort_mode != remux_sdks::remux::SortMediaSourcesMode::Disabled).then(
+            || SourceRankingContext {
+                mode: self.sort_mode,
+                device_profile,
+                is_4k_capable,
+                subtitle_mode: self.subtitle_mode,
+                explicit_subtitle_index,
+                max_bitrate,
+            },
+        )
+    }
+
+    fn prefs(
+        &self,
+        requested_audio: Option<i64>,
+        requested_subtitle: Option<i64>,
+    ) -> crate::services::DefaultStreamPrefs<'_> {
+        crate::services::DefaultStreamPrefs {
+            user_cfg: &self.user_cfg,
+            server_metadata_language: self
+                .server_metadata_language
+                .as_deref(),
+            original_language: self
+                .original_language
+                .as_deref(),
+            requested_audio,
+            requested_subtitle,
+            remembered_audio: self.saved_audio,
+            remembered_subtitle: self.saved_subtitle,
+            remembered_languages: &self.saved_languages,
+        }
+    }
+}
+
 async fn items_playbackinfo_inner(
     state: AppState,
     session: auth::AuthSession,
@@ -307,9 +430,6 @@ async fn items_playbackinfo_inner(
     )
     .await;
     let subtitle_dedup = SubtitleDedupSettings::from_config(&probe_cfg);
-    let show_ungrouped = probe_cfg
-        .stream_groups_show_ungrouped
-        .unwrap_or(true);
     let encoding_cfg = db::Settings::get_encoding_config(
         &state
             .ctx
@@ -372,27 +492,6 @@ async fn items_playbackinfo_inner(
         }));
     }
 
-    let mut service = StreamService::new(StreamServiceConfig {
-        ctx: state
-            .ctx
-            .clone(),
-        item_id: id,
-        requested_id: media_source_id,
-        show_ungrouped,
-        stream_filter: session
-            .user
-            .policy
-            .as_ref()
-            .and_then(|p| {
-                p.stream_filter
-                    .clone()
-            }),
-        user_id: Some(
-            session
-                .user
-                .id,
-        ),
-    });
     // A pinned or picked stream is a child of the channel: the channel decides.
     let is_live = media.is_live()
         || title
@@ -450,14 +549,26 @@ async fn items_playbackinfo_inner(
     let playback_permissions =
         PlaybackPermissions::for_user(&cfg.encoding_cfg, Some(&session.user));
 
+    // The user's sort mode, stream filter, preferences and remembered tracks,
+    // shared with a download's selection.
+    let selection = SourceSelection::load(
+        &state
+            .ctx
+            .db,
+        &session.user,
+        id,
+        selected_source_language.clone(),
+        &probe_cfg,
+        subtitle_mode,
+    )
+    .await;
+    let mut service = selection.service(&state.ctx, id, media_source_id);
+
     // Rank sources by how well they match the device's capabilities (transcode
     // cost, observed or explicitly supported 4K, HDR tier, bit depth, audio
     // quality, embedded subs) so the auto-play source is the best version.
     // The probe step orders candidates with it before probing, so the source
     // listed first is the one that gets a real probe. `None` keeps addon order.
-    let sort_mode = probe_cfg
-        .sort_media_sources
-        .unwrap_or_default();
     // Same combination as `max_bitrate` above, but derived from
     // `sort_device_profile` (fresh-with-persisted-fallback) so this ranking
     // pass's own bitrate cap is consistent with the resolution/codec
@@ -478,59 +589,28 @@ async fn items_playbackinfo_inner(
     .into_iter()
     .flatten()
     .min();
-    let ranking = (sort_mode != remux_sdks::remux::SortMediaSourcesMode::Disabled)
-        .then(|| SourceRankingContext {
-            mode: sort_mode,
-            device_profile: sort_device_profile.as_ref(),
-            is_4k_capable: session
-                .device
-                .is_4k_capable
-                == Some(true),
-            subtitle_mode,
-            explicit_subtitle_index: q.subtitle_stream_index,
-            max_bitrate: sort_max_bitrate,
-        });
+    let ranking = selection.ranking(
+        sort_device_profile.as_ref(),
+        session
+            .device
+            .is_4k_capable
+            == Some(true),
+        q.subtitle_stream_index,
+        sort_max_bitrate,
+    );
 
     // Per-user playback preferences + remembered selections, resolved per source
     // via `MediaSourceInfo::resolve_default_streams` (see below). Ranking
     // resolves with the same inputs, so it judges each source by the tracks
     // this request will get.
-    let user_cfg = session
-        .user
-        .configuration
-        .as_ref()
-        .map(|c| {
-            c.0.clone()
-        })
-        .unwrap_or_default();
-    let server_subtitle_lang = probe_cfg
-        .preferred_metadata_language
+    let ranking_prefs = selection.prefs(q.audio_stream_index, q.subtitle_stream_index);
+    let user_cfg = &selection.user_cfg;
+    let server_subtitle_lang = selection
+        .server_metadata_language
         .as_deref();
-    let (saved_audio, saved_subtitle, saved_languages) = load_saved_selections(
-        &state
-            .ctx
-            .db,
-        &session
-            .user
-            .id,
-        &id,
-    )
-    .await;
-    // The top-level item's language is only known after the subtitle fetch
-    // below; the resolved media's own is the same item whenever ranking has
-    // more than one candidate to order (no specific stream requested).
-    let ranking_original_language =
-        playback_original_language(None, selected_source_language.clone());
-    let ranking_prefs = crate::services::DefaultStreamPrefs {
-        user_cfg: &user_cfg,
-        server_metadata_language: server_subtitle_lang,
-        original_language: ranking_original_language.as_deref(),
-        requested_audio: q.audio_stream_index,
-        requested_subtitle: q.subtitle_stream_index,
-        remembered_audio: saved_audio,
-        remembered_subtitle: saved_subtitle,
-        remembered_languages: &saved_languages,
-    };
+    let (saved_audio, saved_subtitle) =
+        (selection.saved_audio, selection.saved_subtitle);
+    let saved_languages = &selection.saved_languages;
 
     let port = state
         .ctx
@@ -1311,68 +1391,27 @@ async fn download_source(
     let encoding_cfg = db::Settings::get_encoding_config(&ctx.db)
         .await
         .unwrap_or_default();
-    let mut service = StreamService::new(StreamServiceConfig {
-        ctx: ctx.clone(),
-        item_id: id,
-        requested_id: None,
-        show_ungrouped: probe_cfg
-            .stream_groups_show_ungrouped
-            .unwrap_or(true),
-        stream_filter: user
-            .policy
-            .as_ref()
-            .and_then(|p| {
-                p.stream_filter
-                    .clone()
-            }),
-        user_id: Some(user.id),
-    });
-    let sort_mode = probe_cfg
-        .sort_media_sources
-        .unwrap_or_default();
-    let ranking = (sort_mode != remux_sdks::remux::SortMediaSourcesMode::Disabled)
-        .then(|| {
-            SourceRankingContext {
-                mode: sort_mode,
-                device_profile: None,
-                // Served as is, so a 4K file is not downscaled.
-                is_4k_capable: true,
-                subtitle_mode: encoding_cfg
-                    .subtitle_mode
-                    .unwrap_or_default(),
-                explicit_subtitle_index: None,
-                max_bitrate: None,
-            }
-        });
-    let user_cfg = user
-        .configuration
-        .as_ref()
-        .map(|c| {
-            c.0.clone()
-        })
-        .unwrap_or_default();
-    let (saved_audio, saved_subtitle, saved_languages) =
-        load_saved_selections(&ctx.db, &user.id, &id).await;
-    let original_language = playback_original_language(
-        None,
-        media
-            .inherited_original_language(&ctx.db)
-            .await
-            .ok()
-            .flatten(),
-    );
-    let prefs = crate::services::DefaultStreamPrefs {
-        user_cfg: &user_cfg,
-        server_metadata_language: probe_cfg
-            .preferred_metadata_language
-            .as_deref(),
-        original_language: original_language.as_deref(),
-        requested_audio: None,
-        requested_subtitle: None,
-        remembered_audio: saved_audio,
-        remembered_subtitle: saved_subtitle,
-        remembered_languages: &saved_languages,
-    };
+    let item_language = media
+        .inherited_original_language(&ctx.db)
+        .await
+        .ok()
+        .flatten();
+    let selection = SourceSelection::load(
+        &ctx.db,
+        user,
+        id,
+        item_language,
+        &probe_cfg,
+        encoding_cfg
+            .subtitle_mode
+            .unwrap_or_default(),
+    )
+    .await;
+    let mut service = selection.service(ctx, id, None);
+    // No device profile: a download is the file itself, served as is, so a
+    // 4K file is not downscaled.
+    let ranking = selection.ranking(None, true, None, None);
+    let prefs = selection.prefs(None, None);
     service
         .load(media, ranking, prefs)
         .await?;
