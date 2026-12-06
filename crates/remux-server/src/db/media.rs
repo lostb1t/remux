@@ -7931,6 +7931,10 @@ impl Media {
         };
 
         let has_tv_channel = kinds.contains(&MediaKind::TvChannel);
+        // Guide programs only from enabled channels, as the guide routes list
+        // them: a disabled channel's guide stays stored, so a title search
+        // otherwise fills its page with programs no client can tune.
+        let has_tv_program = kinds.contains(&MediaKind::TvProgram);
         let has_playlist = kinds.contains(&MediaKind::Playlist);
         // True only when the query exclusively targets container kinds (no content mixed in).
         // Used to skip content filter rules on container queries and to hide empty containers.
@@ -7972,6 +7976,7 @@ impl Media {
                 kind: Some(kinds),
                 album_kinds: None,
                 enabled: has_tv_channel.then_some(true),
+                parent_enabled: has_tv_program.then_some(true),
                 promoted: filter.promoted,
                 limit: filter
                     .limit
@@ -16462,6 +16467,75 @@ mod tests {
         assert!(
             elapsed.as_millis() < 150,
             "query took {elapsed:?}, expected < 150 ms — correlated subquery regression?"
+        );
+    }
+
+    /// A title search for guide programs leaves out a disabled channel's, as
+    /// the guide routes do.
+    #[tokio::test]
+    async fn program_search_leaves_out_disabled_channels() {
+        let db = crate::db::connect("sqlite::memory:", 10_000)
+            .await
+            .unwrap();
+        crate::db::migrate(&db)
+            .await
+            .unwrap();
+        let now = chrono::Utc::now().naive_utc();
+        let hour = chrono::Duration::hours(1);
+        let channel = |title: &str, enabled: bool| Media {
+            id: Uuid::new_v4(),
+            kind: MediaKind::TvChannel,
+            title: title.into(),
+            enabled,
+            created_at: now,
+            updated_at: now,
+            ..Default::default()
+        };
+        let on = channel("On", true);
+        let off = channel("Off", false);
+        let program = |title: &str, parent: &Media, start, end| Media {
+            id: Uuid::new_v4(),
+            kind: MediaKind::TvProgram,
+            title: title.into(),
+            parent_id: Some(parent.id),
+            live_start: Some(start),
+            live_end: Some(end),
+            created_at: now,
+            updated_at: now,
+            ..Default::default()
+        };
+        let mut records = vec![
+            on.clone(),
+            off.clone(),
+            program("League: over", &on, now - hour * 3, now - hour),
+            program("League: live", &on, now - hour, now + hour),
+            program("League: later", &on, now + hour, now + hour * 2),
+            program("League: hidden", &off, now - hour, now + hour),
+        ];
+        for m in records.iter_mut() {
+            m.save(&db)
+                .await
+                .unwrap();
+        }
+        let query = api::GetItemsQuery {
+            include_item_types: Some(vec![api::MediaType::LiveTvProgram]),
+            search_term: Some("League".into()),
+            recursive: true,
+            ..Default::default()
+        };
+        let mut titles: Vec<String> = Media::get_by_jellyfin_filter(
+            &db, &query, false, None, None, None, None, None,
+        )
+        .await
+        .unwrap()
+        .records
+        .into_iter()
+        .map(|m| m.title)
+        .collect();
+        titles.sort();
+        assert_eq!(
+            titles,
+            vec!["League: later", "League: live", "League: over"]
         );
     }
 
