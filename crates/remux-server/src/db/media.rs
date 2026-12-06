@@ -1876,6 +1876,26 @@ static EMPTY_STREAM_FETCHES: LazyLock<moka::sync::Cache<Uuid, Arc<HashSet<Uuid>>
             .build()
     });
 
+/// The addons whose latest stream fetch for an item failed: item id → addon
+/// id → the time of its fetch before that, which did answer (`None` when this
+/// process doesn't know it, after a restart: the addon's newest rows then).
+/// Until the addon answers again, the torrents from that fetch are still
+/// served (see [`Media::streams`]).
+static FAILED_STREAM_FETCHES: LazyLock<
+    moka::sync::Cache<Uuid, Arc<HashMap<Uuid, Option<NaiveDateTime>>>>,
+> = LazyLock::new(|| {
+    moka::sync::Cache::builder()
+        .max_capacity(100_000)
+        .time_to_live(std::time::Duration::from_secs(
+            KEEP_FAILED_STREAMS_SECS as u64,
+        ))
+        .build()
+});
+
+/// How old a failed addon's torrents can be and still be served: a day, the
+/// age at which `refresh_streams` deletes stream rows.
+const KEEP_FAILED_STREAMS_SECS: i64 = 24 * 60 * 60;
+
 /// Similar's genre weights: (item kind, genre id) → (items of that kind with
 /// the genre, items of that kind). Counting them took a scan of the genre's
 /// relations on every request; they change only when the library does, and a
@@ -8426,12 +8446,52 @@ impl Media {
         }
     }
 
+    /// The addons whose latest stream fetch for item `media_id` failed (see
+    /// [`FAILED_STREAM_FETCHES`]).
+    pub fn stream_addons_failed(
+        media_id: Uuid,
+    ) -> Arc<HashMap<Uuid, Option<NaiveDateTime>>> {
+        FAILED_STREAM_FETCHES
+            .get(&media_id)
+            .unwrap_or_default()
+    }
+
+    /// Records which of the addons that just fetched streams for item
+    /// `media_id` (`fetched`) failed (`failed`), each with the time of its
+    /// last fetch that answered. Call it before [`Self::record_stream_fetches`]
+    /// stamps this fetch; callers hold the item's stream lock.
+    pub fn record_failed_stream_fetches(
+        media_id: Uuid,
+        fetched: &[Uuid],
+        failed: &[Uuid],
+    ) {
+        let recorded = Self::stream_addons_refreshed(media_id);
+        let mut addons = (*Self::stream_addons_failed(media_id)).clone();
+        addons.retain(|addon, _| !fetched.contains(addon) || failed.contains(addon));
+        for addon in failed {
+            // Failing again keeps the time of the fetch that answered.
+            addons
+                .entry(*addon)
+                .or_insert_with(|| {
+                    recorded
+                        .get(addon)
+                        .copied()
+                });
+        }
+        if addons.is_empty() {
+            FAILED_STREAM_FETCHES.invalidate(&media_id);
+        } else {
+            FAILED_STREAM_FETCHES.insert(media_id, Arc::new(addons));
+        }
+    }
+
     /// Forgets every recorded stream fetch, so the next request for any item
     /// asks its addons again whatever the stream TTL. Stored rows are then
     /// served by each addon's newest rows, as after a restart.
     pub fn forget_all_stream_fetches() {
         STREAM_FETCHES.invalidate_all();
         EMPTY_STREAM_FETCHES.invalidate_all();
+        FAILED_STREAM_FETCHES.invalidate_all();
     }
 
     /// Forgets that `addon` fetched streams for item `media_id`, so the next
@@ -8456,6 +8516,7 @@ impl Media {
             .await?;
         STREAM_FETCHES.invalidate(&media_id);
         EMPTY_STREAM_FETCHES.invalidate(&media_id);
+        FAILED_STREAM_FETCHES.invalidate(&media_id);
         Ok(())
     }
 
@@ -8487,7 +8548,15 @@ impl Media {
             // addon's newest rows. Rows without an addon follow the item's
             // `streams_refreshed_at`. Hidden rows stay in the DB so an ongoing
             // playback session can still reach them by direct ID.
+            //
+            // An addon whose latest fetch failed (a timeout, a 429, a 5xx) keeps
+            // the torrents of its fetch before, for up to a day: a torrent is
+            // played from its info hash, with no URL or token to expire, so it
+            // plays as well as it did then. Its URLs stay hidden. A fetch that
+            // answered nothing hides everything, as before.
             let recorded = Self::stream_addons_refreshed(self.id);
+            let failed = Self::stream_addons_failed(self.id);
+            let now = chrono::Utc::now().naive_utc();
             let mut newest: HashMap<Uuid, NaiveDateTime> = HashMap::new();
             for s in &sources {
                 if let Some(addon) = s
@@ -8518,7 +8587,25 @@ impl Media {
                 {
                     Some(addon) => {
                         scope.is_none_or(|ids| ids.contains(&addon))
-                            && latest_fetch(&addon).is_some_and(|r| s.updated_at >= r)
+                            && match failed.get(&addon) {
+                                Some(answered) => {
+                                    matches!(
+                                        s.stream_info
+                                            .as_ref()
+                                            .map(|si| &si.descriptor),
+                                        Some(crate::stream::StreamDescriptor::Torrent { .. })
+                                    ) && (now - s.updated_at).num_seconds()
+                                        < KEEP_FAILED_STREAMS_SECS
+                                        && answered
+                                            .or_else(|| {
+                                                newest
+                                                    .get(&addon)
+                                                    .copied()
+                                            })
+                                            .is_some_and(|r| s.updated_at >= r)
+                                }
+                                None => latest_fetch(&addon).is_some_and(|r| s.updated_at >= r),
+                            }
                     }
                     None => self
                         .streams_refreshed_at
