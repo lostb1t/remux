@@ -111,8 +111,14 @@ impl Device {
             r#"
             SELECT d.access_token
             FROM devices d
-            JOIN users u ON u.id = d.user_id
-            WHERE u.username = ?1 AND d.id = ?2
+            WHERE d.id = ?2 AND d.user_id = (
+                -- The user `User::get_by_username` finds.
+                SELECT id
+                FROM users
+                WHERE username = ?1 COLLATE NOCASE
+                ORDER BY username = ?1 DESC
+                LIMIT 1
+            )
             "#,
         )
         .bind(username)

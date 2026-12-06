@@ -1165,6 +1165,24 @@ pub async fn users_groupingoptions(
     Ok(Json::<Vec<api::SpecialViewOptionDto>>(vec![]))
 }
 
+/// Refuses a name that another user already has, ignoring case, as Jellyfin's
+/// `UserManager.CreateUserAsync` and `RenameUser` do. `except` is the user
+/// being renamed, who may change the case of their own name.
+async fn require_username_available(
+    db: &sqlx::SqlitePool,
+    name: &str,
+    except: Option<Uuid>,
+) -> Result<()> {
+    if let Some(existing) = User::get_by_username(db, name).await?
+        && Some(existing.id) != except
+    {
+        return Err(anyhow::anyhow!("username taken")).context_bad_request(&format!(
+            "A user with the name '{name}' already exists."
+        ));
+    }
+    Ok(())
+}
+
 #[post("/users/new")]
 pub async fn create_user(
     State(state): State<AppState>,
@@ -1175,14 +1193,18 @@ pub async fn create_user(
         .password
         .as_deref()
         .unwrap_or("");
-    let mut user = User::new_with_password(
-        String::new(),
-        payload
-            .name
-            .into_inner(),
-        password,
+    let name = payload
+        .name
+        .into_inner();
+    require_username_available(
+        &state
+            .ctx
+            .db,
+        &name,
         None,
-    )?;
+    )
+    .await?;
+    let mut user = User::new_with_password(String::new(), name, password, None)?;
     user.save(
         &state
             .ctx
@@ -1393,6 +1415,14 @@ pub async fn update_user(
     let username = Username::try_new(payload.name)
         .map_err(|e| anyhow::anyhow!("{e}"))
         .context_bad_request("Invalid username")?;
+    require_username_available(
+        &state
+            .ctx
+            .db,
+        &username,
+        Some(user.id),
+    )
+    .await?;
     user.username = username.into_inner();
     if let Some(mut config) = payload.configuration {
         if force_default_view_order(
@@ -2876,6 +2906,134 @@ mod e2e_tests {
             .await;
 
         resp.assert_status_unauthorized();
+    }
+
+    async fn sign_in_as(
+        server: &axum_test::TestServer,
+        username: &str,
+        pw: &str,
+    ) -> serde_json::Value {
+        let resp = server
+            .post("/users/authenticatebyname")
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_static(AUTH_HEADER),
+            )
+            .json(&json!({ "Username": username, "Pw": pw }))
+            .await;
+        resp.assert_status_ok();
+        resp.json()
+    }
+
+    /// As in Jellyfin (`UserManager.GetUserByName`), the name matches
+    /// whatever its case.
+    #[tokio::test]
+    async fn sign_in_ignores_the_case_of_the_name() {
+        let (server, _guard) = new_test_server()
+            .await
+            .unwrap();
+        for name in ["TEST", "Test"] {
+            let body = sign_in_as(&server, name, "test").await;
+            assert_eq!(body["User"]["Name"], "test");
+        }
+    }
+
+    /// A sign-in that types the name in another case still logs out the
+    /// device's earlier session.
+    #[tokio::test]
+    async fn sign_in_in_another_case_replaces_the_devices_earlier_token() {
+        let (server, _guard, a) = authenticated_server().await;
+        let body = sign_in_as(&server, "TEST", "test").await;
+        let b = body["AccessToken"]
+            .as_str()
+            .unwrap();
+        assert_token_rejected(&server, &a).await;
+        assert_token_works(&server, b).await;
+    }
+
+    /// Users whose names differ only in case, made before names were matched
+    /// without case, each keep signing in to their own account.
+    #[tokio::test]
+    async fn sign_in_prefers_the_exact_name() {
+        let (server, guard) = new_test_server()
+            .await
+            .unwrap();
+        let mut other =
+            db::User::new_with_password(String::new(), "TEST".into(), "other", None)
+                .unwrap();
+        other
+            .save(
+                &guard
+                    .0
+                    .db,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            sign_in_as(&server, "TEST", "other").await["User"]["Name"],
+            "TEST"
+        );
+        assert_eq!(
+            sign_in_as(&server, "test", "test").await["User"]["Name"],
+            "test"
+        );
+    }
+
+    /// As in Jellyfin (`UserManager.CreateUserAsync`).
+    #[tokio::test]
+    async fn creating_a_user_whose_name_differs_only_in_case_is_refused() {
+        let (server, _guard, token) = authenticated_server().await;
+        server
+            .post("/users/new")
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth_header_with_token(&token)).unwrap(),
+            )
+            .json(&json!({ "Name": "TEST", "Password": "pw" }))
+            .expect_failure()
+            .await
+            .assert_status_bad_request();
+    }
+
+    /// As in Jellyfin (`UserManager.RenameUser`): another user's name is
+    /// refused in any case, and a user may change the case of their own.
+    #[tokio::test]
+    async fn renaming_to_another_users_name_in_another_case_is_refused() {
+        let (server, _guard, token) = authenticated_server().await;
+        let admin = HeaderValue::from_str(&auth_header_with_token(&token)).unwrap();
+        let mut other: serde_json::Value = server
+            .post("/users/new")
+            .add_header(http::header::AUTHORIZATION, admin.clone())
+            .json(&json!({ "Name": "other", "Password": "pw" }))
+            .await
+            .json();
+        let path = format!(
+            "/users/{}",
+            other["Id"]
+                .as_str()
+                .unwrap()
+        );
+
+        other["Name"] = json!("TEST");
+        server
+            .post(&path)
+            .add_header(http::header::AUTHORIZATION, admin.clone())
+            .json(&other)
+            .expect_failure()
+            .await
+            .assert_status_bad_request();
+
+        other["Name"] = json!("Other");
+        server
+            .post(&path)
+            .add_header(http::header::AUTHORIZATION, admin)
+            .json(&other)
+            .await
+            .assert_status(StatusCode::NO_CONTENT);
+        assert_eq!(
+            sign_in_as(&server, "other", "pw").await["User"]["Name"],
+            "Other"
+        );
     }
 
     #[tokio::test]
