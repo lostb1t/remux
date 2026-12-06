@@ -28,9 +28,9 @@ pub(super) const GRACE: Duration = Duration::from_secs(24 * 60 * 60);
 /// rows are orphaned. Returns the rows deleted.
 pub(super) async fn sweep_orphan_image_rows(db: &sqlx::SqlitePool) -> Result<u64> {
     let mut deleted = 0;
-    let mut after = String::new();
+    let mut after = Uuid::nil();
     loop {
-        let ids: Vec<String> = sqlx::query_scalar(
+        let ids: Vec<Uuid> = sqlx::query_scalar(
             "SELECT i.id FROM media_images i
              WHERE i.id > ?1
                AND i.created_at < datetime('now', '-1 days')
@@ -38,14 +38,14 @@ pub(super) async fn sweep_orphan_image_rows(db: &sqlx::SqlitePool) -> Result<u64
                AND NOT EXISTS (SELECT 1 FROM media_relations r WHERE r.left_media_id = i.media_id)
              ORDER BY i.id LIMIT ?2",
         )
-        .bind(&after)
+        .bind(after)
         .bind(BATCH as i64)
         .fetch_all(db)
         .await?;
         let Some(last) = ids.last() else {
             return Ok(deleted);
         };
-        after = last.clone();
+        after = *last;
         let mut qb = sqlx::QueryBuilder::new("DELETE FROM media_images WHERE id IN (");
         let mut sep = qb.separated(", ");
         for id in &ids {
@@ -180,7 +180,7 @@ mod tests {
             "INSERT INTO media_images (id, media_id, image_type, image_index, path, created_at)
              VALUES (?, ?, 'Primary', ?, 'p.jpg', datetime('now', ?))",
         )
-        .bind(Uuid::new_v4().to_string())
+        .bind(Uuid::new_v4())
         .bind(media_id)
         .bind(age_days)
         .bind(format!("-{age_days} days"))
@@ -236,6 +236,15 @@ mod tests {
         image_row(&mut conn, owner, 5).await; // owner of relations only
         image_row(&mut conn, gone, 0).await; // young: may belong to an item being added
         drop(conn);
+
+        // Production stores every id as a BLOB uuid; the sweep must read them so.
+        let text_ids: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM media_images WHERE typeof(id) != 'blob' OR typeof(media_id) != 'blob'",
+        )
+        .fetch_one(db)
+        .await
+        .unwrap();
+        assert_eq!(text_ids, 0);
 
         assert_eq!(
             sweep_orphan_image_rows(db)
