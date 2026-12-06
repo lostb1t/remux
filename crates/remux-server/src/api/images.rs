@@ -77,11 +77,108 @@ fn image_content_type(declared: Option<&str>, bytes: &[u8]) -> Option<String> {
         })
 }
 
+/// The host a request was made to: a proxy's `X-Forwarded-Host`, then
+/// `Host`, then the URI's authority (HTTP/2).
+fn request_host(headers: &header::HeaderMap, uri: &axum::http::Uri) -> Option<String> {
+    headers
+        .get("x-forwarded-host")
+        .or_else(|| headers.get(header::HOST))
+        .and_then(|v| {
+            v.to_str()
+                .ok()
+        })
+        .and_then(|v| {
+            v.split(',')
+                .next()
+        })
+        .or_else(|| {
+            uri.authority()
+                .map(|a| a.as_str())
+        })
+        .map(|h| {
+            h.trim()
+                .to_string()
+        })
+        .filter(|h| !h.is_empty())
+}
+
+/// Store key for [`host_languages`]. Deleted when the server configuration
+/// is saved.
+pub(crate) const HOST_LANGUAGES_CACHE_KEY: &str = "images:host_languages";
+
+/// The configured host languages that differ from the server language, read
+/// from the server configuration at most once a minute: tagless poster
+/// requests are hot, and nearly all servers configure none.
+async fn host_languages(
+    state: &AppState,
+) -> std::sync::Arc<Vec<sdks::remux::MetadataLanguageHost>> {
+    let ctx = &state.ctx;
+    if let Some(hosts) = ctx
+        .store
+        .get::<Vec<sdks::remux::MetadataLanguageHost>>(HOST_LANGUAGES_CACHE_KEY)
+    {
+        return hosts;
+    }
+    let config = db::Settings::get_config_or_default(&ctx.db).await;
+    let server_default = config
+        .preferred_metadata_language
+        .as_deref()
+        .and_then(|l| {
+            l.parse::<sdks::remux::MetadataLanguage>()
+                .ok()
+        });
+    let hosts: Vec<_> = config
+        .metadata_language_hosts
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|h| {
+            !server_default
+                .as_ref()
+                .is_some_and(|d| {
+                    h.language
+                        .is_covered_by(d)
+                })
+        })
+        .collect();
+    ctx.store
+        .save(
+            HOST_LANGUAGES_CACHE_KEY,
+            hosts.clone(),
+            std::time::Duration::from_secs(60),
+        );
+    std::sync::Arc::new(hosts)
+}
+
+/// `media`'s `kind` image in the metadata language configured for `host`,
+/// when that isn't the server language and the item has one.
+async fn host_language_image(
+    state: &AppState,
+    host: &str,
+    media: &db::Media,
+    kind: ImageKind,
+) -> Result<Option<db::MediaImage>> {
+    let hosts = host_languages(state).await;
+    let Some(language) = sdks::remux::MetadataLanguageHost::find(&hosts, host) else {
+        return Ok(None);
+    };
+    Ok(db::MediaImage::get_translated(
+        &state
+            .ctx
+            .db,
+        &[media.id],
+        language,
+        kind,
+    )
+    .await?
+    .remove(&media.id))
+}
+
 async fn items_images_inner(
     state: AppState,
     id: Uuid,
     image_type: api::ImageType,
     q: api::ImageQuery,
+    host: Option<String>,
 ) -> Result<impl IntoResponse> {
     let opts = ImageProcessOptions {
         fill_width: q.fill_width,
@@ -279,6 +376,21 @@ async fn items_images_inner(
                     .filter(|img| {
                         img.media_id == media.id && img.image_type == kind.to_string()
                     })
+                }
+                // No tag: a client that builds the URL itself. It can't
+                // say who the reader is, but the address it was sent to
+                // may name a language (`metadata_language_hosts`).
+                None if q
+                    .tag
+                    .is_none()
+                    && kind == ImageKind::Primary =>
+                {
+                    match host.as_deref() {
+                        Some(host) => {
+                            host_language_image(&state, host, &media, kind).await?
+                        }
+                        None => None,
+                    }
                 }
                 _ => None,
             };
@@ -562,18 +674,22 @@ pub async fn get_item_image_infos(
 pub async fn items_images(
     State(state): State<AppState>,
     Path((id, image_type)): Path<(Uuid, api::ImageType)>,
+    headers: header::HeaderMap,
+    uri: axum::http::Uri,
     Query(q): Query<api::ImageQuery>,
 ) -> Result<impl IntoResponse> {
-    items_images_inner(state, id, image_type, q).await
+    items_images_inner(state, id, image_type, q, request_host(&headers, &uri)).await
 }
 
 #[get("/items/{id}/images/{image_type}/{index}")]
 pub async fn items_images_indexed(
     State(state): State<AppState>,
     Path((id, image_type, _index)): Path<(Uuid, api::ImageType, usize)>,
+    headers: header::HeaderMap,
+    uri: axum::http::Uri,
     Query(q): Query<api::ImageQuery>,
 ) -> Result<impl IntoResponse> {
-    items_images_inner(state, id, image_type, q).await
+    items_images_inner(state, id, image_type, q, request_host(&headers, &uri)).await
 }
 
 /// Render a collection's generated image from draft, unsaved config — nothing
@@ -988,10 +1104,35 @@ mod tests {
         db,
         integration_test::{AUTH_HEADER, auth_header_with_token, authenticated_server},
     };
-    use axum::http::{HeaderValue, StatusCode, header::AUTHORIZATION};
+    use axum::http::{HeaderValue, StatusCode, header, header::AUTHORIZATION};
     use axum_test::TestServer;
     use base64::Engine as _;
     use serde_json::json;
+
+    #[test]
+    fn request_host_prefers_the_forwarded_host() {
+        let uri: axum::http::Uri = "http://10.0.0.2:8096/items"
+            .parse()
+            .unwrap();
+        let mut headers = axum::http::HeaderMap::new();
+        assert_eq!(
+            super::request_host(&headers, &uri).as_deref(),
+            Some("10.0.0.2:8096")
+        );
+        headers.insert(header::HOST, HeaderValue::from_static("remux:8096"));
+        assert_eq!(
+            super::request_host(&headers, &uri).as_deref(),
+            Some("remux:8096")
+        );
+        headers.insert(
+            "x-forwarded-host",
+            HeaderValue::from_static("es.example.com, proxy.local"),
+        );
+        assert_eq!(
+            super::request_host(&headers, &uri).as_deref(),
+            Some("es.example.com")
+        );
+    }
 
     /// A test server whose images land in a temp data dir, signed in as admin.
     async fn image_server() -> (
