@@ -166,6 +166,9 @@ pub(crate) struct StreamService {
     /// Keep a group's streams listed below the groups
     /// (`stream_groups_list_grouped`); read in `load`.
     list_grouped: bool,
+    /// Name a group's entry after its stream too
+    /// (`stream_groups_name_streams`); read in `load`.
+    name_streams: bool,
     // Populated by resolve()
     group: Option<(Uuid, String, Vec<db::Media>)>,
     stream: Option<db::Media>,
@@ -359,6 +362,7 @@ impl StreamService {
             user_id: cfg.user_id,
             sort_groups: false,
             list_grouped: false,
+            name_streams: false,
             group: None,
             stream: None,
             streams: vec![],
@@ -387,6 +391,9 @@ impl StreamService {
             .unwrap_or(false);
         self.list_grouped = server_config
             .stream_groups_list_grouped
+            .unwrap_or(false);
+        self.name_streams = server_config
+            .stream_groups_name_streams
             .unwrap_or(false);
         if media.kind == db::MediaKind::StreamGroup {
             if let Ok(Some(mut parent)) = db::Media::get_by_id(
@@ -488,6 +495,7 @@ impl StreamService {
             raw,
             self.show_ungrouped,
             self.list_grouped,
+            self.name_streams,
         );
         let streams = if let Some(sf) = user_filter {
             let before = streams.len();
@@ -867,6 +875,16 @@ impl StreamService {
                     .await,
             );
         }
+        // Named like the group's entry in the list (`StreamGroup::entry_title`).
+        let gtitle = if self.name_streams
+            && !candidates[0]
+                .title
+                .is_empty()
+        {
+            format!("{gtitle} {}", candidates[0].title)
+        } else {
+            gtitle
+        };
         self.stream = Some(candidates[0].clone());
         self.group = Some((gid, gtitle, candidates));
         Ok(())

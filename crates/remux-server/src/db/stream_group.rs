@@ -56,6 +56,18 @@ impl StreamGroup {
         auto_name(&self.filter)
     }
 
+    /// The title of this group's entry standing for a stream titled
+    /// `stream_title`: the group's name, followed by the stream's own title
+    /// when `name_streams` (`stream_groups_name_streams`) is on.
+    pub fn entry_title(&self, stream_title: &str, name_streams: bool) -> String {
+        let name = self.display_name();
+        if name_streams && !stream_title.is_empty() {
+            format!("{name} {stream_title}")
+        } else {
+            name
+        }
+    }
+
     fn from_media(m: Media) -> Option<Self> {
         let data = m.stream_group_data?;
         Some(Self {
@@ -259,17 +271,23 @@ impl StreamGroup {
     /// the unmatched ones when `show_ungrouped` is true, and the ones a shown
     /// group matched when `list_grouped` is true. A hidden group's matches
     /// never stay. When no groups are enabled the original list is returned
-    /// unchanged.
+    /// unchanged. With `name_streams` a representative keeps its stream's
+    /// title after the group's name ([`Self::entry_title`]).
     pub async fn filter_sources(
         db: &SqlitePool,
         sources: Vec<Media>,
         show_ungrouped: bool,
         list_grouped: bool,
+        name_streams: bool,
     ) -> Vec<Media> {
         match Self::list_enabled(db).await {
-            Ok(enabled) => {
-                Self::lay_out(&enabled, sources, show_ungrouped, list_grouped)
-            }
+            Ok(enabled) => Self::lay_out(
+                &enabled,
+                sources,
+                show_ungrouped,
+                list_grouped,
+                name_streams,
+            ),
             Err(_) => sources,
         }
     }
@@ -280,6 +298,7 @@ impl StreamGroup {
         sources: Vec<Media>,
         show_ungrouped: bool,
         list_grouped: bool,
+        name_streams: bool,
     ) -> Vec<Media> {
         if enabled.is_empty() {
             return sources;
@@ -308,7 +327,7 @@ impl StreamGroup {
                 // group_id marks it as a group representative; the real stream
                 // UUID stays in best.id so internal probe URLs stay correct.
                 let mut best = matching[0].clone();
-                best.title = group.display_name();
+                best.title = group.entry_title(&best.title, name_streams);
                 best.group_id = Some(group.id);
                 result.push(best);
             }
@@ -1938,7 +1957,8 @@ mod tests {
         let sources = vec![hd_a.clone(), uhd_a.clone(), hd_b.clone(), sd_a.clone()];
         let groups = vec![hd.clone(), uhd.clone(), sd.clone()];
 
-        let listed = StreamGroup::lay_out(&groups, sources.clone(), false, false);
+        let listed =
+            StreamGroup::lay_out(&groups, sources.clone(), false, false, false);
         assert_eq!(
             listed
                 .iter()
@@ -1986,10 +2006,16 @@ mod tests {
         ];
         let groups = vec![hd.clone(), uhd.clone(), sd.clone()];
         let layout = |show_ungrouped, list_grouped| {
-            StreamGroup::lay_out(&groups, sources.clone(), show_ungrouped, list_grouped)
-                .iter()
-                .map(|s| (s.id, s.group_id))
-                .collect::<Vec<_>>()
+            StreamGroup::lay_out(
+                &groups,
+                sources.clone(),
+                show_ungrouped,
+                list_grouped,
+                false,
+            )
+            .iter()
+            .map(|s| (s.id, s.group_id))
+            .collect::<Vec<_>>()
         };
 
         assert_eq!(
@@ -2024,11 +2050,60 @@ mod tests {
             ],
             "off: a group stands in for its streams, as before"
         );
-        let first = StreamGroup::lay_out(&groups, sources.clone(), true, true);
+        let first = StreamGroup::lay_out(&groups, sources.clone(), true, true, false);
         assert_eq!(
             first[0].title,
             hd.display_name(),
             "auto-play: the first group's representative"
+        );
+    }
+
+    /// "Name group entries after their stream": a representative reads
+    /// "<group> <stream>", so the entry still tells which release it plays.
+    /// The streams listed as themselves keep their own title; a group with no
+    /// name falls back to its auto name, and off keeps the group's name alone.
+    #[test]
+    fn name_streams_keeps_the_streams_title_after_the_groups_name() {
+        let mut hd = resolution_group(StreamResolution::R1080p, false);
+        hd.name = "HD".to_string();
+        let mut uhd = resolution_group(StreamResolution::R2160p, false);
+        uhd.name = String::new();
+        let mut hd_a = release("Show.S01E01.1080p.WEB-DL.x264-A.mkv");
+        hd_a.title = "Release A 1080p 2.1 GB".to_string();
+        let mut uhd_a = release("Show.S01E01.2160p.WEB-DL.x265-A.mkv");
+        uhd_a.title = "Release A 2160p 9.8 GB".to_string();
+        let sources = vec![hd_a.clone(), uhd_a.clone()];
+        let groups = vec![hd.clone(), uhd.clone()];
+        let titles = |name_streams| {
+            StreamGroup::lay_out(&groups, sources.clone(), true, true, name_streams)
+                .into_iter()
+                .map(|s| s.title)
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            titles(true),
+            vec![
+                "HD Release A 1080p 2.1 GB".to_string(),
+                format!("{} Release A 2160p 9.8 GB", uhd.display_name()),
+                hd_a.title
+                    .clone(),
+                uhd_a
+                    .title
+                    .clone(),
+            ]
+        );
+        assert_eq!(
+            titles(false),
+            vec![
+                "HD".to_string(),
+                uhd.display_name(),
+                hd_a.title
+                    .clone(),
+                uhd_a
+                    .title
+                    .clone(),
+            ]
         );
     }
 

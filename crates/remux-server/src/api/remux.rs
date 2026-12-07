@@ -177,6 +177,9 @@ async fn streams_metadata(
     let list_grouped = config
         .stream_groups_list_grouped
         .unwrap_or(false);
+    let name_streams = config
+        .stream_groups_name_streams
+        .unwrap_or(false);
 
     let mut result: Vec<StreamMetadataDto> = vec![];
     let mut matched_ids: HashSet<Uuid> = HashSet::new();
@@ -268,6 +271,22 @@ async fn streams_metadata(
                 Some(parts.join(" · "))
             }
         };
+        if name_streams {
+            // The stream's own name and description, the group's name in front.
+            let mut entry = source_to_dto(best);
+            entry.name = Some(
+                group.entry_title(
+                    entry
+                        .name
+                        .as_deref()
+                        .unwrap_or_default(),
+                    true,
+                ),
+            );
+            entry.index = result.len() as i64;
+            result.push(entry);
+            continue;
+        }
         result.push(StreamMetadataDto {
             id: best.id,
             name: Some(group.display_name()),

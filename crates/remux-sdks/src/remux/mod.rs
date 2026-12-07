@@ -812,6 +812,11 @@ pub struct ServerConfiguration {
     /// the groups act as shortcuts above the full list (default false).
     #[default(Some(false))]
     pub stream_groups_list_grouped: Option<bool>,
+    /// Name a group's entry after the stream it stands for, with the group's
+    /// name in front ("<group> <stream>"), instead of the group's name alone
+    /// (default false).
+    #[default(Some(false))]
+    pub stream_groups_name_streams: Option<bool>,
     /// Rank the stream groups themselves with the media source sort mode, by
     /// the best stream in each. Off keeps the order set on the groups page.
     #[default(Some(false))]
