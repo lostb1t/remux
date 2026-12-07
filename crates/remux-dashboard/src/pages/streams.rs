@@ -422,6 +422,7 @@ pub fn StreamGroupsCard(app_state: AppState) -> Element {
     let addons: Signal<Vec<AddonDto>> = use_signal(Vec::new);
     let mut groups_enabled = use_signal(|| true);
     let mut show_ungrouped = use_signal(|| true);
+    let mut list_grouped = use_signal(|| false);
     let mut auto_sort_groups = use_signal(|| false);
     let mut base_cfg: Signal<Option<ServerConfiguration>> = use_signal(|| None);
     let mut loading = use_signal(|| true);
@@ -518,6 +519,10 @@ pub fn StreamGroupsCard(app_state: AppState) -> Element {
                         cfg.stream_groups_show_ungrouped
                             .unwrap_or(true),
                     );
+                    list_grouped.set(
+                        cfg.stream_groups_list_grouped
+                            .unwrap_or(false),
+                    );
                     auto_sort_groups.set(
                         cfg.stream_groups_auto_sort
                             .unwrap_or(false),
@@ -576,6 +581,32 @@ pub fn StreamGroupsCard(app_state: AppState) -> Element {
                             let Some(cfg) = base_cfg.peek().clone() else { return };
                             let updated = ServerConfiguration {
                                 stream_groups_show_ungrouped: Some(v),
+                                ..cfg
+                            };
+                            // Keep the snapshot current: the next toggle builds on it, and
+                            // the save replaces the whole configuration.
+                            base_cfg.set(Some(updated.clone()));
+                            saving_setting.set(true);
+                            let c = client.clone();
+                            spawn(async move {
+                                let _ = c.execute(UpdateSystemConfiguration { config: updated }).await;
+                                saving_setting.set(false);
+                            });
+                        }
+                    }
+                }
+                ToggleRow {
+                    label: "List grouped streams too",
+                    description: "Also list the streams a group stands in for, below the groups, so the groups act as shortcuts above the full list.",
+                    checked: *list_grouped.read(),
+                    disabled: *saving_setting.read(),
+                    on_change: {
+                        let client = app_state.clone();
+                        move |v| {
+                            list_grouped.set(v);
+                            let Some(cfg) = base_cfg.peek().clone() else { return };
+                            let updated = ServerConfiguration {
+                                stream_groups_list_grouped: Some(v),
                                 ..cfg
                             };
                             // Keep the snapshot current: the next toggle builds on it, and

@@ -124,6 +124,9 @@ pub(crate) struct StreamService {
     user_id: Option<Uuid>,
     /// Rank group representatives too (`stream_groups_auto_sort`); read in `load`.
     sort_groups: bool,
+    /// Keep a group's streams listed below the groups
+    /// (`stream_groups_list_grouped`); read in `load`.
+    list_grouped: bool,
     // Populated by resolve()
     group: Option<(Uuid, String, Vec<db::Media>)>,
     stream: Option<db::Media>,
@@ -305,6 +308,7 @@ impl StreamService {
             stream_filter: cfg.stream_filter,
             user_id: cfg.user_id,
             sort_groups: false,
+            list_grouped: false,
             group: None,
             stream: None,
             streams: vec![],
@@ -322,14 +326,18 @@ impl StreamService {
         ranking: Option<SourceRankingContext<'_>>,
         prefs: DefaultStreamPrefs<'_>,
     ) -> anyhow::Result<()> {
-        self.sort_groups = db::Settings::get_config_or_default(
+        let server_config = db::Settings::get_config_or_default(
             &self
                 .ctx
                 .db,
         )
-        .await
-        .stream_groups_auto_sort
-        .unwrap_or(false);
+        .await;
+        self.sort_groups = server_config
+            .stream_groups_auto_sort
+            .unwrap_or(false);
+        self.list_grouped = server_config
+            .stream_groups_list_grouped
+            .unwrap_or(false);
         if media.kind == db::MediaKind::StreamGroup {
             if let Ok(Some(mut parent)) = db::Media::get_by_id(
                 &self
@@ -425,7 +433,12 @@ impl StreamService {
             ),
             None => db::StreamGroup::fallback_pools(&groups, &raw),
         };
-        let streams = db::StreamGroup::lay_out(&groups, raw, self.show_ungrouped);
+        let streams = db::StreamGroup::lay_out(
+            &groups,
+            raw,
+            self.show_ungrouped,
+            self.list_grouped,
+        );
         let streams = if let Some(sf) = user_filter {
             let before = streams.len();
             let filtered = db::apply_stream_filter(sf, streams);
@@ -921,10 +934,26 @@ impl StreamService {
 
         let candidates = if specific_requested {
             let sid = requested_id.unwrap();
-            all_streams
+            let mut picked: Vec<db::Media> = all_streams
                 .into_iter()
                 .filter(|s| s.id == sid)
-                .collect()
+                .collect();
+            // With `stream_groups_list_grouped` a group's representative is
+            // listed again as itself below the groups: asked for the stream,
+            // serve the stream, not the group entry.
+            if picked
+                .iter()
+                .any(|s| {
+                    s.group_id
+                        .is_none()
+                })
+            {
+                picked.retain(|s| {
+                    s.group_id
+                        .is_none()
+                });
+            }
+            picked
         } else {
             // No specific stream requested — either no ID at all, or
             // media_source_id == item_id (Android TV auto-play sends this
@@ -3020,6 +3049,39 @@ mod tests {
             "a specific request keeps the selection's pool"
         );
         assert!(restrict);
+    }
+
+    /// With `stream_groups_list_grouped` a group's representative is also
+    /// listed as itself; a request for that stream gets the stream, not the
+    /// group entry.
+    #[tokio::test]
+    async fn a_requested_stream_listed_below_its_group_is_served_as_itself() {
+        use crate::integration_test::{authenticated_server, insert_test_source};
+        let (_server, guard, _token) = authenticated_server().await;
+        let ctx = &guard.0;
+        let plain = insert_test_source(ctx).await;
+        let mut representative = plain.clone();
+        representative.group_id = Some(uuid::Uuid::new_v4());
+        let other = insert_test_source(ctx).await;
+        let mut service = StreamService::new(StreamServiceConfig {
+            ctx: ctx.clone(),
+            item_id: uuid::Uuid::new_v4(),
+            requested_id: Some(plain.id),
+            show_ungrouped: true,
+            stream_filter: None,
+            user_id: None,
+        });
+        service.streams = vec![representative, plain.clone(), other];
+
+        let sel = service.select_streams();
+        assert!(sel.specific_requested);
+        assert_eq!(
+            sel.candidates
+                .iter()
+                .map(|s| (s.id, s.group_id))
+                .collect::<Vec<_>>(),
+            vec![(plain.id, None)]
+        );
     }
 
     /// What a caller removes (a download drops releases the debrid service

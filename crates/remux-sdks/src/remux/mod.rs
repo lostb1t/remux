@@ -802,6 +802,10 @@ pub struct ServerConfiguration {
     /// Show streams that don't match any group individually (default true).
     #[default(Some(true))]
     pub stream_groups_show_ungrouped: Option<bool>,
+    /// Keep the streams a group stands in for listed below the groups too, so
+    /// the groups act as shortcuts above the full list (default false).
+    #[default(Some(false))]
+    pub stream_groups_list_grouped: Option<bool>,
     /// Rank the stream groups themselves with the media source sort mode, by
     /// the best stream in each. Off keeps the order set on the groups page.
     #[default(Some(false))]

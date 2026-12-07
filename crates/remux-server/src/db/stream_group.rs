@@ -255,16 +255,21 @@ impl StreamGroup {
     /// Filter a list of media sources by the enabled stream groups.
     ///
     /// Returns one representative source per matching group (the first
-    /// match by priority order), plus any unmatched sources when
-    /// `show_ungrouped` is true.  When no groups are enabled the original
-    /// list is returned unchanged.
+    /// match by priority order), followed by the streams in `sources` order:
+    /// the unmatched ones when `show_ungrouped` is true, and the ones a shown
+    /// group matched when `list_grouped` is true. A hidden group's matches
+    /// never stay. When no groups are enabled the original list is returned
+    /// unchanged.
     pub async fn filter_sources(
         db: &SqlitePool,
         sources: Vec<Media>,
         show_ungrouped: bool,
+        list_grouped: bool,
     ) -> Vec<Media> {
         match Self::list_enabled(db).await {
-            Ok(enabled) => Self::lay_out(&enabled, sources, show_ungrouped),
+            Ok(enabled) => {
+                Self::lay_out(&enabled, sources, show_ungrouped, list_grouped)
+            }
             Err(_) => sources,
         }
     }
@@ -274,6 +279,7 @@ impl StreamGroup {
         enabled: &[StreamGroup],
         sources: Vec<Media>,
         show_ungrouped: bool,
+        list_grouped: bool,
     ) -> Vec<Media> {
         if enabled.is_empty() {
             return sources;
@@ -281,6 +287,7 @@ impl StreamGroup {
 
         let mut result: Vec<Media> = vec![];
         let mut matched_ids: HashSet<Uuid> = HashSet::new();
+        let mut hidden_ids: HashSet<Uuid> = HashSet::new();
 
         for group in enabled {
             let matching = group.matching(&sources);
@@ -291,6 +298,9 @@ impl StreamGroup {
 
             for s in &matching {
                 matched_ids.insert(s.id);
+                if group.hidden {
+                    hidden_ids.insert(s.id);
+                }
             }
 
             if !group.hidden {
@@ -304,9 +314,14 @@ impl StreamGroup {
             }
         }
 
-        if show_ungrouped {
+        if show_ungrouped || list_grouped {
             for s in &sources {
-                if !matched_ids.contains(&s.id) {
+                let stays = if matched_ids.contains(&s.id) {
+                    list_grouped && !hidden_ids.contains(&s.id)
+                } else {
+                    show_ungrouped
+                };
+                if stays {
                     result.push(s.clone());
                 }
             }
@@ -1923,7 +1938,7 @@ mod tests {
         let sources = vec![hd_a.clone(), uhd_a.clone(), hd_b.clone(), sd_a.clone()];
         let groups = vec![hd.clone(), uhd.clone(), sd.clone()];
 
-        let listed = StreamGroup::lay_out(&groups, sources.clone(), false);
+        let listed = StreamGroup::lay_out(&groups, sources.clone(), false, false);
         assert_eq!(
             listed
                 .iter()
@@ -1946,6 +1961,75 @@ mod tests {
         assert_eq!(ids(&hd), Some(vec![hd_a.id, hd_b.id, uhd_a.id, sd_a.id]));
         assert_eq!(ids(&uhd), Some(vec![uhd_a.id, sd_a.id]));
         assert_eq!(ids(&sd), None);
+    }
+
+    /// "List grouped streams too": the groups stay on top, one entry each,
+    /// then every stream in list order, the ones a group stands in for
+    /// included. A hidden group's matches still leave the list, and
+    /// `show_ungrouped` alone still decides the unmatched streams.
+    #[test]
+    fn list_grouped_keeps_a_groups_streams_below_the_groups() {
+        let hd = resolution_group(StreamResolution::R1080p, false);
+        let uhd = resolution_group(StreamResolution::R2160p, false);
+        let sd = resolution_group(StreamResolution::R720p, true);
+        let hd_a = release("Show.S01E01.1080p.WEB-DL.x264-A.mkv");
+        let uhd_a = release("Show.S01E01.2160p.WEB-DL.x265-A.mkv");
+        let hd_b = release("Show.S01E01.1080p.WEB-DL.x264-B.mkv");
+        let sd_a = release("Show.S01E01.720p.WEB-DL.x264-A.mkv");
+        let other = release("Show.S01E01.480p.WEB-DL.x264-A.mkv");
+        let sources = vec![
+            hd_a.clone(),
+            uhd_a.clone(),
+            hd_b.clone(),
+            sd_a.clone(),
+            other.clone(),
+        ];
+        let groups = vec![hd.clone(), uhd.clone(), sd.clone()];
+        let layout = |show_ungrouped, list_grouped| {
+            StreamGroup::lay_out(&groups, sources.clone(), show_ungrouped, list_grouped)
+                .iter()
+                .map(|s| (s.id, s.group_id))
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            layout(true, true),
+            vec![
+                (hd_a.id, Some(hd.id)),
+                (uhd_a.id, Some(uhd.id)),
+                (hd_a.id, None),
+                (uhd_a.id, None),
+                (hd_b.id, None),
+                (other.id, None),
+            ],
+            "groups first, then every stream but the hidden group's"
+        );
+        assert_eq!(
+            layout(false, true),
+            vec![
+                (hd_a.id, Some(hd.id)),
+                (uhd_a.id, Some(uhd.id)),
+                (hd_a.id, None),
+                (uhd_a.id, None),
+                (hd_b.id, None),
+            ],
+            "unmatched streams still follow show_ungrouped"
+        );
+        assert_eq!(
+            layout(true, false),
+            vec![
+                (hd_a.id, Some(hd.id)),
+                (uhd_a.id, Some(uhd.id)),
+                (other.id, None),
+            ],
+            "off: a group stands in for its streams, as before"
+        );
+        let first = StreamGroup::lay_out(&groups, sources.clone(), true, true);
+        assert_eq!(
+            first[0].title,
+            hd.display_name(),
+            "auto-play: the first group's representative"
+        );
     }
 
     fn group_with(rules: Vec<StreamRule>, match_mode: FilterMatchMode) -> StreamGroup {
