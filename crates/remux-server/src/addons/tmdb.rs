@@ -22,6 +22,7 @@ use crate::{
 };
 
 pub mod discover;
+pub mod lookup;
 
 pub struct TmdbPreset;
 
@@ -61,15 +62,13 @@ impl AddonPreset for TmdbPreset {
                 id: discover::CFG_KEY.to_string(),
                 name: "Discover catalogs".to_string(),
                 description: Some(
-                    "JSON array of catalogs built from TMDB discover queries, e.g. \
-                     [{\"id\": \"christmas\", \"name\": \"Christmas\", \"kind\": \"movie\", \
-                     \"with_keywords\": \"207317\", \"library_only\": true, \
-                     \"max_pages\": 20, \"window\": {\"from\": \"12-01\", \"to\": \"12-26\"}}]"
+                    "Catalogs built from TMDB discover queries, e.g. Christmas movies \
+                     in December. Stored as a JSON array, which the JSON tab edits as text."
                         .to_string(),
                 ),
                 required: false,
                 default: None,
-                kind: super::AddonOptionType::Textarea,
+                kind: super::AddonOptionType::DiscoverCatalogs,
             }],
         }
     }

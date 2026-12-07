@@ -1079,6 +1079,9 @@ pub(crate) fn AddonOptionField(
                         }
                     }
                 },
+                AddonOptionType::DiscoverCatalogs => rsx! {
+                    crate::components::DiscoverCatalogsField { option_id: id.clone(), values }
+                },
                 AddonOptionType::MultiSelect { .. } => rsx! {
                     div { class: "field-hint", "(multi-select not yet supported in dashboard)" }
                 },

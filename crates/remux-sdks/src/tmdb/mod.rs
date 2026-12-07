@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 
 pub mod changes;
 pub use changes::*;
+pub mod lookup;
+pub use lookup::*;
 pub mod movie;
 pub use movie::*;
 pub mod series;
