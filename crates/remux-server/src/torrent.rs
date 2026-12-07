@@ -278,18 +278,31 @@ impl TorrentManager {
             "resolving torrent"
         );
 
-        let response = self
-            .session
-            .add_torrent(AddTorrent::from_url(magnet), Some(stream_only_options()))
-            .await
-            .context("failed to add torrent")?;
-
-        let (torrent_id, handle) = match response {
-            AddTorrentResponse::Added(id, h) => (id, h),
-            AddTorrentResponse::AlreadyManaged(id, h) => (id, h),
-            AddTorrentResponse::ListOnly(_) => {
-                anyhow::bail!("unexpected ListOnly response")
-            }
+        // Every range request of a stream lands here. librqbit's add_torrent
+        // only notices a torrent it already manages after it has fetched the
+        // metadata from peers again (0.3-1.8 s, more for season packs), so look
+        // the torrent up first.
+        let managed = librqbit::Magnet::parse(magnet)
+            .ok()
+            .and_then(|magnet| magnet.as_id20())
+            .and_then(|hash| {
+                self.session
+                    .get(TorrentIdOrHash::Hash(hash))
+            });
+        let (torrent_id, handle) = match managed {
+            Some(handle) => (handle.id(), handle),
+            None => match self
+                .session
+                .add_torrent(AddTorrent::from_url(magnet), Some(stream_only_options()))
+                .await
+                .context("failed to add torrent")?
+            {
+                AddTorrentResponse::Added(id, h) => (id, h),
+                AddTorrentResponse::AlreadyManaged(id, h) => (id, h),
+                AddTorrentResponse::ListOnly(_) => {
+                    anyhow::bail!("unexpected ListOnly response")
+                }
+            },
         };
 
         tokio::time::timeout(Duration::from_secs(30), handle.wait_until_initialized())
@@ -787,6 +800,48 @@ fn parse_file_idx_param(magnet: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn resolving_a_managed_torrent_does_not_fetch_its_metadata_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = TorrentManager::new(
+            dir.path()
+                .join("data"),
+            dir.path()
+                .join("cache"),
+            None,
+            true,
+            None,
+        )
+        .await
+        .unwrap();
+        manager.session.add_torrent(
+            AddTorrent::from_bytes(&b"d4:infod6:lengthi1e4:name5:x.mkv12:piece lengthi16384e6:pieces20:....................ee"[..]),
+            Some(AddTorrentOptions { paused: true, disable_trackers: true, ..Default::default() }),
+        ).await.unwrap();
+        let hash = Api::new(
+            manager
+                .session
+                .clone(),
+            None,
+            None,
+        )
+        .api_torrent_list()
+        .torrents[0]
+            .info_hash
+            .clone();
+
+        // With DHT off and no trackers, fetching the metadata from peers
+        // would never finish.
+        let url = tokio::time::timeout(
+            Duration::from_secs(5),
+            manager.resolve_url(&format!("magnet:?xt=urn:btih:{hash}")),
+        )
+        .await
+        .expect("resolve_url fetched the metadata of a managed torrent")
+        .unwrap();
+        assert!(url.ends_with("/stream/0"), "{url}");
+    }
 
     #[tokio::test]
     async fn cleanup_waits_for_sessions_and_readers_and_respects_reacquisition() {
