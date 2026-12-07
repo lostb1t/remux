@@ -36,20 +36,28 @@ fn describe(media: &db::Media, series: Option<&db::Media>) -> MediaTrackerTarget
             .external_ids
             .clone(),
         series: series.map(|s| Box::new(describe(s, None))),
-        season: media.parent_idx,
-        episode: media.idx,
+        season: match media.kind {
+            db::MediaKind::Season => media.idx,
+            _ => media.parent_idx,
+        },
+        episode: match media.kind {
+            db::MediaKind::Season => None,
+            _ => media.idx,
+        },
         runtime_secs: media.runtime,
     }
 }
 
-/// The series an episode hangs off. The ancestor walk follows `parent_id`, so
-/// an episode saved without a season row above it falls back to the
-/// `grandparent_id` its row names, which `Media::validate` requires of it.
+/// The series an episode or season hangs off, so a provider that keys on the
+/// show (plus season number) can name a whole season too. The ancestor walk
+/// follows `parent_id`, so an episode saved without a season row above it
+/// falls back to the `grandparent_id` its row names, which `Media::validate`
+/// requires of it.
 pub(crate) async fn series_of(
     ctx: &AppContext,
     media: &db::Media,
 ) -> Result<Option<db::Media>> {
-    if media.kind != db::MediaKind::Episode {
+    if !matches!(media.kind, db::MediaKind::Episode | db::MediaKind::Season) {
         return Ok(None);
     }
     if let Some(series) = db::Media::get_ancestors(&ctx.db, &media.id)
@@ -80,7 +88,10 @@ pub async fn resolve_target(
     // or Kitsu error must not hold up an event that was already deliverable, so
     // it is surfaced below only if it turns out to be why nothing matched.
     let mut completion_err: Option<Error> = None;
-    if let Some(series) = series.as_mut() {
+    if let Some(series) = series
+        .as_mut()
+        .filter(|_| media.kind == db::MediaKind::Episode)
+    {
         if let Err(e) = crate::services::MediaResolveService::complete_episode_ids(
             media, series, ctx,
         )
@@ -90,7 +101,15 @@ pub async fn resolve_target(
         }
     }
 
-    let target = describe(media, series.as_ref());
+    let mut target = describe(media, series.as_ref());
+    if media.kind == db::MediaKind::Season {
+        target.episode = media
+            .episodes(&ctx.db)
+            .await?
+            .iter()
+            .filter_map(|e| e.idx)
+            .max();
+    }
     if !target.is_matchable() {
         if let Some(e) = completion_err {
             return Err(e);
@@ -1049,6 +1068,50 @@ mod tests {
             .unwrap()
             .unwrap()
             .id
+    }
+
+    /// A provider that keys on the show plus numbers can then name a whole
+    /// season, even when the season row carries no ids of its own.
+    #[tokio::test]
+    async fn a_season_carries_its_series_and_its_number() {
+        let (_s, guard) = new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let episode = crate::integration_test::seed_episode_with(
+            ctx,
+            db::ExternalIds {
+                tmdb: Some(1438),
+                ..Default::default()
+            },
+        )
+        .await;
+        let mut season = db::Media::get_by_id(
+            &ctx.db,
+            &episode
+                .parent_id
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        let target = resolve_target(ctx, &mut season)
+            .await
+            .unwrap()
+            .expect("a season is matchable through its series");
+
+        assert_eq!(target.kind, db::MediaKind::Season);
+        // Its number, and how far the library's copy of it goes.
+        assert_eq!((target.season, target.episode), (Some(1), Some(1)));
+        assert_eq!(
+            target
+                .series
+                .unwrap()
+                .ids
+                .tmdb,
+            Some(1438)
+        );
     }
 
     /// The walk to the series follows `parent_id`, which an episode saved

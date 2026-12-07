@@ -169,9 +169,13 @@ pub struct MediaTrackerTarget {
     pub title: String,
     pub year: Option<i32>,
     pub ids: db::ExternalIds,
-    /// Set for episodes: the parent series' title, year and ids.
+    /// Set for episodes and seasons: the parent series' title, year and ids.
     pub series: Option<Box<MediaTrackerTarget>>,
+    /// For an episode its season's number, for a season its own.
     pub season: Option<i64>,
+    /// For an episode its number. For a season the number of its last
+    /// episode in the library, so a provider that numbers seasons
+    /// differently can tell which of its episodes the season holds.
     pub episode: Option<i64>,
     /// Seconds, when known. Providers that track progress as a percentage
     /// need it to turn a position into one.
