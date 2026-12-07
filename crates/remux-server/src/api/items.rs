@@ -12581,6 +12581,8 @@ mod tests {
             .execute(&ctx.db)
             .await
             .unwrap();
+        // So does the addon's own list, which is kept per addon.
+        db::Media::record_stream_fetches(film.id, &[created.id], now);
         let filename = "Paper.Lantern.1080p.mkv";
         let mut stream = db::Media {
             title: filename.to_string(),
@@ -12654,16 +12656,12 @@ mod tests {
             resp.assert_status_ok();
             resp.json::<serde_json::Value>()["Items"][0]["Trickplay"].clone()
         }
-        let user_id = get_user_id(&server, &auth).await;
-        let one = format!(
-            "ids={}&fields=Trickplay,MediaSources",
+        // `/users/{id}/items` hands its query to the same handler.
+        let lists = [format!(
+            "/items?ids={}&fields=Trickplay,MediaSources",
             film.id
                 .simple()
-        );
-        let lists = [
-            format!("/items?{one}"),
-            format!("/users/{user_id}/items?{one}"),
-        ];
+        )];
 
         let on = get_item(&server, &auth, film.id).await;
         assert!(

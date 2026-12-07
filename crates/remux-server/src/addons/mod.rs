@@ -4197,24 +4197,11 @@ impl AddonService {
         user_id: Option<Uuid>,
         limit: Duration,
     ) -> Vec<AddonRuntime> {
-        let override_ids = match user_id {
-            Some(uid) => match addon::user_addon_override(db, uid).await {
-                Ok(ids) => ids,
-                Err(e) => {
-                    tracing::error!(error = %e, "failed to load user addon override");
-                    return Vec::new();
-                }
-            },
-            None => None,
-        };
         let candidates: Vec<AddonRuntime> = self
-            .inner
-            .load()
-            .iter()
+            .scoped_for(media, db, user_id)
+            .await
+            .into_iter()
             .filter(|r| crate::trickplay::AddonRule::new(&r.row).preview_only)
-            .filter(|r| r.supports_type(&media.kind))
-            .filter(|r| user_scoped(r, override_ids.as_deref()))
-            .cloned()
             .collect();
         let picks = futures::future::join_all(
             candidates
@@ -4226,23 +4213,11 @@ impl AddonService {
                 }),
         )
         .await;
-        let mut out: Vec<AddonRuntime> = candidates
+        candidates
             .into_iter()
             .zip(picks)
             .filter_map(|(r, picked)| picked.then_some(r))
-            .collect();
-        if let Some(ids) = &override_ids {
-            out.sort_by_key(|r| {
-                ids.iter()
-                    .position(|id| {
-                        *id == r
-                            .row
-                            .id
-                    })
-                    .unwrap_or(usize::MAX)
-            });
-        }
-        out
+            .collect()
     }
 
     /// Asks the addons kept for seek previews only for `media`'s streams, in
@@ -4393,7 +4368,9 @@ impl AddonService {
     }
 
     /// One addon's streams for `media`, through its own stream capability,
-    /// each stamped with the addon as a viewer's lookup stamps it.
+    /// each stamped with the addon as a viewer's lookup stamps it. Not
+    /// [`Self::fetch_addon_streams`]: its service filter is a "stream"
+    /// setting, hidden for an addon kept for seek previews only.
     async fn ask_preview_source(
         r: &AddonRuntime,
         media: &db::Media,

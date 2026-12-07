@@ -864,3 +864,68 @@ async fn a_stand_in_refused_while_it_reads_leaves_none_of_its_sheets() {
         "not a failure"
     );
 }
+
+/// Another version is read only from the viewer's own addons: the default
+/// ones for a user with no addon list, the listed ones for a user with one.
+#[tokio::test]
+async fn another_version_comes_from_the_viewers_own_addons() {
+    let tmp = tempfile::tempdir().unwrap();
+    let guard = ctx_in(tmp.path()).await;
+    let ctx = &guard.0;
+    let default = addon("stremio", false);
+    let not_default = Addon {
+        is_default: false,
+        ..addon("stremio", false)
+    };
+    for row in [&default, &not_default] {
+        row.insert(&ctx.db)
+            .await
+            .unwrap();
+    }
+    let rules = rules_of(&[&default, &not_default]);
+    let mut film = db::Media {
+        title: "Invented Film".to_string(),
+        kind: db::MediaKind::Movie,
+        external_ids: db::ExternalIds {
+            tmdb: Some(424_242),
+            ..Default::default()
+        },
+        runtime: Some(RUNTIME as i64),
+        ..Default::default()
+    };
+    film.save(&ctx.db)
+        .await
+        .unwrap();
+    let fetched = chrono::Utc::now().naive_utc() - chrono::Duration::seconds(1);
+    db::Media::record_stream_fetches(film.id, &[default.id, not_default.id], fetched);
+    let mut rows = Vec::new();
+    for (idx, addon_id) in [(0, default.id), (1, default.id), (2, not_default.id)] {
+        let mut row = version(film.id, RUNTIME as f64, addon_id, idx);
+        row.save(&ctx.db)
+            .await
+            .unwrap();
+        rows.push(row);
+    }
+    let read = |sources: Vec<PassSource>| -> Vec<Uuid> {
+        sources
+            .iter()
+            .map(|s| s.stream_id)
+            .collect()
+    };
+
+    let (sources, _) =
+        other_sources(ctx, tmp.path(), &rows[0], Uuid::new_v4(), &rules).await;
+    assert_eq!(read(sources), [rows[1].id], "no addon list: defaults only");
+
+    let mut user =
+        db::User::new_with_password(String::new(), "listed".into(), "pw", None)
+            .unwrap();
+    user.save(&ctx.db)
+        .await
+        .unwrap();
+    crate::addons::set_user_addon_override(&ctx.db, user.id, &[not_default.id])
+        .await
+        .unwrap();
+    let (sources, _) = other_sources(ctx, tmp.path(), &rows[0], user.id, &rules).await;
+    assert_eq!(read(sources), [rows[2].id], "a list: its addons only");
+}

@@ -393,8 +393,9 @@ pub(super) fn put_preview_sources(
 
 /// [`other_versions`] of a stored stream, from its title's stream rows as
 /// last listed, ready to be read, and how many rows would have stood in but
-/// for their length (see [`other_lengths`]). A user limited to some addons is
-/// never read another addon's file for.
+/// for their length (see [`other_lengths`]). Only versions from the user's
+/// own addons are read: their addon list, or the default addons when they
+/// have none (see [`in_scope`]).
 pub(super) async fn other_sources(
     ctx: &AppContext,
     root: &Path,
@@ -436,10 +437,9 @@ pub(super) async fn other_sources(
                 let info = row
                     .stream_info
                     .as_ref()?;
-                if let Some(ids) = &limited_to
-                    && !info
-                        .addon_id
-                        .is_some_and(|id| ids.contains(&id))
+                if !info
+                    .addon_id
+                    .is_some_and(|id| in_scope(rules, id, limited_to.as_deref()))
                 {
                     return None;
                 }
