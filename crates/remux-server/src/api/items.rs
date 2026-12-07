@@ -2506,6 +2506,7 @@ async fn rank_item_sources(
             remembered_audio,
             remembered_subtitle,
             remembered_languages,
+            continuation: Default::default(),
         },
         include_groups,
     )

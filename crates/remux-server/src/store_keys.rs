@@ -21,6 +21,16 @@ pub fn device_stream(item_id: Uuid, device_id: &str) -> String {
     format!("pstream:{item_id}:{device_id}")
 }
 
+/// The add-on binge group a user was last given an episode of a series from.
+pub fn series_binge_group(user_id: Uuid, series_id: Uuid) -> String {
+    format!("release:series:{user_id}:{series_id}")
+}
+
+/// The torrent info hash a user was last given an episode of a season from.
+pub fn season_release(user_id: Uuid, season_id: Uuid) -> String {
+    format!("release:season:{user_id}:{season_id}")
+}
+
 /// The audio and subtitle tracks a play session was advertised.
 pub fn play_session_tracks(play_session_id: &str) -> String {
     format!("ptracks:{play_session_id}")

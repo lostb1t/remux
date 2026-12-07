@@ -979,7 +979,8 @@ pub struct MediaSourceRank {
 
 /// Compared lexicographically. Best/Compatibility/AddonOrder put resolution
 /// fit ahead of cache availability and playback cost. Quality ignores
-/// resolution fit. AddonOrder fills only the first four fields.
+/// resolution fit. AddonOrder fills only the first four fields and
+/// `same_release`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct MediaSourceSortKey {
     resolution_fit: u8,
@@ -988,6 +989,8 @@ pub struct MediaSourceSortKey {
     plausibility_before_cost: u8,
     cost: u8,
     plausibility_after_cost: u8,
+    /// Continues the release the user got another episode of the show from.
+    same_release: bool,
     resolution: u8,
     /// Ties on resolution go to the source the screen can show as is.
     native: bool,
@@ -998,6 +1001,22 @@ pub struct MediaSourceSortKey {
     audio_tier: u8,
     audio_channels: i64,
     hdr_variant: u8,
+}
+
+impl MediaSourceSortKey {
+    /// Ranks a source that continues the release the user got another
+    /// episode of the show from (same binge group, else same torrent) above
+    /// the others with the same fit, readiness and cost, so a show plays (and
+    /// downloads) from one release. Quality mode ranks pure source quality
+    /// and leaves it out.
+    pub fn with_same_release(
+        mut self,
+        mode: SortMediaSourcesMode,
+        same_release: bool,
+    ) -> Self {
+        self.same_release = same_release && mode != SortMediaSourcesMode::Quality;
+        self
+    }
 }
 
 /// All inputs used to rank sources for this request. `max_bitrate` is the
@@ -1184,6 +1203,7 @@ impl MediaSourceRank {
             plausibility_before_cost,
             cost,
             plausibility_after_cost,
+            same_release: false,
             resolution: if downscaled {
                 self.resolution_tier
                     .min(RESOLUTION_TIER_1080P)
@@ -4113,6 +4133,7 @@ mod tests {
                 crate::services::StreamService::rank_sources(
                     &mut sources,
                     ranking,
+                    |_| false,
                     |(_, source)| (source.clone(), false),
                 );
                 sources
@@ -4408,14 +4429,19 @@ mod tests {
                 .sort_key(SortMediaSourcesMode::AddonOrder)
         };
         let mut ranked: Vec<usize> = (0..sources.len()).collect();
-        crate::services::StreamService::rank_sources(&mut ranked, ranking, |index| {
-            (
-                sources[*index]
-                    .2
-                    .clone(),
-                false,
-            )
-        });
+        crate::services::StreamService::rank_sources(
+            &mut ranked,
+            ranking,
+            |_| false,
+            |index| {
+                (
+                    sources[*index]
+                        .2
+                        .clone(),
+                    false,
+                )
+            },
+        );
 
         println!("\n--- Backrooms / Jellyfin Web / AddonOrder mode ---");
         for (position, index) in ranked
