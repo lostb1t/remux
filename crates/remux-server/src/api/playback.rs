@@ -1421,9 +1421,8 @@ async fn download_source(
     service
         .load(media, ranking, prefs)
         .await?;
-    service
-        .streams
-        .retain(|s| !is_uncached_debrid(s));
+    // Also out of each group's fallback, so a failed probe never opens one.
+    service.retain_streams(|s| !is_uncached_debrid(s));
     let source = service
         .probe_first(ranking, prefs)
         .await?

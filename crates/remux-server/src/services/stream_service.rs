@@ -843,6 +843,19 @@ impl StreamService {
             .unwrap_or(&[])
     }
 
+    /// Keeps only the streams `keep` accepts, in the list and in every group's
+    /// fallback, so a probe never falls back to a stream the caller removed.
+    pub(crate) fn retain_streams(&mut self, keep: impl Fn(&db::Media) -> bool) {
+        self.streams
+            .retain(|s| keep(s));
+        for pool in self
+            .group_pools
+            .values_mut()
+        {
+            pool.retain(|s| keep(s));
+        }
+    }
+
     /// What a probe of `stream` falls back to, and whether only streams of its
     /// resolution may stand in. A group representative auto-play picked falls
     /// back as an explicit pick of its group does: the group's streams, then
@@ -3007,6 +3020,49 @@ mod tests {
             "a specific request keeps the selection's pool"
         );
         assert!(restrict);
+    }
+
+    /// What a caller removes (a download drops releases the debrid service
+    /// doesn't hold yet) leaves the groups' fallbacks too, so a failed probe
+    /// never opens one.
+    #[tokio::test]
+    async fn retained_streams_leave_the_group_fallbacks_too() {
+        use crate::integration_test::{authenticated_server, insert_test_source};
+        let (_server, guard, _token) = authenticated_server().await;
+        let ctx = &guard.0;
+        let group = uuid::Uuid::new_v4();
+        let ready = insert_test_source(ctx).await;
+        let not_ready = insert_test_source(ctx).await;
+        let mut service = StreamService::new(StreamServiceConfig {
+            ctx: ctx.clone(),
+            item_id: uuid::Uuid::new_v4(),
+            requested_id: None,
+            show_ungrouped: false,
+            stream_filter: None,
+            user_id: None,
+        });
+        service.streams = vec![ready.clone(), not_ready.clone()];
+        service.group_pools = [(group, vec![ready.clone(), not_ready.clone()])]
+            .into_iter()
+            .collect();
+
+        service.retain_streams(|s| s.id != not_ready.id);
+
+        assert_eq!(
+            service
+                .streams
+                .iter()
+                .map(|s| s.id)
+                .collect::<Vec<_>>(),
+            vec![ready.id]
+        );
+        assert_eq!(
+            service.group_pools[&group]
+                .iter()
+                .map(|s| s.id)
+                .collect::<Vec<_>>(),
+            vec![ready.id]
+        );
     }
 
     /// With stream groups on, the initial PlaybackInfo lists one representative
