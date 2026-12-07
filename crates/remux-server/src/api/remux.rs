@@ -180,10 +180,14 @@ async fn streams_metadata(
     let name_streams = config
         .stream_groups_name_streams
         .unwrap_or(false);
+    let entries_per_group = config
+        .stream_groups_entries_per_group
+        .unwrap_or(1) as usize;
 
     let mut result: Vec<StreamMetadataDto> = vec![];
     let mut matched_ids: HashSet<Uuid> = HashSet::new();
     let mut hidden_ids: HashSet<Uuid> = HashSet::new();
+    let mut entry_ids: HashSet<Uuid> = HashSet::new();
 
     for group in &enabled_groups {
         let matching: Vec<&db::Media> = sources
@@ -285,24 +289,54 @@ async fn streams_metadata(
             );
             entry.index = result.len() as i64;
             result.push(entry);
-            continue;
+        } else {
+            result.push(StreamMetadataDto {
+                id: best.id,
+                name: Some(group.display_name()),
+                description,
+                index: result.len() as i64,
+                size: best
+                    .probe_data
+                    .as_ref()
+                    .and_then(|p| p.size),
+            });
         }
-        result.push(StreamMetadataDto {
-            id: best.id,
-            name: Some(group.display_name()),
-            description,
-            index: result.len() as i64,
-            size: best
-                .probe_data
-                .as_ref()
-                .and_then(|p| p.size),
-        });
+
+        // As `StreamGroup::lay_out` lists a group's next matches.
+        let mut more = if group.hidden {
+            0
+        } else {
+            entries_per_group.saturating_sub(1)
+        };
+        for s in &matching[1..] {
+            if more == 0 {
+                break;
+            }
+            if !entry_ids.insert(s.id) {
+                continue;
+            }
+            more -= 1;
+            let mut entry = source_to_dto(s);
+            entry.name = Some(
+                group.entry_title(
+                    entry
+                        .name
+                        .as_deref()
+                        .unwrap_or_default(),
+                    true,
+                ),
+            );
+            entry.index = result.len() as i64;
+            result.push(entry);
+        }
     }
 
     // As `StreamGroup::lay_out` lists them below the groups.
     if show_ungrouped || list_grouped {
         for s in &sources {
-            let stays = if matched_ids.contains(&s.id) {
+            let stays = if entry_ids.contains(&s.id) {
+                false
+            } else if matched_ids.contains(&s.id) {
                 list_grouped && !hidden_ids.contains(&s.id)
             } else {
                 show_ungrouped

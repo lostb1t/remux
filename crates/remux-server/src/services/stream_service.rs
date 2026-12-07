@@ -169,6 +169,9 @@ pub(crate) struct StreamService {
     /// Name a group's entry after its stream too
     /// (`stream_groups_name_streams`); read in `load`.
     name_streams: bool,
+    /// Entries each group lists at the top
+    /// (`stream_groups_entries_per_group`); read in `load`.
+    entries_per_group: usize,
     // Populated by resolve()
     group: Option<(Uuid, String, Vec<db::Media>)>,
     stream: Option<db::Media>,
@@ -363,6 +366,7 @@ impl StreamService {
             sort_groups: false,
             list_grouped: false,
             name_streams: false,
+            entries_per_group: 1,
             group: None,
             stream: None,
             streams: vec![],
@@ -395,6 +399,9 @@ impl StreamService {
         self.name_streams = server_config
             .stream_groups_name_streams
             .unwrap_or(false);
+        self.entries_per_group = server_config
+            .stream_groups_entries_per_group
+            .unwrap_or(1) as usize;
         if media.kind == db::MediaKind::StreamGroup {
             if let Ok(Some(mut parent)) = db::Media::get_by_id(
                 &self
@@ -496,6 +503,7 @@ impl StreamService {
             self.show_ungrouped,
             self.list_grouped,
             self.name_streams,
+            self.entries_per_group,
         );
         let streams = if let Some(sf) = user_filter {
             let before = streams.len();

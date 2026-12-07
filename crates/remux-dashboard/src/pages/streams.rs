@@ -424,6 +424,7 @@ pub fn StreamGroupsCard(app_state: AppState) -> Element {
     let mut show_ungrouped = use_signal(|| true);
     let mut list_grouped = use_signal(|| false);
     let mut name_streams = use_signal(|| false);
+    let mut entries_per_group = use_signal(|| 1u32);
     let mut auto_sort_groups = use_signal(|| false);
     let mut base_cfg: Signal<Option<ServerConfiguration>> = use_signal(|| None);
     let mut loading = use_signal(|| true);
@@ -527,6 +528,10 @@ pub fn StreamGroupsCard(app_state: AppState) -> Element {
                     name_streams.set(
                         cfg.stream_groups_name_streams
                             .unwrap_or(false),
+                    );
+                    entries_per_group.set(
+                        cfg.stream_groups_entries_per_group
+                            .unwrap_or(1),
                     );
                     auto_sort_groups.set(
                         cfg.stream_groups_auto_sort
@@ -650,6 +655,42 @@ pub fn StreamGroupsCard(app_state: AppState) -> Element {
                                 saving_setting.set(false);
                             });
                         }
+                    }
+                }
+                div { class: "toggle-row",
+                    div { class: "toggle-row-text",
+                        span { class: "toggle-label", "Entries per group" }
+                        span { class: "toggle-description",
+                            "How many streams each group lists at the top: its first match, then the next ones, named like the group's entry."
+                        }
+                    }
+                    input {
+                        r#type: "number",
+                        class: "select-input",
+                        style: "width:70px",
+                        min: "1",
+                        step: "1",
+                        value: "{entries_per_group}",
+                        disabled: *saving_setting.read(),
+                        onchange: {
+                            let client = app_state.clone();
+                            move |e: Event<FormData>| {
+                                let v = e.value().parse::<u32>().unwrap_or(1).max(1);
+                                entries_per_group.set(v);
+                                let Some(cfg) = base_cfg.peek().clone() else { return };
+                                let updated = ServerConfiguration {
+                                    stream_groups_entries_per_group: Some(v),
+                                    ..cfg
+                                };
+                                base_cfg.set(Some(updated.clone()));
+                                saving_setting.set(true);
+                                let c = client.clone();
+                                spawn(async move {
+                                    let _ = c.execute(UpdateSystemConfiguration { config: updated }).await;
+                                    saving_setting.set(false);
+                                });
+                            }
+                        },
                     }
                 }
                 ToggleRow {

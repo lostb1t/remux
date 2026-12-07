@@ -817,6 +817,11 @@ pub struct ServerConfiguration {
     /// (default false).
     #[default(Some(false))]
     pub stream_groups_name_streams: Option<bool>,
+    /// How many entries each stream group lists at the top: its
+    /// representative, then its next matches in the server sort, named like
+    /// the group's entry (default 1, one entry per group).
+    #[default(Some(1))]
+    pub stream_groups_entries_per_group: Option<u32>,
     /// Rank the stream groups themselves with the media source sort mode, by
     /// the best stream in each. Off keeps the order set on the groups page.
     #[default(Some(false))]

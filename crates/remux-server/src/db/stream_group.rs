@@ -273,12 +273,19 @@ impl StreamGroup {
     /// never stay. When no groups are enabled the original list is returned
     /// unchanged. With `name_streams` a representative keeps its stream's
     /// title after the group's name ([`Self::entry_title`]).
+    ///
+    /// `entries_per_group` above 1 (`stream_groups_entries_per_group`) lists a
+    /// shown group's next matches right after its representative, as
+    /// themselves, named like a group entry, up to that many entries for the
+    /// group. Each such stream is listed once: a later group skips it, and it
+    /// leaves the list below the groups.
     pub async fn filter_sources(
         db: &SqlitePool,
         sources: Vec<Media>,
         show_ungrouped: bool,
         list_grouped: bool,
         name_streams: bool,
+        entries_per_group: usize,
     ) -> Vec<Media> {
         match Self::list_enabled(db).await {
             Ok(enabled) => Self::lay_out(
@@ -287,6 +294,7 @@ impl StreamGroup {
                 show_ungrouped,
                 list_grouped,
                 name_streams,
+                entries_per_group,
             ),
             Err(_) => sources,
         }
@@ -299,6 +307,7 @@ impl StreamGroup {
         show_ungrouped: bool,
         list_grouped: bool,
         name_streams: bool,
+        entries_per_group: usize,
     ) -> Vec<Media> {
         if enabled.is_empty() {
             return sources;
@@ -307,6 +316,8 @@ impl StreamGroup {
         let mut result: Vec<Media> = vec![];
         let mut matched_ids: HashSet<Uuid> = HashSet::new();
         let mut hidden_ids: HashSet<Uuid> = HashSet::new();
+        // Streams listed as a group's later entries, listed nowhere else.
+        let mut entry_ids: HashSet<Uuid> = HashSet::new();
 
         for group in enabled {
             let matching = group.matching(&sources);
@@ -330,12 +341,28 @@ impl StreamGroup {
                 best.title = group.entry_title(&best.title, name_streams);
                 best.group_id = Some(group.id);
                 result.push(best);
+
+                let mut more = entries_per_group.saturating_sub(1);
+                for s in &matching[1..] {
+                    if more == 0 {
+                        break;
+                    }
+                    if !entry_ids.insert(s.id) {
+                        continue;
+                    }
+                    more -= 1;
+                    let mut entry = (*s).clone();
+                    entry.title = group.entry_title(&s.title, true);
+                    result.push(entry);
+                }
             }
         }
 
         if show_ungrouped || list_grouped {
             for s in &sources {
-                let stays = if matched_ids.contains(&s.id) {
+                let stays = if entry_ids.contains(&s.id) {
+                    false
+                } else if matched_ids.contains(&s.id) {
                     list_grouped && !hidden_ids.contains(&s.id)
                 } else {
                     show_ungrouped
@@ -1958,7 +1985,7 @@ mod tests {
         let groups = vec![hd.clone(), uhd.clone(), sd.clone()];
 
         let listed =
-            StreamGroup::lay_out(&groups, sources.clone(), false, false, false);
+            StreamGroup::lay_out(&groups, sources.clone(), false, false, false, 1);
         assert_eq!(
             listed
                 .iter()
@@ -2012,6 +2039,7 @@ mod tests {
                 show_ungrouped,
                 list_grouped,
                 false,
+                1,
             )
             .iter()
             .map(|s| (s.id, s.group_id))
@@ -2050,7 +2078,8 @@ mod tests {
             ],
             "off: a group stands in for its streams, as before"
         );
-        let first = StreamGroup::lay_out(&groups, sources.clone(), true, true, false);
+        let first =
+            StreamGroup::lay_out(&groups, sources.clone(), true, true, false, 1);
         assert_eq!(
             first[0].title,
             hd.display_name(),
@@ -2075,7 +2104,7 @@ mod tests {
         let sources = vec![hd_a.clone(), uhd_a.clone()];
         let groups = vec![hd.clone(), uhd.clone()];
         let titles = |name_streams| {
-            StreamGroup::lay_out(&groups, sources.clone(), true, true, name_streams)
+            StreamGroup::lay_out(&groups, sources.clone(), true, true, name_streams, 1)
                 .into_iter()
                 .map(|s| s.title)
                 .collect::<Vec<_>>()
@@ -2104,6 +2133,75 @@ mod tests {
                     .title
                     .clone(),
             ]
+        );
+    }
+
+    /// "Entries per group": a group lists its next matches after its
+    /// representative, as themselves and named like the group's entry. Each
+    /// such stream is listed once: a later group takes its next match instead,
+    /// and the stream leaves the list below. 1 keeps one entry per group.
+    #[test]
+    fn entries_per_group_lists_a_groups_next_matches_once() {
+        let hd = resolution_group(StreamResolution::R1080p, false);
+        let hd_too = resolution_group(StreamResolution::R1080p, false);
+        let uhd = resolution_group(StreamResolution::R2160p, false);
+        let hd_a = release("Show.S01E01.1080p.WEB-DL.x264-A.mkv");
+        let uhd_a = release("Show.S01E01.2160p.WEB-DL.x265-A.mkv");
+        let hd_b = release("Show.S01E01.1080p.WEB-DL.x264-B.mkv");
+        let hd_c = release("Show.S01E01.1080p.WEB-DL.x264-C.mkv");
+        let uhd_b = release("Show.S01E01.2160p.WEB-DL.x265-B.mkv");
+        let other = release("Show.S01E01.480p.WEB-DL.x264-A.mkv");
+        let sources = vec![
+            hd_a.clone(),
+            uhd_a.clone(),
+            hd_b.clone(),
+            hd_c.clone(),
+            uhd_b.clone(),
+            other.clone(),
+        ];
+        let groups = vec![hd.clone(), hd_too.clone(), uhd.clone()];
+        let layout = |entries| {
+            StreamGroup::lay_out(&groups, sources.clone(), true, true, false, entries)
+        };
+        let ids = |listed: &[Media]| {
+            listed
+                .iter()
+                .map(|s| (s.id, s.group_id))
+                .collect::<Vec<_>>()
+        };
+
+        let two = layout(2);
+        assert_eq!(
+            ids(&two),
+            vec![
+                (hd_a.id, Some(hd.id)),
+                (hd_b.id, None),
+                (hd_a.id, Some(hd_too.id)),
+                (hd_c.id, None),
+                (uhd_a.id, Some(uhd.id)),
+                (uhd_b.id, None),
+                (hd_a.id, None),
+                (uhd_a.id, None),
+                (other.id, None),
+            ],
+            "each group's next match after it, each once; they leave the list below"
+        );
+        assert_eq!(two[1].title, hd.entry_title(&hd_b.title, true));
+        assert_eq!(ids(&layout(1)), ids(&layout(0)), "0 counts as 1");
+        assert_eq!(
+            ids(&layout(1)),
+            vec![
+                (hd_a.id, Some(hd.id)),
+                (hd_a.id, Some(hd_too.id)),
+                (uhd_a.id, Some(uhd.id)),
+                (hd_a.id, None),
+                (uhd_a.id, None),
+                (hd_b.id, None),
+                (hd_c.id, None),
+                (uhd_b.id, None),
+                (other.id, None),
+            ],
+            "1: one entry per group, as before"
         );
     }
 

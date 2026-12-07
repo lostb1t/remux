@@ -2536,6 +2536,9 @@ async fn item_for_user(
     let name_streams = server_config
         .stream_groups_name_streams
         .unwrap_or(false);
+    let entries_per_group = server_config
+        .stream_groups_entries_per_group
+        .unwrap_or(1) as usize;
     let encoding_cfg = db::Settings::get_encoding_config(
         &state
             .ctx
@@ -2861,6 +2864,7 @@ async fn item_for_user(
             show_ungrouped,
             list_grouped,
             name_streams,
+            entries_per_group,
         )
         .await;
         let filtered = if let Some(ref sf) = user_stream_filter {
@@ -3011,6 +3015,7 @@ async fn item_for_user(
             show_ungrouped,
             list_grouped,
             name_streams,
+            entries_per_group,
         )
         .await;
         let filtered = if let Some(ref sf) = user_stream_filter {
