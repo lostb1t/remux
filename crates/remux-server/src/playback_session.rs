@@ -644,15 +644,6 @@ impl PlaybackSessionManager {
                 ps.as_ref()
                     .map(|s| s.item_id)
             });
-        // Nobody left to show the subtitles to: stop reading the source for them.
-        if let Some(item_id) = item_id
-            && !self
-                .sessions
-                .iter()
-                .any(|s| s.item_id == item_id)
-        {
-            crate::api::subtitles::cancel_subtitle_extractions(item_id).await;
-        }
         let final_ticks = data
             .position_ticks
             .or_else(|| {
