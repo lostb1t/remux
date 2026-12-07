@@ -6,7 +6,7 @@ use remux_sdks::remux::{
     language_label, normalize_lang_code,
 };
 use sqlx::SqlitePool;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 use crate::{
@@ -263,10 +263,18 @@ impl StreamGroup {
         sources: Vec<Media>,
         show_ungrouped: bool,
     ) -> Vec<Media> {
-        let enabled = match Self::list_enabled(db).await {
-            Ok(g) => g,
-            Err(_) => return sources,
-        };
+        match Self::list_enabled(db).await {
+            Ok(enabled) => Self::lay_out(&enabled, sources, show_ungrouped),
+            Err(_) => sources,
+        }
+    }
+
+    /// [`Self::filter_sources`] with the enabled groups already loaded.
+    pub fn lay_out(
+        enabled: &[StreamGroup],
+        sources: Vec<Media>,
+        show_ungrouped: bool,
+    ) -> Vec<Media> {
         if enabled.is_empty() {
             return sources;
         }
@@ -274,22 +282,8 @@ impl StreamGroup {
         let mut result: Vec<Media> = vec![];
         let mut matched_ids: HashSet<Uuid> = HashSet::new();
 
-        for group in &enabled {
-            let matching: Vec<&Media> = sources
-                .iter()
-                .filter(|s| {
-                    s.stream_info
-                        .as_ref()
-                        .map_or(false, |info| {
-                            group.match_outcome_with_runtime(
-                                info,
-                                s.probe_data
-                                    .as_ref(),
-                                s.runtime,
-                            ) == MatchOutcome::Match
-                        })
-                })
-                .collect();
+        for group in enabled {
+            let matching = group.matching(&sources);
 
             if matching.is_empty() {
                 continue;
@@ -319,6 +313,60 @@ impl StreamGroup {
         }
 
         result
+    }
+
+    /// The streams among `sources` this group matches, in `sources` order.
+    fn matching<'a>(&self, sources: &'a [Media]) -> Vec<&'a Media> {
+        sources
+            .iter()
+            .filter(|s| {
+                s.stream_info
+                    .as_ref()
+                    .map_or(false, |info| {
+                        self.match_outcome_with_runtime(
+                            info,
+                            s.probe_data
+                                .as_ref(),
+                            s.runtime,
+                        ) == MatchOutcome::Match
+                    })
+            })
+            .collect()
+    }
+
+    /// For each listed group, the streams a probe of its representative falls
+    /// back to, as an explicit pick of the group gets them
+    /// (`StreamService::resolve_stream_group`): the group's own matches, then
+    /// those of each later enabled group, in `sources` order (best first when
+    /// `sources` is ranked), each stream once. Auto-play plays the first
+    /// listed representative, so without this a dead one has nothing to fall
+    /// back to: the list holds one stream per group.
+    pub fn fallback_pools(
+        enabled: &[StreamGroup],
+        sources: &[Media],
+    ) -> HashMap<Uuid, Vec<Media>> {
+        let per_group: Vec<(&StreamGroup, Vec<&Media>)> = enabled
+            .iter()
+            .map(|group| (group, group.matching(sources)))
+            .collect();
+        let mut pools = HashMap::new();
+        for (i, (group, matching)) in per_group
+            .iter()
+            .enumerate()
+        {
+            if group.hidden || matching.is_empty() {
+                continue;
+            }
+            let mut seen: HashSet<Uuid> = HashSet::new();
+            let pool: Vec<Media> = per_group[i..]
+                .iter()
+                .flat_map(|(_, streams)| streams)
+                .filter(|s| seen.insert(s.id))
+                .map(|s| (*s).clone())
+                .collect();
+            pools.insert(group.id, pool);
+        }
+        pools
     }
 }
 
@@ -1830,6 +1878,74 @@ mod tests {
         let unknown = stream_media(None);
         let known = stream_media(Some("Movie.2024.1080p.WEBRip.mkv"));
         assert!(known.quality_weight() > unknown.quality_weight());
+    }
+
+    /// A group by resolution, with its own id so pools can be looked up.
+    fn resolution_group(resolution: StreamResolution, hidden: bool) -> StreamGroup {
+        StreamGroup {
+            id: Uuid::new_v4(),
+            name: format!("{resolution:?}"),
+            filter: StreamFilter {
+                match_mode: FilterMatchMode::All,
+                rules: vec![StreamRule::Resolution {
+                    op: SetOp::In,
+                    values: vec![resolution],
+                }],
+            },
+            priority: 0,
+            enabled: true,
+            hidden,
+            created_at: String::new(),
+        }
+    }
+
+    fn release(filename: &str) -> Media {
+        Media {
+            id: Uuid::new_v4(),
+            stream_info: Some(info(filename)),
+            ..Default::default()
+        }
+    }
+
+    /// Auto-play plays a group's representative; a dead one must fall back as
+    /// an explicit pick of the group does (#910): the group's other streams,
+    /// then each later group's, best first, each once. A hidden group lists no
+    /// representative, so it has no pool of its own.
+    #[test]
+    fn a_group_falls_back_to_its_streams_then_later_groups() {
+        let hd = resolution_group(StreamResolution::R1080p, false);
+        let uhd = resolution_group(StreamResolution::R2160p, false);
+        let sd = resolution_group(StreamResolution::R720p, true);
+        let hd_a = release("Show.S01E01.1080p.WEB-DL.x264-A.mkv");
+        let uhd_a = release("Show.S01E01.2160p.WEB-DL.x265-A.mkv");
+        let hd_b = release("Show.S01E01.1080p.WEB-DL.x264-B.mkv");
+        let sd_a = release("Show.S01E01.720p.WEB-DL.x264-A.mkv");
+        let sources = vec![hd_a.clone(), uhd_a.clone(), hd_b.clone(), sd_a.clone()];
+        let groups = vec![hd.clone(), uhd.clone(), sd.clone()];
+
+        let listed = StreamGroup::lay_out(&groups, sources.clone(), false);
+        assert_eq!(
+            listed
+                .iter()
+                .map(|s| s.id)
+                .collect::<Vec<_>>(),
+            vec![hd_a.id, uhd_a.id],
+            "one representative per shown group"
+        );
+
+        let pools = StreamGroup::fallback_pools(&groups, &sources);
+        let ids = |group: &StreamGroup| {
+            pools
+                .get(&group.id)
+                .map(|pool| {
+                    pool.iter()
+                        .map(|s| s.id)
+                        .collect::<Vec<_>>()
+                })
+        };
+        assert_eq!(ids(&hd), Some(vec![hd_a.id, hd_b.id, uhd_a.id, sd_a.id]));
+        assert_eq!(ids(&uhd), Some(vec![uhd_a.id, sd_a.id]));
+        assert_eq!(ids(&sd), None);
     }
 
     fn group_with(rules: Vec<StreamRule>, match_mode: FilterMatchMode) -> StreamGroup {

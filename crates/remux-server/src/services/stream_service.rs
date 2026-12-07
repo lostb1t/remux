@@ -128,6 +128,9 @@ pub(crate) struct StreamService {
     group: Option<(Uuid, String, Vec<db::Media>)>,
     stream: Option<db::Media>,
     pub streams: Vec<db::Media>,
+    /// Per listed stream group, what a probe of its representative falls back
+    /// to when auto-play picked it (see `StreamGroup::fallback_pools`).
+    group_pools: std::collections::HashMap<Uuid, Vec<db::Media>>,
 }
 
 fn quality_ordered_probe_pool(streams: &[db::Media]) -> Vec<db::Media> {
@@ -305,6 +308,7 @@ impl StreamService {
             group: None,
             stream: None,
             streams: vec![],
+            group_pools: Default::default(),
         }
     }
 
@@ -395,15 +399,14 @@ impl StreamService {
         let raw = self
             .ranked(raw, ranking, prefs)
             .await;
-        let streams = db::StreamGroup::filter_sources(
+        let groups = db::StreamGroup::list_enabled(
             &self
                 .ctx
                 .db,
-            raw,
-            self.show_ungrouped,
         )
-        .await;
-        let streams = if let Some(sf) = self
+        .await
+        .unwrap_or_default();
+        let user_filter = self
             .stream_filter
             .as_ref()
             .filter(|sf| {
@@ -412,7 +415,18 @@ impl StreamService {
             })
             .filter(|_| {
                 matches!(root_kind, db::MediaKind::Movie | db::MediaKind::Episode)
-            }) {
+            });
+        // What a listed group falls back to, from the same streams the list is
+        // made of: a stream the user's filter removes is never probed either.
+        self.group_pools = match user_filter {
+            Some(sf) => db::StreamGroup::fallback_pools(
+                &groups,
+                &db::apply_stream_filter(sf, raw.clone()),
+            ),
+            None => db::StreamGroup::fallback_pools(&groups, &raw),
+        };
+        let streams = db::StreamGroup::lay_out(&groups, raw, self.show_ungrouped);
+        let streams = if let Some(sf) = user_filter {
             let before = streams.len();
             let filtered = db::apply_stream_filter(sf, streams);
             debug!(
@@ -829,6 +843,30 @@ impl StreamService {
             .unwrap_or(&[])
     }
 
+    /// What a probe of `stream` falls back to, and whether only streams of its
+    /// resolution may stand in. A group representative auto-play picked falls
+    /// back as an explicit pick of its group does: the group's streams, then
+    /// each later group's, whatever their resolution. Anything else uses the
+    /// selection's pool.
+    fn fallback_for<'a>(
+        &'a self,
+        stream: &db::Media,
+        probe_pool: &'a [db::Media],
+        restrict_resolution: bool,
+        specific_requested: bool,
+    ) -> (&'a [db::Media], bool) {
+        match stream
+            .group_id
+            .filter(|_| !specific_requested)
+            .and_then(|gid| {
+                self.group_pools
+                    .get(&gid)
+            }) {
+            Some(pool) => (pool.as_slice(), false),
+            None => (probe_pool, restrict_resolution),
+        }
+    }
+
     /// Partition `self.streams` into candidate/probe lists and compute selection flags.
     pub(crate) fn select_streams(&self) -> StreamSelection {
         let all_streams = self
@@ -975,6 +1013,12 @@ impl StreamService {
         } else {
             limits.timeout
         };
+        let (pool, restrict_resolution) = self.fallback_for(
+            &first,
+            &sel.probe_pool,
+            sel.restrict_resolution,
+            sel.specific_requested,
+        );
         let (_, effective, _) = probe_stream(
             &first,
             url,
@@ -982,8 +1026,8 @@ impl StreamService {
             timeout,
             limits.auto_next,
             limits.max_retries,
-            &sel.probe_pool,
-            sel.restrict_resolution,
+            pool,
+            restrict_resolution,
             port,
             &self
                 .ctx
@@ -1130,6 +1174,12 @@ impl StreamService {
             } else {
                 timeout
             };
+            let (pool, restrict_resolution) = self.fallback_for(
+                &stream,
+                &sel.probe_pool,
+                sel.restrict_resolution,
+                sel.specific_requested,
+            );
             let probed = probe_stream(
                 &stream,
                 url_opt,
@@ -1137,8 +1187,8 @@ impl StreamService {
                 timeout_secs,
                 auto_next,
                 max_retries,
-                &sel.probe_pool,
-                sel.restrict_resolution,
+                pool,
+                restrict_resolution,
                 port,
                 &self
                     .ctx
@@ -2903,6 +2953,60 @@ mod tests {
             selection.probe_pool[0].id, high_quality.id,
             "probe fallback must try the higher-quality candidate first, not just the first in DB order"
         );
+    }
+
+    /// Auto-play probes a group representative against its group's pool,
+    /// whatever the resolution (#910); a version the client picked keeps the
+    /// selection's pool.
+    #[tokio::test]
+    async fn an_auto_played_group_falls_back_within_its_group() {
+        use crate::integration_test::{authenticated_server, insert_test_source};
+        let (_server, guard, _token) = authenticated_server().await;
+        let ctx = &guard.0;
+        let group = uuid::Uuid::new_v4();
+        let mut representative = insert_test_source(ctx).await;
+        representative.group_id = Some(group);
+        let sibling = insert_test_source(ctx).await;
+        let item_id = uuid::Uuid::new_v4();
+        let mut service = StreamService::new(StreamServiceConfig {
+            ctx: ctx.clone(),
+            item_id,
+            requested_id: None,
+            show_ungrouped: false,
+            stream_filter: None,
+            user_id: None,
+        });
+        service.streams = vec![representative.clone()];
+        service.group_pools = [(group, vec![representative.clone(), sibling.clone()])]
+            .into_iter()
+            .collect();
+
+        let sel = service.select_streams();
+        assert!(!sel.specific_requested);
+        let (pool, restrict) = service.fallback_for(
+            &representative,
+            &sel.probe_pool,
+            sel.restrict_resolution,
+            sel.specific_requested,
+        );
+        assert_eq!(
+            pool.iter()
+                .map(|s| s.id)
+                .collect::<Vec<_>>(),
+            vec![representative.id, sibling.id]
+        );
+        assert!(!restrict, "a group falls back across resolutions");
+
+        let (pool, restrict) =
+            service.fallback_for(&representative, &sel.probe_pool, true, true);
+        assert_eq!(
+            pool.iter()
+                .map(|s| s.id)
+                .collect::<Vec<_>>(),
+            vec![representative.id],
+            "a specific request keeps the selection's pool"
+        );
+        assert!(restrict);
     }
 
     /// With stream groups on, the initial PlaybackInfo lists one representative
