@@ -737,7 +737,7 @@ pub struct ServerConfiguration {
     #[default(None)]
     pub database_backup_path: Option<String>,
     /// How many database backups the Backup Database task keeps (at least 1).
-    #[default(Some(7))]
+    #[default(Some(3))]
     pub database_backup_keep: Option<i32>,
     #[default(Some(false))]
     pub is_startup_wizard_completed: Option<bool>,
@@ -6365,6 +6365,18 @@ impl Endpoint for PublicSystemInfo {
 
     fn path(&self) -> String {
         "/system/info/public".into()
+    }
+}
+
+/// `GET /system/info`. `ProgramDataPath` is filled for admins only.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct GetSystemInfo;
+
+impl Endpoint for GetSystemInfo {
+    type Output = SystemInfo;
+
+    fn path(&self) -> String {
+        "/system/info".into()
     }
 }
 
