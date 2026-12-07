@@ -99,9 +99,45 @@ pub(crate) struct DefaultStreamPrefs<'a> {
     pub remembered_audio: Option<i64>,
     pub remembered_subtitle: Option<i64>,
     pub remembered_languages: &'a remux_sdks::remux::RememberedLanguages,
-    /// The torrent info hash the user last got another episode of this
-    /// season from; its release ranks first among equally fit sources.
-    pub season_release: Option<&'a str>,
+    /// What the user last got another episode of the show from; a source
+    /// that continues it ranks first among equally fit sources.
+    pub continuation: Continuation<'a>,
+}
+
+/// What the user last got another episode of the show from: the add-on's
+/// `bingeGroup` (per series) and, for add-ons that send none, the torrent
+/// info hash (per season).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Continuation<'a> {
+    pub binge_group: Option<&'a str>,
+    pub info_hash: Option<&'a str>,
+}
+
+impl Continuation<'_> {
+    /// Whether `source` continues it: same binge group when the source has
+    /// one, else same torrent.
+    pub fn continued_by(&self, source: &db::Media) -> bool {
+        let Some(si) = source
+            .stream_info
+            .as_ref()
+        else {
+            return false;
+        };
+        match si
+            .binge_group
+            .as_deref()
+            .filter(|group| !group.is_empty())
+        {
+            Some(group) => self.binge_group == Some(group),
+            None => self
+                .info_hash
+                .zip(
+                    si.torrent_info_hash
+                        .as_deref(),
+                )
+                .is_some_and(|(season, own)| season.eq_ignore_ascii_case(own)),
+        }
+    }
 }
 
 pub(crate) struct StreamServiceConfig {
@@ -279,17 +315,8 @@ impl StreamService {
         let extraction = Self::subtitle_extraction_by_id(db, sources).await;
         let same_release = |source: &db::Media| {
             prefs
-                .season_release
-                .zip(
-                    source
-                        .stream_info
-                        .as_ref()
-                        .and_then(|si| {
-                            si.torrent_info_hash
-                                .as_deref()
-                        }),
-                )
-                .is_some_and(|(season, own)| season.eq_ignore_ascii_case(own))
+                .continuation
+                .continued_by(source)
         };
         Self::rank_sources(sources, ranking, same_release, |source| {
             let allow_subtitle_extraction = extraction
@@ -2343,7 +2370,7 @@ mod tests {
             remembered_audio: None,
             remembered_subtitle: None,
             remembered_languages: &Default::default(),
-            season_release: None,
+            continuation: Default::default(),
         };
         let ranking = SourceRankingContext {
             mode: remux_sdks::remux::SortMediaSourcesMode::Compatibility,
@@ -2412,7 +2439,7 @@ mod tests {
             remembered_audio: None,
             remembered_subtitle: None,
             remembered_languages: &Default::default(),
-            season_release: None,
+            continuation: Default::default(),
         };
         let ranking = SourceRankingContext {
             mode: remux_sdks::remux::SortMediaSourcesMode::Compatibility,
@@ -2496,7 +2523,7 @@ mod tests {
             remembered_audio: None,
             remembered_subtitle: None,
             remembered_languages: &Default::default(),
-            season_release: None,
+            continuation: Default::default(),
         };
         let candidates = vec![low.clone(), high.clone()];
         let order = async |candidates: Vec<db::Media>, ranking| {
@@ -2548,11 +2575,12 @@ mod tests {
         );
     }
 
-    /// An episode from the torrent the user got another episode of the
-    /// season from ranks first among sources that fit, are ready and cost
-    /// alike, but never above a ready one, and not in Quality mode.
+    /// A source that continues what the user got another episode from (its
+    /// binge group, else its torrent) ranks first among sources that fit, are
+    /// ready and cost alike, but never above a ready one, and not in Quality
+    /// mode.
     #[tokio::test]
-    async fn rank_media_sources_keeps_a_season_on_one_torrent() {
+    async fn rank_media_sources_keeps_a_show_on_one_release() {
         use crate::integration_test::{authenticated_server, insert_test_source};
 
         let (_server, guard, _token) = authenticated_server().await;
@@ -2588,7 +2616,7 @@ mod tests {
         let user_cfg = api::UserConfiguration::default();
         let order = async |mut sources: Vec<db::Media>,
                            ranking: SourceRankingContext<'_>,
-                           season_release: Option<&str>| {
+                           continuation: Continuation<'_>| {
             let prefs = DefaultStreamPrefs {
                 user_cfg: &user_cfg,
                 server_metadata_language: None,
@@ -2598,7 +2626,7 @@ mod tests {
                 remembered_audio: None,
                 remembered_subtitle: None,
                 remembered_languages: &Default::default(),
-                season_release,
+                continuation,
             };
             StreamService::rank_media_sources(&ctx.db, &mut sources, ranking, prefs)
                 .await;
@@ -2608,14 +2636,18 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let both = vec![other.clone(), pack.clone()];
+        let hash = |info_hash| Continuation {
+            binge_group: None,
+            info_hash: Some(info_hash),
+        };
 
         assert_eq!(
-            order(both.clone(), ranking, None).await,
+            order(both.clone(), ranking, Default::default()).await,
             vec![other.id, pack.id],
             "without a season pick the better release wins"
         );
         assert_eq!(
-            order(both.clone(), ranking, Some("bbbb")).await,
+            order(both.clone(), ranking, hash("bbbb")).await,
             vec![pack.id, other.id],
             "the season's torrent wins among sources that play alike"
         );
@@ -2624,7 +2656,7 @@ mod tests {
             ..ranking
         };
         assert_eq!(
-            order(both.clone(), addon_order, Some("bbbb")).await,
+            order(both.clone(), addon_order, hash("bbbb")).await,
             vec![pack.id, other.id],
             "addon order also keeps the season's torrent"
         );
@@ -2633,7 +2665,7 @@ mod tests {
             ..ranking
         };
         assert_eq!(
-            order(both.clone(), quality, Some("bbbb")).await,
+            order(both.clone(), quality, hash("bbbb")).await,
             vec![other.id, pack.id],
             "quality mode ranks the source alone"
         );
@@ -2645,9 +2677,35 @@ mod tests {
             .unwrap()
             .service_cached = Some(true);
         assert_eq!(
-            order(vec![pack.clone(), cached.clone()], ranking, Some("bbbb")).await,
+            order(vec![pack.clone(), cached.clone()], ranking, hash("bbbb")).await,
             vec![cached.id, pack.id],
             "a ready release still beats the season's torrent"
+        );
+
+        let grouped = |mut media: db::Media, group: &str| {
+            media
+                .stream_info
+                .as_mut()
+                .unwrap()
+                .binge_group = Some(group.to_string());
+            media
+        };
+        let other = grouped(other, "addon|1080p|GROUP");
+        let pack = grouped(pack, "addon|720p|OTHER");
+        let both = vec![other.clone(), pack.clone()];
+        let group = |binge_group| Continuation {
+            binge_group: Some(binge_group),
+            info_hash: Some("bbbb"),
+        };
+        assert_eq!(
+            order(both.clone(), ranking, group("addon|720p|OTHER")).await,
+            vec![pack.id, other.id],
+            "the series' binge group wins among sources that play alike"
+        );
+        assert_eq!(
+            order(both.clone(), ranking, group("addon|2160p|NEW")).await,
+            vec![other.id, pack.id],
+            "a source with a binge group matches on it, not on its torrent"
         );
     }
 

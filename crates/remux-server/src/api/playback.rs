@@ -63,8 +63,8 @@ struct SourceExtras {
     /// probe fallback. Recorded for the source that plays so every playback
     /// endpoint serves the stream this answer describes.
     effective_stream_id: Uuid,
-    /// The torrent the probed stream is a file of.
-    effective_release: Option<String>,
+    /// The release the probed stream is from.
+    effective_release: Release,
     /// Background extraction to start if this ends up the source that plays.
     /// Never started for the other candidates: on a remote source it reads
     /// the whole file.
@@ -226,10 +226,14 @@ struct SourceSelection {
     saved_languages: remux_sdks::remux::RememberedLanguages,
     /// The user's bitrate limit, which caps any device's.
     bitrate_limit: Option<i64>,
-    /// The item's season, when it is an episode.
+    /// The item's series and season, when it is an episode.
+    series_id: Option<Uuid>,
     season_id: Option<Uuid>,
+    /// The add-on binge group the user was last given another episode of the
+    /// series from.
+    binge_group: Option<String>,
     /// The torrent the user was last given another episode of the season
-    /// from.
+    /// from, for add-ons that send no binge group.
     season_release: Option<String>,
 }
 
@@ -249,13 +253,20 @@ impl SourceSelection {
             .flatten();
         let (saved_audio, saved_subtitle, saved_languages) =
             load_saved_selections(db, &user.id, item.as_ref()).await;
-        let season_id = item
+        let (series_id, season_id) = item
             .filter(|item| item.kind == db::MediaKind::Episode)
-            .and_then(|item| item.parent_id);
-        let season_release = season_id.and_then(|season| {
+            .map(|item| (item.grandparent_id, item.parent_id))
+            .unwrap_or_default();
+        let remembered = |key: String| {
             ctx.store
-                .get::<String>(crate::store_keys::season_release(user.id, season))
-                .map(|hash| hash.to_string())
+                .get::<String>(key)
+                .map(|value| value.to_string())
+        };
+        let binge_group = series_id.and_then(|series| {
+            remembered(crate::store_keys::series_binge_group(user.id, series))
+        });
+        let season_release = season_id.and_then(|season| {
+            remembered(crate::store_keys::season_release(user.id, season))
         });
         Self {
             sort_mode: probe_cfg
@@ -288,20 +299,32 @@ impl SourceSelection {
             saved_subtitle,
             saved_languages,
             bitrate_limit: user.bitrate_limit(),
+            series_id,
             season_id,
+            binge_group,
             season_release,
         }
     }
 
-    /// Keeps the torrent the user was given this episode from (`hash`) as the
-    /// one the season's other episodes rank first, for a week.
-    fn remember_release(&self, ctx: &crate::AppContext, hash: Option<&str>) {
-        if let (Some(season), Some(hash)) = (self.season_id, hash) {
+    /// Keeps what the user was given this episode from as what the show's
+    /// other episodes rank first, for a week: the add-on's binge group for
+    /// the series and the torrent for the season.
+    fn remember_release(&self, ctx: &crate::AppContext, release: &Release) {
+        let ttl = std::time::Duration::from_secs(7 * 24 * 3600);
+        if let (Some(series), Some(group)) = (self.series_id, &release.binge_group) {
+            ctx.store
+                .save(
+                    crate::store_keys::series_binge_group(self.user_id, series),
+                    group.clone(),
+                    ttl,
+                );
+        }
+        if let (Some(season), Some(hash)) = (self.season_id, &release.info_hash) {
             ctx.store
                 .save(
                     crate::store_keys::season_release(self.user_id, season),
-                    hash.to_string(),
-                    std::time::Duration::from_secs(7 * 24 * 3600),
+                    hash.clone(),
+                    ttl,
                 );
         }
     }
@@ -365,9 +388,14 @@ impl SourceSelection {
             remembered_audio: self.saved_audio,
             remembered_subtitle: self.saved_subtitle,
             remembered_languages: &self.saved_languages,
-            season_release: self
-                .season_release
-                .as_deref(),
+            continuation: crate::services::Continuation {
+                binge_group: self
+                    .binge_group
+                    .as_deref(),
+                info_hash: self
+                    .season_release
+                    .as_deref(),
+            },
         }
     }
 }
@@ -1103,7 +1131,7 @@ async fn items_playbackinfo_inner(
             external_subtitles,
             stream_id: stream.id,
             effective_stream_id: effective_stream.id,
-            effective_release: torrent_info_hash(&effective_stream).map(str::to_string),
+            effective_release: Release::of(&effective_stream),
             subtitle_prefetch,
         });
         media_sources.push(source);
@@ -1178,12 +1206,7 @@ async fn items_playbackinfo_inner(
             extras.stream_id,
             extras.effective_stream_id,
         );
-        selection.remember_release(
-            &state.ctx,
-            extras
-                .effective_release
-                .as_deref(),
-        );
+        selection.remember_release(&state.ctx, &extras.effective_release);
     }
     if let Some(prefetch) = source_extras
         .get_mut(selected_idx)
@@ -1466,7 +1489,7 @@ async fn download_source(
         .probe_first(ranking, prefs)
         .await?
         .ok_or_else(|| anyhow!("no source is ready for download: {id}"))?;
-    selection.remember_release(ctx, torrent_info_hash(&source));
+    selection.remember_release(ctx, &Release::of(&source));
     ctx.store
         .save(
             pick_key,
@@ -1476,13 +1499,35 @@ async fn download_source(
     Ok(source)
 }
 
-/// The torrent `source` is a file of, if known.
-fn torrent_info_hash(source: &db::Media) -> Option<&str> {
-    source
-        .stream_info
-        .as_ref()?
-        .torrent_info_hash
-        .as_deref()
+/// What a source continues from: the add-on's binge group and the torrent
+/// it is a file of, where known.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Release {
+    binge_group: Option<String>,
+    info_hash: Option<String>,
+}
+
+impl Release {
+    fn of(source: &db::Media) -> Self {
+        let si = source
+            .stream_info
+            .as_ref();
+        let non_empty = |value: Option<&String>| {
+            value
+                .filter(|value| !value.is_empty())
+                .cloned()
+        };
+        Self {
+            binge_group: non_empty(si.and_then(|si| {
+                si.binge_group
+                    .as_ref()
+            })),
+            info_hash: non_empty(si.and_then(|si| {
+                si.torrent_info_hash
+                    .as_ref()
+            })),
+        }
+    }
 }
 
 /// A debrid release the service doesn't hold yet.
@@ -2438,11 +2483,12 @@ mod tests {
         insert_test_source_with_external_subtitle, new_test_server,
     };
 
-    /// The torrent one episode was served from is what the season's other
-    /// episodes rank first for that user, and only for them.
+    /// The binge group one episode was served from is what the series' other
+    /// episodes rank first, and its torrent what the season's other episodes
+    /// rank first, for that user only.
     #[tokio::test]
-    async fn selection_remembers_the_torrent_per_user_and_season() {
-        use super::SourceSelection;
+    async fn selection_remembers_the_release_per_user_series_and_season() {
+        use super::{Release, SourceSelection};
         use crate::{db, integration_test::seed_episode};
 
         let (_server, guard, _token) = authenticated_server().await;
@@ -2452,16 +2498,34 @@ mod tests {
             .unwrap()
             .unwrap();
         let first = seed_episode(ctx).await;
-        let mut second = db::Media {
-            title: "The Detail".into(),
+        let episode = |parent_id, idx, parent_idx| db::Media {
+            title: format!("Episode {parent_idx}x{idx}"),
             kind: db::MediaKind::Episode,
-            parent_id: first.parent_id,
+            parent_id,
             grandparent_id: first.grandparent_id,
-            idx: Some(2),
-            parent_idx: Some(1),
+            idx: Some(idx),
+            parent_idx: Some(parent_idx),
             ..Default::default()
         };
+        let mut second = episode(first.parent_id, 2, 1);
         second
+            .save(&ctx.db)
+            .await
+            .unwrap();
+        let mut season_two = db::Media {
+            title: "Season 2".into(),
+            kind: db::MediaKind::Season,
+            parent_id: first.grandparent_id,
+            grandparent_id: first.grandparent_id,
+            idx: Some(2),
+            ..Default::default()
+        };
+        season_two
+            .save(&ctx.db)
+            .await
+            .unwrap();
+        let mut next_season = episode(Some(season_two.id), 1, 2);
+        next_season
             .save(&ctx.db)
             .await
             .unwrap();
@@ -2470,38 +2534,72 @@ mod tests {
         let load = async |user: &db::User, id| {
             SourceSelection::load(ctx, user, id, None, &cfg, Default::default()).await
         };
+        let release = Release {
+            binge_group: Some("addon|1080p|GROUP".into()),
+            info_hash: Some("abc123".into()),
+        };
 
         assert_eq!(
             load(&user, second.id)
                 .await
-                .season_release,
-            None
+                .prefs(None, None)
+                .continuation,
+            Default::default()
         );
         load(&user, first.id)
             .await
-            .remember_release(ctx, Some("abc123"));
+            .remember_release(ctx, &release);
+        let continuation = |selection: &SourceSelection| {
+            let prefs = selection.prefs(None, None);
+            (
+                prefs
+                    .continuation
+                    .binge_group
+                    .map(str::to_string),
+                prefs
+                    .continuation
+                    .info_hash
+                    .map(str::to_string),
+            )
+        };
         assert_eq!(
-            load(&user, second.id)
-                .await
-                .prefs(None, None)
-                .season_release,
-            Some("abc123"),
-            "a sibling ranks the season's torrent first"
+            continuation(&load(&user, second.id).await),
+            (
+                release
+                    .binge_group
+                    .clone(),
+                release
+                    .info_hash
+                    .clone()
+            ),
+            "a sibling continues the group and the season's torrent"
+        );
+        assert_eq!(
+            continuation(&load(&user, next_season.id).await),
+            (
+                release
+                    .binge_group
+                    .clone(),
+                None
+            ),
+            "the next season continues the group, not the pack"
         );
         let other_user = db::User {
             id: uuid::Uuid::new_v4(),
             ..user.clone()
         };
         assert_eq!(
-            load(&other_user, second.id)
-                .await
-                .season_release,
-            None
+            continuation(&load(&other_user, second.id).await),
+            (None, None)
         );
 
         let selection = load(&user, movie.id).await;
-        selection.remember_release(ctx, Some("abc123"));
-        assert_eq!(selection.season_id, None, "a movie has no season");
+        selection.remember_release(ctx, &release);
+        assert_eq!(
+            (selection.series_id, selection.season_id),
+            (None, None),
+            "a movie has no series"
+        );
     }
 
     #[tokio::test]

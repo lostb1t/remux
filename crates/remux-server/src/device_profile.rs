@@ -989,7 +989,7 @@ pub struct MediaSourceSortKey {
     plausibility_before_cost: u8,
     cost: u8,
     plausibility_after_cost: u8,
-    /// From the torrent the user got another episode of the season from.
+    /// Continues the release the user got another episode of the show from.
     same_release: bool,
     resolution: u8,
     /// Ties on resolution go to the source the screen can show as is.
@@ -1004,10 +1004,11 @@ pub struct MediaSourceSortKey {
 }
 
 impl MediaSourceSortKey {
-    /// Ranks a source from the torrent the user got another episode of the
-    /// season from above the others with the same fit, readiness and cost, so
-    /// a season plays (and downloads) from one pack. Quality mode ranks pure
-    /// source quality and leaves it out.
+    /// Ranks a source that continues the release the user got another
+    /// episode of the show from (same binge group, else same torrent) above
+    /// the others with the same fit, readiness and cost, so a show plays (and
+    /// downloads) from one release. Quality mode ranks pure source quality
+    /// and leaves it out.
     pub fn with_same_release(
         mut self,
         mode: SortMediaSourcesMode,
