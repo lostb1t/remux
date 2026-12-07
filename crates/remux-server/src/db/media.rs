@@ -11117,6 +11117,17 @@ const FOR_YOU_PRIOR_VOTES: f64 = 100.0;
 /// How many people (or studios) a `ForYou` taste keeps by default; genre
 /// mode keeps as many actors and directors to ask a match to share.
 const FOR_YOU_TOP_PEOPLE: usize = 12;
+/// How many genres a `ForYou` taste keeps by default (at most, in mixed
+/// mode).
+const FOR_YOU_TOP_GENRES: usize = 4;
+/// The dimensions a title seed, and a mixed `ForYou` taste, rank by.
+const FOR_YOU_ATTRIBUTE_DIMENSIONS: [sdks::remux::ForYouDimension; 5] = [
+    sdks::remux::ForYouDimension::Genre,
+    sdks::remux::ForYouDimension::Actor,
+    sdks::remux::ForYouDimension::Director,
+    sdks::remux::ForYouDimension::Writer,
+    sdks::remux::ForYouDimension::Studio,
+];
 /// Weight of the `ForYou` popularity prior, `ln(1 + popularity)`.
 const FOR_YOU_POPULARITY_WEIGHT: f64 = 0.02;
 /// A favorite shapes the `ForYou` taste this many times as much as a play.
@@ -11159,7 +11170,9 @@ impl ForYouParams {
         // A genre is shared by thousands of titles and a person by a handful,
         // so genres keep fewer attributes and ask for two in common. A wide
         // seed pool dilutes a single play; keeping a dozen people lets it
-        // widen the taste rather than narrow it to the few strongest.
+        // widen the taste rather than narrow it to the few strongest. Mixed
+        // keeps that many of each dimension and needs one person in common
+        // (see `for_you_pool`); the other dimensions then rank its matches.
         let genre = matches!(dimension, D::Genre);
         Some(Self {
             dimension: *dimension,
@@ -11168,7 +11181,11 @@ impl ForYouParams {
                 .max(1) as usize,
             window_days: window_days.unwrap_or(FOR_YOU_WINDOW_DAYS),
             top_attributes: top_attributes
-                .unwrap_or(if genre { 4 } else { FOR_YOU_TOP_PEOPLE as u32 })
+                .unwrap_or(if genre {
+                    FOR_YOU_TOP_GENRES as u32
+                } else {
+                    FOR_YOU_TOP_PEOPLE as u32
+                })
                 .max(1) as usize,
             max_share: max_share.unwrap_or(FOR_YOU_MAX_SHARE),
             min_overlap: min_overlap
@@ -11196,6 +11213,9 @@ fn for_you_role_sql(dimension: sdks::remux::ForYouDimension) -> String {
         // Episode directors rotate; a series' author is its creator.
         D::Director => " AND mr.role IN ('director', 'creator')".to_string(),
         D::Writer => " AND mr.role = 'writer'".to_string(),
+        // Mixed is ranked per dimension (see `for_you_pool`); as one
+        // relation it matches nothing.
+        D::Mixed => " AND 0".to_string(),
     }
 }
 
@@ -11205,7 +11225,7 @@ fn for_you_attribute_kinds(dimension: sdks::remux::ForYouDimension) -> &'static 
     match dimension {
         D::Genre => "'genre', 'music_genre'",
         D::Studio => "'studio'",
-        D::Actor | D::Director | D::Writer => "'person'",
+        D::Actor | D::Director | D::Writer | D::Mixed => "'person'",
     }
 }
 
@@ -11399,8 +11419,9 @@ fn sort_for_you_hits(hits: &mut [ForYouHit]) {
 /// title's rating squared (see `for_you_rating_sql`; the prior counts 1), so
 /// a title rated 3 needs about five times the shared weight of one rated 7,
 /// plus a small `ln(1 + popularity)` prior. With `people`, a title must also
-/// share one of them (see `for_you_people_role_sql`). Titles `user_id`
-/// played are left out, and
+/// share one of them (see `for_you_people_role_sql`); with `needs_person`,
+/// one of its shared attributes must be an actor, director or writer.
+/// Titles `user_id` played are left out, and
 /// `restrictions` (the requesting user's policy and the query's rating and
 /// tag limits) apply inside the query, so a hidden title never takes a slot.
 ///
@@ -11412,6 +11433,7 @@ async fn rank_by_attributes(
     weights: &[(sdks::remux::ForYouDimension, Uuid, f64)],
     min_overlap: u32,
     people: &[Uuid],
+    needs_person: bool,
     user_id: &Uuid,
     restrictions: Option<&MediaFilter>,
     limit: usize,
@@ -11432,6 +11454,7 @@ async fn rank_by_attributes(
         weights,
         min_overlap,
         people,
+        needs_person,
         user_id,
         restrictions,
     );
@@ -11488,6 +11511,7 @@ async fn attribute_matches_exist(
         weights,
         min_overlap,
         &[],
+        false,
         user_id,
         restrictions,
     );
@@ -11507,6 +11531,7 @@ fn push_attribute_matches<'a>(
     weights: &[(sdks::remux::ForYouDimension, Uuid, f64)],
     min_overlap: u32,
     people: &[Uuid],
+    needs_person: bool,
     user_id: &Uuid,
     restrictions: Option<&MediaFilter>,
 ) {
@@ -11572,6 +11597,20 @@ fn push_attribute_matches<'a>(
     }
     qb.push(") mr GROUP BY mr.left_media_id HAVING COUNT(*) >= ");
     qb.push_bind(min_overlap as i64);
+    if needs_person {
+        // Genres and studios alone are shared by too many titles to say
+        // much; a person in common keeps the match on topic.
+        qb.push(" AND SUM(CASE mr.right_media_id");
+        for (_, id, _) in weights
+            .iter()
+            .filter(|(d, ..)| is_person_dimension(*d))
+        {
+            qb.push(" WHEN ");
+            qb.push_bind(*id);
+            qb.push(" THEN 1");
+        }
+        qb.push(" ELSE 0 END) > 0");
+    }
     qb.push(") h JOIN media m ON m.id = h.id AND m.kind = ");
     qb.push_bind(kind);
     qb.push(" LEFT JOIN media_metrics mm ON mm.media_id = h.id WHERE h.id NOT IN (");
@@ -11598,6 +11637,12 @@ fn push_attribute_matches<'a>(
         push_policy_conditions(qb, restrictions);
         qb.push(")");
     }
+}
+
+/// Whether `dimension`'s attributes are people.
+fn is_person_dimension(dimension: sdks::remux::ForYouDimension) -> bool {
+    use sdks::remux::ForYouDimension as D;
+    matches!(dimension, D::Actor | D::Director | D::Writer)
 }
 
 /// One play a `ForYou` taste starts from: a movie or series, with how much
@@ -11850,7 +11895,21 @@ async fn for_you_pool(
         .iter()
         .map(|s| s.id)
         .collect();
-    let links = attribute_links(db, &seed_ids, p.dimension).await?;
+    // Mixed mode ranks by every dimension at once, each keeping its own
+    // strongest attributes.
+    let mixed = p.dimension == D::Mixed;
+    let dimensions = if mixed {
+        &FOR_YOU_ATTRIBUTE_DIMENSIONS[..]
+    } else {
+        std::slice::from_ref(&p.dimension)
+    };
+    let mut links = vec![];
+    for dimension in dimensions {
+        links.push((
+            *dimension,
+            attribute_links(db, &seed_ids, *dimension).await?,
+        ));
+    }
     // Genre mode also asks for one of the user's strongest actors or
     // directors in common, so the row follows them rather than listing the
     // best-rated titles of a genre.
@@ -11869,16 +11928,30 @@ async fn for_you_pool(
             continue;
         }
         let kind_str = kind.to_string();
-        let taste = for_you_kind_taste(
-            db,
-            &kind_str,
-            p.dimension,
-            &by_id,
-            &links,
-            p.top_attributes,
-            p.max_share,
-        )
-        .await?;
+        let mut weights = vec![];
+        for (dimension, links) in &links {
+            let top = if mixed && *dimension == D::Genre {
+                p.top_attributes
+                    .min(FOR_YOU_TOP_GENRES)
+            } else {
+                p.top_attributes
+            };
+            let taste = for_you_kind_taste(
+                db,
+                &kind_str,
+                *dimension,
+                &by_id,
+                links,
+                top,
+                p.max_share,
+            )
+            .await?;
+            weights.extend(
+                taste
+                    .into_iter()
+                    .map(|(id, w)| (*dimension, id, w)),
+            );
+        }
         let mut people = vec![];
         for (dimension, links) in &people_links {
             let taste = for_you_kind_taste(
@@ -11897,19 +11970,22 @@ async fn for_you_pool(
                     .map(|(id, _)| id),
             );
         }
-        if taste.is_empty() || (!people_links.is_empty() && people.is_empty()) {
+        if weights.is_empty()
+            || (!people_links.is_empty() && people.is_empty())
+            || (mixed
+                && !weights
+                    .iter()
+                    .any(|(d, ..)| is_person_dimension(*d)))
+        {
             continue;
         }
-        let weights: Vec<_> = taste
-            .into_iter()
-            .map(|(id, w)| (p.dimension, id, w))
-            .collect();
         let mut ranked = rank_by_attributes(
             db,
             &kind_str,
             &weights,
             p.min_overlap,
             &people,
+            mixed,
             user_id,
             restrictions,
             p.limit,
@@ -12301,6 +12377,7 @@ async fn recent_seed_pool(
                 &weights,
                 p.min_overlap,
                 &[],
+                false,
                 user_id,
                 restrictions,
                 p.limit,
@@ -12319,6 +12396,7 @@ async fn recent_seed_pool(
                             &[(dimension, seed.id, 1.0)],
                             1,
                             &[],
+                            false,
                             user_id,
                             restrictions,
                             p.limit,
@@ -12347,9 +12425,8 @@ async fn title_seed_weights(
     seed: Uuid,
     kind: &str,
 ) -> Result<Vec<(sdks::remux::ForYouDimension, Uuid, f64)>> {
-    use sdks::remux::ForYouDimension as D;
     let mut weights = vec![];
-    for dimension in [D::Genre, D::Actor, D::Director, D::Writer, D::Studio] {
+    for dimension in FOR_YOU_ATTRIBUTE_DIMENSIONS {
         let ids: Vec<Uuid> = attribute_links(db, &[seed], dimension)
             .await?
             .into_iter()
@@ -17458,6 +17535,16 @@ mod tests {
             (D::Director, vec!["Creator Match", "Director Match"]),
             (D::Writer, vec!["Writer Match"]),
             (D::Studio, vec!["Studio Match"]),
+            (
+                D::Mixed,
+                vec![
+                    "Actor Match",
+                    "Creator Match",
+                    "Director Match",
+                    "Genre Match",
+                    "Writer Match",
+                ],
+            ),
         ] {
             assert_eq!(
                 titles_matching(db, vec![for_you_loose(dimension)], Some(uid), |_| {})
@@ -17466,6 +17553,78 @@ mod tests {
                 "{dimension:?}"
             );
         }
+    }
+
+    /// Mixed mode blends the dimensions: a title needs a person in common
+    /// and ranks by everything it shares, so one sharing a genre, the
+    /// studio, the director and the writer ranks above one sharing a genre
+    /// and the lead, which ranks above those sharing one person. A genre
+    /// and the studio without a person aren't enough, and nothing the user
+    /// played is offered.
+    #[tokio::test]
+    async fn for_you_mixed_blends_dimensions_by_weighted_overlap() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        let (uid, ids) = for_you_library(db).await;
+        let mut links = vec![];
+        for (i, (title, shared)) in [
+            (
+                "Blend Match",
+                vec![
+                    ("Noir", None),
+                    ("Lot", None),
+                    ("Auteur", Some(RelationRole::Director)),
+                    ("Scribe", Some(RelationRole::Writer)),
+                ],
+            ),
+            ("Genre Studio", vec![("Noir", None), ("Lot", None)]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut m = media_row(MediaKind::Movie, title, &format!("tt77741{i:02}"));
+            m.save(db)
+                .await
+                .unwrap();
+            links.extend(
+                shared
+                    .into_iter()
+                    .map(|(to, role)| MediaRelation {
+                        left_media_id: m.id,
+                        right_media_id: ids[to],
+                        role,
+                        ..Default::default()
+                    }),
+            );
+        }
+        MediaRelation::upsert(db, &links)
+            .await
+            .unwrap();
+        let mixed = remux_sdks::remux::FilterRule::ForYou {
+            dimension: remux_sdks::remux::ForYouDimension::Mixed,
+            seeds: None,
+            window_days: None,
+            top_attributes: None,
+            max_share: Some(1.0),
+            min_overlap: None,
+            limit: None,
+        };
+        let mut titles = titles_matching(db, vec![mixed], Some(uid), |f| {
+            f.kind = Some(vec![MediaKind::Movie]);
+            f.sort_by = vec![api::ItemSortBy::SimilarityScore];
+        })
+        .await;
+        assert_eq!(titles[..2], ["Blend Match", "Genre Match"], "{titles:?}");
+        // The single-person matches tie, so their order is by id.
+        titles[2..].sort();
+        assert_eq!(
+            titles[2..],
+            ["Actor Match", "Director Match", "Writer Match"]
+        );
     }
 
     /// Without a requesting user a `ForYou` rule matches nothing, and a user
@@ -17568,6 +17727,7 @@ mod tests {
         for dimension in [
             remux_sdks::remux::ForYouDimension::Genre,
             remux_sdks::remux::ForYouDimension::Director,
+            remux_sdks::remux::ForYouDimension::Mixed,
         ] {
             let titles =
                 titles_matching(db, vec![for_you_loose(dimension)], Some(uid), |_| {})
@@ -18414,6 +18574,11 @@ mod tests {
         let actor = ForYouParams::from_rule(&for_you(D::Actor)).unwrap();
         assert_eq!(
             (actor.seeds, actor.top_attributes, actor.min_overlap),
+            (50, 12, 1)
+        );
+        let mixed = ForYouParams::from_rule(&for_you(D::Mixed)).unwrap();
+        assert_eq!(
+            (mixed.seeds, mixed.top_attributes, mixed.min_overlap),
             (50, 12, 1)
         );
         let rule: remux_sdks::remux::FilterRule =

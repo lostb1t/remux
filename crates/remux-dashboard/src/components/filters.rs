@@ -225,12 +225,13 @@ async fn fetch_suggestions(
 }
 
 /// `ForYou` dimensions as (value, label), in menu order.
-const FOR_YOU_DIMENSIONS: [(&str, &str); 5] = [
+const FOR_YOU_DIMENSIONS: [(&str, &str); 6] = [
     ("genre", "By genre"),
     ("actor", "By actor"),
     ("director", "By director"),
     ("writer", "By writer"),
     ("studio", "By studio"),
+    ("mixed", "Mixed"),
 ];
 
 fn for_you_dimension_str(d: &ForYouDimension) -> &'static str {
@@ -240,6 +241,7 @@ fn for_you_dimension_str(d: &ForYouDimension) -> &'static str {
         ForYouDimension::Director => "director",
         ForYouDimension::Writer => "writer",
         ForYouDimension::Studio => "studio",
+        ForYouDimension::Mixed => "mixed",
     }
 }
 
@@ -249,6 +251,7 @@ fn parse_for_you_dimension(s: &str) -> ForYouDimension {
         "director" => ForYouDimension::Director,
         "writer" => ForYouDimension::Writer,
         "studio" => ForYouDimension::Studio,
+        "mixed" => ForYouDimension::Mixed,
         _ => ForYouDimension::Genre,
     }
 }
@@ -1643,5 +1646,22 @@ pub fn CollectionRuleEditor(
                 "+ Add rule"
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn for_you_dimensions_round_trip_through_the_menu() {
+        for (value, _) in FOR_YOU_DIMENSIONS {
+            assert_eq!(
+                for_you_dimension_str(&parse_for_you_dimension(value)),
+                value
+            );
+        }
+        assert_eq!(parse_for_you_dimension("mixed"), ForYouDimension::Mixed);
+        assert_eq!(parse_for_you_dimension("unknown"), ForYouDimension::Genre);
     }
 }
