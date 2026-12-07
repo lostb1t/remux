@@ -459,12 +459,14 @@ impl StreamGroup {
                     bool_to_outcome(matches!(op, SetOp::In | SetOp::Is) == hit)
                 }
                 // Probe data wins. Without it, judge the languages the addon
-                // reports for the release. With neither → PassThrough: we can't
-                // confirm or deny the language, so the source must not be
-                // absorbed by the group (which shows only one representative)
-                // but also must not be hidden — it stays visible via the
-                // ungrouped list.
+                // reports for the release, else those hunch reads from the
+                // release name. When none of them says anything → PassThrough:
+                // we can't confirm or deny the language, so the source must not
+                // be absorbed by the group (which shows only one
+                // representative) but also must not be hidden — it stays
+                // visible via the ungrouped list.
                 StreamRule::AudioLanguage { op, values } => {
+                    let positive = matches!(op, SetOp::In | SetOp::Is);
                     let wanted: Vec<String> = values
                         .iter()
                         .map(|v| normalize_lang_code(v))
@@ -473,8 +475,8 @@ impl StreamGroup {
                         let code = normalize_lang_code(code);
                         !is_unspecified_language(&code) && wanted.contains(&code)
                     };
-                    let hit = match probe_data {
-                        Some(pd) => pd
+                    if let Some(pd) = probe_data {
+                        let hit = pd
                             .media_streams
                             .iter()
                             .any(|s| {
@@ -482,18 +484,31 @@ impl StreamGroup {
                                     && s.language
                                         .as_deref()
                                         .is_some_and(&is_wanted)
-                            }),
-                        None if !info
-                            .languages
-                            .is_empty() =>
-                        {
-                            info.languages
-                                .iter()
-                                .any(|l| is_wanted(l))
+                            });
+                        return bool_to_outcome(positive == hit);
+                    }
+                    // A listed language decides the rule. A "Multi" / "Dual
+                    // Audio" marker means there is more audio than listed, so
+                    // a miss can't rule the wanted language out.
+                    let judge = |codes: &[String]| -> Option<MatchOutcome> {
+                        if codes.is_empty() {
+                            return None;
                         }
-                        None => return MatchOutcome::PassThrough,
+                        let hit = codes
+                            .iter()
+                            .any(|c| is_wanted(c));
+                        let incomplete = codes
+                            .iter()
+                            .any(|c| is_unspecified_language(&normalize_lang_code(c)));
+                        Some(if !hit && incomplete {
+                            MatchOutcome::PassThrough
+                        } else {
+                            bool_to_outcome(positive == hit)
+                        })
                     };
-                    bool_to_outcome(matches!(op, SetOp::In | SetOp::Is) == hit)
+                    judge(&info.languages)
+                        .or_else(|| judge(&release_name_audio_languages(info)))
+                        .unwrap_or(MatchOutcome::PassThrough)
                 }
                 // Unknown size (None) passes through, consistent with Size's
                 // original semantics and the AudioLanguage behavior above.
@@ -708,6 +723,74 @@ impl StreamGroup {
         }
         Ok(result)
     }
+}
+
+/// Audio languages hunch reads from the release name (the filename, else the
+/// name; every line of a multi-line one), as ISO 639-2/B codes, deduplicated.
+/// `mul` / `und` are kept: they mark more audio than listed ("MULTi", "Dual
+/// Audio"). Subtitle tags (e.g. "VOSTFR") are hunch's subtitle languages and
+/// don't count.
+fn release_name_audio_languages(info: &StreamInfo) -> Vec<String> {
+    let Some(raw) = info
+        .filename
+        .as_deref()
+        .or(info
+            .name
+            .as_deref())
+    else {
+        return Vec::new();
+    };
+    let mut codes: Vec<String> = Vec::new();
+    for line in raw
+        .lines()
+        .filter(|l| {
+            !l.trim()
+                .is_empty()
+        })
+    {
+        let parsed = hunch::hunch(line);
+        let names = parsed.languages();
+        // hunch can miss a "MULTi" that sits right after the year
+        // ("Film.2020.MULTi.FRENCH..." → only "French"); without the marker
+        // a French + English release would be judged French-only.
+        let marker = has_multi_audio_marker(line).then_some("mul");
+        for name in names
+            .into_iter()
+            .chain(marker)
+        {
+            if let Some(code) = remux_sdks::remux::language_code_from_name(name) {
+                if !codes
+                    .iter()
+                    .any(|c| c == code)
+                {
+                    codes.push(code.to_string());
+                }
+            }
+        }
+    }
+    codes
+}
+
+/// Whether a release name carries a "more audio than listed" tag: `MULTi`,
+/// `MULTiLANG`, `MULTi-AUDiO`, `Dual Audio` (any case, any separator).
+fn has_multi_audio_marker(name: &str) -> bool {
+    let tokens: Vec<String> = name
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .map(|t| t.to_ascii_lowercase())
+        .collect();
+    tokens
+        .iter()
+        .enumerate()
+        .any(|(i, t)| match t.as_str() {
+            "multi" | "multilang" | "multilanguage" | "multiaudio" | "dualaudio" => {
+                true
+            }
+            "dual" => tokens
+                .get(i + 1)
+                .is_some_and(|n| n == "audio"),
+            _ => false,
+        })
 }
 
 /// Picks the lowest of hunch's screen-size candidates.
@@ -1294,6 +1377,113 @@ mod tests {
             group.match_outcome(&info_with_addon_langs(&[]), None),
             MatchOutcome::PassThrough
         );
+    }
+
+    // Without probe data or addon languages, the release name decides.
+    #[test]
+    fn audio_lang_unprobed_falls_back_to_release_name() {
+        let group = group_audio_lang(SetOp::In, &["eng"]);
+        assert_eq!(
+            group.match_outcome(
+                &info("Film.2020.ENGLiSH.1080p.WEB-DL.x264-GRP.mkv"),
+                None
+            ),
+            MatchOutcome::Match
+        );
+        assert_eq!(
+            group.match_outcome(
+                &info("Film.2020.FRENCH.1080p.WEB-DL.x264-GRP.mkv"),
+                None
+            ),
+            MatchOutcome::NoMatch
+        );
+        // A subtitle tag is not an audio language.
+        assert_eq!(
+            group.match_outcome(
+                &info("Film.2020.VOSTFR.1080p.WEB-DL.x264-GRP.mkv"),
+                None
+            ),
+            MatchOutcome::PassThrough
+        );
+        // Nothing in the name → PassThrough.
+        assert_eq!(
+            group.match_outcome(&info("Film.2020.1080p.WEB-DL.x264-GRP.mkv"), None),
+            MatchOutcome::PassThrough
+        );
+    }
+
+    // Addon languages win over the release name.
+    #[test]
+    fn audio_lang_addon_languages_win_over_release_name() {
+        let group = group_audio_lang(SetOp::In, &["eng"]);
+        let info = StreamInfo {
+            languages: vec!["spa".to_string()],
+            ..info("Film.2020.ENGLiSH.1080p.WEB-DL.x264-GRP.mkv")
+        };
+        assert_eq!(group.match_outcome(&info, None), MatchOutcome::NoMatch);
+    }
+
+    // "Multi" / "Dual Audio" mean more audio than listed: a hit matches, a
+    // miss passes through instead of being dropped.
+    #[test]
+    fn audio_lang_multi_marker_keeps_misses_passthrough() {
+        let group = group_audio_lang(SetOp::In, &["eng"]);
+        assert_eq!(
+            group.match_outcome(&info_with_addon_langs(&["mul", "fre"]), None),
+            MatchOutcome::PassThrough
+        );
+        assert_eq!(
+            group.match_outcome(&info_with_addon_langs(&["mul", "eng"]), None),
+            MatchOutcome::Match
+        );
+        assert_eq!(
+            group.match_outcome(
+                &info("Film.2020.MULTi.FRENCH.1080p.WEB-DL.x264-GRP.mkv"),
+                None
+            ),
+            MatchOutcome::PassThrough
+        );
+        assert_eq!(
+            group.match_outcome(&info("[Grp] Show - 01 [1080p][Dual Audio].mkv"), None),
+            MatchOutcome::PassThrough
+        );
+        let group = group_audio_lang(SetOp::In, &["fre"]);
+        assert_eq!(
+            group.match_outcome(
+                &info("Film.2020.MULTi.FRENCH.1080p.WEB-DL.x264-GRP.mkv"),
+                None
+            ),
+            MatchOutcome::Match
+        );
+        // NotIn: a hit still rules the release out, a miss can't confirm it.
+        let group = group_audio_lang(SetOp::NotIn, &["eng"]);
+        assert_eq!(
+            group.match_outcome(&info_with_addon_langs(&["mul", "eng"]), None),
+            MatchOutcome::NoMatch
+        );
+        assert_eq!(
+            group.match_outcome(&info_with_addon_langs(&["mul", "fre"]), None),
+            MatchOutcome::PassThrough
+        );
+    }
+
+    #[test]
+    fn multi_audio_marker_in_release_names() {
+        for name in [
+            "Film.2020.MULTi.FRENCH.1080p.WEB-DL.x264-GRP.mkv",
+            "Film 2020 MULTi-AUDiO 1080p",
+            "[Grp] Show - 01 [1080p][Dual Audio].mkv",
+            "Show.S01E01.Dual-Audio.1080p.mkv",
+        ] {
+            assert!(has_multi_audio_marker(name), "{name}");
+        }
+        for name in [
+            "Film.2020.1080p.WEB-DL.x264-GRP.mkv",
+            "Multiverse.2020.1080p.mkv",
+            "Dual.2022.1080p.mkv",
+        ] {
+            assert!(!has_multi_audio_marker(name), "{name}");
+        }
     }
 
     // Probe data, when present, wins over what the addon reports.

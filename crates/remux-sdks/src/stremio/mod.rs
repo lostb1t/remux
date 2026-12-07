@@ -1291,8 +1291,9 @@ pub struct StreamData {
 
 impl Stream {
     /// Audio languages the add-on reports for this release, as ISO 639-2/B
-    /// codes, deduplicated in the order given. Labels that are not a single
-    /// language ("Multi", "Dual Audio", ...) and unknown names are left out.
+    /// codes, deduplicated in the order given. "Multi" / "Dual Audio" are kept
+    /// as `mul` (the release has more audio than listed); other labels that are
+    /// not a language ("Dubbed", ...) and unknown names are left out.
     pub fn audio_languages(&self) -> Vec<String> {
         let mut codes: Vec<String> = Vec::new();
         let names = self
@@ -1658,8 +1659,9 @@ mod tests {
                     .len()),
             Some(5)
         );
-        // Latino and Spanish are one code; non-languages are left out.
-        assert_eq!(stream.audio_languages(), vec!["eng", "spa"]);
+        // Latino and Spanish are one code; Multi and Dual Audio are one
+        // "more audio than listed" marker.
+        assert_eq!(stream.audio_languages(), vec!["eng", "spa", "mul"]);
 
         let bare: Stream = serde_json::from_value(serde_json::json!({
             "streamData": {"parsedFile": {}}

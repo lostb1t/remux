@@ -462,8 +462,9 @@ pub struct StreamInfo {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub subtitles: Vec<crate::sdks::stremio::Subtitle>,
     /// Audio languages the addon reports for the release (ISO 639-2/B codes,
-    /// e.g. from AIOStreams' `parsedFile.languages`). Used by the stream-group
-    /// audio language rule when the stream has no probe data.
+    /// e.g. from AIOStreams' `parsedFile.languages`; `mul` when it says there
+    /// is more audio than listed). Used by the stream-group audio language rule
+    /// when the stream has no probe data.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub languages: Vec<String>,
     /// Catchup URL template from M3U `catchup-source` attribute.
