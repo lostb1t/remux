@@ -417,7 +417,7 @@ pub(super) async fn other_sources(
     else {
         return (Vec::new(), 0);
     };
-    let versions = match title
+    let mut versions = match title
         .streams(&ctx.db)
         .await
     {
@@ -427,6 +427,12 @@ pub(super) async fn other_sources(
             return (Vec::new(), 0);
         }
     };
+    versions.retain(|row| {
+        row.stream_info
+            .as_ref()
+            .and_then(|info| info.addon_id)
+            .is_some_and(|id| in_scope(rules, id, limited_to.as_deref()))
+    });
     let has_own_folder = |id: Uuid| set_dir(root, id).is_dir();
     let lengths =
         other_lengths(playing, &versions, title.runtime, rules, has_own_folder);
@@ -437,12 +443,6 @@ pub(super) async fn other_sources(
                 let info = row
                     .stream_info
                     .as_ref()?;
-                if !info
-                    .addon_id
-                    .is_some_and(|id| in_scope(rules, id, limited_to.as_deref()))
-                {
-                    return None;
-                }
                 Some(PassSource {
                     stream_id: row.id,
                     input: pass_input(
