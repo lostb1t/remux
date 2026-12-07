@@ -6804,13 +6804,15 @@ impl Media {
                     .collect();
             }
             if !smart_coll_data.is_empty() {
-                // A ranked rule (`ForYou`, `RecentSeed`) reads its pool from FOR_YOU_POOLS. To only
-                // decide whether to hide a collection, ranking is not needed
-                // for `ForYou`: with a seed the user almost always has
-                // matches, so it is listed (empty in the rare case all were
-                // played); without one the pool is empty and the rule matches
-                // nothing. `RecentSeed` has its own seed lookup, so it is
-                // always ranked. A count that is reported ranks the pool first.
+                // A ranked rule (`ForYou`, `RecentSeed`) reads its pool from
+                // FOR_YOU_POOLS. To only decide whether to hide a collection,
+                // nothing is ranked: with a `ForYou` seed or a resolved
+                // attribute seed the user almost always has matches, so it is
+                // listed (empty in the rare case all were played or hidden);
+                // a title seed runs a check that stops at the first match
+                // (see `ranked_rules_listed`). Without a seed the pool is
+                // empty and the rule matches nothing. A count that is
+                // reported ranks the pool first.
                 let mut coll_pools = Vec::with_capacity(smart_coll_data.len());
                 let mut seeded = vec![false; smart_coll_data.len()];
                 for (n, (_, kinds, sf)) in smart_coll_data
@@ -6822,27 +6824,20 @@ impl Media {
                             if existence_only
                                 && sf
                                     .for_you_rule()
-                                    .is_some()
-                                && !sf
-                                    .groups
-                                    .iter()
-                                    .flat_map(|g| {
-                                        g.rules
-                                            .iter()
-                                    })
-                                    .any(|r| {
-                                        matches!(
-                                            r,
-                                            sdks::remux::FilterRule::RecentSeed { .. }
-                                        )
-                                    }) =>
+                                    .is_some() =>
                         {
-                            seeded[n] = for_you_has_seed(db, &user_id, sf)
-                                .await
-                                .unwrap_or_else(|e| {
-                                    warn!("failed to look up For You seeds: {e}");
-                                    true
-                                });
+                            seeded[n] = ranked_rules_listed(
+                                db,
+                                &user_id,
+                                sf,
+                                kinds.as_deref(),
+                                ranking_restrictions(filter, user_id).as_ref(),
+                            )
+                            .await
+                            .unwrap_or_else(|e| {
+                                warn!("failed to look up ranked seeds: {e}");
+                                true
+                            });
                             None
                         }
                         (Some(user_id), Some(sf))
@@ -11424,6 +11419,97 @@ async fn rank_by_attributes(
     if weights.is_empty() || limit == 0 {
         return Ok(vec![]);
     }
+    // The rating is computed once per candidate in a materialized CTE (a
+    // flattened subquery would repeat its json_extract for each use).
+    let rating = for_you_rating_sql("m");
+    let mut qb = sqlx::QueryBuilder::new(format!(
+        "WITH c AS MATERIALIZED (SELECT h.id, h.s, {rating} AS rating, \
+         COALESCE(mm.popularity_all_time, 0.0) AS popularity"
+    ));
+    push_attribute_matches(
+        &mut qb,
+        kind,
+        weights,
+        min_overlap,
+        people,
+        user_id,
+        restrictions,
+    );
+    qb.push(format!(
+        ") SELECT id, s * rating * rating / {:.2}, popularity FROM c \
+         ORDER BY 2 DESC, 3 DESC, id",
+        FOR_YOU_PRIOR_RATING * FOR_YOU_PRIOR_RATING
+    ));
+    // The popularity prior is added below (SQLite here has no ln()). It is
+    // small, so the best few times `limit` by the rest hold the top `limit`.
+    if limit != usize::MAX {
+        qb.push(" LIMIT ");
+        qb.push_bind(limit.saturating_mul(3) as i64);
+    }
+    let rows: Vec<(Uuid, f64, f64)> = qb
+        .build_query_as()
+        .fetch_all(db)
+        .await?;
+    let mut hits: Vec<ForYouHit> = rows
+        .into_iter()
+        .map(|(id, score, popularity)| ForYouHit {
+            id,
+            score: score
+                + FOR_YOU_POPULARITY_WEIGHT
+                    * popularity
+                        .max(0.0)
+                        .ln_1p(),
+            popularity,
+        })
+        .collect();
+    sort_for_you_hits(&mut hits);
+    hits.truncate(limit);
+    Ok(hits)
+}
+
+/// Whether any title would match `rank_by_attributes` with these
+/// arguments: the same candidates, but no rating, no sort, and it stops at
+/// the first.
+async fn attribute_matches_exist(
+    db: &SqlitePool,
+    kind: &str,
+    weights: &[(sdks::remux::ForYouDimension, Uuid, f64)],
+    min_overlap: u32,
+    user_id: &Uuid,
+    restrictions: Option<&MediaFilter>,
+) -> Result<bool> {
+    if weights.is_empty() {
+        return Ok(false);
+    }
+    let mut qb = sqlx::QueryBuilder::new("SELECT EXISTS (SELECT 1");
+    push_attribute_matches(
+        &mut qb,
+        kind,
+        weights,
+        min_overlap,
+        &[],
+        user_id,
+        restrictions,
+    );
+    qb.push(")");
+    Ok(qb
+        .build_query_scalar()
+        .fetch_one(db)
+        .await?)
+}
+
+/// The `FROM` and `WHERE` of `rank_by_attributes`: candidates `h` (`id` and
+/// summed weight `s`) joined to their `media` row `m` and `media_metrics`
+/// `mm`.
+fn push_attribute_matches<'a>(
+    qb: &mut sqlx::QueryBuilder<'a, sqlx::Sqlite>,
+    kind: &'a str,
+    weights: &[(sdks::remux::ForYouDimension, Uuid, f64)],
+    min_overlap: u32,
+    people: &[Uuid],
+    user_id: &Uuid,
+    restrictions: Option<&MediaFilter>,
+) {
     let mut dimensions: Vec<sdks::remux::ForYouDimension> = vec![];
     for (d, ..) in weights {
         if !dimensions.contains(d) {
@@ -11442,14 +11528,7 @@ async fn rank_by_attributes(
     } else {
         ""
     };
-    // The rating is computed once per candidate in a materialized CTE (a
-    // flattened subquery would repeat its json_extract for each use).
-    let rating = for_you_rating_sql("m");
-    let mut qb = sqlx::QueryBuilder::new(format!(
-        "WITH c AS MATERIALIZED (SELECT h.id, h.s, {rating} AS rating, \
-         COALESCE(mm.popularity_all_time, 0.0) AS popularity \
-         FROM (SELECT mr.left_media_id AS id, SUM(CASE mr.right_media_id"
-    ));
+    qb.push(" FROM (SELECT mr.left_media_id AS id, SUM(CASE mr.right_media_id");
     for (_, id, w) in weights {
         qb.push(" WHEN ");
         qb.push_bind(*id);
@@ -11516,39 +11595,9 @@ async fn rank_by_attributes(
     }
     if let Some(restrictions) = restrictions {
         qb.push(" AND m.id IN (SELECT media.id FROM media WHERE 1=1");
-        push_policy_conditions(&mut qb, restrictions);
+        push_policy_conditions(qb, restrictions);
         qb.push(")");
     }
-    qb.push(format!(
-        ") SELECT id, s * rating * rating / {:.2}, popularity FROM c \
-         ORDER BY 2 DESC, 3 DESC, id",
-        FOR_YOU_PRIOR_RATING * FOR_YOU_PRIOR_RATING
-    ));
-    // The popularity prior is added below (SQLite here has no ln()). It is
-    // small, so the best few times `limit` by the rest hold the top `limit`.
-    if limit != usize::MAX {
-        qb.push(" LIMIT ");
-        qb.push_bind(limit.saturating_mul(3) as i64);
-    }
-    let rows: Vec<(Uuid, f64, f64)> = qb
-        .build_query_as()
-        .fetch_all(db)
-        .await?;
-    let mut hits: Vec<ForYouHit> = rows
-        .into_iter()
-        .map(|(id, score, popularity)| ForYouHit {
-            id,
-            score: score
-                + FOR_YOU_POPULARITY_WEIGHT
-                    * popularity
-                        .max(0.0)
-                        .ln_1p(),
-            popularity,
-        })
-        .collect();
-    sort_for_you_hits(&mut hits);
-    hits.truncate(limit);
-    Ok(hits)
 }
 
 /// One play a `ForYou` taste starts from: a movie or series, with how much
@@ -12230,7 +12279,6 @@ async fn recent_seed_pool(
     kinds: Option<&[MediaKind]>,
     restrictions: Option<&MediaFilter>,
 ) -> Result<Vec<Uuid>> {
-    use sdks::remux::ForYouDimension as D;
     let Some(p) = RecentSeedParams::from_rule(rule) else {
         return Ok(vec![]);
     };
@@ -12246,32 +12294,7 @@ async fn recent_seed_pool(
             .as_deref(),
     ) {
         (None, Some(kind)) => {
-            let mut weights = vec![];
-            for dimension in [D::Genre, D::Actor, D::Director, D::Writer, D::Studio] {
-                let ids: Vec<Uuid> = attribute_links(db, &[seed.id], dimension)
-                    .await?
-                    .into_iter()
-                    .map(|(_, a)| a)
-                    .collect();
-                if ids.is_empty() {
-                    continue;
-                }
-                let (counts, total) =
-                    attribute_counts(db, kind, dimension, &ids).await?;
-                for id in ids {
-                    let n = counts
-                        .get(&id)
-                        .copied()
-                        .unwrap_or(0);
-                    if n >= 2 && n as f64 <= FOR_YOU_MAX_SHARE * total as f64 {
-                        weights.push((
-                            dimension,
-                            id,
-                            ((total as f64 + 1.0) / n as f64).ln(),
-                        ));
-                    }
-                }
-            }
+            let weights = title_seed_weights(db, seed.id, kind).await?;
             hits = rank_by_attributes(
                 db,
                 kind,
@@ -12313,6 +12336,122 @@ async fn recent_seed_pool(
         .into_iter()
         .map(|h| h.id)
         .collect())
+}
+
+/// The attributes a title seed of `kind` ranks by: its genres, top-billed
+/// cast, directors and creators, writers and studios, each weighted by
+/// rarity (those on more than a quarter of the titles, or on the seed alone,
+/// are dropped).
+async fn title_seed_weights(
+    db: &SqlitePool,
+    seed: Uuid,
+    kind: &str,
+) -> Result<Vec<(sdks::remux::ForYouDimension, Uuid, f64)>> {
+    use sdks::remux::ForYouDimension as D;
+    let mut weights = vec![];
+    for dimension in [D::Genre, D::Actor, D::Director, D::Writer, D::Studio] {
+        let ids: Vec<Uuid> = attribute_links(db, &[seed], dimension)
+            .await?
+            .into_iter()
+            .map(|(_, a)| a)
+            .collect();
+        if ids.is_empty() {
+            continue;
+        }
+        let (counts, total) = attribute_counts(db, kind, dimension, &ids).await?;
+        for id in ids {
+            let n = counts
+                .get(&id)
+                .copied()
+                .unwrap_or(0);
+            if n >= 2 && n as f64 <= FOR_YOU_MAX_SHARE * total as f64 {
+                weights.push((dimension, id, ((total as f64 + 1.0) / n as f64).ln()));
+            }
+        }
+    }
+    Ok(weights)
+}
+
+/// Whether to list a collection with the `RecentSeed` `rule` for `user_id`
+/// when only deciding whether it is empty, without ranking it. An attribute
+/// seed that resolves survived the rarity filter, so it is on at least two
+/// titles and the row is listed. A title seed can have no matches, so it
+/// runs `attribute_matches_exist`, which stops at the first. `kinds` and
+/// `restrictions`, see `recent_seed_pool`.
+async fn recent_seed_listed(
+    db: &SqlitePool,
+    rule: &sdks::remux::FilterRule,
+    user_id: &Uuid,
+    kinds: Option<&[MediaKind]>,
+    restrictions: Option<&MediaFilter>,
+) -> Result<bool> {
+    let Some(p) = RecentSeedParams::from_rule(rule) else {
+        return Ok(false);
+    };
+    let (movies, series) = lists_movies_and_series(kinds);
+    let Some(seed) = recent_seed(db, &p, user_id, movies, series).await? else {
+        return Ok(false);
+    };
+    match (
+        p.seed
+            .dimension(),
+        seed.title_kind
+            .as_deref(),
+    ) {
+        (Some(_), _) => Ok(true),
+        (None, Some(kind)) => {
+            let weights = title_seed_weights(db, seed.id, kind).await?;
+            attribute_matches_exist(
+                db,
+                kind,
+                &weights,
+                p.min_overlap,
+                user_id,
+                restrictions,
+            )
+            .await
+        }
+        (None, None) => Ok(false),
+    }
+}
+
+/// Whether to list a collection with ranked rules (`ForYou`, `RecentSeed`)
+/// for `user_id` when only deciding whether it is empty: the user has a
+/// `ForYou` seed (if it has `ForYou` rules) and each `RecentSeed` row is
+/// listed (see `recent_seed_listed`). No pool is ranked.
+async fn ranked_rules_listed(
+    db: &SqlitePool,
+    user_id: &Uuid,
+    rules: &sdks::remux::CollectionFilter,
+    kinds: Option<&[MediaKind]>,
+    restrictions: Option<&MediaFilter>,
+) -> Result<bool> {
+    use sdks::remux::FilterRule as R;
+    let ranked: Vec<&R> = rules
+        .groups
+        .iter()
+        .flat_map(|g| {
+            g.rules
+                .iter()
+        })
+        .filter(|r| matches!(r, R::ForYou { .. } | R::RecentSeed { .. }))
+        .collect();
+    if ranked
+        .iter()
+        .any(|r| matches!(r, R::ForYou { .. }))
+        && !for_you_has_seed(db, user_id, rules).await?
+    {
+        return Ok(false);
+    }
+    for rule in ranked
+        .into_iter()
+        .filter(|r| matches!(r, R::RecentSeed { .. }))
+    {
+        if !recent_seed_listed(db, rule, user_id, kinds, restrictions).await? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 impl Media {
@@ -18124,9 +18263,9 @@ mod tests {
 
     /// Listed for a user, a `RecentSeed` collection with a `name` is named
     /// after that user's seed, and one without a seed (so without items) is
-    /// left out of lists that hide empty collections. Ranked collections
-    /// with items for the user are listed (their pools are ranked for the
-    /// emptiness check too).
+    /// left out of lists that hide empty collections. That check ranks
+    /// nothing: an attribute seed that resolves is listed, a title seed only
+    /// with a match.
     #[tokio::test]
     async fn recent_seed_collections_are_named_per_user() {
         use remux_sdks::remux::RecentSeedKind as K;
@@ -18146,6 +18285,15 @@ mod tests {
             (
                 "More with",
                 recent_seed(K::Actor, 2, Some("More with {seed}"), None),
+            ),
+            // A title seed with nothing in common enough: left out.
+            (
+                "Because you liked",
+                recent_seed(K::Title, 1, Some("Because you liked {seed}"), Some(9)),
+            ),
+            (
+                "More starring",
+                recent_seed(K::Actor, 1, Some("More starring {seed}"), None),
             ),
             // `ForYou` collections show the same way.
             (
@@ -18206,13 +18354,21 @@ mod tests {
         };
         assert_eq!(
             rows(a).await,
-            vec!["Because you watched Seen", "More for you"]
+            vec![
+                "Because you watched Seen",
+                "More for you",
+                "More starring Lead"
+            ]
         );
         // `ForYou` is listed for any user with a seed, even when nothing
         // ends up matching.
         assert_eq!(
             rows(b).await,
-            vec!["Because you watched Lead Only", "More for you"]
+            vec![
+                "Because you watched Lead Only",
+                "More for you",
+                "More starring Lead"
+            ]
         );
         assert!(
             rows(uuid::Uuid::new_v4())
