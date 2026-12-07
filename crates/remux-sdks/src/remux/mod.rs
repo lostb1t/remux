@@ -733,6 +733,12 @@ pub struct ServerConfiguration {
     pub cache_path: Option<String>,
     #[default(Some(3))]
     pub log_file_retention_days: Option<i32>,
+    /// Directory the Backup Database task writes to; unset means `<data dir>/backups`.
+    #[default(None)]
+    pub database_backup_path: Option<String>,
+    /// How many database backups the Backup Database task keeps (at least 1).
+    #[default(Some(3))]
+    pub database_backup_keep: Option<i32>,
     #[default(Some(false))]
     pub is_startup_wizard_completed: Option<bool>,
     #[default(Some(DefaultWebClient::Jellyfin))]
@@ -6455,6 +6461,18 @@ impl Endpoint for PublicSystemInfo {
 
     fn path(&self) -> String {
         "/system/info/public".into()
+    }
+}
+
+/// `GET /system/info`. `ProgramDataPath` is filled for admins only.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct GetSystemInfo;
+
+impl Endpoint for GetSystemInfo {
+    type Output = SystemInfo;
+
+    fn path(&self) -> String {
+        "/system/info".into()
     }
 }
 
