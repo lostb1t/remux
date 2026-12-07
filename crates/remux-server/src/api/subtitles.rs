@@ -125,16 +125,70 @@ type ExtractionOutcome = std::result::Result<(), String>;
 /// Entries remove themselves once the extraction completes (success or
 /// failure), so a later request retries fresh rather than replaying a
 /// stale error forever.
+///
+/// The token lets a playback stop end the run early (see
+/// `cancel_subtitle_extractions`): once nobody is playing the item, nobody
+/// is waiting for its subtitles, and a remote source shouldn't keep being
+/// read until the timeout.
 static SUBTITLE_EXTRACTION_INFLIGHT: std::sync::LazyLock<
     tokio::sync::Mutex<
         std::collections::HashMap<
             (Uuid, Uuid, Option<i64>),
-            Shared<BoxFuture<'static, ExtractionOutcome>>,
+            (
+                Shared<BoxFuture<'static, ExtractionOutcome>>,
+                tokio_util::sync::CancellationToken,
+            ),
         >,
     >,
 > = std::sync::LazyLock::new(|| {
     tokio::sync::Mutex::new(std::collections::HashMap::new())
 });
+
+/// Stops every running subtitle extraction for `item_id`, killing its ffmpeg
+/// and discarding partial output like a timeout does.
+pub(crate) async fn cancel_subtitle_extractions(item_id: Uuid) {
+    for ((id, _, _), (_, cancel)) in SUBTITLE_EXTRACTION_INFLIGHT
+        .lock()
+        .await
+        .iter()
+    {
+        if *id == item_id {
+            cancel.cancel();
+        }
+    }
+}
+
+/// Cancels an item's subtitle extractions when its last playback stops.
+/// Listens to `PlaybackStopped`, which both stop paths emit: with a play
+/// session and without one (a client that never reported a start).
+pub struct SubtitleExtractionSubscriber {
+    pub ctx: crate::AppContext,
+}
+
+#[async_trait::async_trait]
+impl crate::signals::Subscriber for SubtitleExtractionSubscriber {
+    fn key(&self) -> &'static str {
+        "subtitle_extraction"
+    }
+
+    fn events(&self) -> &[crate::signals::EventType] {
+        &[crate::signals::EventType::PlaybackStopped]
+    }
+
+    async fn handle(&self, event: crate::signals::Event) -> anyhow::Result<()> {
+        if let crate::signals::Event::PlaybackStopped(p) = event
+            && !self
+                .ctx
+                .sessions
+                .get_all()
+                .iter()
+                .any(|s| s.item_id == p.media_id)
+        {
+            cancel_subtitle_extractions(p.media_id).await;
+        }
+        Ok(())
+    }
+}
 
 /// Starts extracting `stream_index` (and every other extractable track on the
 /// source, in the same pass) in the background, so the subtitle request that
@@ -511,6 +565,7 @@ async fn extract_subtitles_to_cache(
     item_id: Uuid,
     media_source_id: Uuid,
     streams: &[ExtractableSubtitle],
+    cancel: tokio_util::sync::CancellationToken,
 ) -> anyhow::Result<()> {
     if streams.is_empty() {
         return Ok(());
@@ -543,15 +598,22 @@ async fn extract_subtitles_to_cache(
         });
     };
 
-    let output =
-        match tokio::time::timeout(SUBTITLE_EXTRACTION_TIMEOUT, cmd.output()).await {
+    // Dropping `cmd.output()` on timeout or cancellation kills ffmpeg
+    // (`kill_on_drop`).
+    let output = tokio::select! {
+        result = tokio::time::timeout(SUBTITLE_EXTRACTION_TIMEOUT, cmd.output()) => match result {
             Err(_) => {
                 delete_tmp_outputs(cache_paths);
                 anyhow::bail!("subtitle extraction timed out");
             }
             Ok(Err(e)) => anyhow::bail!("failed to run ffmpeg: {e}"),
             Ok(Ok(output)) => output,
-        };
+        },
+        _ = cancel.cancelled() => {
+            delete_tmp_outputs(cache_paths);
+            anyhow::bail!("subtitle extraction cancelled: playback stopped");
+        }
+    };
 
     if !output
         .status
@@ -639,7 +701,7 @@ async fn ensure_subtitle_cached(
             let mut inflight = SUBTITLE_EXTRACTION_INFLIGHT
                 .lock()
                 .await;
-            if let Some(existing) = inflight.get(&key) {
+            if let Some((existing, _)) = inflight.get(&key) {
                 joined = true;
                 existing.clone()
             } else {
@@ -664,6 +726,8 @@ async fn ensure_subtitle_cached(
                 .collect();
                 let data_dir = data_dir.to_path_buf();
                 let input_url = input_url.to_string();
+                let cancel = tokio_util::sync::CancellationToken::new();
+                let run_cancel = cancel.clone();
                 let future: BoxFuture<'static, ExtractionOutcome> =
                     Box::pin(async move {
                         let result = extract_subtitles_to_cache(
@@ -672,6 +736,7 @@ async fn ensure_subtitle_cached(
                             item_id,
                             media_source_id,
                             &missing,
+                            run_cancel,
                         )
                         .await
                         .map_err(|e| e.to_string());
@@ -691,7 +756,7 @@ async fn ensure_subtitle_cached(
                 // polling — e.g. because the HTTP request that triggered it
                 // disconnected.
                 tokio::spawn(shared.clone());
-                inflight.insert(key, shared.clone());
+                inflight.insert(key, (shared.clone(), cancel));
                 shared
             }
         };
@@ -3593,5 +3658,131 @@ mod tests {
             std::fs::read(path).unwrap(),
             b"not really a font, just bytes"
         );
+    }
+
+    /// A remote source that takes ffmpeg's request and then sends nothing,
+    /// like a large file it is still busy reading. Returns `None` without
+    /// ffmpeg on PATH.
+    async fn start_stuck_extraction(
+        dir: &std::path::Path,
+        item: Uuid,
+    ) -> Option<(
+        tokio::net::TcpStream,
+        tokio::task::JoinHandle<anyhow::Result<std::path::PathBuf>>,
+    )> {
+        if std::process::Command::new(crate::tools::ffmpeg())
+            .arg("-version")
+            .output()
+            .is_err()
+        {
+            return None;
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let url = format!(
+            "http://{}/movie.mkv",
+            listener
+                .local_addr()
+                .unwrap()
+        );
+        let probe = source_with_subtitles(vec![api::MediaStream {
+            index: 2,
+            type_: api::MediaStreamType::Subtitle,
+            codec: Some("subrip".into()),
+            ..Default::default()
+        }]);
+        let dir = dir.to_path_buf();
+        let extraction = tokio::spawn(async move {
+            ensure_subtitle_cached(
+                &dir,
+                &url,
+                &probe,
+                item,
+                Uuid::from_u128(item.as_u128() + 1),
+                2,
+                api::SubtitleCodec::Srt,
+            )
+            .await
+        });
+        let (conn, _) =
+            tokio::time::timeout(std::time::Duration::from_secs(10), listener.accept())
+                .await
+                .expect("ffmpeg connects to the source")
+                .unwrap();
+        Some((conn, extraction))
+    }
+
+    /// ffmpeg is gone (its connection closes), the waiter gets an error and
+    /// the run is no longer in flight.
+    async fn assert_extraction_stopped(
+        mut conn: tokio::net::TcpStream,
+        extraction: tokio::task::JoinHandle<anyhow::Result<std::path::PathBuf>>,
+        item: Uuid,
+    ) {
+        use tokio::io::AsyncReadExt;
+        let mut buf = vec![0; 4096];
+        let closed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while matches!(conn.read(&mut buf).await, Ok(n) if n > 0) {}
+        })
+        .await;
+        assert!(closed.is_ok(), "ffmpeg kept reading after the stop");
+        let result =
+            tokio::time::timeout(std::time::Duration::from_secs(5), extraction)
+                .await
+                .expect("the waiting request returns")
+                .unwrap();
+        assert!(result.is_err());
+        assert!(
+            !SUBTITLE_EXTRACTION_INFLIGHT
+                .lock()
+                .await
+                .keys()
+                .any(|(id, _, _)| *id == item)
+        );
+    }
+
+    #[tokio::test]
+    async fn stopped_playback_kills_its_subtitle_extraction() {
+        let dir = tempfile::tempdir().unwrap();
+        let item = Uuid::from_u128(21);
+        let Some((conn, extraction)) = start_stuck_extraction(dir.path(), item).await
+        else {
+            return;
+        };
+
+        cancel_subtitle_extractions(item).await;
+
+        assert_extraction_stopped(conn, extraction, item).await;
+    }
+
+    /// A client that never reported a start stops without a `PlaySessionId`;
+    /// `PlaybackStopped` still ends the item's extraction.
+    #[tokio::test]
+    async fn stop_report_without_play_session_kills_the_extraction() {
+        let (server, guard, token) = authenticated_server().await;
+        let auth = auth_header_with_token(&token);
+        let media = crate::integration_test::seed_movie(&guard.0).await;
+        let dir = tempfile::tempdir().unwrap();
+        let Some((conn, extraction)) =
+            start_stuck_extraction(dir.path(), media.id).await
+        else {
+            return;
+        };
+
+        server
+            .post("/sessions/playing/stopped")
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth).unwrap(),
+            )
+            .json(&serde_json::json!({
+                "ItemId": media.id.simple().to_string(),
+                "PositionTicks": 60 * 10_000_000i64,
+            }))
+            .await
+            .assert_status(StatusCode::NO_CONTENT);
+
+        assert_extraction_stopped(conn, extraction, media.id).await;
     }
 }
