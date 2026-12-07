@@ -203,9 +203,35 @@ async fn patch_migration_checksum(pool: &SqlitePool, version: i64) -> Result<()>
     Ok(())
 }
 
+/// Delete `media_images` rows whose item is gone while migration 202611290002
+/// is pending. Purges run with foreign keys off and can leave such rows; that
+/// migration copies the table into one with a foreign key, inside a
+/// transaction where foreign keys can't be turned off, so it fails on them.
+async fn drop_orphan_images(pool: &SqlitePool) -> Result<()> {
+    let columns: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM pragma_table_info('media_images')")
+            .fetch_all(pool)
+            .await?;
+    // No table on a fresh database; `language` arrives with that migration.
+    if columns.is_empty()
+        || columns
+            .iter()
+            .any(|c| c == "language")
+    {
+        return Ok(());
+    }
+    sqlx::query(
+        "DELETE FROM media_images WHERE media_id NOT IN (SELECT id FROM media)",
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 pub async fn migrate(pool: &SqlitePool) -> Result<()> {
     prepare_squash(pool).await?;
     patch_migration_checksum(pool, DEDUPE_EXTERNAL_IDS_VERSION).await?;
+    drop_orphan_images(pool).await?;
     sqlx::migrate!("./migrations")
         .set_ignore_missing(true)
         .run(pool)
@@ -815,5 +841,50 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(parent.as_deref(), Some("z"));
+    }
+
+    /// Purges run with foreign keys off and can leave `media_images` rows
+    /// whose item is gone. Migration 202611290002 rebuilds that table with a
+    /// foreign key; the upgrade must not fail on them.
+    #[tokio::test]
+    async fn upgrade_drops_images_of_missing_items() {
+        let db = super::connect("sqlite::memory:", 10_000)
+            .await
+            .unwrap();
+        let mut before = sqlx::migrate!("./migrations");
+        before.migrations = before
+            .migrations
+            .iter()
+            .filter(|m| m.version < 202611290002)
+            .cloned()
+            .collect();
+        before
+            .run(&db)
+            .await
+            .unwrap();
+        sqlx::raw_sql(
+            r#"
+            INSERT INTO media (id, title, kind, created_at, updated_at) VALUES
+                ('kept', 'Movie', 'movie', '2026-01-01', '2026-01-01');
+            PRAGMA foreign_keys = OFF;
+            INSERT INTO media_images (id, media_id, image_type, path) VALUES
+                ('kept-poster', 'kept', 'Primary', 'kept.jpg'),
+                ('gone-poster', 'gone', 'Primary', 'gone.jpg');
+            PRAGMA foreign_keys = ON;
+            "#,
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+
+        super::migrate(&db)
+            .await
+            .unwrap();
+
+        let images: Vec<String> = sqlx::query_scalar("SELECT id FROM media_images")
+            .fetch_all(&db)
+            .await
+            .unwrap();
+        assert_eq!(images, ["kept-poster"]);
     }
 }
