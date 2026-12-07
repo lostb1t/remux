@@ -1531,6 +1531,23 @@ impl StreamService {
                     std::time::Duration::from_secs(24 * 3600),
                 );
         }
+        // A version the user picked is the device's pick for the item, like a
+        // group's (`save_preference`): a download or stream URL that names
+        // only the item (jellyfin-web's Download and Copy Stream URL) gets it
+        // instead of the top-ranked release.
+        if self
+            .group
+            .is_none()
+            && specific_requested
+        {
+            self.ctx
+                .store
+                .save(
+                    crate::store_keys::device_stream(self.item_id, device_id),
+                    effective_stream_id,
+                    std::time::Duration::from_secs(24 * 3600),
+                );
+        }
         // Infuse's direct stream URL has MediaSourceId but no PlaySessionId or
         // DeviceId query parameter, and subtitle downloads carry no
         // PlaySessionId either. Keep a mapping for those requests too, keyed

@@ -3518,6 +3518,46 @@ mod tests {
         assert_eq!(uncached.hits(), 0);
     }
 
+    /// A version picked in PlaybackInfo is what a later download of the item
+    /// (no MediaSourceId, as jellyfin-web sends it) serves (#449).
+    #[tokio::test]
+    async fn download_serves_the_version_picked_in_playback_info() {
+        let upstream = httpmock::MockServer::start();
+        for (path, body) in [("/a.mkv", "cached a"), ("/b.mkv", "cached b")] {
+            upstream.mock(|when, then| {
+                when.method(httpmock::Method::GET)
+                    .path(path);
+                then.status(200)
+                    .body(body);
+            });
+        }
+
+        let (server, guard, token) = authenticated_server().await;
+        let ctx = &guard.0;
+        let auth = HeaderValue::from_str(&auth_header_with_token(&token)).unwrap();
+        let (episode, ids) = episode_with_debrid_releases(
+            ctx,
+            &upstream,
+            "tt0000014",
+            &[("/a.mkv", true), ("/b.mkv", true)],
+        )
+        .await;
+
+        server
+            .post(&format!("/items/{episode}/playbackinfo"))
+            .add_header(http::header::AUTHORIZATION, auth.clone())
+            .json(&json!({ "MediaSourceId": ids[1].simple().to_string() }))
+            .await
+            .assert_status_ok();
+
+        let response = server
+            .get(&format!("/items/{episode}/download"))
+            .add_header(http::header::AUTHORIZATION, auth)
+            .await;
+        response.assert_status_ok();
+        assert_eq!(response.text(), "cached b");
+    }
+
     #[tokio::test]
     async fn download_without_a_ready_release_answers_retry_later() {
         let upstream = httpmock::MockServer::start();
