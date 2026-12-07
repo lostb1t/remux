@@ -81,8 +81,10 @@ fn parse_channel_count(s: &str) -> Option<i64> {
 /// way releases are labelled, so it gets the profile Jellyfin would name:
 /// "DV" with "HDR10" (or "HDR") is a profile 8 file with an HDR10 base layer,
 /// "DV" with "HDR10+" the same with HDR10+ metadata, and "DV" alone a profile
-/// 5 file (`DOVI`). A Dolby Vision Blu-ray is profile 7, an HDR10 base layer
-/// with an enhancement layer, however it is labelled. Calling every one of
+/// 5 file (`DOVI`). A Dolby Vision Blu-ray remux keeps the disc's profile 7, an
+/// HDR10 base layer with an enhancement layer (and HDR10+ when named); a
+/// Blu-ray encode drops the enhancement layer, so its HDR tags decide as for a
+/// web release. Calling every one of
 /// them `DOVI` made a client that turns down only profile 5 transcode files
 /// it plays (#604). A real probe replaces the guess.
 fn hunch_video_range_type(
@@ -91,8 +93,11 @@ fn hunch_video_range_type(
 ) -> Option<api::VideoRangeType> {
     let has = |tag: &str| other.contains(&tag);
     if has("Dolby Vision") {
-        let blu_ray = source.is_some_and(|s| s.contains("Blu-ray"));
-        return Some(if blu_ray {
+        let blu_ray_remux =
+            has("Remux") && source.is_some_and(|s| s.contains("Blu-ray"));
+        return Some(if blu_ray_remux && has("HDR10+") {
+            api::VideoRangeType::DoviWithElHdr10Plus
+        } else if blu_ray_remux {
             api::VideoRangeType::DoviWithEl
         } else if has("HDR10+") {
             api::VideoRangeType::DoviWithHdr10Plus
@@ -1114,6 +1119,14 @@ mod tests {
             (
                 "Movie.2023.2160p.BluRay.REMUX.DV.HDR10.HEVC.TrueHD.7.1-GRP.mkv",
                 R::DoviWithEl,
+            ),
+            (
+                "Movie.2023.2160p.BluRay.REMUX.DV.HDR10+.HEVC.TrueHD.7.1-GRP.mkv",
+                R::DoviWithElHdr10Plus,
+            ),
+            (
+                "Movie.2023.2160p.BluRay.DV.HDR10.x265-GRP.mkv",
+                R::DoviWithHdr10,
             ),
             ("Movie.2023.2160p.WEB-DL.HDR10.H.265-GRP.mkv", R::Hdr10),
         ] {
