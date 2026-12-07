@@ -112,7 +112,7 @@ pub struct CollectionItemsQuery {
 #[get("/collections/{id}/items")]
 pub async fn get_collection_items(
     State(state): State<AppState>,
-    _session: AdminSession,
+    session: AdminSession,
     Path(id): Path<Uuid>,
     Query(q): Query<CollectionItemsQuery>,
 ) -> Result<impl IntoResponse> {
@@ -157,7 +157,15 @@ pub async fn get_collection_items(
         )
         .await?
         {
-            let mut dto = api::db_media_to_item(media, false);
+            let translations = session
+                .translations(
+                    &state
+                        .ctx
+                        .db,
+                    std::slice::from_ref(&media),
+                )
+                .await;
+            let mut dto = api::db_media_to_item(media, false, &translations);
             dto.playlist_item_id = Some(
                 rel.relation_id
                     .to_string(),
@@ -299,6 +307,8 @@ pub async fn remove_collection_items(
             &state
                 .ctx
                 .db,
+            &id,
+            db::RelationRole::Collection,
             &ids,
         )
         .await

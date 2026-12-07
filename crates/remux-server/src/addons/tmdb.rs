@@ -1,7 +1,12 @@
 use anyhow::Result;
 use async_trait::async_trait;
 use futures::{Stream, StreamExt};
-use std::{pin::Pin, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeSet, HashMap},
+    pin::Pin,
+    sync::Arc,
+    time::Duration,
+};
 use tracing::{debug, warn};
 use uuid::Uuid;
 
@@ -12,7 +17,7 @@ use super::{
 };
 use crate::{
     AppContext, api, common, db, sdks,
-    sdks::{CachedEndpoint, ClientError},
+    sdks::{CachedEndpoint, ClientError, remux::MetadataLanguage},
     services::MediaResolveService,
 };
 
@@ -178,6 +183,218 @@ impl SearchAddon for TmdbAddon {
             _ => Ok(None),
         }
     }
+
+    async fn search_titles_in(
+        &self,
+        kind: &db::MediaKind,
+        query: &str,
+        ctx: &AppContext,
+        language: &MetadataLanguage,
+    ) -> HashMap<Uuid, String> {
+        search_tmdb_titles_in(kind, query, ctx, language)
+            .await
+            .unwrap_or_else(|error| {
+                warn!(%error, %language, "TMDB translated search failed");
+                HashMap::new()
+            })
+    }
+
+    async fn person_credits(
+        &self,
+        person: &db::Media,
+        ctx: &AppContext,
+        language: Option<&MetadataLanguage>,
+    ) -> Result<(Vec<db::Media>, HashMap<Uuid, String>)> {
+        let Some(person_id) = person
+            .external_ids
+            .tmdb
+        else {
+            return Ok(Default::default());
+        };
+        let config = crate::db::Settings::get_config(&ctx.db).await?;
+        let client = tmdb_client(
+            config.get_tmdb_key(),
+            &ctx.config
+                .tmdb_base_url,
+        )?;
+        let fetch = |language: Option<String>| {
+            client.execute(
+                sdks::tmdb::PersonCombinedCreditsEndpoint {
+                    person_id,
+                    language,
+                }
+                .with_cache(Duration::from_secs(86400)),
+            )
+        };
+        // The stubs keep the server-language titles, like search results;
+        // the reader's language only changes what they see.
+        let server_language = config
+            .preferred_metadata_language
+            .clone();
+        let reader_language = language
+            .map(sdks::tmdb::language_param)
+            .filter(|l| server_language.as_ref() != Some(l));
+        let (credits, translated) = futures::join!(fetch(server_language), async {
+            match reader_language {
+                Some(language) => Some(fetch(Some(language)).await),
+                None => None,
+            }
+        });
+        let credits = credits?;
+        let titles = match translated {
+            Some(Ok(translated)) => person_credit_titles(&credits, &translated),
+            Some(Err(error)) => {
+                warn!(%error, "TMDB translated person credits failed");
+                HashMap::new()
+            }
+            None => HashMap::new(),
+        };
+        Ok((person_credit_stubs(&credits), titles))
+    }
+}
+
+/// A credit's title, keyed by the id its stub gets.
+fn person_credit_title(c: &sdks::tmdb::PersonCredit) -> Option<(Uuid, &str)> {
+    use sdks::tmdb::CreditMediaType;
+    let (kind, title) = match c.media_type {
+        CreditMediaType::Movie => (
+            db::MediaKind::Movie,
+            c.title
+                .as_deref()?,
+        ),
+        CreditMediaType::Tv => (
+            db::MediaKind::Series,
+            c.name
+                .as_deref()?,
+        ),
+        CreditMediaType::Other => return None,
+    };
+    Some((
+        common::stable_media_uuid(&kind, &format!("tmdb:{}", c.id)),
+        title,
+    ))
+}
+
+/// The titles in `translated` that differ from the server-language ones in
+/// `credits`, keyed by stub id.
+fn person_credit_titles(
+    credits: &sdks::tmdb::PersonCombinedCredits,
+    translated: &sdks::tmdb::PersonCombinedCredits,
+) -> HashMap<Uuid, String> {
+    let all = |c: &sdks::tmdb::PersonCombinedCredits| {
+        c.cast
+            .iter()
+            .chain(
+                c.crew
+                    .iter(),
+            )
+            .filter_map(person_credit_title)
+            .map(|(id, title)| (id, title.to_string()))
+            .collect::<HashMap<Uuid, String>>()
+    };
+    let server = all(credits);
+    all(translated)
+        .into_iter()
+        .filter(|(id, title)| {
+            !title
+                .trim()
+                .is_empty()
+                && server.get(id) != Some(title)
+        })
+        .collect()
+}
+
+/// Talk and news shows: a guest spot there isn't part of a filmography.
+const NON_FILMOGRAPHY_TV_GENRES: [i64; 2] = [10767, 10763];
+
+/// At most this many titles per person and kind (movies, series), the most
+/// popular ones. Per kind, so a person with many series still gets their
+/// movies (a page's kind filter runs after this cut).
+const MAX_PERSON_CREDITS: usize = 200;
+
+/// A person's movies and shows, cast and crew, as stubs: one per title, the
+/// most popular ones of each kind, newest first.
+fn person_credit_stubs(credits: &sdks::tmdb::PersonCombinedCredits) -> Vec<db::Media> {
+    use sdks::tmdb::CreditMediaType;
+    let mut seen = BTreeSet::new();
+    let mut picked: Vec<&sdks::tmdb::PersonCredit> = credits
+        .cast
+        .iter()
+        .chain(
+            credits
+                .crew
+                .iter(),
+        )
+        // Search leaves adult titles out (`include_adult=false`); so do these.
+        .filter(|c| !c.adult)
+        .filter(|c| match c.media_type {
+            CreditMediaType::Movie => true,
+            CreditMediaType::Tv => !c
+                .genre_ids
+                .iter()
+                .any(|g| NON_FILMOGRAPHY_TV_GENRES.contains(g)),
+            CreditMediaType::Other => false,
+        })
+        .filter(|c| seen.insert((c.media_type == CreditMediaType::Tv, c.id)))
+        .collect();
+    picked.sort_by(|a, b| {
+        b.popularity
+            .unwrap_or(0.0)
+            .total_cmp(
+                &a.popularity
+                    .unwrap_or(0.0),
+            )
+    });
+    let mut per_kind: HashMap<bool, usize> = HashMap::new();
+    picked.retain(|c| {
+        let n = per_kind
+            .entry(c.media_type == CreditMediaType::Tv)
+            .or_default();
+        *n += 1;
+        *n <= MAX_PERSON_CREDITS
+    });
+    let mut stubs: Vec<db::Media> = picked
+        .into_iter()
+        .filter_map(|c| match c.media_type {
+            CreditMediaType::Movie => {
+                Some(movie_result_to_stub(sdks::tmdb::MovieSearchResult {
+                    id: c.id,
+                    title: c
+                        .title
+                        .clone()?,
+                    original_title: None,
+                    original_language: None,
+                    release_date: c.release_date,
+                    poster_path: c
+                        .poster_path
+                        .clone(),
+                    popularity: c.popularity,
+                }))
+            }
+            CreditMediaType::Tv => {
+                Some(series_result_to_stub(sdks::tmdb::SeriesSearchResult {
+                    id: c.id,
+                    name: c
+                        .name
+                        .clone()?,
+                    original_name: None,
+                    original_language: None,
+                    first_air_date: c.first_air_date,
+                    poster_path: c
+                        .poster_path
+                        .clone(),
+                    popularity: c.popularity,
+                }))
+            }
+            CreditMediaType::Other => None,
+        })
+        .collect();
+    // Undated (announced) titles last.
+    stubs.sort_by(|a, b| {
+        b.released_at
+            .cmp(&a.released_at)
+    });
+    stubs
 }
 
 // ---------------------------------------------------------------------------
@@ -654,25 +871,22 @@ fn tmdb_client(
         .with_shared_rate_limit(common::tmdb_rate_limit()))
 }
 
+/// The TMDB client and the server configuration a tree call reads its
+/// metadata language from, in one settings lookup. Built per call like
+/// `fetch_tmdb_meta`'s, so a changed API key or base url applies at once.
 async fn tmdb_client_from_ctx(
     ctx: &AppContext,
-) -> Result<sdks::RestClient<sdks::BearerAuth>> {
-    // Cache the client after first build to avoid querying the DB for the
-    // API key on every call — critical when many concurrent refresh_meta
-    // or get_tree calls all need a TMDB client.
-    use std::sync::OnceLock;
-    static CLIENT: OnceLock<sdks::RestClient<sdks::BearerAuth>> = OnceLock::new();
-    if let Some(client) = CLIENT.get() {
-        return Ok(client.clone());
-    }
+) -> Result<(
+    sdks::RestClient<sdks::BearerAuth>,
+    crate::api::ServerConfiguration,
+)> {
     let config = crate::db::Settings::get_config(&ctx.db).await?;
     let client = tmdb_client(
         config.get_tmdb_key(),
         &ctx.config
             .tmdb_base_url,
     )?;
-    let _ = CLIENT.set(client.clone());
-    Ok(client)
+    Ok((client, config))
 }
 
 async fn tmdb_series_seasons(
@@ -685,25 +899,16 @@ async fn tmdb_series_seasons(
     else {
         return Ok(None);
     };
-    let client = tmdb_client_from_ctx(ctx).await?;
-    let preferred_language = crate::db::Settings::get_config(&ctx.db)
-        .await
-        .ok()
-        .and_then(|c| c.preferred_metadata_language);
-    let tv = client
-        .execute(
-            sdks::tmdb::SeriesEndpoint::new(tmdb_id, preferred_language)
-                .with_cache(Duration::from_secs(360)),
-        )
-        .await?;
+    let (client, config) = tmdb_client_from_ctx(ctx).await?;
+    let seasons =
+        series_seasons(&client, tmdb_id, config.preferred_metadata_language).await?;
     // Fetched once here, before the seasons below list their episodes
     // concurrently and would each miss the cache at the same time.
     cinemeta_episodes(series, ctx).await;
 
     let series_key = series.series_canonical_key();
 
-    let seasons: Vec<db::Media> = tv
-        .seasons
+    let seasons: Vec<db::Media> = seasons
         .iter()
         .map(|s| {
             let mut stub = db::Media::from(s);
@@ -739,11 +944,8 @@ async fn tmdb_season_episodes(
     else {
         return Ok(None);
     };
-    let client = tmdb_client_from_ctx(ctx).await?;
-    let preferred_language = crate::db::Settings::get_config(&ctx.db)
-        .await
-        .ok()
-        .and_then(|c| c.preferred_metadata_language);
+    let (client, config) = tmdb_client_from_ctx(ctx).await?;
+    let preferred_language = config.preferred_metadata_language;
     let season_details = localized_season(
         &client,
         series_tmdb_id,
@@ -785,12 +987,132 @@ async fn tmdb_season_episodes(
     }
 }
 
+/// The most [`SEASONS`] holds, in episodes for a season and in seasons for a
+/// series' season list.
+const SEASONS_MAX_EPISODES: u64 = 20_000;
+
+/// An answer [`SEASONS`] holds, by the request url it stands in for.
+#[derive(Clone)]
+enum Held {
+    /// A season with its episodes.
+    Season(Arc<sdks::tmdb::Season>),
+    /// A series' season list, from its detail call.
+    SeriesSeasons(Arc<Vec<sdks::tmdb::Season>>),
+}
+
+impl Held {
+    fn weight(&self) -> usize {
+        match self {
+            Self::Season(season) => season
+                .episodes
+                .as_ref()
+                .map_or(0, Vec::len),
+            Self::SeriesSeasons(seasons) => seasons.len(),
+        }
+    }
+}
+
+/// Seasons being refreshed, by request url. A series refresh, its tree and
+/// each season's refresh read the series' season list; a season's refresh,
+/// its episode listing and then each of its episodes read the same season
+/// answer, one after the other and minutes apart in a long series. In the
+/// shared response cache those answers were often gone by the time the next
+/// reader asked: a full refresh walks the whole library once, and the cache's
+/// TinyLFU admission turns most such one-off entries away, so every episode
+/// fetched its season again in every language. Least recently used goes first
+/// here, never the answer just fetched, and the cap is in episodes since that
+/// is what a season weighs.
+static SEASONS: std::sync::LazyLock<moka::sync::Cache<String, Held>> =
+    std::sync::LazyLock::new(|| season_store(SEASONS_MAX_EPISODES));
+
+fn season_store(max_episodes: u64) -> moka::sync::Cache<String, Held> {
+    moka::sync::Cache::builder()
+        .max_capacity(max_episodes)
+        .weigher(|_, held: &Held| u32::try_from(held.weight() + 1).unwrap_or(u32::MAX))
+        .eviction_policy(moka::policy::EvictionPolicy::lru())
+        .time_to_live(Duration::from_secs(360))
+        .build()
+}
+
+/// Drops every held season and season list, as clearing the server's caches
+/// does.
+pub fn clear_seasons() {
+    SEASONS.invalidate_all();
+}
+
+/// `endpoint`'s season, from [`SEASONS`] while it holds it.
+async fn fetch_season(
+    client: &sdks::RestClient<sdks::BearerAuth>,
+    endpoint: sdks::tmdb::SeasonEndpoint,
+) -> Result<Arc<sdks::tmdb::Season>, sdks::ClientError> {
+    let key = client
+        .url(&endpoint)
+        .to_string();
+    if let Some(Held::Season(season)) = SEASONS.get(&key) {
+        return Ok(season);
+    }
+    let season = client
+        .execute_arc(endpoint)
+        .await?;
+    SEASONS.insert(key, Held::Season(Arc::clone(&season)));
+    Ok(season)
+}
+
+/// Where [`SEASONS`] holds a series' season list: the url of the plain detail
+/// call it stands in for.
+fn series_seasons_key(
+    client: &sdks::RestClient<sdks::BearerAuth>,
+    tmdb_id: i64,
+    language: Option<String>,
+) -> String {
+    client
+        .url(&sdks::tmdb::SeriesEndpoint::new(tmdb_id, language))
+        .to_string()
+}
+
+/// Holds the season list of a full series detail answer, so the series tree
+/// and the season refreshes that follow need no detail call of their own.
+fn remember_series_seasons(
+    client: &sdks::RestClient<sdks::BearerAuth>,
+    tmdb_id: i64,
+    language: Option<String>,
+    seasons: &[sdks::tmdb::Season],
+) {
+    SEASONS.insert(
+        series_seasons_key(client, tmdb_id, language),
+        Held::SeriesSeasons(Arc::new(seasons.to_vec())),
+    );
+}
+
+/// The series' season list: the one its last detail call answered while
+/// [`SEASONS`] holds it, otherwise from TMDB's plain details.
+async fn series_seasons(
+    client: &sdks::RestClient<sdks::BearerAuth>,
+    tmdb_id: i64,
+    language: Option<String>,
+) -> Result<Arc<Vec<sdks::tmdb::Season>>, sdks::ClientError> {
+    let key = series_seasons_key(client, tmdb_id, language.clone());
+    if let Some(Held::SeriesSeasons(seasons)) = SEASONS.get(&key) {
+        return Ok(seasons);
+    }
+    let tv = client
+        .execute(sdks::tmdb::SeriesEndpoint::new(tmdb_id, language))
+        .await?;
+    let seasons = Arc::new(tv.seasons);
+    SEASONS.insert(key, Held::SeriesSeasons(Arc::clone(&seasons)));
+    Ok(seasons)
+}
+
 /// A season in the metadata language. TMDB answers an episode nobody
 /// translated with a made-up name ("Folge 26") and an empty overview, so an
 /// episode without an overview takes its name and overview from TMDB's
 /// default-language answer. That answer has the real name even when nobody
 /// wrote an overview yet, as for new episodes and specials. That is one more
 /// call, cached, and only for a season with such an episode.
+///
+/// The season's own external ids come with it (`append_to_response`), so the
+/// season's refresh, its episode listing and every episode share this one
+/// call.
 async fn localized_season(
     client: &sdks::RestClient<sdks::BearerAuth>,
     series_id: i64,
@@ -798,14 +1120,14 @@ async fn localized_season(
     language: Option<String>,
 ) -> Result<Arc<sdks::tmdb::Season>> {
     let season = |language| {
-        client.execute_arc(
+        fetch_season(
+            client,
             sdks::tmdb::SeasonEndpoint {
                 series_id,
                 season_number,
                 language,
-                append_to_response: None,
-            }
-            .with_cache(Duration::from_secs(360)),
+                append_to_response: Some(vec!["external_ids".to_string()]),
+            },
         )
     };
     let has_language = language
@@ -860,6 +1182,33 @@ async fn localized_season(
         }
     }
     Ok(Arc::new(merged))
+}
+
+/// A movie or series overview in the metadata language. When nobody
+/// translated it, TMDB answers with an empty overview, so it falls back to the
+/// same language written for another country (`pt-PT` for `pt-BR`), then to
+/// English, as an episode does (see `localized_season`), then to the original
+/// language.
+fn overview_or_fallback(
+    overview: Option<String>,
+    metadata_language: Option<&str>,
+    original_language: &str,
+    translations: Option<&sdks::tmdb::Translations>,
+) -> Option<db::NonEmptyString> {
+    let language = metadata_language
+        .and_then(|l| {
+            l.split(['-', '_'])
+                .next()
+        })
+        .unwrap_or("en");
+    overview
+        .and_then(|o| db::NonEmptyString::try_new(o).ok())
+        .or_else(|| {
+            let translations = translations?;
+            [language, "en", original_language]
+                .into_iter()
+                .find_map(|l| translations.overview(l))
+        })
 }
 
 /// Gives each episode of a season its own TVDB and IMDb id. TMDB's season
@@ -1049,6 +1398,66 @@ fn tmdb_rating_label(country: &str, rating: &str) -> String {
 fn rating_age(label: &str, country: &str) -> Option<i32> {
     crate::localization::ratings::resolve_rating_age(Some(label), Some(country))
         .or_else(|| crate::localization::ratings::resolve_rating_age(Some(label), None))
+}
+
+/// A series' credits with the cast taken from `aggregate_credits`, so actors
+/// who left before the latest season are kept. Each actor gets the character
+/// they played in the most episodes. Falls back to `credits` when TMDB sent no
+/// aggregate cast. The crew always comes from `credits`.
+///
+/// Only the `limit` actors in the most episodes are kept (`None` keeps all).
+/// Long-running shows list hundreds of one-episode actors in
+/// `aggregate_credits` (Friends has 701); those stay on their episodes as
+/// guest stars.
+fn series_credits(
+    credits: Option<&sdks::tmdb::Credits>,
+    aggregate: Option<&sdks::tmdb::AggregateCredits>,
+    limit: Option<usize>,
+) -> Option<sdks::tmdb::Credits> {
+    let Some(aggregate) = aggregate.filter(|a| {
+        !a.cast
+            .is_empty()
+    }) else {
+        return credits.cloned();
+    };
+    let mut cast: Vec<&sdks::tmdb::AggregateCastMember> = aggregate
+        .cast
+        .iter()
+        .collect();
+    cast.sort_by_key(|m| (std::cmp::Reverse(m.total_episode_count), m.order));
+    let cast = cast
+        .into_iter()
+        .take(limit.unwrap_or(usize::MAX))
+        .enumerate()
+        .map(|(i, m)| sdks::tmdb::CastMember {
+            id: m.id,
+            name: m
+                .name
+                .clone(),
+            character: m
+                .roles
+                .iter()
+                .max_by_key(|r| r.episode_count)
+                .and_then(|r| {
+                    r.character
+                        .clone()
+                })
+                .filter(|c| !c.is_empty()),
+            profile_path: m
+                .profile_path
+                .clone(),
+            order: i as i32,
+        })
+        .collect();
+    Some(sdks::tmdb::Credits {
+        cast,
+        crew: credits
+            .map(|c| {
+                c.crew
+                    .clone()
+            })
+            .unwrap_or_default(),
+    })
 }
 
 fn build_person_relations(
@@ -1439,26 +1848,29 @@ async fn fetch_tmdb_meta(
             let tmdb_movie_id: Option<i64> = ids.tmdb;
 
             if let Some(tmdb_id) = tmdb_movie_id {
+                let langs = translation_languages(ctx, config).await;
+                let endpoint = sdks::tmdb::MovieEndpoint::new(
+                    tmdb_id,
+                    config
+                        .preferred_metadata_language
+                        .clone(),
+                )
+                .with_image_languages(with_translation_image_languages(
+                    thumb_and_logo_languages(
+                        config
+                            .preferred_metadata_language
+                            .as_deref(),
+                    ),
+                    &langs,
+                ))
+                .with_videos(thumb_and_logo_languages(
+                    config
+                        .preferred_metadata_language
+                        .as_deref(),
+                ))
+                .with_translations();
                 let movie_details = client
-                    .execute(
-                        sdks::tmdb::MovieEndpoint::new(
-                            tmdb_id,
-                            config
-                                .preferred_metadata_language
-                                .clone(),
-                        )
-                        .with_image_languages(thumb_and_logo_languages(
-                            config
-                                .preferred_metadata_language
-                                .as_deref(),
-                        ))
-                        .with_videos(thumb_and_logo_languages(
-                            config
-                                .preferred_metadata_language
-                                .as_deref(),
-                        ))
-                        .with_cache(Duration::from_secs(360)),
-                    )
+                    .execute(endpoint.with_cache(Duration::from_secs(360)))
                     .await?;
                 let external_ids = db::ExternalIds {
                     tmdb: Some(movie_details.id),
@@ -1549,9 +1961,16 @@ async fn fetch_tmdb_meta(
                 };
                 let mut patch = db::Media {
                     title: movie_details.title,
-                    description: movie_details
-                        .overview
-                        .and_then(|o| db::NonEmptyString::try_new(o).ok()),
+                    description: overview_or_fallback(
+                        movie_details.overview,
+                        config
+                            .preferred_metadata_language
+                            .as_deref(),
+                        &movie_details.original_language,
+                        movie_details
+                            .translations
+                            .as_ref(),
+                    ),
                     released_at: movie_details
                         .release_date
                         .and_then(|d| d.and_hms_opt(0, 0, 0)),
@@ -1601,9 +2020,30 @@ async fn fetch_tmdb_meta(
                 if let Some(url) = thumb {
                     patch.set_image(db::ImageKind::Thumb, url);
                 }
+                patch.translations = translated_texts(
+                    movie_details
+                        .translations
+                        .as_ref(),
+                    movie_details
+                        .images
+                        .as_ref(),
+                    &langs,
+                    &movie_details.original_language,
+                    movie_details
+                        .original_title
+                        .as_deref(),
+                );
                 let mut relations = vec![];
                 if let Some(genres) = &movie_details.genres {
                     relations.extend(build_genre_relations(media.id, genres));
+                    attach_genre_translations(
+                        &mut relations,
+                        genres,
+                        sdks::tmdb::GenreListKind::Movie,
+                        &langs,
+                        &client,
+                    )
+                    .await;
                 }
                 if let Some(credits) = &movie_details.credits {
                     relations.extend(build_person_relations(media.id, credits));
@@ -1636,27 +2076,41 @@ async fn fetch_tmdb_meta(
             let tmdb_series_id: Option<i64> = ids.tmdb;
 
             if let Some(tmdb_id) = tmdb_series_id {
+                let langs = translation_languages(ctx, config).await;
+                let endpoint = sdks::tmdb::SeriesEndpoint::new(
+                    tmdb_id,
+                    config
+                        .preferred_metadata_language
+                        .clone(),
+                )
+                .with_image_languages(with_translation_image_languages(
+                    thumb_and_logo_languages(
+                        config
+                            .preferred_metadata_language
+                            .as_deref(),
+                    ),
+                    &langs,
+                ))
+                .with_videos(thumb_and_logo_languages(
+                    config
+                        .preferred_metadata_language
+                        .as_deref(),
+                ))
+                .with_translations()
+                .with_aggregate_credits();
                 let tv_details = client
-                    .execute(
-                        sdks::tmdb::SeriesEndpoint::new(
-                            tmdb_id,
-                            config
-                                .preferred_metadata_language
-                                .clone(),
-                        )
-                        .with_image_languages(thumb_and_logo_languages(
-                            config
-                                .preferred_metadata_language
-                                .as_deref(),
-                        ))
-                        .with_videos(thumb_and_logo_languages(
-                            config
-                                .preferred_metadata_language
-                                .as_deref(),
-                        ))
-                        .with_cache(Duration::from_secs(360)),
-                    )
+                    .execute(endpoint.with_cache(Duration::from_secs(360)))
                     .await?;
+                // The series tree and the season refreshes that follow read
+                // the season list from this answer, not from another call.
+                remember_series_seasons(
+                    &client,
+                    tmdb_id,
+                    config
+                        .preferred_metadata_language
+                        .clone(),
+                    &tv_details.seasons,
+                );
                 let tmdb_ext = tv_details
                     .external_ids
                     .as_ref();
@@ -1753,9 +2207,16 @@ async fn fetch_tmdb_meta(
                 };
                 let mut patch = db::Media {
                     title: tv_details.name,
-                    description: tv_details
-                        .overview
-                        .and_then(|o| db::NonEmptyString::try_new(o).ok()),
+                    description: overview_or_fallback(
+                        tv_details.overview,
+                        config
+                            .preferred_metadata_language
+                            .as_deref(),
+                        &tv_details.original_language,
+                        tv_details
+                            .translations
+                            .as_ref(),
+                    ),
                     released_at: tv_details
                         .first_air_date
                         .and_then(|d| d.and_hms_opt(0, 0, 0)),
@@ -1804,12 +2265,39 @@ async fn fetch_tmdb_meta(
                 if let Some(url) = thumb {
                     patch.set_image(db::ImageKind::Thumb, url);
                 }
+                patch.translations = translated_texts(
+                    tv_details
+                        .translations
+                        .as_ref(),
+                    tv_details
+                        .images
+                        .as_ref(),
+                    &langs,
+                    &tv_details.original_language,
+                    Some(&tv_details.original_name),
+                );
                 let mut relations = vec![];
                 if let Some(genres) = &tv_details.genres {
                     relations.extend(build_genre_relations(media.id, genres));
+                    attach_genre_translations(
+                        &mut relations,
+                        genres,
+                        sdks::tmdb::GenreListKind::Tv,
+                        &langs,
+                        &client,
+                    )
+                    .await;
                 }
-                if let Some(credits) = &tv_details.credits {
-                    relations.extend(build_person_relations(media.id, credits));
+                if let Some(credits) = series_credits(
+                    tv_details
+                        .credits
+                        .as_ref(),
+                    tv_details
+                        .aggregate_credits
+                        .as_ref(),
+                    config.series_cast_limit(),
+                ) {
+                    relations.extend(build_person_relations(media.id, &credits));
                 }
                 if let Some(companies) = &tv_details.production_companies {
                     relations.extend(build_studio_relations(media.id, companies));
@@ -1903,7 +2391,50 @@ async fn fetch_tmdb_meta(
                 else {
                     return Ok(None);
                 };
-                return Ok(Some(db::Media::from(ep)));
+                let mut patch = db::Media::from(ep);
+                if let Some(guest_stars) = ep
+                    .guest_stars
+                    .as_ref()
+                    .filter(|g| !g.is_empty())
+                {
+                    let credits = sdks::tmdb::Credits {
+                        cast: guest_stars.clone(),
+                        crew: vec![],
+                    };
+                    patch.relations = Some(build_person_relations(media.id, &credits));
+                }
+                for lang in translation_languages(ctx, config)
+                    .await
+                    .iter()
+                {
+                    let Some(season) =
+                        season_in_language(&client, tmdb_id, s_n, lang).await
+                    else {
+                        continue;
+                    };
+                    if let Some(ep) = season
+                        .episodes
+                        .as_deref()
+                        .unwrap_or_default()
+                        .iter()
+                        .find(|e| e.episode_number == e_n)
+                    {
+                        patch
+                            .translations
+                            .push(db::TranslatedText {
+                                language: lang.clone(),
+                                title: Some(
+                                    ep.name
+                                        .clone(),
+                                ),
+                                description: ep
+                                    .overview
+                                    .clone(),
+                                primary_image: None,
+                            });
+                    }
+                }
+                return Ok(Some(patch));
             }
         }
         db::MediaKind::Season => {
@@ -1991,19 +2522,38 @@ async fn fetch_tmdb_season_meta(
     let (Some(tmdb_id), Some(season_idx)) = (series_tmdb_id, media.idx) else {
         return Ok(None);
     };
-    let tv_details = client
-        .execute(
-            sdks::tmdb::SeriesEndpoint::new(
-                tmdb_id,
-                config
-                    .preferred_metadata_language
-                    .clone(),
-            )
-            .with_cache(Duration::from_secs(360)),
-        )
-        .await?;
-    let season_data = tv_details
-        .seasons
+    let langs = translation_languages(ctx, config).await;
+    // Independent requests run concurrently, so one season costs one round trip.
+    let (seasons, season_ids, in_languages) = futures::join!(
+        series_seasons(
+            client,
+            tmdb_id,
+            config
+                .preferred_metadata_language
+                .clone(),
+        ),
+        // The season call its episodes read too, which carries the ids.
+        localized_season(
+            client,
+            tmdb_id,
+            season_idx,
+            config
+                .preferred_metadata_language
+                .clone(),
+        ),
+        futures::future::join_all(
+            langs
+                .iter()
+                .map(|lang| async move {
+                    (
+                        lang,
+                        season_in_language(client, tmdb_id, season_idx, lang).await,
+                    )
+                })
+        ),
+    );
+    let seasons = seasons?;
+    let season_data = seasons
         .iter()
         .find(|s| s.season_number == season_idx);
     let Some(season) = season_data else {
@@ -2016,21 +2566,46 @@ async fn fetch_tmdb_season_meta(
         title: String::new(),
         ..db::Media::from(season)
     };
-    match client
-        .execute(
-            sdks::tmdb::SeasonExternalIdsEndpoint {
-                series_id: tmdb_id,
-                season_number: season_idx,
-            }
-            .with_cache(Duration::from_secs(360)),
-        )
-        .await
-    {
-        Ok(ids) => patch
+    match season_ids {
+        Ok(localized) => patch
             .external_ids
-            .merge(&tmdb_external_ids(season.id, Some(&ids)), true),
+            .merge(
+                &tmdb_external_ids(
+                    season.id,
+                    localized
+                        .external_ids
+                        .as_ref(),
+                ),
+                true,
+            ),
         Err(error) => {
             warn!(%error, series_id = tmdb_id, season = season_idx, "TMDB season external IDs unavailable")
+        }
+    }
+    let server_poster = season
+        .poster_path
+        .clone();
+    for (lang, season) in in_languages {
+        if let Some(season) = season {
+            let primary_image = season
+                .poster_path
+                .as_deref()
+                .filter(|p| Some(*p) != server_poster.as_deref())
+                .and_then(|p| tmdb_image(Some(p), db::ImageKind::Primary));
+            patch
+                .translations
+                .push(db::TranslatedText {
+                    language: lang.clone(),
+                    title: Some(
+                        season
+                            .name
+                            .clone(),
+                    ),
+                    description: season
+                        .overview
+                        .clone(),
+                    primary_image,
+                });
         }
     }
     Ok(Some(patch))
@@ -2157,6 +2732,279 @@ async fn search_tmdb_series(
         .take(limit)
         .map(series_result_to_stub)
         .collect())
+}
+
+/// Titles of a movie/series search's results in `language`, keyed by stub
+/// id. Where TMDB has no translation it returns the original title; those
+/// are left out so the server-language title is shown instead, unless
+/// `language` is the original language.
+async fn search_tmdb_titles_in(
+    kind: &db::MediaKind,
+    query: &str,
+    ctx: &AppContext,
+    language: &MetadataLanguage,
+) -> Result<HashMap<Uuid, String>> {
+    let config = crate::db::Settings::get_config(&ctx.db).await?;
+    let client = tmdb_client(
+        config.get_tmdb_key(),
+        &ctx.config
+            .tmdb_base_url,
+    )?;
+    let param = Some(sdks::tmdb::language_param(language));
+    let results: Vec<(i64, String, Option<String>, Option<String>)> = match kind {
+        db::MediaKind::Movie => client
+            .execute(sdks::tmdb::SearchMovieEndpoint {
+                query: query.to_string(),
+                year: None,
+                language: param,
+            })
+            .await?
+            .results
+            .into_iter()
+            .map(|m| (m.id, m.title, m.original_title, m.original_language))
+            .collect(),
+        db::MediaKind::Series => client
+            .execute(sdks::tmdb::SearchTvEndpoint {
+                query: query.to_string(),
+                language: param,
+            })
+            .await?
+            .results
+            .into_iter()
+            .map(|s| (s.id, s.name, s.original_name, s.original_language))
+            .collect(),
+        _ => return Ok(HashMap::new()),
+    };
+    Ok(results
+        .into_iter()
+        .filter(|(_, title, original, original_language)| {
+            !title
+                .trim()
+                .is_empty()
+                && (original.as_deref() != Some(title.as_str())
+                    || original_language
+                        .as_deref()
+                        .is_some_and(|l| l.eq_ignore_ascii_case(language.base())))
+        })
+        .map(|(id, title, _, _)| {
+            (
+                common::stable_media_uuid(kind, &format!("tmdb:{id}")),
+                title,
+            )
+        })
+        .collect())
+}
+
+// ---------------------------------------------------------------------------
+// Translations for users reading in other languages
+// ---------------------------------------------------------------------------
+
+/// Store key for the cached active-language set; cleared when a user's
+/// metadata language or the server configuration changes.
+pub(crate) const TRANSLATION_LANGUAGES_CACHE_KEY: &str = "tmdb:translation_languages";
+
+/// Languages to fetch translations in. Cached briefly so a refresh batch
+/// reads the users table once rather than once per item.
+async fn translation_languages(
+    ctx: &AppContext,
+    config: &crate::api::ServerConfiguration,
+) -> Arc<BTreeSet<MetadataLanguage>> {
+    const KEY: &str = TRANSLATION_LANGUAGES_CACHE_KEY;
+    if let Some(langs) = ctx
+        .store
+        .get::<BTreeSet<MetadataLanguage>>(KEY)
+    {
+        return langs;
+    }
+    let langs = db::active_metadata_languages(
+        &ctx.db,
+        config
+            .preferred_metadata_language
+            .as_deref(),
+    )
+    .await
+    .unwrap_or_else(|e| {
+        warn!(error = %e, "failed to load active metadata languages");
+        BTreeSet::new()
+    });
+    ctx.store
+        .save(KEY, langs.clone(), Duration::from_secs(60));
+    Arc::new(langs)
+}
+
+/// `include_image_language` for a detail call: `base` plus every active
+/// language, so posters in those languages come back.
+fn with_translation_image_languages(
+    base: String,
+    langs: &BTreeSet<MetadataLanguage>,
+) -> String {
+    let mut out: Vec<&str> = base
+        .split(',')
+        .collect();
+    for lang in langs {
+        if !out.contains(&lang.base()) {
+            out.insert(out.len() - 1, lang.base());
+        }
+    }
+    out.join(",")
+}
+
+/// Best-voted poster tagged with `language`'s base language.
+fn poster_in_language(
+    images: Option<&sdks::tmdb::Images>,
+    language: &MetadataLanguage,
+) -> Option<String> {
+    let poster = images?
+        .posters
+        .iter()
+        .filter(|p| {
+            p.iso_639_1
+                .as_deref()
+                .is_some_and(|l| l.eq_ignore_ascii_case(language.base()))
+        })
+        .max_by(|a, b| {
+            a.vote_average
+                .unwrap_or_default()
+                .total_cmp(
+                    &b.vote_average
+                        .unwrap_or_default(),
+                )
+                .then(
+                    a.vote_count
+                        .cmp(&b.vote_count),
+                )
+        })?;
+    tmdb_image(Some(&poster.file_path), db::ImageKind::Primary)
+}
+
+/// TMDB leaves a translation's title empty when it equals the original
+/// title, so a reader of the original language gets `original_title`.
+fn translated_texts(
+    translations: Option<&sdks::tmdb::Translations>,
+    images: Option<&sdks::tmdb::Images>,
+    langs: &BTreeSet<MetadataLanguage>,
+    original_language: &str,
+    original_title: Option<&str>,
+) -> Vec<db::TranslatedText> {
+    langs
+        .iter()
+        .filter_map(|lang| {
+            let (title, description) = translations
+                .map(|t| t.text_for(lang))
+                .unwrap_or_default();
+            let title = title.or_else(|| {
+                lang.base()
+                    .eq_ignore_ascii_case(original_language)
+                    .then(|| original_title.map(str::to_string))
+                    .flatten()
+            });
+            let primary_image = poster_in_language(images, lang);
+            (title.is_some() || description.is_some() || primary_image.is_some()).then(
+                || db::TranslatedText {
+                    language: lang.clone(),
+                    title,
+                    description,
+                    primary_image,
+                },
+            )
+        })
+        .collect()
+}
+
+/// Give each genre relation row its name in every active language, matched
+/// by TMDB genre id.
+async fn attach_genre_translations(
+    relations: &mut [(db::MediaRelation, db::Media)],
+    genres: &[sdks::tmdb::Genre],
+    kind: sdks::tmdb::GenreListKind,
+    langs: &BTreeSet<MetadataLanguage>,
+    client: &sdks::RestClient<sdks::BearerAuth>,
+) {
+    if langs.is_empty() || genres.is_empty() {
+        return;
+    }
+    let genre_row_ids: Vec<(u64, Uuid)> = genres
+        .iter()
+        .map(|g| {
+            (
+                g.id,
+                common::stable_media_uuid(
+                    &db::MediaKind::Genre,
+                    &g.name
+                        .to_lowercase(),
+                ),
+            )
+        })
+        .collect();
+    for lang in langs {
+        let list = match client
+            .execute_arc(
+                sdks::tmdb::GenreListEndpoint {
+                    kind,
+                    language: sdks::tmdb::language_param(lang),
+                }
+                .with_cache(Duration::from_secs(86400)),
+            )
+            .await
+        {
+            Ok(list) => list,
+            Err(error) => {
+                warn!(%error, %lang, "TMDB genre list unavailable");
+                continue;
+            }
+        };
+        for (tmdb_genre_id, row_id) in &genre_row_ids {
+            let Some(name) = list
+                .genres
+                .iter()
+                .find(|g| g.id == *tmdb_genre_id)
+                .map(|g| {
+                    g.name
+                        .clone()
+                })
+            else {
+                continue;
+            };
+            for (_, genre) in relations
+                .iter_mut()
+                .filter(|(_, m)| m.id == *row_id)
+            {
+                genre
+                    .translations
+                    .push(db::TranslatedText {
+                        language: lang.clone(),
+                        title: Some(name.clone()),
+                        description: None,
+                        primary_image: None,
+                    });
+            }
+        }
+    }
+}
+
+/// A season in one active language: season and episode names/overviews.
+/// Held like the default-language season, so every episode of a season
+/// shares one call per language.
+async fn season_in_language(
+    client: &sdks::RestClient<sdks::BearerAuth>,
+    series_id: i64,
+    season_number: i64,
+    lang: &MetadataLanguage,
+) -> Option<Arc<sdks::tmdb::Season>> {
+    fetch_season(
+        client,
+        sdks::tmdb::SeasonEndpoint {
+            series_id,
+            season_number,
+            language: Some(sdks::tmdb::language_param(lang)),
+            append_to_response: None,
+        },
+    )
+    .await
+        .inspect_err(|error| {
+            warn!(%error, series_id, season_number, %lang, "TMDB translated season unavailable")
+        })
+        .ok()
 }
 
 // ---------------------------------------------------------------------------
@@ -2832,7 +3680,11 @@ mod tests {
         crate::integration_test::new_test_server_with_config(crate::Config {
             database_url: Some("sqlite::memory:".into()),
             torrent_http_port: None,
+            // The default peer port range is shared by every test process
+            // and server, so parallel tests clash on it.
+            torrent_peer_port: None,
             disable_dht: true,
+            disable_startup_tasks: true,
             tmdb_base_url: mock.base_url(),
             ..Default::default()
         })
@@ -3018,6 +3870,104 @@ mod tests {
         );
     }
 
+    /// A movie or series without an overview in the metadata language takes
+    /// the same language from another country, else English, before the
+    /// original language.
+    #[tokio::test]
+    async fn untranslated_overview_falls_back_to_the_language_then_english() {
+        let tmdb = httpmock::MockServer::start();
+        let translations = |entries: &[(&str, &str)]| {
+            serde_json::json!({
+                "translations": entries.iter().map(|(lang, overview)| serde_json::json!({
+                    "iso_3166_1": "XX", "iso_639_1": lang, "data": { "overview": overview }
+                })).collect::<Vec<_>>()
+            })
+        };
+        fn asks_for_translations(req: &httpmock::prelude::HttpMockRequest) -> bool {
+            req.query_params
+                .as_ref()
+                .is_some_and(|q| {
+                    q.iter()
+                        .any(|(k, v)| {
+                            k == "append_to_response" && v.contains("translations")
+                        })
+                })
+        }
+        tmdb.mock(|when, then| {
+            when.path("/movie/900401")
+                .query_param("language", "es-ES")
+                .matches(asks_for_translations);
+            then.status(200)
+                .json_body(serde_json::json!({
+                    "id": 900401,
+                    "title": "Película",
+                    "adult": false,
+                    "original_language": "ja",
+                    "overview": "",
+                    "translations": translations(&[
+                        ("es", ""),
+                        ("en", "In English."),
+                        ("ja", "日本語で。"),
+                    ])
+                }));
+        });
+        tmdb.mock(|when, then| {
+            when.path("/tv/900402")
+                .query_param("language", "es-ES")
+                .matches(asks_for_translations);
+            then.status(200)
+                .json_body(serde_json::json!({
+                    "id": 900402,
+                    "name": "Serie",
+                    "original_language": "ko",
+                    "overview": "",
+                    "translations": translations(&[
+                        ("ko", "한국어로."),
+                        ("en", "In English."),
+                        ("es", "En español de México."),
+                    ])
+                }));
+        });
+        let guard = ctx_with_tmdb(&tmdb).await;
+        let config = crate::api::ServerConfiguration {
+            preferred_metadata_language: Some("es-ES".into()),
+            ..Default::default()
+        };
+        let overview = |kind, tmdb_id| {
+            let media = db::Media {
+                kind,
+                external_ids: db::ExternalIds {
+                    tmdb: Some(tmdb_id),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let (ctx, config) = (&guard.0, &config);
+            async move {
+                TmdbAddon
+                    .meta_fetch(&media, ctx, config)
+                    .await
+                    .unwrap()
+                    .expect("patch")
+                    .description
+                    .map(String::from)
+            }
+        };
+
+        assert_eq!(
+            overview(db::MediaKind::Movie, 900401)
+                .await
+                .as_deref(),
+            Some("In English.")
+        );
+        assert_eq!(
+            overview(db::MediaKind::Series, 900402)
+                .await
+                .as_deref(),
+            Some("En español de México.")
+        );
+    }
+
     fn season_json(episodes: &[(i64, &str, &str)]) -> serde_json::Value {
         serde_json::json!({
             "id": 1, "season_number": 1, "name": "Season 1",
@@ -3199,6 +4149,1464 @@ mod tests {
                 .as_deref()
                 .map(String::as_str),
             Some("The first season.")
+        );
+    }
+
+    async fn set_user_language(ctx: &AppContext, language: &str) {
+        sqlx::query(
+            "UPDATE users SET configuration = json_set(COALESCE(configuration, '{}'), \
+             '$.remux', json_object('metadata_language', ?))",
+        )
+        .bind(language)
+        .execute(&ctx.db)
+        .await
+        .unwrap();
+        ctx.store
+            .delete(TRANSLATION_LANGUAGES_CACHE_KEY);
+    }
+
+    async fn stored_translations(
+        ctx: &AppContext,
+        media_id: Uuid,
+    ) -> Vec<(String, Option<String>, Option<String>)> {
+        sqlx::query_as(
+            "SELECT language, title, description FROM media_translations \
+             WHERE media_id = ? ORDER BY language",
+        )
+        .bind(media_id)
+        .fetch_all(&ctx.db)
+        .await
+        .unwrap()
+    }
+
+    fn mock_spirited_away(tmdb: &httpmock::MockServer) {
+        mock_spirited_away_after(tmdb, Duration::ZERO);
+    }
+
+    fn mock_spirited_away_after(
+        tmdb: &httpmock::MockServer,
+        delay: Duration,
+    ) -> httpmock::Mock<'_> {
+        let movie = tmdb.mock(|when, then| {
+            when.path("/movie/129");
+            then.status(200)
+                .delay(delay)
+                .json_body(serde_json::json!({
+                    "id": 129,
+                    "title": "Spirited Away",
+                    "overview": "A girl enters the spirit world.",
+                    "adult": false,
+                    "original_language": "ja",
+                    "genres": [{ "id": 16, "name": "Animation" }],
+                    "translations": { "translations": [
+                        { "iso_639_1": "es", "iso_3166_1": "ES",
+                          "data": { "title": "El viaje de Chihiro", "overview": "Chihiro entra al mundo de los espíritus." } },
+                        { "iso_639_1": "fr", "iso_3166_1": "FR",
+                          "data": { "title": "Le Voyage de Chihiro", "overview": "Chihiro entre dans le monde des esprits." } }
+                    ]}
+                }));
+        });
+        tmdb.mock(|when, then| {
+            when.path("/genre/movie/list")
+                .query_param("language", "es");
+            then.status(200)
+                .json_body(serde_json::json!({
+                    "genres": [{ "id": 16, "name": "Animación" }]
+                }));
+        });
+        movie
+    }
+
+    async fn refresh_spirited_away(ctx: &AppContext) -> Uuid {
+        let movie = db::Media {
+            id: common::stable_media_uuid(&db::MediaKind::Movie, "tmdb:129"),
+            title: "Spirited Away".into(),
+            kind: db::MediaKind::Movie,
+            external_ids: db::ExternalIds {
+                tmdb: Some(129),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        db::Media::upsert(&ctx.db, &[movie.clone()])
+            .await
+            .unwrap();
+        ctx.addons
+            .process_meta_batch(vec![movie.clone()], ctx, true, None)
+            .await
+            .unwrap();
+        movie.id
+    }
+
+    #[tokio::test]
+    async fn refresh_stores_translations_only_in_languages_users_read() {
+        let tmdb = httpmock::MockServer::start();
+        mock_spirited_away(&tmdb);
+        let guard = ctx_with_tmdb(&tmdb).await;
+        let ctx = &guard.0;
+        set_user_language(ctx, "es").await;
+
+        let movie_id = refresh_spirited_away(ctx).await;
+
+        assert_eq!(
+            stored_translations(ctx, movie_id).await,
+            vec![(
+                "es".to_string(),
+                Some("El viaje de Chihiro".to_string()),
+                Some("Chihiro entra al mundo de los espíritus.".to_string())
+            )],
+            "only the language a user reads is kept"
+        );
+        let genre_id = common::stable_media_uuid(&db::MediaKind::Genre, "animation");
+        assert_eq!(
+            stored_translations(ctx, genre_id).await,
+            vec![("es".to_string(), Some("Animación".to_string()), None)],
+            "genre row keeps its identity and gains a translated name"
+        );
+    }
+
+    /// Languages stored for Spirited Away after a full refresh during which
+    /// the user's language changes from `before` to `during`. A `before`
+    /// translation is stored first, as an earlier refresh would have.
+    async fn full_refresh_changing_language(before: &str, during: &str) -> Vec<String> {
+        let tmdb = httpmock::MockServer::start();
+        let movie_mock = mock_spirited_away_after(&tmdb, Duration::from_millis(500));
+        let guard = ctx_with_tmdb(&tmdb).await;
+        let ctx = guard
+            .0
+            .clone();
+        set_user_language(&ctx, before).await;
+        let movie_id = common::stable_media_uuid(&db::MediaKind::Movie, "tmdb:129");
+        db::Media::upsert(
+            &ctx.db,
+            &[db::Media {
+                id: movie_id,
+                title: "Spirited Away".into(),
+                kind: db::MediaKind::Movie,
+                external_ids: db::ExternalIds {
+                    tmdb: Some(129),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }],
+        )
+        .await
+        .unwrap();
+        if let Ok(language) = before.parse() {
+            db::MediaTranslation::upsert_provider(
+                &ctx.db,
+                &[(
+                    movie_id,
+                    db::TranslatedText {
+                        language,
+                        title: Some("Spirited Away (earlier)".into()),
+                        description: None,
+                        primary_image: None,
+                    },
+                )],
+            )
+            .await
+            .unwrap();
+        }
+        let tasks = Arc::new(
+            crate::tasks::TaskService::new(ctx.clone())
+                .await
+                .unwrap(),
+        );
+        let run = tokio::spawn({
+            let ctx = ctx.clone();
+            async move {
+                use crate::tasks::Task;
+                crate::tasks::RefreshAllMetaTask
+                    .run(
+                        ctx,
+                        tasks,
+                        crate::common::ProgressReporter::new(Default::default()),
+                    )
+                    .await
+            }
+        });
+        while movie_mock.hits() == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        set_user_language(&ctx, during).await;
+        run.await
+            .unwrap()
+            .unwrap();
+        stored_translations(&ctx, movie_id)
+            .await
+            .into_iter()
+            .map(|(language, ..)| language)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn full_refresh_goes_round_again_for_a_language_selected_mid_run() {
+        assert_eq!(full_refresh_changing_language("", "es").await, vec!["es"]);
+    }
+
+    #[tokio::test]
+    async fn full_refresh_prunes_a_language_deselected_mid_run() {
+        assert!(
+            full_refresh_changing_language("fr", "")
+                .await
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_without_user_languages_stores_nothing() {
+        let tmdb = httpmock::MockServer::start();
+        mock_spirited_away(&tmdb);
+        let guard = ctx_with_tmdb(&tmdb).await;
+        let ctx = &guard.0;
+
+        let movie_id = refresh_spirited_away(ctx).await;
+
+        assert!(
+            stored_translations(ctx, movie_id)
+                .await
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn original_language_readers_get_the_original_title() {
+        let translations: sdks::tmdb::Translations = serde_json::from_value(serde_json::json!({
+            "translations": [
+                { "iso_639_1": "en", "iso_3166_1": "US",
+                  "data": { "title": "", "overview": "Spanning the years 1945 to 1955…" } },
+                { "iso_639_1": "fr", "iso_3166_1": "FR",
+                  "data": { "title": "", "overview": "En 1945, à New York…" } }
+            ]
+        }))
+        .unwrap();
+        let langs: BTreeSet<MetadataLanguage> = ["en", "fr"]
+            .iter()
+            .map(|l| {
+                l.parse()
+                    .unwrap()
+            })
+            .collect();
+        let texts = translated_texts(
+            Some(&translations),
+            None,
+            &langs,
+            "en",
+            Some("The Godfather"),
+        );
+        let title = |tag: &str| {
+            texts
+                .iter()
+                .find(|t| {
+                    t.language
+                        .as_str()
+                        == tag
+                })
+                .and_then(|t| {
+                    t.title
+                        .clone()
+                })
+        };
+        assert_eq!(title("en").as_deref(), Some("The Godfather"));
+        assert_eq!(
+            title("fr"),
+            None,
+            "other languages fall back to the server title"
+        );
+    }
+
+    #[test]
+    fn posters_are_picked_per_language_by_vote() {
+        let images: sdks::tmdb::Images = serde_json::from_value(serde_json::json!({
+            "posters": [
+                { "file_path": "/en-low.jpg", "iso_639_1": "en", "vote_average": 5.0, "vote_count": 3 },
+                { "file_path": "/en-high.jpg", "iso_639_1": "en", "vote_average": 5.6, "vote_count": 1 },
+                { "file_path": "/es.jpg", "iso_639_1": "es", "vote_average": 9.0, "vote_count": 9 },
+                { "file_path": "/none.jpg", "iso_639_1": null, "vote_average": 9.9, "vote_count": 9 }
+            ]
+        }))
+        .unwrap();
+        let lang = |l: &str| -> MetadataLanguage {
+            l.parse()
+                .unwrap()
+        };
+        assert_eq!(
+            poster_in_language(Some(&images), &lang("en-gb")).as_deref(),
+            Some("https://image.tmdb.org/t/p/w780/en-high.jpg")
+        );
+        assert_eq!(poster_in_language(Some(&images), &lang("fr")), None);
+        assert_eq!(poster_in_language(None, &lang("en")), None);
+    }
+
+    #[test]
+    fn detail_calls_request_images_in_active_languages() {
+        let langs: BTreeSet<MetadataLanguage> = ["fr", "pt-br", "en"]
+            .iter()
+            .map(|l| {
+                l.parse()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(
+            with_translation_image_languages(
+                thumb_and_logo_languages(Some("es")),
+                &langs
+            ),
+            "es,en,fr,pt,null"
+        );
+        assert_eq!(
+            with_translation_image_languages(
+                thumb_and_logo_languages(Some("es")),
+                &BTreeSet::new()
+            ),
+            "es,en,null"
+        );
+    }
+
+    #[tokio::test]
+    async fn search_shows_user_language_titles_without_caching_them() {
+        let tmdb = httpmock::MockServer::start();
+        let translated = tmdb.mock(|when, then| {
+            when.path("/search/movie")
+                .query_param("language", "es");
+            // TMDB falls back to the original title where it has no translation.
+            then.status(200)
+                .json_body(serde_json::json!({ "results": [
+                    { "id": 478137, "title": "Kontroll", "original_title": "Kontroll", "original_language": "hu" },
+                    { "id": 129, "title": "El viaje de Chihiro", "original_title": "千と千尋の神隠し" },
+                    { "id": 1417, "title": "El laberinto del fauno", "original_title": "El laberinto del fauno", "original_language": "es" }
+                ]}));
+        });
+        tmdb.mock(|when, then| {
+            when.path("/search/movie")
+                .query_param("language", "en");
+            then.status(200)
+                .json_body(serde_json::json!({ "results": [
+                    { "id": 129, "title": "Spirited Away", "original_title": "千と千尋の神隠し" },
+                    { "id": 478137, "title": "Control", "original_title": "Kontroll" },
+                    { "id": 1417, "title": "Pan's Labyrinth", "original_title": "El laberinto del fauno" }
+                ]}));
+        });
+        let guard = ctx_with_tmdb(&tmdb).await;
+        let ctx = &guard.0;
+        let es: MetadataLanguage = "es"
+            .parse()
+            .unwrap();
+
+        // What a reader sees: the title in their language where there is one.
+        let titles = |(results, mut translated): (
+            Vec<db::Media>,
+            HashMap<Uuid, String>,
+        )|
+         -> Vec<String> {
+            results
+                .into_iter()
+                .map(|m| {
+                    translated
+                        .remove(&m.id)
+                        .unwrap_or(m.title)
+                })
+                .collect()
+        };
+        let results = ctx
+            .addons
+            .search(&db::MediaKind::Movie, "chihiro", 10, ctx, None, Some(&es))
+            .await
+            .unwrap();
+        assert_eq!(
+            titles(results),
+            vec!["El viaje de Chihiro", "Control", "El laberinto del fauno"],
+            "an original title is kept for a reader of the original language"
+        );
+
+        let cached = ctx
+            .store
+            .get::<db::Media>(
+                common::stable_media_uuid(&db::MediaKind::Movie, "tmdb:129")
+                    .to_string(),
+            )
+            .expect("stub cached");
+        assert_eq!(
+            cached.title, "Spirited Away",
+            "shared cache holds server-language text"
+        );
+
+        let results = ctx
+            .addons
+            .search(&db::MediaKind::Movie, "chihiro", 10, ctx, None, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            titles(results),
+            vec!["Spirited Away", "Control", "Pan's Labyrinth"]
+        );
+        translated.assert_hits(1);
+    }
+
+    #[tokio::test]
+    async fn slow_translated_search_does_not_hold_up_results() {
+        let tmdb = httpmock::MockServer::start();
+        tmdb.mock(|when, then| {
+            when.path("/search/movie")
+                .query_param("language", "es");
+            then.status(200)
+                .delay(Duration::from_secs(10))
+                .json_body(serde_json::json!({ "results": [
+                    { "id": 129, "title": "El viaje de Chihiro", "original_title": "千と千尋の神隠し" }
+                ]}));
+        });
+        tmdb.mock(|when, then| {
+            when.path("/search/movie")
+                .query_param("language", "en");
+            then.status(200)
+                .json_body(serde_json::json!({ "results": [
+                    { "id": 129, "title": "Spirited Away", "original_title": "千と千尋の神隠し" }
+                ]}));
+        });
+        let guard = ctx_with_tmdb(&tmdb).await;
+        let ctx = &guard.0;
+        let es: MetadataLanguage = "es"
+            .parse()
+            .unwrap();
+
+        let started = std::time::Instant::now();
+        let results = ctx
+            .addons
+            .search(&db::MediaKind::Movie, "chihiro", 10, ctx, None, Some(&es))
+            .await
+            .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(results.0[0].title, "Spirited Away");
+        assert!(
+            results
+                .1
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn seasons_and_episodes_get_text_from_one_call_per_season_and_language() {
+        let tmdb = httpmock::MockServer::start();
+        tmdb.mock(|when, then| {
+            when.path("/tv/1399");
+            then.status(200)
+                .json_body(serde_json::json!({
+                    "id": 1399,
+                    "name": "Game of Thrones",
+                    "seasons": [{ "id": 3624, "name": "Season 1", "season_number": 1 }]
+                }));
+        });
+        let translated_season = tmdb.mock(|when, then| {
+            when.path("/tv/1399/season/1")
+                .query_param("language", "es");
+            then.status(200)
+                .json_body(serde_json::json!({
+                    "id": 3624, "name": "Temporada 1", "overview": "La primera temporada.",
+                    "season_number": 1,
+                    "episodes": [{ "id": 63056, "name": "Se acerca el invierno",
+                                   "overview": "Episodio uno.", "episode_number": 1, "season_number": 1 }]
+                }));
+        });
+        tmdb.mock(|when, then| {
+            when.path("/tv/1399/season/1")
+                .query_param("language", "en");
+            then.status(200)
+                .json_body(serde_json::json!({
+                    "id": 3624, "name": "Season 1", "season_number": 1,
+                    "episodes": [{ "id": 63056, "name": "Winter Is Coming",
+                                   "overview": "Episode one.", "episode_number": 1, "season_number": 1 }]
+                }));
+        });
+        let guard = ctx_with_tmdb(&tmdb).await;
+        let ctx = &guard.0;
+        set_user_language(ctx, "es").await;
+        let config = db::Settings::get_config_or_default(&ctx.db).await;
+
+        let series = Arc::new(db::Media {
+            kind: db::MediaKind::Series,
+            external_ids: db::ExternalIds {
+                tmdb: Some(1399),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let season = db::Media {
+            kind: db::MediaKind::Season,
+            idx: Some(1),
+            grandparent: Some(Arc::clone(&series)),
+            ..Default::default()
+        };
+        let episode = db::Media {
+            kind: db::MediaKind::Episode,
+            idx: Some(1),
+            parent_idx: Some(1),
+            grandparent: Some(series),
+            ..Default::default()
+        };
+
+        let es = |patch: db::Media| {
+            patch
+                .translations
+                .into_iter()
+                .map(|t| {
+                    (
+                        t.language
+                            .to_string(),
+                        t.title,
+                        t.description,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let season_patch = fetch_tmdb_meta(&season, ctx, &config)
+            .await
+            .unwrap()
+            .expect("season patch");
+        assert_eq!(
+            es(season_patch),
+            vec![(
+                "es".to_string(),
+                Some("Temporada 1".to_string()),
+                Some("La primera temporada.".to_string())
+            )]
+        );
+        let episode_patch = fetch_tmdb_meta(&episode, ctx, &config)
+            .await
+            .unwrap()
+            .expect("episode patch");
+        assert_eq!(episode_patch.title, "Winter Is Coming");
+        assert_eq!(
+            es(episode_patch),
+            vec![(
+                "es".to_string(),
+                Some("Se acerca el invierno".to_string()),
+                Some("Episodio uno.".to_string())
+            )]
+        );
+        translated_season.assert_hits(1);
+    }
+
+    // The SDK's HTTP cache is process-wide and keyed on the url, and httpmock
+    // pools its servers (so a port, and with it a url, is reused from test to
+    // test). Each test that mocks person credits therefore uses its own
+    // person id (31, 32 here and 33 in api::items) so no two share a url.
+    #[tokio::test]
+    async fn person_credits_list_unstored_titles_once_newest_first() {
+        let tmdb = httpmock::MockServer::start();
+        let credits = tmdb.mock(|when, then| {
+            when.path("/person/31/combined_credits");
+            then.status(200)
+                .json_body(serde_json::json!({
+                    "cast": [
+                        { "id": 13, "media_type": "movie", "title": "Forrest Gump", "release_date": "1994-06-23", "popularity": 50.0 },
+                        { "id": 129, "media_type": "movie", "title": "Spirited Away", "release_date": "2001-07-20", "popularity": 40.0 },
+                        { "id": 4, "media_type": "tv", "name": "Late Show", "first_air_date": "2015-09-08", "genre_ids": [10767, 35] },
+                        { "id": 4613, "media_type": "tv", "name": "Band of Brothers", "first_air_date": "2001-09-09", "genre_ids": [18], "popularity": 30.0 },
+                        { "id": 9, "media_type": "movie", "title": "Announced", "release_date": "", "popularity": 1.0 },
+                        { "id": 77, "media_type": "movie", "title": "Adult", "adult": true, "release_date": "2010-01-01", "popularity": 60.0 }
+                    ],
+                    "crew": [
+                        { "id": 13, "media_type": "movie", "title": "Forrest Gump", "release_date": "1994-06-23", "popularity": 50.0 }
+                    ]
+                }));
+        });
+        let guard = ctx_with_tmdb(&tmdb).await;
+        let ctx = &guard.0;
+        let stored = db::Media {
+            id: common::stable_media_uuid(&db::MediaKind::Movie, "tmdb:129"),
+            title: "Spirited Away".into(),
+            kind: db::MediaKind::Movie,
+            external_ids: db::ExternalIds {
+                tmdb: Some(129),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        db::Media::upsert(&ctx.db, &[stored])
+            .await
+            .unwrap();
+        let person = db::Media {
+            id: Uuid::new_v4(),
+            title: "Tom Hanks".into(),
+            kind: db::MediaKind::Person,
+            external_ids: db::ExternalIds {
+                tmdb: Some(31),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // Linked to the person, so their page lists it from the library.
+        link_person(
+            ctx,
+            &person,
+            common::stable_media_uuid(&db::MediaKind::Movie, "tmdb:129"),
+        )
+        .await;
+
+        let titles = |credits: Vec<db::Media>| -> Vec<String> {
+            credits
+                .into_iter()
+                .map(|m| m.title)
+                .collect()
+        };
+        let first = ctx
+            .addons
+            .person_credits(&person, ctx, None, None)
+            .await
+            .0;
+        assert_eq!(
+            titles(first),
+            vec!["Band of Brothers", "Forrest Gump", "Announced"],
+            "stored titles, talk shows and adult titles are left out"
+        );
+        let again = ctx
+            .addons
+            .person_credits(&person, ctx, None, None)
+            .await
+            .0;
+        assert_eq!(again.len(), 3);
+        credits.assert_hits(1);
+
+        let unknown = db::Media {
+            external_ids: db::ExternalIds::default(),
+            ..person
+        };
+        assert!(
+            ctx.addons
+                .person_credits(&unknown, ctx, None, None)
+                .await
+                .0
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn person_credits_show_titles_in_the_readers_language() {
+        let tmdb = httpmock::MockServer::start();
+        let translated = tmdb.mock(|when, then| {
+            when.path("/person/32/combined_credits")
+                .query_param("language", "es");
+            then.status(200)
+                .json_body(serde_json::json!({ "cast": [
+                    { "id": 13, "media_type": "movie", "title": "Forrest Gump", "release_date": "1994-06-23", "popularity": 50.0 },
+                    { "id": 4613, "media_type": "tv", "name": "Hermanos de sangre", "first_air_date": "2001-09-09", "popularity": 30.0 }
+                ]}));
+        });
+        tmdb.mock(|when, then| {
+            when.path("/person/32/combined_credits")
+                .query_param("language", "en");
+            then.status(200)
+                .json_body(serde_json::json!({ "cast": [
+                    { "id": 13, "media_type": "movie", "title": "Forrest Gump", "release_date": "1994-06-23", "popularity": 50.0 },
+                    { "id": 4613, "media_type": "tv", "name": "Band of Brothers", "first_air_date": "2001-09-09", "popularity": 30.0 }
+                ]}));
+        });
+        let guard = ctx_with_tmdb(&tmdb).await;
+        let ctx = &guard.0;
+        let person = db::Media {
+            id: Uuid::new_v4(),
+            title: "Tom Hanks".into(),
+            kind: db::MediaKind::Person,
+            external_ids: db::ExternalIds {
+                tmdb: Some(32),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let es: MetadataLanguage = "es"
+            .parse()
+            .unwrap();
+
+        let (credits, titles) = ctx
+            .addons
+            .person_credits(&person, ctx, None, Some(&es))
+            .await;
+        let band = common::stable_media_uuid(&db::MediaKind::Series, "tmdb:4613");
+        // The stub keeps the server-language title; the reader sees theirs.
+        assert!(
+            credits
+                .iter()
+                .any(|m| m.id == band && m.title == "Band of Brothers")
+        );
+        assert_eq!(
+            titles,
+            HashMap::from([(band, "Hermanos de sangre".to_string())])
+        );
+        translated.assert_hits(1);
+    }
+
+    async fn link_person(ctx: &AppContext, person: &db::Media, title_id: Uuid) {
+        // A bare row: the relation only needs the person to exist.
+        sqlx::query("INSERT OR IGNORE INTO media (id, title, kind, created_at, updated_at) VALUES (?, ?, ?, datetime(), datetime())")
+            .bind(person.id)
+            .bind(&person.title)
+            .bind(&person.kind)
+            .execute(&ctx.db)
+            .await
+            .unwrap();
+        db::MediaRelation::upsert(
+            &ctx.db,
+            &[db::MediaRelation {
+                left_media_id: title_id,
+                right_media_id: person.id,
+                ..Default::default()
+            }],
+        )
+        .await
+        .unwrap();
+    }
+
+    /// Only the stored titles linked to the person are listed from the
+    /// library. A show they only guested on is linked through its episode,
+    /// so the page lists the show itself here, as the stored row.
+    #[tokio::test]
+    async fn person_credits_keep_stored_titles_the_person_isnt_linked_to() {
+        let tmdb = httpmock::MockServer::start();
+        tmdb.mock(|when, then| {
+            when.path("/person/36/combined_credits");
+            then.status(200)
+                .json_body(serde_json::json!({ "cast": [
+                    { "id": 3601, "media_type": "movie", "title": "Starring Role", "release_date": "2000-01-01", "popularity": 50.0 },
+                    { "id": 3602, "media_type": "tv", "name": "Guest Show", "first_air_date": "2010-01-01", "popularity": 40.0 },
+                    { "id": 3603, "media_type": "movie", "title": "Not Stored", "release_date": "2005-01-01", "popularity": 30.0 }
+                ]}));
+        });
+        let guard = ctx_with_tmdb(&tmdb).await;
+        let ctx = &guard.0;
+        let stored = |kind: db::MediaKind, tmdb: i64, title: &str| db::Media {
+            id: common::stable_media_uuid(&kind, &format!("tmdb:{tmdb}")),
+            title: title.into(),
+            kind,
+            external_ids: db::ExternalIds {
+                tmdb: Some(tmdb),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let movie = stored(db::MediaKind::Movie, 3601, "Starring Role");
+        let show = stored(db::MediaKind::Series, 3602, "Guest Show (library)");
+        let episode = db::Media {
+            id: Uuid::new_v4(),
+            title: "Pilot".into(),
+            kind: db::MediaKind::Episode,
+            parent_id: Some(show.id),
+            grandparent_id: Some(show.id),
+            idx: Some(1),
+            parent_idx: Some(1),
+            ..Default::default()
+        };
+        db::Media::upsert(&ctx.db, &[movie.clone(), show.clone(), episode.clone()])
+            .await
+            .unwrap();
+        let person = db::Media {
+            id: Uuid::new_v4(),
+            title: "Guest Star".into(),
+            kind: db::MediaKind::Person,
+            external_ids: db::ExternalIds {
+                tmdb: Some(36),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        link_person(ctx, &person, movie.id).await;
+        link_person(ctx, &person, episode.id).await;
+
+        let credits = ctx
+            .addons
+            .person_credits(&person, ctx, None, None)
+            .await
+            .0;
+        let listed: Vec<(Uuid, &str)> = credits
+            .iter()
+            .map(|m| {
+                (
+                    m.id,
+                    m.title
+                        .as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            listed,
+            vec![
+                (show.id, "Guest Show (library)"),
+                (
+                    common::stable_media_uuid(&db::MediaKind::Movie, "tmdb:3603"),
+                    "Not Stored"
+                ),
+            ],
+            "the linked movie is left out, the guest show is the stored row"
+        );
+    }
+
+    /// The actors a patch credits, as (TMDB id, character), in weight order.
+    fn credited_actors(patch: &db::Media) -> Vec<(i64, Option<String>)> {
+        let mut actors: Vec<_> = patch
+            .relations
+            .iter()
+            .flatten()
+            .filter(|(rel, _)| rel.role == Some(db::RelationRole::Actor))
+            .collect();
+        actors.sort_by_key(|(rel, _)| rel.weight);
+        actors
+            .into_iter()
+            .map(|(rel, person)| {
+                (
+                    person
+                        .external_ids
+                        .tmdb
+                        .unwrap(),
+                    rel.character
+                        .clone(),
+                )
+            })
+            .collect()
+    }
+
+    /// A series is credited with everyone who was in it, not only the latest
+    /// season's cast: the ones in the most episodes first, each with the
+    /// character they played most, at most `series_cast_limit` (50 by default) of them. The crew
+    /// still comes from `credits`.
+    #[tokio::test]
+    async fn series_cast_comes_from_every_season() {
+        let tmdb = httpmock::MockServer::start();
+        let mut aggregate_cast = vec![
+            serde_json::json!({
+                "id": 1, "name": "Left After Season One", "order": 7,
+                "total_episode_count": 24,
+                "roles": [
+                    { "character": "Cameo", "episode_count": 1 },
+                    { "character": "Lead", "episode_count": 23 }
+                ]
+            }),
+            serde_json::json!({
+                "id": 2, "name": "Still Here", "order": 0,
+                "total_episode_count": 10,
+                "roles": [{ "character": "Friend", "episode_count": 10 }]
+            }),
+        ];
+        aggregate_cast.extend((100..160).map(|id| {
+            serde_json::json!({
+                "id": id, "name": format!("Guest {id}"), "order": id,
+                "total_episode_count": 1,
+                "roles": [{ "character": "", "episode_count": 1 }]
+            })
+        }));
+        let detail = tmdb.mock(|when, then| {
+            when.path("/tv/2002")
+                .matches(|req| {
+                    req.query_params
+                        .as_ref()
+                        .is_some_and(|q| {
+                            q.iter()
+                                .any(|(k, v)| {
+                                    k == "append_to_response"
+                                        && v.split(',')
+                                            .any(|p| p == "aggregate_credits")
+                                })
+                        })
+                });
+            then.status(200)
+                .json_body(serde_json::json!({
+                    "id": 2002,
+                    "name": "Show",
+                    "credits": {
+                        "cast": [{ "id": 2, "name": "Still Here", "character": "Friend", "order": 0 }],
+                        "crew": [{ "id": 9, "name": "Boss", "job": "Executive Producer", "department": "Production" }]
+                    },
+                    "aggregate_credits": { "cast": aggregate_cast, "crew": [] }
+                }));
+        });
+        let guard = ctx_with_tmdb(&tmdb).await;
+        let media = db::Media {
+            kind: db::MediaKind::Series,
+            title: "Show".to_string(),
+            external_ids: db::ExternalIds {
+                tmdb: Some(2002),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let patch = TmdbAddon
+            .meta_fetch(&media, &guard.0, &Default::default())
+            .await
+            .unwrap()
+            .expect("series patch");
+
+        detail.assert_hits(1);
+        let actors = credited_actors(&patch);
+        assert_eq!(actors.len(), 50);
+        assert_eq!(
+            actors[..3],
+            [
+                (1, Some("Lead".to_string())),
+                (2, Some("Friend".to_string())),
+                (100, None),
+            ]
+        );
+        assert!(
+            patch
+                .relations
+                .iter()
+                .flatten()
+                .any(|(rel, person)| {
+                    rel.role == Some(db::RelationRole::Producer)
+                        && person
+                            .external_ids
+                            .tmdb
+                            == Some(9)
+                })
+        );
+    }
+
+    /// `series_cast_limit` sets how many actors a series keeps; 0 keeps all.
+    #[test]
+    fn series_cast_limit_is_configurable() {
+        let aggregate = sdks::tmdb::AggregateCredits {
+            cast: (1..=80)
+                .map(|id| sdks::tmdb::AggregateCastMember {
+                    id,
+                    name: format!("Actor {id}"),
+                    total_episode_count: 100 - id,
+                    order: id as i32,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let count = |cfg: sdks::remux::ServerConfiguration| {
+            series_credits(None, Some(&aggregate), cfg.series_cast_limit())
+                .unwrap()
+                .cast
+                .len()
+        };
+        let with = |n| sdks::remux::ServerConfiguration {
+            series_cast_limit: n,
+            ..Default::default()
+        };
+        assert_eq!(count(Default::default()), 50);
+        assert_eq!(count(with(Some(10))), 10);
+        assert_eq!(count(with(Some(0))), 80);
+        assert_eq!(count(with(Some(500))), 80);
+    }
+
+    /// The cap is per kind: a person with many popular series still gets up
+    /// to 200 movies, the most popular ones.
+    #[test]
+    fn person_credits_are_capped_per_kind() {
+        let credits: sdks::tmdb::PersonCombinedCredits =
+            serde_json::from_value(serde_json::json!({
+                "cast": (1..=300)
+                    .map(|id| serde_json::json!({
+                        "id": id, "media_type": "tv", "name": format!("Show {id}"),
+                        "first_air_date": "2000-01-01", "popularity": 2000 - id,
+                    }))
+                    .chain((1..=250).map(|id| serde_json::json!({
+                        "id": id, "media_type": "movie", "title": format!("Movie {id}"),
+                        "release_date": "2000-01-01", "popularity": 1000 - id,
+                    })))
+                    .collect::<Vec<_>>()
+            }))
+            .unwrap();
+        let stubs = person_credit_stubs(&credits);
+        let movies: Vec<_> = stubs
+            .iter()
+            .filter(|m| m.kind == db::MediaKind::Movie)
+            .collect();
+        assert_eq!(movies.len(), 200);
+        assert_eq!(stubs.len() - movies.len(), 200, "series");
+        assert!(
+            movies
+                .iter()
+                .all(|m| m
+                    .external_ids
+                    .tmdb
+                    .is_some_and(|id| id <= 200)),
+            "the most popular movies"
+        );
+    }
+
+    /// Without an aggregate cast a series keeps the cast from `credits`.
+    #[test]
+    fn series_credits_fall_back_to_credits() {
+        let credits = sdks::tmdb::Credits {
+            cast: vec![sdks::tmdb::CastMember {
+                id: 2,
+                name: "Still Here".into(),
+                ..Default::default()
+            }],
+            crew: vec![],
+        };
+        for aggregate in [None, Some(sdks::tmdb::AggregateCredits::default())] {
+            let got =
+                series_credits(Some(&credits), aggregate.as_ref(), Some(50)).unwrap();
+            assert_eq!(
+                got.cast
+                    .iter()
+                    .map(|c| c.id)
+                    .collect::<Vec<_>>(),
+                vec![2]
+            );
+        }
+        assert!(series_credits(None, None, Some(50)).is_none());
+    }
+
+    /// An episode is credited with its guest stars from the season answer
+    /// its refresh already reads.
+    #[tokio::test]
+    async fn episodes_get_their_guest_stars() {
+        let tmdb = httpmock::MockServer::start();
+        tmdb.mock(|when, then| {
+            when.path("/tv/2003/season/1");
+            then.status(200)
+                .json_body(serde_json::json!({
+                    "id": 1,
+                    "name": "Season 1",
+                    "season_number": 1,
+                    "episodes": [
+                        {
+                            "id": 11, "name": "Pilot", "episode_number": 1, "season_number": 1,
+                            "guest_stars": [
+                                { "id": 7, "name": "Visitor", "character": "Paul", "order": 510 },
+                                { "id": 8, "name": "Neighbour", "character": "Ann", "order": 500 }
+                            ]
+                        },
+                        { "id": 12, "name": "Two", "episode_number": 2, "season_number": 1, "guest_stars": [] }
+                    ]
+                }));
+        });
+        let guard = ctx_with_tmdb(&tmdb).await;
+        let series = db::Media {
+            kind: db::MediaKind::Series,
+            title: "Show".to_string(),
+            external_ids: db::ExternalIds {
+                tmdb: Some(2003),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let episode = |idx| db::Media {
+            kind: db::MediaKind::Episode,
+            title: "Episode".to_string(),
+            parent_idx: Some(1),
+            idx: Some(idx),
+            grandparent: Some(std::sync::Arc::new(series.clone())),
+            ..Default::default()
+        };
+
+        let pilot = TmdbAddon
+            .meta_fetch(&episode(1), &guard.0, &Default::default())
+            .await
+            .unwrap()
+            .expect("episode patch");
+        let two = TmdbAddon
+            .meta_fetch(&episode(2), &guard.0, &Default::default())
+            .await
+            .unwrap()
+            .expect("episode patch");
+
+        assert_eq!(
+            credited_actors(&pilot),
+            vec![(8, Some("Ann".to_string())), (7, Some("Paul".to_string()))]
+        );
+        assert!(
+            two.relations
+                .is_none()
+        );
+    }
+
+    /// Whether a request's query appends `part` to its answer.
+    fn appends(query: &Option<Vec<(String, String)>>, part: &str) -> bool {
+        query
+            .as_ref()
+            .is_some_and(|q| {
+                q.iter()
+                    .any(|(k, v)| {
+                        k == "append_to_response"
+                            && v.split(',')
+                                .any(|p| p.contains(part))
+                    })
+            })
+    }
+
+    fn season_of_ten(language: &str) -> serde_json::Value {
+        let episodes: Vec<_> = (1..=10)
+            .map(|n| {
+                serde_json::json!({
+                    "id": 7_100 + n,
+                    "name": format!("{language} episode {n}"),
+                    "overview": format!("{language} overview {n}"),
+                    "air_date": format!("2020-01-{n:02}"),
+                    "episode_number": n,
+                    "season_number": 1,
+                    "runtime": 42,
+                    "still_path": format!("/still{n}.jpg"),
+                    "crew": [{ "id": 90, "name": "Director", "job": "Director", "department": "Directing" }],
+                    "guest_stars": if n == 1 {
+                        serde_json::json!([{ "id": 91, "name": "Visitor", "character": "Paul", "order": 500 }])
+                    } else {
+                        serde_json::json!([])
+                    }
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "id": 7_001,
+            "name": format!("{language} season 1"),
+            "overview": format!("{language} season overview"),
+            "season_number": 1,
+            "air_date": "2020-01-01",
+            "episodes": episodes,
+        })
+    }
+
+    /// A full refresh of a series with one season of ten episodes, as Refresh
+    /// All Metadata runs it, counted per TMDB endpoint. Every episode's text,
+    /// still, date and guest stars are in the season answer, so the episodes
+    /// cost no call of their own.
+    #[tokio::test]
+    async fn a_full_series_refresh_asks_tmdb_per_season_not_per_episode() {
+        let tmdb = httpmock::MockServer::start();
+        let series_json = serde_json::json!({
+            "id": 7_000,
+            "name": "Show",
+            "overview": "A show.",
+            "status": "Ended",
+            "original_language": "en",
+            "seasons": [{ "id": 7_001, "name": "Season 1", "season_number": 1, "air_date": "2020-01-01" }],
+            // No IMDb id: Cinemeta, asked by it, is not mocked here.
+            "external_ids": { "tvdb_id": 7000 },
+        });
+        let series_detail = tmdb.mock(|when, then| {
+            when.path("/tv/7000")
+                .matches(|req| !appends(&req.query_params, "episode/"));
+            then.status(200)
+                .json_body(series_json.clone());
+        });
+        let episode_ids = tmdb.mock(|when, then| {
+            when.path("/tv/7000")
+                .matches(|req| appends(&req.query_params, "episode/"));
+            then.status(200)
+                .json_body(serde_json::json!({
+                    "id": 7_000,
+                    "name": "Show",
+                    "season/1/episode/1/external_ids": { "imdb_id": "tt7000001", "tvdb_id": 7001 },
+                }));
+        });
+        let season_en = tmdb.mock(|when, then| {
+            when.path("/tv/7000/season/1")
+                .query_param("language", "en")
+                .query_param("append_to_response", "external_ids");
+            let mut season = season_of_ten("en");
+            season["external_ids"] = serde_json::json!({ "tvdb_id": 70001 });
+            then.status(200)
+                .json_body(season);
+        });
+        let season_es = tmdb.mock(|when, then| {
+            when.path("/tv/7000/season/1")
+                .query_param("language", "es");
+            then.status(200)
+                .json_body(season_of_ten("es"));
+        });
+        let season_ids = tmdb.mock(|when, then| {
+            when.path("/tv/7000/season/1/external_ids");
+            then.status(200)
+                .json_body(serde_json::json!({ "id": 7_001, "tvdb_id": 70001 }));
+        });
+        let providers = tmdb.mock(|when, then| {
+            when.path("/tv/7000/watch/providers");
+            then.status(200)
+                .json_body(serde_json::json!({ "id": 7_000, "results": {} }));
+        });
+        let episode_calls = tmdb.mock(|when, then| {
+            when.path_matches(
+                regex::Regex::new(r"^/tv/7000/season/1/episode/").unwrap(),
+            );
+            then.status(404);
+        });
+        let guard = ctx_with_tmdb(&tmdb).await;
+        let ctx = &guard.0;
+        set_user_language(ctx, "es").await;
+        let series = db::Media {
+            id: common::stable_media_uuid(&db::MediaKind::Series, "tmdb:7000"),
+            title: "Show".into(),
+            kind: db::MediaKind::Series,
+            external_ids: db::ExternalIds {
+                tmdb: Some(7_000),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        db::Media::upsert(&ctx.db, &[series.clone()])
+            .await
+            .unwrap();
+
+        ctx.addons
+            .process_meta_batch(vec![series.clone()], ctx, true, None)
+            .await
+            .unwrap();
+
+        // Per season: the season with its ids, the season in each language
+        // users read, and the episodes' ids twenty at a time. Nothing per
+        // episode.
+        assert_eq!(
+            [
+                ("season", season_en.hits()),
+                ("season in es", season_es.hits()),
+                ("season ids", season_ids.hits()),
+                ("episode ids", episode_ids.hits()),
+                ("episode", episode_calls.hits()),
+            ],
+            [
+                ("season", 1),
+                ("season in es", 1),
+                ("season ids", 0),
+                ("episode ids", 1),
+                ("episode", 0),
+            ]
+        );
+        assert!(series_detail.hits() > 0);
+        assert!(providers.hits() > 0);
+        let season_tvdb: Option<i64> = sqlx::query_scalar(
+            "SELECT json_extract(external_ids, '$.tvdb') FROM media WHERE kind = 'season'",
+        )
+        .fetch_one(&ctx.db)
+        .await
+        .unwrap();
+        assert_eq!(season_tvdb, Some(70001));
+        let episodes: Vec<(Uuid, String, Option<String>)> = sqlx::query_as(
+            "SELECT id, title, description FROM media WHERE kind = 'episode' ORDER BY idx",
+        )
+        .fetch_all(&ctx.db)
+        .await
+        .unwrap();
+        assert_eq!(episodes.len(), 10);
+        assert_eq!(episodes[0].1, "en episode 1");
+        assert_eq!(
+            episodes[0]
+                .2
+                .as_deref(),
+            Some("en overview 1")
+        );
+        assert_eq!(
+            stored_translations(ctx, episodes[0].0).await,
+            vec![(
+                "es".to_string(),
+                Some("es episode 1".to_string()),
+                Some("es overview 1".to_string())
+            )]
+        );
+        let guests: Vec<(Option<String>,)> = sqlx::query_as(
+            "SELECT character FROM media_relations WHERE left_media_id = ? AND role = 'actor'",
+        )
+        .bind(episodes[0].0)
+        .fetch_all(&ctx.db)
+        .await
+        .unwrap();
+        assert_eq!(guests, vec![(Some("Paul".to_string()),)]);
+        let episode_tvdb: Option<i64> = sqlx::query_scalar(
+            "SELECT json_extract(external_ids, '$.tvdb') FROM media WHERE id = ?",
+        )
+        .bind(episodes[0].0)
+        .fetch_one(&ctx.db)
+        .await
+        .unwrap();
+        assert_eq!(episode_tvdb, Some(7001));
+    }
+
+    /// A full store still takes the season just fetched, however often the
+    /// seasons in it were read: the least recently used one makes room. The
+    /// shared response cache's TinyLFU admission turned it away instead.
+    #[test]
+    fn a_full_season_store_keeps_the_season_just_fetched() {
+        let season = |id: i64| {
+            Arc::new(sdks::tmdb::Season {
+                id,
+                episodes: Some(vec![sdks::tmdb::Episode::default()]),
+                ..Default::default()
+            })
+        };
+        let store = season_store(10);
+        for id in 0..5 {
+            store.insert(id.to_string(), Held::Season(season(id)));
+            for _ in 0..20 {
+                assert!(
+                    store
+                        .get(&id.to_string())
+                        .is_some()
+                );
+            }
+        }
+        store.run_pending_tasks();
+
+        store.insert("new".to_string(), Held::Season(season(99)));
+        store.run_pending_tasks();
+
+        assert_eq!(
+            store
+                .get("new")
+                .and_then(|held| match held {
+                    Held::Season(season) => Some(season.id),
+                    Held::SeriesSeasons(_) => None,
+                }),
+            Some(99)
+        );
+        assert_eq!(store.entry_count(), 5);
+    }
+
+    /// A full series refresh asks TMDB for the series' details once. The
+    /// series tree and the season refresh take the season list from that
+    /// answer instead of asking for the plain details again, and the series,
+    /// its season and its episodes are stored as before.
+    #[tokio::test]
+    async fn a_full_series_refresh_asks_tmdb_for_the_series_details_once() {
+        fn appended(req: &httpmock::prelude::HttpMockRequest) -> String {
+            req.query_params
+                .iter()
+                .flatten()
+                .find(|(k, _)| k == "append_to_response")
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default()
+        }
+        let tmdb = httpmock::MockServer::start();
+        let series_json = serde_json::json!({
+            "id": 7_100,
+            "name": "Show",
+            "overview": "A show.",
+            "status": "Ended",
+            "first_air_date": "2020-01-01",
+            "original_language": "en",
+            "seasons": [{
+                "id": 7_101,
+                "name": "Season 1",
+                "season_number": 1,
+                "air_date": "2020-01-01",
+                "overview": "The first season."
+            }],
+            // No IMDb id: Cinemeta, asked by it, is not mocked here.
+            "external_ids": { "tvdb_id": 7100 },
+        });
+        let full_details = tmdb.mock(|when, then| {
+            when.path("/tv/7100")
+                .matches(|req| appended(req).contains("aggregate_credits"));
+            then.status(200)
+                .json_body(series_json.clone());
+        });
+        let plain_details = tmdb.mock(|when, then| {
+            when.path("/tv/7100")
+                .matches(|req| {
+                    let appended = appended(req);
+                    appended.contains("content_ratings")
+                        && !appended.contains("aggregate_credits")
+                });
+            then.status(200)
+                .json_body(series_json.clone());
+        });
+        tmdb.mock(|when, then| {
+            when.path("/tv/7100")
+                .matches(|req| {
+                    let appended = appended(req);
+                    appended == "external_ids" || appended.contains("episode/")
+                });
+            then.status(200)
+                .json_body(serde_json::json!({ "id": 7_100, "name": "Show" }));
+        });
+        tmdb.mock(|when, then| {
+            when.path("/tv/7100/season/1");
+            // The season's ids come with it.
+            let mut season = season_json(&[
+                (1, "Episode 1", "The first episode."),
+                (2, "Episode 2", "The second episode."),
+            ]);
+            season["external_ids"] = serde_json::json!({ "tvdb_id": 71001 });
+            then.status(200)
+                .json_body(season);
+        });
+        tmdb.mock(|when, then| {
+            when.path("/tv/7100/watch/providers");
+            then.status(200)
+                .json_body(serde_json::json!({ "id": 7_100, "results": {} }));
+        });
+        let guard = ctx_with_tmdb(&tmdb).await;
+        let ctx = &guard.0;
+        let series = db::Media {
+            id: common::stable_media_uuid(&db::MediaKind::Series, "tmdb:7100"),
+            title: "Show".into(),
+            kind: db::MediaKind::Series,
+            external_ids: db::ExternalIds {
+                tmdb: Some(7_100),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        db::Media::upsert(&ctx.db, &[series.clone()])
+            .await
+            .unwrap();
+
+        ctx.addons
+            .process_meta_batch(vec![series.clone()], ctx, true, None)
+            .await
+            .unwrap();
+
+        type Stored = (String, Option<String>, Option<String>, Option<i64>);
+        let stored = |kind: &'static str| {
+            sqlx::query_as::<_, Stored>(
+                "SELECT title, description, date(released_at), \
+                 json_extract(external_ids, '$.tvdb') FROM media WHERE kind = ? ORDER BY idx",
+            )
+            .bind(kind)
+            .fetch_all(&ctx.db)
+        };
+        assert_eq!(
+            stored("series")
+                .await
+                .unwrap(),
+            vec![(
+                "Show".to_string(),
+                Some("A show.".to_string()),
+                Some("2020-01-01".to_string()),
+                Some(7100)
+            )]
+        );
+        assert_eq!(
+            stored("season")
+                .await
+                .unwrap(),
+            vec![(
+                "Season 1".to_string(),
+                Some("The first season.".to_string()),
+                Some("2020-01-01".to_string()),
+                Some(71001)
+            )]
+        );
+        let episodes = stored("episode")
+            .await
+            .unwrap();
+        assert_eq!(
+            episodes
+                .iter()
+                .map(|(title, description, ..)| (
+                    title.as_str(),
+                    description.as_deref()
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                ("Episode 1", Some("The first episode.")),
+                ("Episode 2", Some("The second episode."))
+            ]
+        );
+        assert_eq!(
+            [
+                ("full details", full_details.hits()),
+                ("plain details", plain_details.hits()),
+            ],
+            [("full details", 1), ("plain details", 0)]
         );
     }
 }

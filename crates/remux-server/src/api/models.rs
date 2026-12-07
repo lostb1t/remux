@@ -377,27 +377,37 @@ fn community_rating(media: &db::Media) -> Option<f64> {
     }
 }
 
-pub fn db_media_to_item(media: db::Media, hide_sources: bool) -> BaseItemDto {
-    db_media_to_item_inner(media, hide_sources, true)
+/// The response item for `media`, in the language of `translations`
+/// (`db::Translations::none()` for the server language).
+pub fn db_media_to_item(
+    media: db::Media,
+    hide_sources: bool,
+    translations: &db::Translations,
+) -> BaseItemDto {
+    db_media_to_item_inner(media, hide_sources, true, translations)
 }
 
 pub fn db_media_to_item_for_list(
     media: db::Media,
     hide_sources: bool,
     fields: Option<&[ItemFields]>,
+    translations: &db::Translations,
 ) -> BaseItemDto {
     let include_sources = fields.is_some_and(|fields| {
         fields.contains(&ItemFields::MediaSources) || fields.contains(&ItemFields::Path)
     });
-    db_media_to_item_inner(media, hide_sources, include_sources)
+    db_media_to_item_inner(media, hide_sources, include_sources, translations)
 }
 
 fn db_media_to_item_inner(
-    media: db::Media,
+    mut media: db::Media,
     hide_sources: bool,
     include_sources: bool,
+    translations: &db::Translations,
 ) -> BaseItemDto {
     use crate::common::ToRunTimeTicks;
+
+    translations.localize(&mut media);
 
     let type_ = media
         .kind
@@ -1025,6 +1035,14 @@ fn db_media_to_item_inner(
             image_config: media
                 .collection_image_config
                 .clone(),
+            collection_cover: crate::services::image::existing_cover(&media).map(
+                |cover| match cover {
+                    crate::services::image::ExistingCover::Source(_) => {
+                        CollectionCover::Uploaded
+                    }
+                    crate::services::image::ExistingCover::Gif => CollectionCover::Gif,
+                },
+            ),
             sort_order: media.sort_order,
             stremio_id: media
                 .external_ids
@@ -1242,6 +1260,23 @@ fn db_media_to_item_inner(
         item.can_download = Some(false);
         item.lock_data = Some(false);
         item.is_place_holder = Some(false);
+        // Expose the IPTV group (M3U group-title / Xtream category) as a
+        // tag, so clients can group and filter channels by it. The tag
+        // filters and the parental tag policy match it in SQL the same way
+        // (`push_has_any_tag` in db/media.rs).
+        if let Some(group) = media
+            .external_ids
+            .iptv_group
+            .as_ref()
+            .filter(|g| !g.is_empty())
+            && !item
+                .tags
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case(group))
+        {
+            item.tags
+                .push(group.clone());
+        }
         if include_sources {
             // Channels use direct-play passthrough — no GStreamer probe needed.
             item.media_sources = Some(vec![MediaSourceInfo {
@@ -1378,7 +1413,11 @@ mod community_rating_tests {
     fn episodes_show_the_provider_score() {
         let episode = media(db::MediaKind::Episode, 6.57, Some((8.25, 22)));
         assert_eq!(community_rating(&episode), Some(8.25));
-        assert_eq!(db_media_to_item(episode, false).community_rating, Some(8.3));
+        assert_eq!(
+            db_media_to_item(episode, false, &db::Translations::none())
+                .community_rating,
+            Some(8.3)
+        );
     }
 
     #[test]
@@ -1419,7 +1458,7 @@ mod stream_row_tests {
         let mut media = row.clone();
         media.sources = Some(vec![row.clone()]);
 
-        let item = db_media_to_item(media, false);
+        let item = db_media_to_item(media, false, &db::Translations::none());
 
         let sources = item
             .media_sources
@@ -1438,9 +1477,59 @@ mod stream_row_tests {
         media.sources = Some(vec![row]);
 
         assert!(
-            db_media_to_item(media, true)
+            db_media_to_item(media, true, &db::Translations::none())
                 .media_sources
                 .is_none()
         );
+    }
+}
+
+#[cfg(test)]
+mod channel_tag_tests {
+    use super::*;
+
+    fn channel(group: Option<&str>, tags: &[&str]) -> db::Media {
+        db::Media {
+            kind: db::MediaKind::TvChannel,
+            title: "News 24".into(),
+            tags: tags
+                .iter()
+                .map(|t| t.to_string())
+                .collect(),
+            external_ids: db::ExternalIds {
+                iptv_group: group.map(str::to_owned),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    fn tags(media: db::Media) -> Vec<String> {
+        db_media_to_item(media, false, &db::Translations::none()).tags
+    }
+
+    #[test]
+    fn a_channel_carries_its_iptv_group_as_a_tag() {
+        assert_eq!(tags(channel(Some("News"), &[])), vec!["News"]);
+    }
+
+    #[test]
+    fn the_group_is_added_once_next_to_existing_tags() {
+        assert_eq!(tags(channel(Some("News"), &["HD"])), vec!["HD", "News"]);
+        assert_eq!(tags(channel(Some("News"), &["News"])), vec!["News"]);
+        assert_eq!(tags(channel(Some("News"), &["news"])), vec!["news"]);
+    }
+
+    #[test]
+    fn a_channel_without_a_group_gets_no_tag() {
+        assert!(tags(channel(None, &[])).is_empty());
+        assert!(tags(channel(Some(""), &[])).is_empty());
+    }
+
+    #[test]
+    fn other_kinds_do_not_get_the_group_tag() {
+        let mut movie = channel(Some("News"), &[]);
+        movie.kind = db::MediaKind::Movie;
+        assert!(tags(movie).is_empty());
     }
 }

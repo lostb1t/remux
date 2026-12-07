@@ -14,9 +14,11 @@ fn rule_values(rule: &FilterRule) -> Vec<String> {
         FilterRule::Genre { values, .. }
         | FilterRule::Certification { values, .. }
         | FilterRule::Tag { values, .. }
+        | FilterRule::CollectionTag { values, .. }
         | FilterRule::Studio { values, .. }
         | FilterRule::Country { values, .. }
         | FilterRule::OriginalLanguage { values, .. }
+        | FilterRule::SeriesStatus { values, .. }
         | FilterRule::Person { values, .. } => values.clone(),
         FilterRule::Catalog { catalog_ids, .. } => catalog_ids
             .iter()
@@ -45,6 +47,7 @@ fn is_set_field(key: &str) -> bool {
         "genre"
             | "certification"
             | "tag"
+            | "collection_tag"
             | "studio"
             | "country"
             | "original_language"
@@ -80,7 +83,7 @@ async fn fetch_suggestions(
                 Err(_) => vec![],
             }
         }
-        "tag" => match client
+        "tag" | "collection_tag" => match client
             .execute(GetTagSuggestions {
                 search_term: query.into(),
             })
@@ -226,6 +229,11 @@ fn field_label(key: &str) -> &'static str {
         "rating_audience" => "Audience Rating",
         "rating_critic" => "Critic Rating",
         "parental_rating" => "Max Parental Rating",
+        "runtime" => "Runtime (minutes)",
+        "popularity" => "Popularity",
+        "date_added" => "Added (days ago)",
+        "series_status" => "Series Status",
+        "season_count" => "Seasons",
         "certification" => "Certification",
         "tag" => "Tag",
         "studio" => "Studio",
@@ -235,9 +243,11 @@ fn field_label(key: &str) -> &'static str {
         "person" => "Person",
         "catalog" => "Catalog",
         "collection_id" => "Collection",
+        "collection_tag" => "Collection Tag",
         "collection_member" => "Collection",
         "favorite" => "Favorite",
         "watchlist" => "Watchlist",
+        "in_progress" => "In Progress",
         "played" => "Played",
         "upcoming" => "Upcoming",
         "media_kind" => "Media Kind",
@@ -247,9 +257,15 @@ fn field_label(key: &str) -> &'static str {
 
 fn ops_for_field(field_key: &str) -> Vec<(&'static str, &'static str)> {
     match field_key {
-        "year" | "rating_audience" | "rating_critic" => {
-            vec![("eq", "is"), ("not_eq", "is not"), ("gt", ">"), ("lt", "<")]
-        }
+        "year" | "rating_audience" | "rating_critic" | "runtime" | "popularity"
+        | "date_added" | "season_count" => vec![
+            ("eq", "is"),
+            ("not_eq", "is not"),
+            ("gt", ">"),
+            ("gte", ">="),
+            ("lt", "<"),
+            ("lte", "<="),
+        ],
         "parental_rating" | "has_trailer" | "favorite" | "watchlist" | "played"
         | "upcoming" => {
             vec![]
@@ -262,6 +278,10 @@ fn value_placeholder(field_key: &str) -> &'static str {
     match field_key {
         "year" => "2020",
         "rating_audience" | "rating_critic" => "7.5",
+        "runtime" => "90",
+        "popularity" => "50",
+        "date_added" => "30",
+        "season_count" => "1",
         "parental_rating" => "13",
         "certification" => "PG-13",
         "country" => "United States of America",
@@ -282,40 +302,31 @@ fn rule_to_raw(rule: &FilterRule) -> (String, String, String) {
             ("catalog".into(), set_op_str(op), val)
         }
         FilterRule::Year { op, value } => {
-            let op_str = match op {
-                NumericOp::Eq => "eq",
-                NumericOp::NotEq => "not_eq",
-                NumericOp::Gt => "gt",
-                NumericOp::Lt => "lt",
-            };
-            ("year".into(), op_str.into(), value.to_string())
+            ("year".into(), num_op_str(op), value.to_string())
         }
         FilterRule::RatingAudience { op, value } => {
-            let op_str = match op {
-                NumericOp::Eq => "eq",
-                NumericOp::NotEq => "not_eq",
-                NumericOp::Gt => "gt",
-                NumericOp::Lt => "lt",
-            };
-            ("rating_audience".into(), op_str.into(), value.to_string())
+            ("rating_audience".into(), num_op_str(op), value.to_string())
         }
         FilterRule::RatingCritic { op, value } => {
-            let op_str = match op {
-                NumericOp::Eq => "eq",
-                NumericOp::NotEq => "not_eq",
-                NumericOp::Gt => "gt",
-                NumericOp::Lt => "lt",
-            };
-            ("rating_critic".into(), op_str.into(), value.to_string())
+            ("rating_critic".into(), num_op_str(op), value.to_string())
         }
         FilterRule::ParentalRating { op, value } => {
-            let op_str = match op {
-                NumericOp::Eq => "eq",
-                NumericOp::NotEq => "not_eq",
-                NumericOp::Gt => "gt",
-                NumericOp::Lt => "lt",
-            };
-            ("parental_rating".into(), op_str.into(), value.to_string())
+            ("parental_rating".into(), num_op_str(op), value.to_string())
+        }
+        FilterRule::Runtime { op, value } => {
+            ("runtime".into(), num_op_str(op), value.to_string())
+        }
+        FilterRule::Popularity { op, value } => {
+            ("popularity".into(), num_op_str(op), value.to_string())
+        }
+        FilterRule::DateAdded { op, value } => {
+            ("date_added".into(), num_op_str(op), value.to_string())
+        }
+        FilterRule::SeriesStatus { op, values } => {
+            ("series_status".into(), set_op_str(op), values.join(", "))
+        }
+        FilterRule::SeasonCount { op, value } => {
+            ("season_count".into(), num_op_str(op), value.to_string())
         }
         FilterRule::Genre { op, values } => {
             ("genre".into(), set_op_str(op), values.join(", "))
@@ -325,6 +336,9 @@ fn rule_to_raw(rule: &FilterRule) -> (String, String, String) {
         }
         FilterRule::Tag { op, values } => {
             ("tag".into(), set_op_str(op), values.join(", "))
+        }
+        FilterRule::CollectionTag { op, values } => {
+            ("collection_tag".into(), set_op_str(op), values.join(", "))
         }
         FilterRule::Studio { op, values } => {
             ("studio".into(), set_op_str(op), values.join(", "))
@@ -371,6 +385,9 @@ fn rule_to_raw(rule: &FilterRule) -> (String, String, String) {
         FilterRule::Watchlist { value } => {
             ("watchlist".into(), String::new(), value.to_string())
         }
+        FilterRule::InProgress { value } => {
+            ("in_progress".into(), String::new(), value.to_string())
+        }
         FilterRule::Played { value } => {
             ("played".into(), String::new(), value.to_string())
         }
@@ -378,6 +395,18 @@ fn rule_to_raw(rule: &FilterRule) -> (String, String, String) {
             ("upcoming".into(), String::new(), value.to_string())
         }
     }
+}
+
+fn num_op_str(op: &NumericOp) -> String {
+    match op {
+        NumericOp::Eq => "eq",
+        NumericOp::NotEq => "not_eq",
+        NumericOp::Gt => "gt",
+        NumericOp::Lt => "lt",
+        NumericOp::Gte => "gte",
+        NumericOp::Lte => "lte",
+    }
+    .into()
 }
 
 fn set_op_str(op: &SetOp) -> String {
@@ -397,6 +426,8 @@ fn raw_to_rule(field: &str, op: &str, value_str: &str) -> FilterRule {
         "not_eq" => NumericOp::NotEq,
         "gt" => NumericOp::Gt,
         "lt" => NumericOp::Lt,
+        "gte" => NumericOp::Gte,
+        "lte" => NumericOp::Lte,
         _ => NumericOp::Eq,
     };
     let set_values = || -> Vec<String> {
@@ -435,11 +466,43 @@ fn raw_to_rule(field: &str, op: &str, value_str: &str) -> FilterRule {
                 .parse()
                 .unwrap_or(0),
         },
+        "runtime" => FilterRule::Runtime {
+            op: num_op,
+            value: value_str
+                .parse()
+                .unwrap_or(0),
+        },
+        "popularity" => FilterRule::Popularity {
+            op: num_op,
+            value: value_str
+                .parse()
+                .unwrap_or(0.0),
+        },
+        "date_added" => FilterRule::DateAdded {
+            op: num_op,
+            value: value_str
+                .parse()
+                .unwrap_or(0),
+        },
+        "series_status" => FilterRule::SeriesStatus {
+            op: set_op,
+            values: set_values(),
+        },
+        "season_count" => FilterRule::SeasonCount {
+            op: num_op,
+            value: value_str
+                .parse()
+                .unwrap_or(0),
+        },
         "certification" => FilterRule::Certification {
             op: set_op,
             values: set_values(),
         },
         "tag" => FilterRule::Tag {
+            op: set_op,
+            values: set_values(),
+        },
+        "collection_tag" => FilterRule::CollectionTag {
             op: set_op,
             values: set_values(),
         },
@@ -491,6 +554,9 @@ fn raw_to_rule(field: &str, op: &str, value_str: &str) -> FilterRule {
             value: value_str == "true",
         },
         "watchlist" => FilterRule::Watchlist {
+            value: value_str == "true",
+        },
+        "in_progress" => FilterRule::InProgress {
             value: value_str == "true",
         },
         "played" => FilterRule::Played {
@@ -890,7 +956,7 @@ pub fn FilterRuleRow(
     let is_parental_rating = field_val == "parental_rating";
     let is_catalog = field_val == "catalog";
     // Yes/No fields: one rule per field, no operator.
-    let boolean_field = ["favorite", "watchlist", "played", "upcoming"]
+    let boolean_field = ["favorite", "watchlist", "in_progress", "played", "upcoming"]
         .into_iter()
         .find(|field| *field == field_val);
     let is_media_kind = field_val == "media_kind";
@@ -974,6 +1040,11 @@ pub fn FilterRuleRow(
                 if show_field("rating_audience") { option { value: "rating_audience",  selected: field_val == "rating_audience",  { field_label("rating_audience") } } }
                 if show_field("rating_critic")   { option { value: "rating_critic",    selected: field_val == "rating_critic",    { field_label("rating_critic") } } }
                 if show_field("parental_rating") { option { value: "parental_rating",  selected: field_val == "parental_rating",  { field_label("parental_rating") } } }
+                if show_field("runtime")         { option { value: "runtime",          selected: field_val == "runtime",          { field_label("runtime") } } }
+                if show_field("popularity")      { option { value: "popularity",       selected: field_val == "popularity",       { field_label("popularity") } } }
+                if show_field("date_added")      { option { value: "date_added",       selected: field_val == "date_added",       { field_label("date_added") } } }
+                if show_field("series_status")   { option { value: "series_status",    selected: field_val == "series_status",    { field_label("series_status") } } }
+                if show_field("season_count")    { option { value: "season_count",     selected: field_val == "season_count",     { field_label("season_count") } } }
                 if show_field("tag")             { option { value: "tag",              selected: field_val == "tag",              { field_label("tag") } } }
                 if show_field("studio")          { option { value: "studio",           selected: field_val == "studio",           { field_label("studio") } } }
                 if show_field("has_trailer")     { option { value: "has_trailer",      selected: field_val == "has_trailer",      { field_label("has_trailer") } } }
@@ -988,8 +1059,11 @@ pub fn FilterRuleRow(
                 // It never filters content items, so a hidden collection's members
                 // stay visible everywhere else they'd otherwise appear.
                 if show_field("collection_id")   { option { value: "collection_id",    selected: field_val == "collection_id",    { field_label("collection_id") } } }
+                // "collection_tag" is the same, matching a collection by its own tags.
+                if show_field("collection_tag")  { option { value: "collection_tag",   selected: field_val == "collection_tag",   { field_label("collection_tag") } } }
                 if show_field("favorite")        { option { value: "favorite",         selected: field_val == "favorite",         { field_label("favorite") } } }
                 if show_field("watchlist")       { option { value: "watchlist",        selected: field_val == "watchlist",        { field_label("watchlist") } } }
+                if show_field("in_progress")     { option { value: "in_progress",      selected: field_val == "in_progress",      { field_label("in_progress") } } }
                 if show_field("played")         { option { value: "played",          selected: field_val == "played",          { field_label("played") } } }
                 if show_field("upcoming")        { option { value: "upcoming",         selected: field_val == "upcoming",         { field_label("upcoming") } } }
                 if show_field("media_kind")      { option { value: "media_kind",       selected: field_val == "media_kind",       { field_label("media_kind") } } }
@@ -1129,6 +1203,21 @@ pub fn FilterRuleRow(
                             "{label}"
                         }
                     }
+                }
+            } else if field_val == "series_status" {
+                select {
+                    class: "select-input",
+                    style: "flex:2 1 130px;min-width:130px",
+                    value: "{value_val}",
+                    onchange: move |e| {
+                        if let Some(row) = rules.write().get_mut(idx) {
+                            *row = raw_to_rule("series_status", &ov1, &e.value());
+                        }
+                    },
+                    option { value: "", selected: value_val.is_empty(), disabled: true, "Select status" }
+                    option { value: "continuing", selected: value_val == "continuing", "Continuing" }
+                    option { value: "ended", selected: value_val == "ended", "Ended" }
+                    option { value: "unreleased", selected: value_val == "unreleased", "Unreleased" }
                 }
             } else if is_set_field(&field_val) {
                 ChipInput {
@@ -1352,11 +1441,17 @@ pub fn FilterRuleEditor(
 /// A flat list of collection rules ("collection is / is not ..."). Unlike media
 /// filters these never touch media items. For a user policy the server reads
 /// every collection rule regardless of grouping, so one flat list is enough.
+/// `fields` lists the rule fields offered; the first is used for a new rule.
 #[component]
 pub fn CollectionRuleEditor(
     rules: Signal<Vec<FilterRule>>,
     hint: &'static str,
+    #[props(default = vec!["collection_id"])] fields: Vec<&'static str>,
 ) -> Element {
+    let new_field = fields
+        .first()
+        .copied()
+        .unwrap_or("collection_id");
     let default_op = ops_for_field("collection_id")
         .first()
         .map(|(v, _)| *v)
@@ -1376,7 +1471,7 @@ pub fn CollectionRuleEditor(
                             idx,
                             rule: rule.clone(),
                             rules,
-                            allowed_fields: vec!["collection_id"],
+                            allowed_fields: fields.clone(),
                         }
                     }
                 }
@@ -1386,7 +1481,7 @@ pub fn CollectionRuleEditor(
                 class: "btn btn-ghost",
                 style: "font-size:0.82rem;margin-top:6px",
                 onclick: move |_| {
-                    rules.write().push(raw_to_rule("collection_id", default_op, ""));
+                    rules.write().push(raw_to_rule(new_field, default_op, ""));
                 },
                 "+ Add rule"
             }

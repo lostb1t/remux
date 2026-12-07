@@ -44,6 +44,14 @@ pub struct UserFilter {
 }
 
 impl User {
+    /// The admin turned this account off (`Policy.IsDisabled`): it can't sign
+    /// in, and the tokens it already has stop working.
+    pub fn is_disabled(&self) -> bool {
+        self.policy
+            .as_ref()
+            .is_some_and(|p| p.is_disabled)
+    }
+
     pub async fn save(&mut self, db: &SqlitePool) -> Result<()> {
         sqlx::query(
             r#"
@@ -100,7 +108,18 @@ impl User {
         id: &Uuid,
         config: &crate::api::UserConfiguration,
     ) -> Result<()> {
-        let json = sqlx::types::Json(config.clone());
+        let mut config = config.clone();
+        if config
+            .remux
+            .is_none()
+        {
+            let stored = Self::get_by_id(db, id)
+                .await?
+                .and_then(|u| u.configuration)
+                .map(|c| c.0);
+            config.keep_remux_extension_from(stored.as_ref());
+        }
+        let json = sqlx::types::Json(config);
         sqlx::query(r#"UPDATE users SET configuration = ?1 WHERE id = ?2"#)
             .bind(&json)
             .bind(id)
@@ -148,6 +167,10 @@ impl User {
         Ok(results)
     }
 
+    /// The user with this name, ignoring case as Jellyfin does
+    /// (`UserManager.GetUserByName`). If users whose names differ only in case
+    /// already exist, the exact match wins. SQLite's `NOCASE` folds ASCII
+    /// letters only.
     pub async fn get_by_username(
         db: &SqlitePool,
         username: &str,
@@ -156,7 +179,9 @@ impl User {
             r#"
         SELECT *
         FROM users
-        WHERE username = ?1
+        WHERE username = ?1 COLLATE NOCASE
+        ORDER BY username = ?1 DESC
+        LIMIT 1
         "#,
         )
         .bind(username)
@@ -550,6 +575,38 @@ pub(super) async fn load_ancestor_ext(
 }
 
 impl UserMediaState {
+    /// The rows `user_id` already has for `media_ids`, keyed by media id. A
+    /// cheap first look for bulk writers: it skips the identity match
+    /// [`Self::get_or_new`] does, so a missing entry is not proof of no state.
+    pub async fn get_many_by_media_ids(
+        db: &SqlitePool,
+        user_id: Uuid,
+        media_ids: &[Uuid],
+    ) -> Result<HashMap<Uuid, Self>> {
+        let mut out = HashMap::with_capacity(media_ids.len());
+        for chunk in media_ids.chunks(super::media::SQLITE_VAR_LIMIT - 1) {
+            let mut qb = sqlx::QueryBuilder::new(
+                "SELECT * FROM user_media_state WHERE user_id = ",
+            );
+            qb.push_bind(user_id);
+            qb.push(" AND media_id IN (");
+            let mut list = qb.separated(", ");
+            for id in chunk {
+                list.push_bind(*id);
+            }
+            qb.push(")");
+            let rows: Vec<Self> = qb
+                .build_query_as()
+                .fetch_all(db)
+                .await?;
+            out.extend(
+                rows.into_iter()
+                    .map(|row| (row.media_id, row)),
+            );
+        }
+        Ok(out)
+    }
+
     pub async fn get_by_user_and_media(
         db: &SqlitePool,
         user: &User,

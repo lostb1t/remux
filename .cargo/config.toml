@@ -1,0 +1,5 @@
+[env]
+# The bundled SQLite clamps `PRAGMA mmap_size` to SQLITE_MAX_MMAP_SIZE, which
+# defaults to 2 GB. Raise the ceiling (1 TiB) so `sqlite_mmap_size` can cover
+# a large database; SQLite never maps more than the file's size.
+LIBSQLITE3_FLAGS = "-DSQLITE_MAX_MMAP_SIZE=1099511627776"

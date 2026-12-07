@@ -21,7 +21,9 @@ pub(crate) mod catalog_import_shared;
 mod clean_cache_directory;
 mod clean_transcode_folder;
 mod clear_cache;
+mod import_media_trackers;
 mod jellyfin_import;
+mod orphan_images;
 mod purge_iptv;
 mod purge_media;
 mod purge_metrics;
@@ -37,6 +39,7 @@ pub use crate::common::ProgressReporter;
 use clean_cache_directory::CleanCacheDirectoryTask;
 use clean_transcode_folder::CleanTranscodeFolderTask;
 use clear_cache::ClearCacheTask;
+use import_media_trackers::ImportMediaTrackersTask;
 use jellyfin_import::JellyfinImportTask;
 use purge_iptv::PurgeIptvTask;
 use purge_media::PurgeMediaTask;
@@ -44,9 +47,11 @@ use purge_metrics::PurgeMetricsTask;
 use purge_movies::PurgeMoviesTask;
 use purge_music::PurgeMusicTask;
 use purge_shows::PurgeShowsTask;
-use refresh_all_meta::RefreshAllMetaTask;
+pub(crate) use refresh_all_meta::RefreshAllMetaTask;
 use refresh_iptv::RefreshIptvTask;
-use refresh_library::{RefreshCatalogsTask, RefreshIndexesTask, RefreshLibraryTask};
+use refresh_library::{
+    RefreshCatalogsTask, RefreshIndexesTask, RefreshLibraryTask, RefreshMetadataTask,
+};
 use refresh_popularity::RefreshPopularityTask;
 
 // --- Task category ---
@@ -83,6 +88,48 @@ pub enum TaskStatus {
     Failed(String),
 }
 
+// --- Library change ---
+
+/// Whether a finished task changed anything clients show from the library.
+///
+/// The runner tells every connected client to refetch (`LibraryChanged`) only
+/// for `Changed`, so a task that cannot tell must return `Changed`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LibraryChange {
+    Changed,
+    Unchanged,
+}
+
+impl LibraryChange {
+    pub fn is_changed(self) -> bool {
+        self == Self::Changed
+    }
+}
+
+impl From<bool> for LibraryChange {
+    fn from(changed: bool) -> Self {
+        if changed {
+            Self::Changed
+        } else {
+            Self::Unchanged
+        }
+    }
+}
+
+impl std::ops::BitOr for LibraryChange {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self {
+        (self.is_changed() || rhs.is_changed()).into()
+    }
+}
+
+impl std::ops::BitOrAssign for LibraryChange {
+    fn bitor_assign(&mut self, rhs: Self) {
+        *self = *self | rhs;
+    }
+}
+
 // --- Task trait ---
 
 #[async_trait]
@@ -107,7 +154,7 @@ pub trait Task: Send + Sync + 'static {
         ctx: AppContext,
         tasks: Arc<TaskService>,
         progress: ProgressReporter,
-    ) -> Result<()>;
+    ) -> Result<LibraryChange>;
 }
 
 // --- TaskView (read-only snapshot for API consumers) ---
@@ -220,10 +267,12 @@ impl TaskHandler {
                 .ok();
 
             let (new_status, db_status) = match &result {
-                Ok(_) => {
-                    info!(task = %task.name(), elapsed = ?elapsed, "completed");
-                    ctx.signals
-                        .emit(crate::signals::Event::LibraryChanged);
+                Ok(change) => {
+                    info!(task = %task.name(), elapsed = ?elapsed, ?change, "completed");
+                    if change.is_changed() {
+                        ctx.signals
+                            .emit(crate::signals::Event::LibraryChanged);
+                    }
                     (TaskStatus::Idle, db::TaskResultStatus::Completed)
                 }
                 Err(e) => {
@@ -239,10 +288,31 @@ impl TaskHandler {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = new_status;
 
+            let end_at = Utc::now().naive_utc();
+            ctx.signals
+                .emit(crate::signals::Event::TaskCompleted(
+                    crate::signals::TaskCompletedInfo {
+                        task_key: task_key.clone(),
+                        task_name: task
+                            .name()
+                            .to_string(),
+                        category: task
+                            .category()
+                            .to_string(),
+                        status: db_status.clone(),
+                        start_at,
+                        end_at,
+                        error: result
+                            .as_ref()
+                            .err()
+                            .map(|e| format!("{e:#}")),
+                    },
+                ));
+
             let task_result = db::TaskResult {
                 task_id: task_key.clone(),
                 start_at,
-                end_at: Utc::now().naive_utc(),
+                end_at,
                 status: db_status,
             };
 
@@ -308,6 +378,9 @@ impl TaskService {
             .register_task(Arc::new(RefreshIndexesTask))
             .await?;
         service
+            .register_task(Arc::new(RefreshMetadataTask))
+            .await?;
+        service
             .register_task(Arc::new(RefreshAllMetaTask))
             .await?;
         service
@@ -336,6 +409,9 @@ impl TaskService {
             .await?;
         service
             .register_task(Arc::new(PurgeMetricsTask))
+            .await?;
+        service
+            .register_task(Arc::new(ImportMediaTrackersTask))
             .await?;
         let triggers = db::TaskTrigger::get_all(
             &service
@@ -596,6 +672,7 @@ mod tests {
             ("refreshlibrary", "Refresh Library"),
             ("refreshcatalogs", "Refresh Catalogs"),
             ("refreshindexes", "Refresh File Indexes"),
+            ("refreshmetadata", "Refresh Metadata"),
         ] {
             let view = handlers
                 .get(key)
@@ -633,8 +710,170 @@ mod tests {
                     t.task_id
                         .to_lowercase()
                         .as_str(),
-                    "refreshcatalogs" | "refreshindexes"
+                    "refreshcatalogs" | "refreshindexes" | "refreshmetadata"
                 ))
         );
+    }
+
+    struct FailingTask;
+
+    #[async_trait]
+    impl Task for FailingTask {
+        fn key(&self) -> &str {
+            "failingtask"
+        }
+        fn name(&self) -> &str {
+            "Failing Task"
+        }
+        async fn run(
+            &self,
+            _ctx: AppContext,
+            _tasks: Arc<TaskService>,
+            _progress: ProgressReporter,
+        ) -> Result<LibraryChange> {
+            Err(anyhow::anyhow!("disk full").context("could not write cache"))
+        }
+    }
+
+    /// A task that reports a fixed `LibraryChange`.
+    struct FixedChangeTask(LibraryChange);
+
+    #[async_trait]
+    impl Task for FixedChangeTask {
+        fn key(&self) -> &str {
+            "fixedchangetask"
+        }
+        fn name(&self) -> &str {
+            "Fixed Change Task"
+        }
+        async fn run(
+            &self,
+            _ctx: AppContext,
+            _tasks: Arc<TaskService>,
+            _progress: ProgressReporter,
+        ) -> Result<LibraryChange> {
+            Ok(self.0)
+        }
+    }
+
+    /// Runs a task to completion and reports whether connected clients were
+    /// sent `LibraryChanged`.
+    async fn clients_told_library_changed(change: LibraryChange) -> bool {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = guard
+            .0
+            .clone();
+        let mut clients = ctx
+            .ws_tx
+            .subscribe();
+        let service = Arc::new(
+            TaskService::new(ctx.clone())
+                .await
+                .unwrap(),
+        );
+        let mut handler = TaskHandler::new(Arc::new(FixedChangeTask(change)));
+        handler.run(ctx, service);
+        handler
+            .handle
+            .take()
+            .unwrap()
+            .await
+            .unwrap();
+        // The websocket subscriber forwards the event on a spawned task.
+        let deadline =
+            tokio::time::Instant::now() + std::time::Duration::from_millis(500);
+        while let Ok(Ok(event)) =
+            tokio::time::timeout_at(deadline, clients.recv()).await
+        {
+            if matches!(event, crate::ws::WsEvent::LibraryChanged) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// A run that changed nothing (a rescan that found the same files) does
+    /// not make every client refetch its library views.
+    #[tokio::test]
+    async fn unchanged_task_run_sends_no_library_changed() {
+        assert!(!clients_told_library_changed(LibraryChange::Unchanged).await);
+    }
+
+    /// A run that added or removed something still tells clients.
+    #[tokio::test]
+    async fn changed_task_run_sends_library_changed() {
+        assert!(clients_told_library_changed(LibraryChange::Changed).await);
+    }
+
+    /// A finished task reaches a `TaskCompleted` webhook with its status,
+    /// duration and error.
+    #[tokio::test]
+    async fn finished_task_fires_task_completed_webhook() {
+        use httpmock::{Method::POST, MockServer};
+        use remux_sdks::remux::{HttpWebhookConfig, WebhookDestination, WebhookEvent};
+        use sqlx::types::Json;
+
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = guard
+            .0
+            .clone();
+        let hook = MockServer::start_async().await;
+        let delivered = hook
+            .mock_async(|when, then| {
+                when.method(POST)
+                    .path("/hook")
+                    .json_body_partial(r#"{"NotificationType":"TaskCompleted"}"#)
+                    .json_body_partial(r#"{"TaskId":"failingtask"}"#)
+                    .json_body_partial(r#"{"TaskName":"Failing Task"}"#)
+                    .json_body_partial(r#"{"TaskCategory":"Maintenance"}"#)
+                    .json_body_partial(r#"{"TaskStatus":"Failed"}"#)
+                    .json_body_partial(
+                        r#"{"TaskMessage":"could not write cache: disk full"}"#,
+                    )
+                    .json_body_partial(r#"{"TaskDurationSeconds":0}"#);
+                then.status(204);
+            })
+            .await;
+        db::Webhook {
+            id: uuid::Uuid::new_v4(),
+            name: "tasks".into(),
+            enabled: true,
+            destination: Json(WebhookDestination::Http(HttpWebhookConfig {
+                url: hook.url("/hook"),
+                ..Default::default()
+            })),
+            events: Json(vec![WebhookEvent::TaskCompleted]),
+            send_all_properties: true,
+            ..Default::default()
+        }
+        .save(&ctx.db)
+        .await
+        .unwrap();
+
+        let service = Arc::new(
+            TaskService::new(ctx.clone())
+                .await
+                .unwrap(),
+        );
+        let mut handler = TaskHandler::new(Arc::new(FailingTask));
+        handler.run(ctx, service);
+        // The task and the webhook delivery both run on spawned tasks.
+        for _ in 0..100 {
+            if delivered
+                .hits_async()
+                .await
+                > 0
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        delivered
+            .assert_async()
+            .await;
     }
 }

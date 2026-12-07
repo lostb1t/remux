@@ -101,19 +101,136 @@ fn language(sub: &SubtitleInfo) -> String {
     )
 }
 
-/// Only an actual subtitle filename matching the selected video filename
-/// counts. Do not infer a release match from title words or a similar name.
-pub(crate) fn is_release_match(
+/// How a provider subtitle's name relates to the video being played, best
+/// first. Many subtitle addons send no usable name at all, so "can't tell"
+/// ([`Self::Unknown`]) is common and ranks above a name that clearly belongs
+/// to another release.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum ReleaseFit {
+    /// Named for this release: the same file name, or the same release group
+    /// with no conflicting source or edition.
+    Match,
+    /// The name says nothing either way (no release group, a random id, a
+    /// language), so the addon's own order decides.
+    Unknown,
+    /// Named for another release of the same title (another group, source or
+    /// edition), so probably out of sync.
+    OtherRelease,
+    /// Named for another episode: the wrong content, never a default.
+    OtherEpisode,
+}
+
+/// The subtitle's name without its extension and trailing language and flag
+/// tags (`Movie.WEB-DL-GRP.en.forced.srt` → `Movie.WEB-DL-GRP`), which the
+/// release parser would otherwise read as the release group.
+fn release_stem(name: &str) -> &str {
+    let mut stem = filename_stem(name);
+    while let Some((head, tag)) = stem.rsplit_once('.') {
+        let tag_lower = tag.to_ascii_lowercase();
+        let is_flag = matches!(
+            tag_lower.as_str(),
+            "forced" | "sdh" | "hi" | "cc" | "default"
+        );
+        if is_flag || remux_sdks::remux::lang_to_two_letter(&tag_lower).is_some() {
+            stem = head;
+        } else {
+            break;
+        }
+    }
+    stem
+}
+
+/// Whether two parsed values conflict: both present and different.
+fn conflicts(a: Option<&str>, b: Option<&str>) -> bool {
+    a.zip(b)
+        .is_some_and(|(a, b)| !a.eq_ignore_ascii_case(b))
+}
+
+/// [`ReleaseFit`] of `sub` for the video named `source_filename`, from the
+/// release parser (hunch) on both names.
+pub(crate) fn release_fit(
     sub: &SubtitleInfo,
     source_filename: Option<&str>,
-) -> bool {
-    sub.filename
-        .as_deref()
-        .zip(source_filename)
-        .is_some_and(|(subtitle, video)| {
-            let subtitle = filename_stem(subtitle);
-            !subtitle.is_empty() && subtitle.eq_ignore_ascii_case(filename_stem(video))
-        })
+) -> ReleaseFit {
+    let video = source_filename.map(ParsedVideo::new);
+    release_fit_for(sub, video.as_ref())
+}
+
+/// A video's file name with its parse, made once per source and compared with
+/// every subtitle.
+struct ParsedVideo<'a> {
+    stem: &'a str,
+    parsed: hunch::HunchResult,
+}
+
+impl<'a> ParsedVideo<'a> {
+    fn new(filename: &'a str) -> Self {
+        let stem = filename_stem(filename);
+        Self {
+            stem,
+            parsed: hunch::hunch(stem),
+        }
+    }
+}
+
+fn release_fit_for(sub: &SubtitleInfo, video: Option<&ParsedVideo>) -> ReleaseFit {
+    let (Some(subtitle), Some(video)) = (
+        sub.filename
+            .as_deref(),
+        video,
+    ) else {
+        return ReleaseFit::Unknown;
+    };
+    // The video's own name, with or without language and flag tags
+    // (`Movie.WEB-DL.en.srt` for `Movie.WEB-DL.mkv`), also without a group.
+    let stem = release_stem(subtitle);
+    if !stem.is_empty()
+        && (stem.eq_ignore_ascii_case(video.stem)
+            || filename_stem(subtitle).eq_ignore_ascii_case(video.stem))
+    {
+        return ReleaseFit::Match;
+    }
+    release_fit_parsed(&hunch::hunch(stem), &video.parsed)
+}
+
+fn release_fit_parsed(
+    subtitle: &hunch::HunchResult,
+    video: &hunch::HunchResult,
+) -> ReleaseFit {
+    let other_episode = subtitle
+        .episode()
+        .zip(video.episode())
+        .is_some_and(|(a, b)| a != b)
+        || subtitle
+            .season()
+            .zip(video.season())
+            .is_some_and(|(a, b)| a != b);
+    if other_episode {
+        return ReleaseFit::OtherEpisode;
+    }
+    if conflicts(subtitle.release_group(), video.release_group())
+        || conflicts(subtitle.source(), video.source())
+        || conflicts(subtitle.edition(), video.edition())
+    {
+        return ReleaseFit::OtherRelease;
+    }
+    let same_group = subtitle
+        .release_group()
+        .zip(video.release_group())
+        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
+    if !same_group {
+        return ReleaseFit::Unknown;
+    }
+    // Same group: a different cut (Extended, IMAX) is a different timeline.
+    let same_edition = match (subtitle.edition(), video.edition()) {
+        (None, None) => true,
+        (a, b) => !conflicts(a, b) && a.is_some() && b.is_some(),
+    };
+    if same_edition {
+        ReleaseFit::Match
+    } else {
+        ReleaseFit::OtherRelease
+    }
 }
 
 /// A subtitle file sitting next to the library file: on the server's own disk,
@@ -192,9 +309,11 @@ fn ranked_external_subtitles<'a>(
         .iter()
         .map(|lang| normalized_language(Some(lang)))
         .collect();
+    let video = source_filename.map(ParsedVideo::new);
     let mut candidates: Vec<_> = subs
         .iter()
-        .filter_map(|sub| {
+        .enumerate()
+        .filter_map(|(position, sub)| {
             let lang = language(sub);
             let rank = preferred
                 .iter()
@@ -211,19 +330,23 @@ fn ranked_external_subtitles<'a>(
                 lang,
                 rank.unwrap_or(usize::MAX),
                 local,
-                is_release_match(sub, source_filename),
+                release_fit_for(sub, video.as_ref()),
+                position,
             ))
         })
         .collect();
 
+    // Ties keep the input order: addons are queried in order and each ranks
+    // its own results for the file name and size it was sent, so that order
+    // is the best guess for subtitles whose names tell nothing.
     candidates.sort_by(
-        |(a, lang_a, rank_a, local_a, match_a),
-         (b, lang_b, rank_b, local_b, match_b)| {
+        |(a, lang_a, rank_a, local_a, fit_a, pos_a),
+         (b, lang_b, rank_b, local_b, fit_b, pos_b)| {
             rank_a
                 .cmp(rank_b)
                 .then_with(|| lang_a.cmp(lang_b))
                 .then_with(|| local_b.cmp(local_a))
-                .then_with(|| match_b.cmp(match_a))
+                .then_with(|| fit_a.cmp(fit_b))
                 .then_with(|| {
                     a.is_forced
                         .cmp(&b.is_forced)
@@ -248,10 +371,7 @@ fn ranked_external_subtitles<'a>(
                                 .unwrap_or(false),
                         )
                 })
-                .then_with(|| {
-                    a.id.cmp(&b.id)
-                })
-                .then_with(|| subtitle_hint(a).cmp(subtitle_hint(b)))
+                .then_with(|| pos_a.cmp(pos_b))
         },
     );
 
@@ -406,7 +526,7 @@ mod tests {
     }
 
     #[test]
-    fn no_release_match_keeps_one_fallback_in_stable_order() {
+    fn without_a_release_match_the_addon_order_decides() {
         let subs = [
             sub("b", "Movie.2026.WEBRip.srt", "eng"),
             sub("a", "Movie.2026.WEBRip.srt", "eng"),
@@ -421,7 +541,7 @@ mod tests {
                     .id
                     .as_str())
                 .collect::<Vec<_>>(),
-            vec!["a"]
+            vec!["b"]
         );
     }
 
@@ -470,14 +590,125 @@ mod tests {
     }
 
     #[test]
-    fn filenames_match_only_without_extension_and_case() {
+    fn the_same_file_name_matches_regardless_of_extension_and_case() {
         let subtitle = sub("title", "movie.2026.SRT", "eng");
-        assert!(is_release_match(&subtitle, Some("Movie.2026.mkv")));
+        assert_eq!(
+            release_fit(&subtitle, Some("Movie.2026.mkv")),
+            ReleaseFit::Match
+        );
+        // Without a release group the parser can't tell, so it is no match.
         let punctuation = sub("punctuation", "Movie.2026.WEBDL.srt", "eng");
-        assert!(!is_release_match(
-            &punctuation,
-            Some("Movie.2026.WEB-DL.mkv")
-        ));
+        assert_eq!(
+            release_fit(&punctuation, Some("Movie.2026.WEB-DL.mkv")),
+            ReleaseFit::Unknown
+        );
+    }
+
+    #[test]
+    fn the_release_parser_matches_group_source_and_edition() {
+        let fit = |subtitle: &str, video: &str| {
+            release_fit(&sub("s", subtitle, "eng"), Some(video))
+        };
+        let video = "Movie.2026.1080p.AMZN.WEB-DL.DDP5.1.H.264-FLUX.mkv";
+        for same in [
+            "Movie.2026.1080p.AMZN.WEB-DL.DDP5.1.H.264-FLUX.en.srt",
+            "Movie.2026.2160p.WEBRip.x265-FLUX.eng.forced.srt",
+            "movie_2026_720p_web-dl-flux.srt",
+        ] {
+            assert_eq!(fit(same, video), ReleaseFit::Match, "{same}");
+        }
+        for other in [
+            "Movie.2026.1080p.WEB-DL.H.264-NTb.srt",
+            "Movie.2026.1080p.BluRay.x264-FLUX.srt",
+            "Movie.2026.1080p.BluRay.srt",
+        ] {
+            assert_eq!(fit(other, video), ReleaseFit::OtherRelease, "{other}");
+        }
+        assert_eq!(
+            fit(
+                "Movie.2026.Extended.1080p.BluRay.x264-SPARKS.srt",
+                "Movie.2026.1080p.BluRay.x264-SPARKS.mkv"
+            ),
+            ReleaseFit::OtherRelease,
+            "another cut of the same group"
+        );
+        for unknown in ["English", "12345678.srt", "subtitles.srt", "Movie.2026.srt"] {
+            assert_eq!(fit(unknown, video), ReleaseFit::Unknown, "{unknown}");
+        }
+        assert_eq!(
+            release_fit(&sub("s", "x.srt", "eng"), None),
+            ReleaseFit::Unknown
+        );
+    }
+
+    #[test]
+    fn the_video_name_with_language_tags_matches_without_a_group() {
+        let video = Some("Movie.2026.1080p.WEB-DL.mkv");
+        for name in [
+            "Movie.2026.1080p.WEB-DL.en.srt",
+            "Movie.2026.1080p.WEB-DL.eng.forced.srt",
+        ] {
+            assert_eq!(
+                release_fit(&sub("s", name, "eng"), video),
+                ReleaseFit::Match,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_conflicting_edition_is_another_release_even_without_a_group() {
+        assert_eq!(
+            release_fit(
+                &sub("s", "Movie.2026.Extended.1080p.BluRay.srt", "eng"),
+                Some("Movie.2026.IMAX.1080p.BluRay.mkv")
+            ),
+            ReleaseFit::OtherRelease
+        );
+    }
+
+    #[test]
+    fn a_subtitle_for_another_episode_is_its_own_tier() {
+        let video = Some("Show.S01E04.2160p.WEB-DL.IMAX.AV1-POOTLED.mkv");
+        for other in [
+            "Show.S01E05.2160p.WEB-DL.IMAX.AV1-POOTLED.srt",
+            "Show.S02E04.1080p.WEB-DL-POOTLED.en.srt",
+        ] {
+            assert_eq!(
+                release_fit(&sub("s", other, "eng"), video),
+                ReleaseFit::OtherEpisode,
+                "{other}"
+            );
+        }
+        assert_eq!(
+            release_fit(
+                &sub(
+                    "s",
+                    "Show.S01E04.1080p.WEB-DL.AV1-POOTLED.IMAX.tr.srt",
+                    "tur"
+                ),
+                video
+            ),
+            ReleaseFit::Match
+        );
+    }
+
+    #[test]
+    fn names_that_tell_nothing_rank_between_a_match_and_another_release() {
+        let video = Some("Movie.2026.1080p.WEB-DL.AV1-GROUP.mkv");
+        let subs = [
+            sub("other", "Movie.2026.1080p.BluRay.x264-SPARKS.srt", "eng"),
+            sub("first", "4821733.srt", "eng"),
+            sub("match", "Movie.2026.1080p.WEB-DL.AV1-GROUP.en.srt", "eng"),
+            sub("second", "English", "eng"),
+        ];
+        let ranked: Vec<_> = ranked_external_subtitles(&subs, &[], video)
+            .iter()
+            .map(|s| {
+                s.id.as_str()
+            })
+            .collect();
+        assert_eq!(ranked, vec!["match", "first", "second", "other"]);
     }
 
     #[test]
@@ -558,12 +789,19 @@ mod tests {
     }
 
     #[test]
-    fn language_suffix_is_not_an_exact_filename_match() {
-        let subtitle = sub("turkish", "Movie.2026.1080p.WEB-DL.tr.srt", "tur");
-        assert!(!is_release_match(
-            &subtitle,
-            Some("Movie.2026.1080p.WEB-DL.mkv")
-        ));
+    fn language_and_flag_tags_are_not_read_as_the_release_group() {
+        let video = Some("Movie.2026.1080p.WEB-DL.AV1-GROUP.mkv");
+        for name in [
+            "Movie.2026.1080p.WEB-DL.AV1-GROUP.tr.srt",
+            "Movie.2026.1080p.WEB-DL.AV1-GROUP.tur.sdh.srt",
+            "Movie.2026.1080p.WEB-DL.AV1-GROUP.forced.tr.srt",
+        ] {
+            assert_eq!(
+                release_fit(&sub("s", name, "tur"), video),
+                ReleaseFit::Match,
+                "{name}"
+            );
+        }
     }
 
     #[test]

@@ -1,7 +1,10 @@
 use nutype::nutype;
 
+/// Text with something in it: empty or whitespace-only text is rejected, as
+/// addons and TMDB send `""` or `" "` for a field they have nothing for.
+/// The text itself is kept as is, not trimmed.
 #[nutype(
-    validate(not_empty),
+    validate(predicate = |s| !s.trim().is_empty()),
     derive(
         Debug,
         Clone,
@@ -62,5 +65,24 @@ mod sqlx_impls {
         ) -> Result<sqlx::encode::IsNull, sqlx::error::BoxDynError> {
             <String as sqlx::Encode<'q, DB>>::encode_by_ref(&**self, buf)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::NonEmptyString;
+
+    #[test]
+    fn blank_text_is_empty_and_real_text_is_kept_as_is() {
+        for blank in ["", " ", "\t\n", "\u{a0}"] {
+            assert!(NonEmptyString::try_new(blank).is_err(), "{blank:?}");
+        }
+        assert_eq!(
+            NonEmptyString::try_new(" A film. ")
+                .unwrap()
+                .as_ref() as &str,
+            " A film. "
+        );
+        assert!(serde_json::from_str::<NonEmptyString>("\" \"").is_err());
     }
 }

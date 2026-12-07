@@ -62,9 +62,11 @@ pub struct Series {
     pub vote_count: u32,
     pub external_ids: Option<super::ExternalIds>,
     pub credits: Option<super::Credits>,
+    pub aggregate_credits: Option<super::AggregateCredits>,
     pub images: Option<super::Images>,
     pub content_ratings: Option<SeriesContentRatings>,
     pub videos: Option<super::Videos>,
+    pub translations: Option<super::Translations>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -115,6 +117,21 @@ impl SeriesEndpoint {
         self.append_to_response
             .push("videos".to_string());
         self.include_video_language = Some(languages.into());
+        self
+    }
+
+    /// Also fetches the overview in every language, for when the request's
+    /// `language` has none.
+    pub fn with_translations(mut self) -> Self {
+        self.append_to_response
+            .push("translations".to_string());
+        self
+    }
+
+    /// Also fetches the cast of every episode, not only the latest season's.
+    pub fn with_aggregate_credits(mut self) -> Self {
+        self.append_to_response
+            .push("aggregate_credits".to_string());
         self
     }
 }
@@ -264,6 +281,9 @@ impl Endpoint for EpisodeEndpoint {
 pub struct SeriesSearchResult {
     pub id: i64,
     pub name: String,
+    pub original_name: Option<String>,
+    #[serde(default)]
+    pub original_language: Option<String>,
     #[serde(default, deserialize_with = "crate::deserialize_option_naive_date")]
     pub first_air_date: Option<NaiveDate>,
     pub poster_path: Option<String>,

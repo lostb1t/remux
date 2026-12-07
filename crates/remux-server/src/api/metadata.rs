@@ -42,7 +42,7 @@ pub async fn studios(
         items: result
             .records
             .into_iter()
-            .map(|m| api::db_media_to_item(m, false))
+            .map(|m| api::db_media_to_item(m, false, &db::Translations::none()))
             .collect(),
         total_record_count: result.total_count as i64,
         start_index: q
@@ -73,7 +73,11 @@ pub async fn studio_by_name(
     .into_iter()
     .next()
     .context_not_found("Studio not found")?;
-    Ok(Json(api::db_media_to_item(record, false)))
+    Ok(Json(api::db_media_to_item(
+        record,
+        false,
+        &db::Translations::none(),
+    )))
 }
 
 #[get("/years")]
@@ -167,13 +171,17 @@ pub async fn person_by_name(
     .into_iter()
     .next()
     .context_not_found("Person not found")?;
-    Ok(Json(api::db_media_to_item(record, false)))
+    Ok(Json(api::db_media_to_item(
+        record,
+        false,
+        &db::Translations::none(),
+    )))
 }
 
 #[get("/genres/{name}")]
 pub async fn genre_by_name(
     State(state): State<AppState>,
-    _session: auth::AuthSession,
+    session: auth::AuthSession,
     Path(name): Path<String>,
 ) -> Result<impl IntoResponse> {
     let record = db::Media::get_by_filter(
@@ -184,6 +192,13 @@ pub async fn genre_by_name(
             kind: Some(vec![db::MediaKind::Genre]),
             title_contains: Some(name.clone()),
             limit: Some(1),
+            metadata_language: session
+                .metadata_language(
+                    &state
+                        .ctx
+                        .db,
+                )
+                .await,
             ..Default::default()
         },
     )
@@ -192,5 +207,13 @@ pub async fn genre_by_name(
     .into_iter()
     .next()
     .context_not_found("Genre not found")?;
-    Ok(Json(api::db_media_to_item(record, false)))
+    let translations = session
+        .translations(
+            &state
+                .ctx
+                .db,
+            std::slice::from_ref(&record),
+        )
+        .await;
+    Ok(Json(api::db_media_to_item(record, false, &translations)))
 }

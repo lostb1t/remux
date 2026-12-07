@@ -19,6 +19,8 @@ where
 pub struct Movie {
     pub id: i64,
     pub title: String,
+    #[serde(default)]
+    pub original_title: Option<String>,
     pub overview: Option<String>,
     #[serde(default, deserialize_with = "crate::deserialize_option_naive_date")]
     pub release_date: Option<NaiveDate>,
@@ -40,6 +42,7 @@ pub struct Movie {
     pub release_dates: Option<MovieReleaseDates>,
     pub popularity: Option<f64>,
     pub videos: Option<super::Videos>,
+    pub translations: Option<super::Translations>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -100,6 +103,14 @@ impl MovieEndpoint {
         self.include_video_language = Some(languages.into());
         self
     }
+
+    /// Also fetches the overview in every language, for when the request's
+    /// `language` has none.
+    pub fn with_translations(mut self) -> Self {
+        self.append_to_response
+            .push("translations".to_string());
+        self
+    }
 }
 
 impl Endpoint for MovieEndpoint {
@@ -118,6 +129,9 @@ impl Endpoint for MovieEndpoint {
 pub struct MovieSearchResult {
     pub id: i64,
     pub title: String,
+    pub original_title: Option<String>,
+    #[serde(default)]
+    pub original_language: Option<String>,
     #[serde(default, deserialize_with = "crate::deserialize_option_naive_date")]
     pub release_date: Option<NaiveDate>,
     pub poster_path: Option<String>,

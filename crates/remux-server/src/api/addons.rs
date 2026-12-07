@@ -769,6 +769,7 @@ pub async fn get_addon_catalogs(
             max_items: c.max_items,
             tags: c.tags,
             collection_id: Some(c.collection_id),
+            collection: c.collection,
         })
         .collect();
 
@@ -813,12 +814,20 @@ pub async fn update_addon_catalogs(
                     })
                     .unwrap_or_default()
             });
+        let collection = req
+            .collection
+            .unwrap_or_else(|| {
+                states
+                    .get(&local_id)
+                    .is_some_and(|s| s.collection)
+            });
         states.insert(
             local_id.clone(),
             crate::addons::CatalogState {
                 enabled: req.enabled,
                 max_items: req.max_items,
                 tags: new_tags.clone(),
+                collection,
             },
         );
 
@@ -1022,6 +1031,24 @@ mod test {
     async fn create_list_delete_addon_roundtrip() {
         let (server, ctx, token) = authenticated_server().await;
         let (h, v) = auth(&token);
+        // Serve the manifest locally so the test needs no network. The SDK
+        // response cache is process-wide and keyed by URL, so use a path no
+        // other test uses.
+        let manifest = httpmock::MockServer::start();
+        manifest.mock(|when, then| {
+            when.path("/roundtrip-addon/manifest.json");
+            then.status(200)
+                .json_body(json!({
+                    "id": "org.test.roundtrip",
+                    "name": "Test Cinemeta",
+                    "version": "1.0.0",
+                    "resources": ["catalog", "meta"],
+                    "types": ["movie", "series"],
+                    "catalogs": [
+                        { "type": "movie", "id": "top", "name": "Popular" }
+                    ]
+                }));
+        });
 
         // Record baseline count (migrations may seed default addons).
         let initial: Vec<AddonDto> = server
@@ -1037,7 +1064,7 @@ mod test {
             .json(&json!({
                 "preset": {
                     "kind": "stremio",
-                    "config": { "manifest_url": "https://v3-cinemeta.strem.io/manifest.json" }
+                    "config": { "manifest_url": manifest.url("/roundtrip-addon/manifest.json") }
                 },
                 "name": "Test Cinemeta",
                 "resources": ["catalog"],

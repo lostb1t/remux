@@ -15,7 +15,11 @@ use crate::{
 use axum_anyhow::ApiResult as Result;
 use tracing::warn;
 
-fn require_playlist_read(media: &db::Media, session: &auth::AuthSession) -> Result<()> {
+/// A private playlist is readable only by its owner and admins.
+pub(crate) fn require_playlist_read(
+    media: &db::Media,
+    session: &auth::AuthSession,
+) -> Result<()> {
     if !media.public
         && media.user_id
             != Some(
@@ -372,10 +376,20 @@ pub async fn get_playlist_items(
         None => &ordered[start..],
     };
 
+    let translations = session
+        .translations(
+            &state
+                .ctx
+                .db,
+            slice
+                .iter()
+                .map(|(_, media)| media),
+        )
+        .await;
     let items: Vec<api::BaseItemDto> = slice
         .iter()
         .map(|(relation_id, media)| {
-            let mut dto = api::db_media_to_item(media.clone(), false);
+            let mut dto = api::db_media_to_item(media.clone(), false, &translations);
             dto.playlist_item_id = Some(relation_id.to_string());
             dto
         })
@@ -558,6 +572,8 @@ pub async fn remove_playlist_items(
         &state
             .ctx
             .db,
+        &id,
+        db::RelationRole::Playlist,
         &q.entry_ids,
     )
     .await?;
@@ -759,6 +775,70 @@ mod tests {
             visible_playlist_ids(&db, other.id)
                 .await
                 .contains(&pl.id)
+        );
+    }
+
+    /// GHSA-hr7w: removing entries through one playlist never removes
+    /// another playlist's entries, even when their ids are sent.
+    #[tokio::test]
+    async fn removing_entries_stays_within_the_playlist() {
+        let db = test_db().await;
+        let alice = insert_user(&db).await;
+        let bob = insert_user(&db).await;
+        let mine = insert_playlist(&db, &alice, false).await;
+        let theirs = insert_playlist(&db, &bob, true).await;
+        let mut track = db::Media {
+            title: "Track".to_string(),
+            kind: db::MediaKind::Movie,
+            external_ids: db::ExternalIds {
+                tmdb: Some(9_000_901),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        track
+            .save(&db)
+            .await
+            .unwrap();
+        for playlist in [&mine, &theirs] {
+            db::MediaRelation::add_playlist_items(&db, &playlist.id, &[track.id])
+                .await
+                .unwrap();
+        }
+        let entries = async |playlist: &db::Media| {
+            db::MediaRelation::get_playlist_items(&db, &playlist.id)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|r| r.relation_id)
+                .collect::<Vec<_>>()
+        };
+        let bobs = entries(&theirs).await;
+
+        db::MediaRelation::delete_by_relation_ids(
+            &db,
+            &mine.id,
+            db::RelationRole::Playlist,
+            &bobs,
+        )
+        .await
+        .unwrap();
+        assert_eq!(entries(&theirs).await, bobs, "bob's entry is untouched");
+
+        let alices = entries(&mine).await;
+        db::MediaRelation::delete_by_relation_ids(
+            &db,
+            &mine.id,
+            db::RelationRole::Playlist,
+            &alices,
+        )
+        .await
+        .unwrap();
+        assert!(
+            entries(&mine)
+                .await
+                .is_empty(),
+            "her own entry is removed"
         );
     }
 }

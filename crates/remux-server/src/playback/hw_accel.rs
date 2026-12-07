@@ -16,6 +16,33 @@ fn opencl_tonemap_available() -> bool {
     OPENCL_TONEMAP_AVAILABLE.load(Ordering::Relaxed)
 }
 
+/// Whether the VAAPI device decodes HEVC Main 10. Probed once at startup on
+/// QSV/VAAPI hosts; true until then, and when the probe can't run, so hardware
+/// decode stays the default and the software-decode retry in
+/// `start_transcode` covers a device that can't.
+static HEVC_10BIT_HW_DECODE: AtomicBool = AtomicBool::new(true);
+
+pub fn set_hevc_10bit_hw_decode(supported: bool) {
+    HEVC_10BIT_HW_DECODE.store(supported, Ordering::Relaxed);
+}
+
+fn hevc_10bit_hw_decode() -> bool {
+    HEVC_10BIT_HW_DECODE.load(Ordering::Relaxed)
+}
+
+/// Whether a VAAPI device (QSV decodes through VAAPI too) can decode `codec`
+/// at `bit_depth`. No VAAPI driver decodes H.264 above 8 bits (High 10, common
+/// in anime encodes), and HEVC Main 10 depends on the GPU generation (Intel
+/// Gen9 and older can't). Unknown codecs and bit depths are assumed decodable.
+fn vaapi_can_decode(codec: Option<&str>, bit_depth: Option<i64>) -> bool {
+    let deep = bit_depth.is_some_and(|d| d > 8);
+    match codec {
+        Some(c) if c.eq_ignore_ascii_case("h264") => !deep,
+        Some(c) if c.eq_ignore_ascii_case("hevc") => !deep || hevc_10bit_hw_decode(),
+        _ => true,
+    }
+}
+
 /// User tone-mapping settings that GPU tone mappers take as filter options.
 #[derive(Debug, Clone, Copy)]
 pub struct TonemapOptions<'a> {
@@ -77,8 +104,10 @@ impl HdrTreatment {
         enable_vpp_tonemapping: bool,
         needs_cpu_overlay: bool,
     ) -> Self {
-        let vpp_blocked_by_overlay =
-            needs_cpu_overlay && !accel.supports_gpu_resident_overlay();
+        // Frames decoded in software never reach the GPU tone mappers either,
+        // so treat that like a CPU overlay: tone map on the CPU instead.
+        let vpp_blocked_by_overlay = accel.decodes_in_software()
+            || (needs_cpu_overlay && !accel.supports_gpu_resident_overlay());
         if !hdr {
             Self::Sdr
         } else if enable_vpp_tonemapping
@@ -139,6 +168,28 @@ pub trait Accelerator: Send {
     /// CPU — so it must not be treated as GPU-resident here.
     fn supports_gpu_resident_overlay(&self) -> bool {
         false
+    }
+
+    /// True when this transcode decodes on the CPU and only encodes on the
+    /// GPU (see [`Accelerator::decode_in_software`]), so frames start out in
+    /// system memory and the filter chain must not expect GPU surfaces.
+    fn decodes_in_software(&self) -> bool {
+        false
+    }
+
+    /// Switches this transcode to software decode with hardware encode, for a
+    /// source the hardware decoder can't take. Returns false when there is
+    /// nothing to switch (no GPU decode to drop, or already decoding in
+    /// software), so the caller drops hardware acceleration altogether.
+    fn decode_in_software(&mut self) -> bool {
+        false
+    }
+
+    /// False when the hardware decoder is known not to handle `codec` at
+    /// `bit_depth`, so the transcode should decode in software from the start
+    /// instead of failing and retrying.
+    fn can_hw_decode(&self, _codec: Option<&str>, _bit_depth: Option<i64>) -> bool {
+        true
     }
 
     /// False only for `NoAccel` — used to decide whether hardware codec names
@@ -247,12 +298,18 @@ pub struct Vaapi {
     pub driver: String,
     /// OpenCL tone mapping is usable on this host.
     pub opencl: bool,
+    /// Decode on the CPU and only encode on the GPU, for a source the
+    /// device can't decode (see [`Accelerator::decode_in_software`]).
+    pub sw_decode: bool,
 }
 pub struct Qsv {
     pub vaapi_device: String,
     pub vaapi_driver: String,
     /// OpenCL tone mapping is usable on this host.
     pub opencl: bool,
+    /// Decode on the CPU and only encode on the GPU, for a source the
+    /// device can't decode (see [`Accelerator::decode_in_software`]).
+    pub sw_decode: bool,
 }
 pub struct VideoToolbox {
     pub av1_hw_decode: bool,
@@ -358,6 +415,18 @@ impl Accelerator for Vaapi {
         self.opencl
     }
 
+    fn decodes_in_software(&self) -> bool {
+        self.sw_decode
+    }
+
+    fn decode_in_software(&mut self) -> bool {
+        !std::mem::replace(&mut self.sw_decode, true)
+    }
+
+    fn can_hw_decode(&self, codec: Option<&str>, bit_depth: Option<i64>) -> bool {
+        vaapi_can_decode(codec, bit_depth)
+    }
+
     fn decode_input_args(
         &self,
         _source_codec: Option<&str>,
@@ -370,7 +439,9 @@ impl Accelerator for Vaapi {
         // back to software decode whenever a burn-in needs it, regardless of
         // treatment: `Sdr`/`Clamp` would otherwise still request
         // VAAPI-resident frames here.
-        if needs_cpu_overlay && !self.supports_gpu_resident_overlay() {
+        if self.sw_decode
+            || (needs_cpu_overlay && !self.supports_gpu_resident_overlay())
+        {
             return self.init_only_args();
         }
         match treatment {
@@ -387,6 +458,15 @@ impl Accelerator for Vaapi {
         treatment: HdrTreatment,
         tonemap: &TonemapOptions,
     ) -> Option<String> {
+        // Software-decoded frames are CPU frames whatever the treatment
+        // (GPU tone mapping is never picked for them, see
+        // `HdrTreatment::for_source`), so they take the software tone map's
+        // way onto the device.
+        let treatment = if self.sw_decode {
+            HdrTreatment::SwTonemap
+        } else {
+            treatment
+        };
         match treatment {
             // Frames are already VAAPI-format post-decode; a native
             // h264_vaapi/hevc_vaapi encoder needs no hop at all (unlike QSV,
@@ -488,7 +568,9 @@ impl Accelerator for Qsv {
     }
 
     fn supports_gpu_resident_overlay(&self) -> bool {
-        true
+        // `overlay_qsv` composites GPU surfaces; software-decoded frames
+        // take the CPU overlay instead.
+        !self.sw_decode
     }
 
     fn input_args(&self) -> Vec<String> {
@@ -515,6 +597,18 @@ impl Accelerator for Qsv {
         self.opencl
     }
 
+    fn decodes_in_software(&self) -> bool {
+        self.sw_decode
+    }
+
+    fn decode_in_software(&mut self) -> bool {
+        !std::mem::replace(&mut self.sw_decode, true)
+    }
+
+    fn can_hw_decode(&self, codec: Option<&str>, bit_depth: Option<i64>) -> bool {
+        vaapi_can_decode(codec, bit_depth)
+    }
+
     fn decode_input_args(
         &self,
         _source_codec: Option<&str>,
@@ -525,7 +619,9 @@ impl Accelerator for Qsv {
         // forces software decode here the way it does for plain VAAPI — kept
         // for symmetry with `Vaapi::decode_input_args` and so a future
         // accelerator without a GPU-resident overlay gets this for free.
-        if needs_cpu_overlay && !self.supports_gpu_resident_overlay() {
+        if self.sw_decode
+            || (needs_cpu_overlay && !self.supports_gpu_resident_overlay())
+        {
             return self.init_only_args();
         }
         match treatment {
@@ -542,6 +638,15 @@ impl Accelerator for Qsv {
         treatment: HdrTreatment,
         tonemap: &TonemapOptions,
     ) -> Option<String> {
+        // Software-decoded frames are CPU frames whatever the treatment
+        // (GPU tone mapping is never picked for them, see
+        // `HdrTreatment::for_source`), so they take the software tone map's
+        // way onto the device.
+        let treatment = if self.sw_decode {
+            HdrTreatment::SwTonemap
+        } else {
+            treatment
+        };
         match treatment {
             HdrTreatment::Sdr => self.filter_suffix(),
             // The VPP curve maps the whole mastering range into SDR and leaves
@@ -695,11 +800,13 @@ pub fn from_encoding_opts(opts: &EncodingOptions) -> Box<dyn Accelerator> {
             device,
             driver,
             opencl: opencl_tonemap_available(),
+            sw_decode: false,
         }),
         HardwareAccelerationType::Qsv => Box::new(Qsv {
             vaapi_device: device,
             vaapi_driver: driver,
             opencl: opencl_tonemap_available(),
+            sw_decode: false,
         }),
         HardwareAccelerationType::VideoToolbox => Box::new(VideoToolbox {
             av1_hw_decode: videotoolbox_av1_hw_decode_supported(),
@@ -710,15 +817,133 @@ pub fn from_encoding_opts(opts: &EncodingOptions) -> Box<dyn Accelerator> {
     }
 }
 
+/// Build the `Accelerator` for transcoding a source whose video is `codec` at
+/// `bit_depth`: [`from_encoding_opts`], switched to software decode when the
+/// hardware decoder is known not to take that source.
+pub fn for_source(
+    opts: &EncodingOptions,
+    codec: Option<&str>,
+    bit_depth: Option<i64>,
+) -> Box<dyn Accelerator> {
+    let mut accel = from_encoding_opts(opts);
+    if !accel.can_hw_decode(codec, bit_depth) && accel.decode_in_software() {
+        tracing::debug!(
+            accel = ?accel.as_type(),
+            ?codec,
+            ?bit_depth,
+            "hardware decoder can't take this source; decoding in software"
+        );
+    }
+    accel
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // #854: no VAAPI device decodes H.264 above 8 bits, so it is decoded in
+    // software from the start; 8-bit H.264 and unknown depths keep GPU decode.
+    #[test]
+    fn vaapi_devices_never_hardware_decode_10_bit_h264() {
+        let q = qsv();
+        assert!(!q.can_hw_decode(Some("h264"), Some(10)));
+        assert!(!vaapi().can_hw_decode(Some("H264"), Some(10)));
+        assert!(q.can_hw_decode(Some("h264"), Some(8)));
+        assert!(q.can_hw_decode(Some("h264"), None));
+        assert!(q.can_hw_decode(Some("vp9"), Some(10)));
+        // Other accelerators keep their own decode rules.
+        assert!(Nvenc.can_hw_decode(Some("h264"), Some(10)));
+    }
+
+    #[test]
+    fn software_decode_switches_once_and_only_where_there_is_gpu_decode() {
+        let mut q = qsv();
+        assert!(!q.decodes_in_software());
+        assert!(q.decode_in_software());
+        assert!(q.decodes_in_software());
+        // Already decoding in software: the caller drops to NoAccel next.
+        assert!(!q.decode_in_software());
+        assert!(!Nvenc.decode_in_software());
+        assert!(!NoAccel.decode_in_software());
+    }
+
+    #[test]
+    fn for_source_decodes_10_bit_h264_in_software_on_qsv_and_vaapi() {
+        for accel in [
+            HardwareAccelerationType::Qsv,
+            HardwareAccelerationType::Vaapi,
+        ] {
+            let opts = EncodingOptions {
+                hardware_acceleration_type: Some(accel),
+                ..Default::default()
+            };
+            assert!(for_source(&opts, Some("h264"), Some(10)).decodes_in_software());
+            assert!(!for_source(&opts, Some("h264"), Some(8)).decodes_in_software());
+            assert!(!for_source(&opts, Some("hevc"), Some(8)).decodes_in_software());
+        }
+        let none = EncodingOptions::default();
+        assert!(!for_source(&none, Some("h264"), Some(10)).decodes_in_software());
+    }
+
+    // Software-decoded frames never reach tonemap_vaapi or tonemap_opencl:
+    // a VPP request tone maps on the CPU, and nothing requested clamps.
+    #[test]
+    fn software_decode_never_picks_gpu_tone_mapping() {
+        let mut q = qsv_opencl();
+        q.decode_in_software();
+        assert_eq!(
+            HdrTreatment::for_source(true, &q, false, true, false),
+            HdrTreatment::SwTonemap
+        );
+        assert_eq!(
+            HdrTreatment::for_source(true, &q, true, false, false),
+            HdrTreatment::SwTonemap
+        );
+        assert_eq!(
+            HdrTreatment::for_source(true, &q, false, false, false),
+            HdrTreatment::Clamp
+        );
+        assert!(!q.supports_gpu_resident_overlay());
+    }
+
+    #[test]
+    fn software_decode_moves_cpu_frames_onto_the_encoder_device() {
+        let tm = TonemapOptions {
+            algorithm: "hable",
+            desat: 0.0,
+            peak: 0.0,
+        };
+        let mut q = qsv();
+        q.decode_in_software();
+        let mut v = vaapi();
+        v.decode_in_software();
+        for t in [HdrTreatment::Sdr, HdrTreatment::Clamp] {
+            assert_eq!(
+                q.hw_filter_suffix(t, &tm)
+                    .as_deref(),
+                Some("format=nv12")
+            );
+            assert_eq!(
+                v.hw_filter_suffix(t, &tm)
+                    .as_deref(),
+                Some("format=nv12,hwupload")
+            );
+            for args in [
+                q.decode_input_args(Some("h264"), t, false),
+                v.decode_input_args(Some("h264"), t, false),
+            ] {
+                assert!(args.contains(&"-init_hw_device".to_string()), "{args:?}");
+                assert!(!args.contains(&"-hwaccel".to_string()), "{args:?}");
+            }
+        }
+    }
 
     fn qsv() -> Qsv {
         Qsv {
             vaapi_device: "/dev/dri/renderD128".into(),
             vaapi_driver: "iHD".into(),
             opencl: false,
+            sw_decode: false,
         }
     }
 
@@ -798,6 +1023,7 @@ mod tests {
             device: "/dev/dri/renderD128".into(),
             driver: "iHD".into(),
             opencl: false,
+            sw_decode: false,
         };
         assert_eq!(
             HdrTreatment::for_source(true, &vaapi, false, true, true),
@@ -857,6 +1083,7 @@ mod tests {
     fn qsv_opencl() -> Qsv {
         Qsv {
             opencl: true,
+            sw_decode: false,
             ..qsv()
         }
     }
@@ -972,12 +1199,14 @@ mod tests {
             device: "/dev/dri/renderD128".into(),
             driver: "iHD".into(),
             opencl: false,
+            sw_decode: false,
         }
     }
 
     fn vaapi_opencl() -> Vaapi {
         Vaapi {
             opencl: true,
+            sw_decode: false,
             ..vaapi()
         }
     }

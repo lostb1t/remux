@@ -1,12 +1,22 @@
 use crate::{components::*, state::AppState};
 use dioxus::prelude::*;
 use remux_sdks::remux::{
-    BaseItemDto, CollectionFilter, CollectionImageConfig, CollectionOverlay,
-    CollectionPosterLayout, CollectionType, CreateVirtualFolder,
+    BaseItemDto, CollectionCover, CollectionFilter, CollectionImageConfig,
+    CollectionOverlay, CollectionPosterLayout, CollectionType, CreateVirtualFolder,
     CreateVirtualFolderPayload, DeleteVirtualFolder, FilterGroup, FilterMatchMode,
-    FilterRule, GetItems, GetItemsQuery, GetWatchProviders, HexColor, ItemSortBy,
-    MediaType, PatchItem, PatchItemPayload, SortOrder, WatchProviderItem,
+    FilterRule, GetItems, GetItemsQuery, GetWatchProviders, HexColor, ItemFields,
+    ItemSortBy, MediaType, PatchItem, PatchItemPayload, SortOrder, WatchProviderItem,
 };
+
+/// Whether the collection's poster is a GIF the image configurator must leave
+/// alone. Any other cover without a config (an older upload or a generated
+/// fallback) still gets the configurator.
+fn untracked_gif(
+    config: Option<&CollectionImageConfig>,
+    cover: Option<CollectionCover>,
+) -> bool {
+    config.is_none() && cover == Some(CollectionCover::Gif)
+}
 
 /// Whether a smart collection's saved filter fits the flat "Collection Filters"
 /// list without changing what it matches: at most one non-empty group, and that
@@ -192,6 +202,7 @@ pub fn CollectionsPage(app_state: AppState) -> Element {
                 .execute(GetItems(GetItemsQuery {
                     include_item_types: Some(vec![MediaType::BoxSet]),
                     include_childless: Some(true),
+                    fields: Some(vec![ItemFields::Tags]),
                     sort_by: Some(vec![ItemSortBy::DisplayOrder]),
                     sort_order: Some(vec![SortOrder::Ascending]),
                     ..Default::default()
@@ -272,6 +283,9 @@ pub fn CollectionsPage(app_state: AppState) -> Element {
                                                     }
                                                     if is_group_container(&col) && !is_promoted(&col) {
                                                         span { class: "task-badge task-badge-idle", "Group" }
+                                                    }
+                                                    for tag in col.tags.clone() {
+                                                        span { class: "session-client-badge", "{tag}" }
                                                     }
                                                 }
                                             }
@@ -603,22 +617,19 @@ pub fn CollectionForm(
             r.image_config
                 .as_ref()
         });
-    // A Primary image with no config attached means the server refused to
-    // treat it as configurator source material (currently: it's a GIF, kept
-    // as-is to preserve animation). Skip the configurator UI for it entirely
-    // rather than let a later Save silently attach a config that would flatten it.
-    let existing_untracked_gif = existing_image_config.is_none()
-        && existing
-            .as_ref()
-            .and_then(|f| {
-                f.image_tags
-                    .as_ref()
-            })
-            .and_then(|t| {
-                t.primary
-                    .as_ref()
-            })
-            .is_some();
+    // A cover saved before the collection had an image config (an upload from
+    // before the configurator existed, or a generated fallback). An uploaded
+    // one becomes the configurator's source image on Save; a GIF is served
+    // as-is to preserve animation, so skip the configurator UI for it entirely
+    // rather than let a later Save attach a config that would flatten it.
+    let existing_cover = existing
+        .as_ref()
+        .and_then(|f| {
+            f.remux
+                .as_ref()
+        })
+        .and_then(|r| r.collection_cover);
+    let existing_untracked_gif = untracked_gif(existing_image_config, existing_cover);
     let existing_overlay = existing_image_config.map(|c| &c.overlay);
     let existing_layout = existing_image_config
         .map(|c| {
@@ -627,6 +638,7 @@ pub fn CollectionForm(
                 CollectionPosterLayout::Grid => "grid",
                 CollectionPosterLayout::Row => "row",
                 CollectionPosterLayout::Scatter => "scatter",
+                CollectionPosterLayout::Duotone => "duotone",
             }
             .to_string()
         })
@@ -752,17 +764,19 @@ pub fn CollectionForm(
     let mut pending_image_bytes: Signal<Option<Vec<u8>>> = use_signal(|| None);
     let mut pending_image_preview: Signal<Option<String>> = use_signal(|| None);
     let mut has_image = use_signal(|| existing_image_tag.is_some());
-    let existing_custom_image_source = existing
-        .as_ref()
-        .and_then(|item| {
-            item.image_tags
-                .as_ref()
-        })
-        .and_then(|tags| {
-            tags.backdrop
-                .as_ref()
-        })
-        .is_some();
+    let existing_custom_image_source = existing_cover
+        == Some(CollectionCover::Uploaded)
+        || existing
+            .as_ref()
+            .and_then(|item| {
+                item.image_tags
+                    .as_ref()
+            })
+            .and_then(|tags| {
+                tags.backdrop
+                    .as_ref()
+            })
+            .is_some();
     let mut has_custom_image_source = use_signal(|| existing_custom_image_source);
     let is_gif_poster = use_memo(move || {
         if !*has_image.read() {
@@ -1387,13 +1401,20 @@ pub fn CollectionForm(
                             option { value: "grid", selected: *poster_layout.read() == "grid", "Grid" }
                             option { value: "row", selected: *poster_layout.read() == "row", "Row" }
                             option { value: "scatter", selected: *poster_layout.read() == "scatter", "Scatter" }
+                            option { value: "duotone", selected: *poster_layout.read() == "duotone", "Duotone" }
                         }
                     }
                 }
                 if !*has_custom_image_source.read() {
                     div { class: "field",
                         label { class: "field-label", r#for: "collection-background-color", "Background color" }
-                        p { class: "field-hint", "Used as the base color for a bottom-to-top gradient behind the posters." }
+                        p { class: "field-hint",
+                            if *poster_layout.read() == "duotone" {
+                                "Seeds the Duotone palette. Left empty, it is taken from the posters."
+                            } else {
+                                "Used as the base color for a bottom-to-top gradient behind the posters."
+                            }
+                        }
                         input {
                             id: "collection-background-color",
                             r#type: "text",
@@ -1577,7 +1598,7 @@ pub fn CollectionForm(
                     FilterRuleEditor {
                         match_mode: sf_match,
                         groups: sf_groups,
-                        hidden_fields: vec!["media_kind"],
+                        hidden_fields: vec!["media_kind", "collection_tag"],
                     }
 
                     div { class: "field",
@@ -1661,6 +1682,24 @@ pub fn CollectionForm(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod collection_cover_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_gif_cover_hides_the_configurator() {
+        assert!(untracked_gif(None, Some(CollectionCover::Gif)));
+        // Covers from before the configurator: an upload, or a generated
+        // fallback (no `collection_cover`), keep it.
+        assert!(!untracked_gif(None, Some(CollectionCover::Uploaded)));
+        assert!(!untracked_gif(None, None));
+        assert!(!untracked_gif(
+            Some(&CollectionImageConfig::default()),
+            None
+        ));
     }
 }
 

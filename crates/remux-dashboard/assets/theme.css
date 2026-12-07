@@ -243,7 +243,7 @@ html, body {
   display: flex;
   align-items: center;
   gap: 8px;
-  margin-top: 3px;
+  margin-top: 6px;
   flex-wrap: wrap;
 }
 
@@ -268,6 +268,22 @@ html, body {
   font-size: .7rem;
   color: var(--primary);
   margin-top: 4px;
+}
+
+/* Active Devices: one row per session on wide screens; on narrow ones the
+   user, app and time wrap onto a line below the title instead of sitting
+   beside it, so the list fits without scrolling sideways. */
+.session-list { min-width: 480px; }
+
+@media (max-width: 640px) {
+  .session-list { min-width: 0; }
+  .session-item { flex-wrap: wrap; }
+  .session-col-main   { flex-basis: 100%; padding-bottom: 6px; }
+  .session-col-user,
+  .session-col-client,
+  .session-col-time   { padding-top: 0; }
+  .session-col-client { padding-left: 0; min-width: 0; }
+  .session-col-time   { margin-left: auto; }
 }
 
 .session-time {
@@ -785,6 +801,18 @@ html, body {
 .task-badge-idle {
   color: var(--text-dim);
   border-color: var(--border);
+  background: transparent;
+}
+
+.task-badge-neutral {
+  color: var(--text-muted);
+  border-color: var(--text-dim);
+  background: transparent;
+}
+
+.task-badge-warning {
+  color: var(--warning);
+  border-color: var(--warning);
   background: transparent;
 }
 

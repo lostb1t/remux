@@ -87,7 +87,11 @@ fn source_to_dto(s: &db::Media) -> StreamMetadataDto {
 /// Source-level metadata (binge group, name, description) for an item.
 /// Returns stream metadata from `/gelato/streams/{id}` so the
 /// client can match versions across episodes without re-issuing playback info.
-async fn streams_metadata(state: &AppState, id: Uuid) -> AnyResult<StreamsResponse> {
+async fn streams_metadata(
+    state: &AppState,
+    id: Uuid,
+    user_id: Uuid,
+) -> AnyResult<StreamsResponse> {
     let Some(media) = db::Media::get_by_id(
         &state
             .ctx
@@ -120,6 +124,18 @@ async fn streams_metadata(state: &AppState, id: Uuid) -> AnyResult<StreamsRespon
         return Ok(StreamsResponse { streams: vec![] });
     }
 
+    parent.stream_scope = Some(
+        state
+            .ctx
+            .addons
+            .stream_scope(
+                &state
+                    .ctx
+                    .db,
+                Some(user_id),
+            )
+            .await,
+    );
     let mut sources = parent
         .streams(
             &state
@@ -300,12 +316,18 @@ pub async fn remux_metrics_status(
 #[get("/remux/streams/{id}")]
 pub async fn remux_streams(
     State(state): State<AppState>,
-    _session: auth::AuthSession,
+    session: auth::AuthSession,
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse> {
-    let payload = streams_metadata(&state, id)
-        .await
-        .unwrap_or(StreamsResponse { streams: vec![] });
+    let payload = streams_metadata(
+        &state,
+        id,
+        session
+            .user
+            .id,
+    )
+    .await
+    .unwrap_or(StreamsResponse { streams: vec![] });
     Ok(Json(payload))
 }
 

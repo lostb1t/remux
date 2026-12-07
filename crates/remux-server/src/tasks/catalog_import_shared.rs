@@ -5,12 +5,20 @@ use std::collections::{HashMap, HashSet};
 use tracing::{Instrument, debug, debug_span, error, info, warn};
 use uuid::Uuid;
 
-use super::ProgressReporter;
+use super::{LibraryChange, ProgressReporter};
 use crate::{AppContext, addons::ResolvedCatalog, db};
 
+/// What `import_catalog_items` did with one catalog.
+pub struct CatalogImport {
+    /// `kind -> count` of the top-level items the catalog returned.
+    pub counts: HashMap<String, usize>,
+    /// `kind -> count` of those that were new to the library.
+    pub new_counts: HashMap<String, usize>,
+    /// Whether the import changed any item, membership or tag.
+    pub change: LibraryChange,
+}
+
 /// Consume `stream`, fetching metadata + full tree for new items and upserting everything.
-///
-/// Returns a map of `kind -> count` for top-level items imported.
 ///
 /// Timing: this span plus its `stream_pull`/`id_resolve`/`write_relations`
 /// child spans below (and `process_meta_batch`'s own span, for whatever
@@ -22,12 +30,12 @@ use crate::{AppContext, addons::ResolvedCatalog, db};
 #[tracing::instrument(level = "debug", target = "remux_server::metadata_refresh", skip_all, fields(catalog = media_id))]
 pub async fn import_catalog_items(
     ctx: &AppContext,
-    _catalog: &ResolvedCatalog,
+    catalog: &ResolvedCatalog,
     media_id: &str,
     max: usize,
     stream: crate::addons::CatalogStream,
     progress: &ProgressReporter,
-) -> Result<(HashMap<String, usize>, HashMap<String, usize>)> {
+) -> Result<CatalogImport> {
     let completeness = stream.completeness();
     // Stop pulling from the underlying paginated stream once we have enough items.
     // Without this, the stream fetches ALL pages until empty even when max=50.
@@ -44,6 +52,8 @@ pub async fn import_catalog_items(
         .chunks(250);
     let mut counts: HashMap<String, usize> = HashMap::new();
     let mut new_counts: HashMap<String, usize> = HashMap::new();
+    // New items are counted in `new_counts`; this covers the other writes.
+    let mut change = LibraryChange::Unchanged;
     let mut total = 0usize;
     let mut catalog_position = 0i64;
     let mut imported_ids: HashSet<Uuid> = HashSet::new();
@@ -319,6 +329,7 @@ pub async fn import_catalog_items(
             .cloned()
             .collect();
         if !existing_live_tv.is_empty() {
+            change = LibraryChange::Changed;
             if let Err(e) = db::Media::upsert(&ctx.db, &existing_live_tv).await {
                 warn!(catalog = media_id, error = %e, "failed to refresh existing live TV rows");
             }
@@ -331,6 +342,7 @@ pub async fn import_catalog_items(
             .cloned()
             .collect();
         if !existing_playlists.is_empty() {
+            change = LibraryChange::Changed;
             if let Err(e) = ctx
                 .addons
                 .process_meta_batch(existing_playlists, ctx, false, None)
@@ -402,14 +414,21 @@ pub async fn import_catalog_items(
                 qb.push(
                     ") AS v \
                      JOIN media ON media.id = v.column4 \
-                     ON CONFLICT (left_media_id, right_media_id, COALESCE(role, '')) DO UPDATE SET weight = excluded.weight",
+                     ON CONFLICT (left_media_id, right_media_id, COALESCE(role, '')) DO UPDATE SET weight = excluded.weight \
+                     WHERE media_relations.weight IS NOT excluded.weight",
                 );
-                if let Err(e) = qb
+                // Counts only new members and moved positions, not rows
+                // that already held this weight.
+                match qb
                     .build()
                     .execute(&ctx.db)
                     .await
                 {
-                    error!(catalog = media_id, error = %e, "failed to record catalog membership batch");
+                    Ok(done) => change |= (done.rows_affected() > 0).into(),
+                    Err(e) => {
+                        change = LibraryChange::Changed;
+                        error!(catalog = media_id, error = %e, "failed to record catalog membership batch");
+                    }
                 }
             }
 
@@ -440,12 +459,16 @@ pub async fn import_catalog_items(
                         b.push_bind(item_id)
                             .push_bind(*tag);
                     });
-                    if let Err(e) = qb
+                    match qb
                         .build()
                         .execute(&ctx.db)
                         .await
                     {
-                        warn!(catalog = media_id, error = %e, "failed to apply catalog tags batch");
+                        Ok(done) => change |= (done.rows_affected() > 0).into(),
+                        Err(e) => {
+                            change = LibraryChange::Changed;
+                            warn!(catalog = media_id, error = %e, "failed to apply catalog tags batch");
+                        }
                     }
                 }
             }
@@ -522,6 +545,7 @@ pub async fn import_catalog_items(
                     sep.push_bind(id);
                 }
                 qb.push(")");
+                change = LibraryChange::Changed;
                 if let Err(e) = qb
                     .build()
                     .execute(&ctx.db)
@@ -533,7 +557,94 @@ pub async fn import_catalog_items(
         }
     }
 
-    Ok((counts, new_counts))
+    if catalog.collection {
+        match sync_catalog_collection(&ctx.db, catalog).await {
+            Ok(synced) => change |= synced,
+            Err(e) => {
+                change = LibraryChange::Changed;
+                warn!(catalog = media_id, error = %e, "failed to sync catalog collection");
+            }
+        }
+    }
+
+    if !new_counts.is_empty() {
+        change = LibraryChange::Changed;
+    }
+    Ok(CatalogImport {
+        counts,
+        new_counts,
+        change,
+    })
+}
+
+/// Id of the manual collection that mirrors a catalog, derived from the
+/// catalog's own membership id so it stays the same across refreshes.
+pub fn catalog_collection_id(catalog_collection_id: &Uuid) -> Uuid {
+    Uuid::new_v5(catalog_collection_id, b"manual-collection")
+}
+
+/// Keep the manual collection for `catalog` in sync with its catalog
+/// membership: create it on first run (named after the catalog), then make its
+/// items match the catalog's members in catalog order. An admin's own title,
+/// image and settings are left alone. A collection the admin turned into a
+/// smart collection is no longer touched.
+pub async fn sync_catalog_collection(
+    db: &sqlx::SqlitePool,
+    catalog: &ResolvedCatalog,
+) -> Result<LibraryChange> {
+    let id = catalog_collection_id(&catalog.collection_id);
+    let mut change = LibraryChange::Unchanged;
+    match db::Media::get_by_id(db, &id).await? {
+        Some(existing) => {
+            if existing.kind != db::MediaKind::Collection
+                || existing.collection_kind != Some(db::CollectionKind::Manual)
+            {
+                debug!(collection = %id, "catalog collection is no longer manual, not syncing");
+                return Ok(LibraryChange::Unchanged);
+            }
+        }
+        None => {
+            let now = chrono::Utc::now().naive_utc();
+            let mut collection = db::Media {
+                id,
+                kind: db::MediaKind::Collection,
+                title: catalog
+                    .name
+                    .clone(),
+                collection_kind: Some(db::CollectionKind::Manual),
+                collection_media_kind: catalog
+                    .collection_media_kind
+                    .clone(),
+                created_at: now,
+                updated_at: now,
+                ..Default::default()
+            };
+            collection
+                .save(db)
+                .await?;
+            info!(collection = %id, catalog = %catalog.catalog_id, "created catalog collection");
+            change = LibraryChange::Changed;
+        }
+    }
+
+    let wanted: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT right_media_id FROM media_relations \
+         WHERE left_media_id = ? AND role = 'catalog' ORDER BY weight ASC",
+    )
+    .bind(catalog.collection_id)
+    .fetch_all(db)
+    .await?;
+    let current: Vec<Uuid> = db::MediaRelation::get_collection_items(db, &id)
+        .await?
+        .into_iter()
+        .map(|r| r.right_media_id)
+        .collect();
+    if wanted != current {
+        debug!(collection = %id, count = wanted.len(), "syncing catalog collection items");
+        db::MediaRelation::replace_collection_items(db, &id, &wanted).await?;
+        change = LibraryChange::Changed;
+    }
+    Ok(change)
 }
 
 /// Every collection that has catalog members. Served by the partial index
@@ -557,7 +668,7 @@ pub async fn remove_stale_catalog_memberships(
     db: &sqlx::SqlitePool,
     valid_collection_ids: &HashSet<Uuid>,
     domain_collection_ids: &HashSet<Uuid>,
-) {
+) -> LibraryChange {
     let existing: Vec<Uuid> = match sqlx::query_scalar(CATALOG_COLLECTIONS_SQL)
         .fetch_all(db)
         .await
@@ -565,7 +676,7 @@ pub async fn remove_stale_catalog_memberships(
         Ok(v) => v,
         Err(e) => {
             warn!(error = %e, "failed to fetch catalog memberships for cleanup");
-            return;
+            return LibraryChange::Unchanged;
         }
     };
 
@@ -577,7 +688,7 @@ pub async fn remove_stale_catalog_memberships(
         .collect();
 
     if stale.is_empty() {
-        return;
+        return LibraryChange::Unchanged;
     }
 
     info!(count = stale.len(), "removing stale catalog memberships");
@@ -592,6 +703,7 @@ pub async fn remove_stale_catalog_memberships(
             warn!(collection = %collection_id, error = %e, "failed to remove stale catalog membership");
         }
     }
+    LibraryChange::Changed
 }
 
 /// Delete `Playlist` media whose addon catalog left `valid_collection_ids`.
@@ -601,14 +713,14 @@ pub async fn prune_orphaned_playlists(
     db: &sqlx::SqlitePool,
     valid_collection_ids: &HashSet<Uuid>,
     domain_collection_ids: &HashSet<Uuid>,
-) {
+) -> LibraryChange {
     let stale: Vec<Uuid> = domain_collection_ids
         .iter()
         .filter(|id| !valid_collection_ids.contains(*id))
         .copied()
         .collect();
     if stale.is_empty() {
-        return;
+        return LibraryChange::Unchanged;
     }
 
     const STALE_CHUNK: usize = 500;
@@ -632,12 +744,12 @@ pub async fn prune_orphaned_playlists(
             Ok(v) => orphan_ids.extend(v),
             Err(e) => {
                 warn!(error = %e, "failed to find orphaned playlists for cleanup");
-                return;
+                return LibraryChange::Unchanged;
             }
         }
     }
     if orphan_ids.is_empty() {
-        return;
+        return LibraryChange::Unchanged;
     }
 
     info!(count = orphan_ids.len(), "pruning orphaned addon playlists");
@@ -652,6 +764,7 @@ pub async fn prune_orphaned_playlists(
             warn!(playlist = %id, error = %e, "failed to delete playlist media");
         }
     }
+    LibraryChange::Changed
 }
 
 pub async fn prune_stale_iptv_channels(db: &sqlx::SqlitePool, cutoff: NaiveDateTime) {
@@ -702,6 +815,7 @@ mod tests {
             enabled: true,
             max_items: None,
             tags: vec![],
+            collection: false,
         };
         let mut collection = db::Media {
             id: collection_id,
@@ -765,7 +879,9 @@ mod tests {
                 external_ids,
                 ..Default::default()
             };
-            let (counts, new_counts) = import_catalog_items(
+            let CatalogImport {
+                counts, new_counts, ..
+            } = import_catalog_items(
                 ctx,
                 &catalog,
                 &catalog.catalog_id,
@@ -809,7 +925,7 @@ mod tests {
             },
             ..Default::default()
         };
-        let (_, new_counts) = import_catalog_items(
+        let CatalogImport { new_counts, .. } = import_catalog_items(
             ctx,
             &catalog,
             &catalog.catalog_id,
@@ -822,6 +938,98 @@ mod tests {
         assert_eq!(new_counts.get(&db::MediaKind::Series.to_string()), Some(&1));
         let members: Vec<Uuid> = sqlx::query_scalar("SELECT right_media_id FROM media_relations WHERE left_media_id = ? AND role = 'catalog'").bind(collection_id).fetch_all(&ctx.db).await.unwrap();
         assert_eq!(members, vec![fresh_id]);
+    }
+
+    /// Re-importing a catalog that returns the same items in the same order
+    /// changes nothing; a new item, a dropped item or a new member does.
+    #[tokio::test]
+    async fn catalog_import_reports_whether_the_library_changed() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let addon_id = Uuid::new_v4();
+        let collection_id = Uuid::new_v5(&addon_id, b"test");
+        let catalog = ResolvedCatalog {
+            provider_catalog_id: "test".into(),
+            catalog_id: format!("addon:{addon_id}:test"),
+            collection_id,
+            name: "Test".into(),
+            media_kind: Some(db::MediaKind::Series),
+            collection_media_kind: None,
+            enabled: true,
+            max_items: None,
+            tags: vec![],
+            collection: false,
+        };
+        let imdb = db::NonEmptyString::try_new("tt446301".to_string()).unwrap();
+        let mut stored = db::Media {
+            id: crate::common::stable_media_uuid(&db::MediaKind::Series, imdb.as_str()),
+            kind: db::MediaKind::Series,
+            title: "Stored".into(),
+            external_ids: db::ExternalIds {
+                imdb: Some(imdb.clone()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        stored
+            .save(&ctx.db)
+            .await
+            .unwrap();
+        let known = || db::Media {
+            id: Uuid::new_v4(),
+            kind: db::MediaKind::Series,
+            title: "Catalog stub".into(),
+            external_ids: db::ExternalIds {
+                imdb: Some(imdb.clone()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let fresh = db::Media {
+            id: Uuid::new_v4(),
+            kind: db::MediaKind::Series,
+            title: "New series".into(),
+            external_ids: db::ExternalIds {
+                tmdb: Some(446302),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let progress = ProgressReporter::new(Default::default());
+        let import = |items: Vec<db::Media>| {
+            import_catalog_items(
+                ctx,
+                &catalog,
+                &catalog.catalog_id,
+                10,
+                crate::addons::CatalogStream::complete(futures::stream::iter(items)),
+                &progress,
+            )
+        };
+
+        let first = import(vec![known()])
+            .await
+            .unwrap();
+        assert_eq!(first.change, LibraryChange::Changed, "new member");
+        let again = import(vec![known()])
+            .await
+            .unwrap();
+        assert_eq!(again.change, LibraryChange::Unchanged, "same catalog");
+        let added = import(vec![known(), fresh])
+            .await
+            .unwrap();
+        assert!(
+            !added
+                .new_counts
+                .is_empty()
+        );
+        assert_eq!(added.change, LibraryChange::Changed, "new item");
+        let dropped = import(vec![known()])
+            .await
+            .unwrap();
+        assert_eq!(dropped.change, LibraryChange::Changed, "dropped member");
     }
 
     /// A catalog stream that stopped on an unexpected failure only holds part of
@@ -845,6 +1053,7 @@ mod tests {
             enabled: true,
             max_items: None,
             tags: vec![],
+            collection: false,
         };
         db::Media {
             id: collection_id,
@@ -955,6 +1164,7 @@ mod tests {
             enabled: true,
             max_items: None,
             tags: vec![],
+            collection: false,
         };
         let mut collection = db::Media {
             id: collection_id,
@@ -1113,5 +1323,257 @@ mod tests {
                 "catalog lookup must not walk every relation (stats: {stats}); plan: {plan}"
             );
         }
+    }
+
+    async fn set_catalog_members(
+        db: &sqlx::SqlitePool,
+        catalog_id: Uuid,
+        members: &[Uuid],
+    ) {
+        sqlx::query(
+            "DELETE FROM media_relations WHERE left_media_id = ? AND role = 'catalog'",
+        )
+        .bind(catalog_id)
+        .execute(db)
+        .await
+        .unwrap();
+        for (weight, member) in members
+            .iter()
+            .enumerate()
+        {
+            sqlx::query(
+                "INSERT INTO media_relations (relation_id, left_media_id, right_media_id, role, weight) \
+                 VALUES (?, ?, ?, 'catalog', ?)",
+            )
+            .bind(Uuid::new_v5(&catalog_id, member.as_bytes()))
+            .bind(catalog_id)
+            .bind(member)
+            .bind(weight as i64)
+            .execute(db)
+            .await
+            .unwrap();
+        }
+    }
+
+    async fn collection_members(db: &sqlx::SqlitePool, id: &Uuid) -> Vec<Uuid> {
+        db::MediaRelation::get_collection_items(db, id)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.right_media_id)
+            .collect()
+    }
+
+    /// A catalog marked as a collection gets a manual collection with the
+    /// catalog's items in catalog order, and later refreshes follow the
+    /// catalog's new order and members without touching the admin's title.
+    #[tokio::test]
+    async fn catalog_collection_follows_catalog_items_and_order() {
+        let db = crate::db::connect("sqlite::memory:", 10_000)
+            .await
+            .unwrap();
+        crate::db::migrate(&db)
+            .await
+            .unwrap();
+        let addon_id = Uuid::new_v4();
+        let catalog = ResolvedCatalog {
+            provider_catalog_id: "top".into(),
+            catalog_id: format!("addon:{addon_id}:top"),
+            collection_id: Uuid::new_v5(&addon_id, b"top"),
+            name: "Top 500".into(),
+            media_kind: Some(db::MediaKind::Movie),
+            collection_media_kind: Some(db::CollectionMediaKind::Movie),
+            enabled: true,
+            max_items: None,
+            tags: vec![],
+            collection: true,
+        };
+        let mut movies = Vec::new();
+        for (n, title) in ["First", "Second", "Third", "Fourth"]
+            .into_iter()
+            .enumerate()
+        {
+            let mut movie = db::Media {
+                kind: db::MediaKind::Movie,
+                title: title.into(),
+                external_ids: db::ExternalIds {
+                    imdb: db::NonEmptyString::try_new(format!("tt925000{n}")).ok(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            movie
+                .save(&db)
+                .await
+                .unwrap();
+            movies.push(movie.id);
+        }
+        let [a, b, c, d] = movies[..] else {
+            unreachable!()
+        };
+
+        set_catalog_members(&db, catalog.collection_id, &[c, a, b]).await;
+        sync_catalog_collection(&db, &catalog)
+            .await
+            .unwrap();
+        let id = catalog_collection_id(&catalog.collection_id);
+        let mut collection = db::Media::get_by_id(&db, &id)
+            .await
+            .unwrap()
+            .expect("catalog collection is created");
+        assert_eq!(collection.title, "Top 500");
+        assert_eq!(collection.kind, db::MediaKind::Collection);
+        assert_eq!(collection.collection_kind, Some(db::CollectionKind::Manual));
+        assert_eq!(collection_members(&db, &id).await, vec![c, a, b]);
+
+        collection.title = "Renamed by admin".into();
+        collection
+            .save(&db)
+            .await
+            .unwrap();
+        set_catalog_members(&db, catalog.collection_id, &[a, d, c]).await;
+        sync_catalog_collection(&db, &catalog)
+            .await
+            .unwrap();
+        assert_eq!(collection_members(&db, &id).await, vec![a, d, c]);
+        let collection = db::Media::get_by_id(&db, &id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(collection.title, "Renamed by admin");
+    }
+
+    /// A catalog collection the admin turned into a smart collection is left alone.
+    #[tokio::test]
+    async fn catalog_collection_leaves_a_smart_collection_alone() {
+        let db = crate::db::connect("sqlite::memory:", 10_000)
+            .await
+            .unwrap();
+        crate::db::migrate(&db)
+            .await
+            .unwrap();
+        let addon_id = Uuid::new_v4();
+        let catalog = ResolvedCatalog {
+            provider_catalog_id: "top".into(),
+            catalog_id: format!("addon:{addon_id}:top"),
+            collection_id: Uuid::new_v5(&addon_id, b"top"),
+            name: "Top".into(),
+            media_kind: Some(db::MediaKind::Movie),
+            collection_media_kind: Some(db::CollectionMediaKind::Movie),
+            enabled: true,
+            max_items: None,
+            tags: vec![],
+            collection: true,
+        };
+        let mut movie = db::Media {
+            kind: db::MediaKind::Movie,
+            title: "Movie".into(),
+            external_ids: db::ExternalIds {
+                imdb: db::NonEmptyString::try_new("tt9250100".to_string()).ok(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        movie
+            .save(&db)
+            .await
+            .unwrap();
+        let id = catalog_collection_id(&catalog.collection_id);
+        let mut smart = db::Media {
+            id,
+            kind: db::MediaKind::Collection,
+            title: "Top".into(),
+            collection_kind: Some(db::CollectionKind::Smart),
+            ..Default::default()
+        };
+        smart
+            .save(&db)
+            .await
+            .unwrap();
+        set_catalog_members(&db, catalog.collection_id, &[movie.id]).await;
+        sync_catalog_collection(&db, &catalog)
+            .await
+            .unwrap();
+        assert!(
+            collection_members(&db, &id)
+                .await
+                .is_empty()
+        );
+    }
+
+    /// Every catalog import syncs its collection, not only the library
+    /// refresh: an IPTV catalog goes through the same shared import.
+    #[tokio::test]
+    async fn catalog_import_syncs_the_catalog_collection() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let addon_id = Uuid::new_v4();
+        let collection_id = Uuid::new_v5(&addon_id, b"live");
+        let catalog = ResolvedCatalog {
+            provider_catalog_id: "live".into(),
+            catalog_id: format!("addon:{addon_id}:live"),
+            collection_id,
+            name: "Live".into(),
+            media_kind: Some(db::MediaKind::TvChannel),
+            collection_media_kind: None,
+            enabled: true,
+            max_items: None,
+            tags: vec![],
+            collection: true,
+        };
+        db::Media {
+            id: collection_id,
+            kind: db::MediaKind::Collection,
+            title: "Live".into(),
+            ..Default::default()
+        }
+        .save(&ctx.db)
+        .await
+        .unwrap();
+        let channels: Vec<db::Media> = (0..3)
+            .map(|n| db::Media {
+                id: Uuid::new_v5(&addon_id, format!("http://stream/{n}").as_bytes()),
+                kind: db::MediaKind::TvChannel,
+                title: format!("Channel {n}"),
+                external_ids: db::ExternalIds {
+                    iptv_source_id: Some("source".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .collect();
+        let ids: Vec<Uuid> = channels
+            .iter()
+            .map(|c| c.id)
+            .collect();
+
+        let progress = ProgressReporter::new(Default::default());
+        import_catalog_items(
+            ctx,
+            &catalog,
+            &catalog.catalog_id,
+            100,
+            crate::addons::CatalogStream::complete(futures::stream::iter(channels)),
+            &progress,
+        )
+        .await
+        .unwrap();
+
+        let id = catalog_collection_id(&collection_id);
+        let collection = db::Media::get_by_id(&ctx.db, &id)
+            .await
+            .unwrap()
+            .expect("the import creates the catalog collection");
+        assert_eq!(collection.collection_kind, Some(db::CollectionKind::Manual));
+        assert_eq!(collection_members(&ctx.db, &id).await, ids);
+    }
+
+    #[test]
+    fn catalog_state_without_collection_flag_defaults_to_off() {
+        let state: crate::addons::CatalogState =
+            serde_json::from_str(r#"{"enabled":true,"max_items":null}"#).unwrap();
+        assert!(!state.collection);
     }
 }

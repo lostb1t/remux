@@ -45,7 +45,8 @@ impl MediaImage {
     ) -> Result<MediaImages, sqlx::Error> {
         let rows = sqlx::query_as::<_, Self>(
             "SELECT id, media_id, image_type, image_index, path, width, height \
-             FROM media_images WHERE media_id = ? ORDER BY image_type, image_index",
+             FROM media_images WHERE media_id = ? AND language IS NULL \
+             ORDER BY image_type, image_index",
         )
         .bind(media_id)
         .fetch_all(db)
@@ -53,7 +54,8 @@ impl MediaImage {
         Ok(MediaImages::from(rows))
     }
 
-    /// The image with this id, which is also its tag in item responses.
+    /// The image with this id, which is also its tag in item responses, in
+    /// whichever language it is for.
     pub async fn get_by_id(
         db: &SqlitePool,
         id: &Uuid,
@@ -79,7 +81,7 @@ impl MediaImage {
         for chunk in ids.chunks(super::media::SQLITE_VAR_LIMIT) {
             let mut qb = sqlx::QueryBuilder::new(
                 "SELECT id, media_id, image_type, image_index, path, width, height \
-                 FROM media_images WHERE media_id IN (",
+                 FROM media_images WHERE language IS NULL AND media_id IN (",
             );
             let mut sep = qb.separated(", ");
             for id in chunk {
@@ -120,7 +122,8 @@ impl MediaImage {
                 "INSERT INTO media_images \
                  (id, media_id, image_type, image_index, path, width, height) \
                  VALUES (?, ?, ?, ?, ?, ?, ?) \
-                 ON CONFLICT (media_id, image_type, image_index) DO UPDATE SET \
+                 ON CONFLICT (media_id, image_type, image_index) WHERE language IS NULL \
+                 DO UPDATE SET \
                    id = excluded.id, \
                    path = excluded.path, \
                    width = excluded.width, \
@@ -141,7 +144,26 @@ impl MediaImage {
         Ok(())
     }
 
+    /// When the default `kind` image (index 0) was stored, if there is one.
+    pub async fn created_at(
+        db: &SqlitePool,
+        media_id: Uuid,
+        kind: ImageKind,
+    ) -> Result<Option<chrono::NaiveDateTime>, sqlx::Error> {
+        sqlx::query_scalar(
+            "SELECT created_at FROM media_images \
+             WHERE media_id = ? AND image_type = ? AND image_index = 0 \
+               AND language IS NULL",
+        )
+        .bind(media_id)
+        .bind(kind.to_string())
+        .fetch_optional(db)
+        .await
+    }
+
     /// User-upload save: INSERT OR REPLACE with a fresh UUID (busts image cache).
+    /// Provider images of `kind` in other languages are dropped so the upload
+    /// shows for every reader without an upload of their own.
     pub async fn save(
         db: &SqlitePool,
         media_id: Uuid,
@@ -150,6 +172,7 @@ impl MediaImage {
         width: Option<i64>,
         height: Option<i64>,
     ) -> Result<(), sqlx::Error> {
+        Self::delete_translated(db, media_id, kind).await?;
         sqlx::query(
             "INSERT OR REPLACE INTO media_images \
              (id, media_id, image_type, image_index, path, width, height) \
@@ -166,21 +189,222 @@ impl MediaImage {
         Ok(())
     }
 
-    /// Delete a single image type for a media item (index 0).
+    /// Delete a single image type for a media item (index 0), keeping an
+    /// admin's upload for a language.
     pub async fn delete_for_type(
         db: &SqlitePool,
         media_id: Uuid,
         kind: ImageKind,
     ) -> Result<(), sqlx::Error> {
+        Self::delete_translated(db, media_id, kind).await?;
         sqlx::query(
             "DELETE FROM media_images \
-             WHERE media_id = ? AND image_type = ? AND image_index = 0",
+             WHERE media_id = ? AND image_type = ? AND image_index = 0 \
+               AND language IS NULL",
         )
         .bind(media_id)
         .bind(kind.to_string())
         .execute(db)
         .await?;
         Ok(())
+    }
+
+    /// Delete `kind`'s provider images and generated collection covers in
+    /// every non-default language, so an admin's upload or removal applies to
+    /// every reader. Images an admin uploaded for one language are kept.
+    async fn delete_translated(
+        db: &SqlitePool,
+        media_id: Uuid,
+        kind: ImageKind,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "DELETE FROM media_images \
+             WHERE media_id = ? AND image_type = ? AND language IS NOT NULL \
+               AND (path LIKE 'http%' OR path LIKE '%.generated.%')",
+        )
+        .bind(media_id)
+        .bind(kind.to_string())
+        .execute(db)
+        .await?;
+        Ok(())
+    }
+
+    /// Store provider images in non-default languages, as `(media id,
+    /// language, kind, url)`. One for a kind whose default image is a local
+    /// file (an upload) is skipped, so the upload shows in every language,
+    /// and an admin's upload for that language is never replaced. As in
+    /// [`Self::sync_from_media`], a changed URL gets a new id.
+    pub async fn upsert_translated(
+        db: &SqlitePool,
+        rows: &[(Uuid, &str, ImageKind, &str)],
+    ) -> Result<(), sqlx::Error> {
+        for (media_id, language, kind, url) in rows {
+            sqlx::query(
+                "INSERT INTO media_images \
+                 (id, media_id, image_type, image_index, path, language) \
+                 SELECT ?1, ?2, ?3, 0, ?4, ?5 \
+                 WHERE NOT EXISTS (SELECT 1 FROM media_images \
+                   WHERE media_id = ?2 AND image_type = ?3 AND image_index = 0 \
+                     AND language IS NULL AND path NOT LIKE 'http%') \
+                 ON CONFLICT (media_id, image_type, image_index, language) \
+                   WHERE language IS NOT NULL \
+                 DO UPDATE SET id = excluded.id, path = excluded.path \
+                 WHERE media_images.path LIKE 'http%' \
+                   AND media_images.path <> excluded.path",
+            )
+            .bind(Uuid::new_v4())
+            .bind(media_id)
+            .bind(kind.to_string())
+            .bind(url)
+            .bind(language)
+            .execute(db)
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Save an admin's upload of `kind` for readers of `language`, with a
+    /// fresh id so clients drop the cached image. Provider refreshes keep it.
+    pub async fn save_translated(
+        db: &SqlitePool,
+        media_id: Uuid,
+        kind: ImageKind,
+        language: &remux_sdks::remux::MetadataLanguage,
+        path: &str,
+        width: Option<i64>,
+        height: Option<i64>,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "INSERT INTO media_images \
+             (id, media_id, image_type, image_index, path, width, height, language) \
+             VALUES (?, ?, ?, 0, ?, ?, ?, ?) \
+             ON CONFLICT (media_id, image_type, image_index, language) \
+               WHERE language IS NOT NULL \
+             DO UPDATE SET id = excluded.id, path = excluded.path, \
+               width = excluded.width, height = excluded.height",
+        )
+        .bind(Uuid::new_v4())
+        .bind(media_id)
+        .bind(kind.to_string())
+        .bind(path)
+        .bind(width)
+        .bind(height)
+        .bind(language.as_str())
+        .execute(db)
+        .await?;
+        Ok(())
+    }
+
+    /// Delete `kind`'s image for readers of exactly `language`, returning
+    /// its path. They see the default image until a refresh stores a
+    /// provider one again.
+    pub async fn delete_for_language(
+        db: &SqlitePool,
+        media_id: Uuid,
+        kind: ImageKind,
+        language: &remux_sdks::remux::MetadataLanguage,
+    ) -> Result<Option<String>, sqlx::Error> {
+        sqlx::query_scalar(
+            "DELETE FROM media_images \
+             WHERE media_id = ? AND image_type = ? AND image_index = 0 AND language = ? \
+             RETURNING path",
+        )
+        .bind(media_id)
+        .bind(kind.to_string())
+        .bind(language.as_str())
+        .fetch_optional(db)
+        .await
+    }
+
+    /// Delete `kind`'s generated collection cover for readers of exactly
+    /// `language`, returning its path. An admin's upload is kept.
+    pub async fn delete_generated_for_language(
+        db: &SqlitePool,
+        media_id: Uuid,
+        kind: ImageKind,
+        language: &remux_sdks::remux::MetadataLanguage,
+    ) -> Result<Option<String>, sqlx::Error> {
+        sqlx::query_scalar(
+            "DELETE FROM media_images \
+             WHERE media_id = ? AND image_type = ? AND image_index = 0 AND language = ? \
+               AND path LIKE '%.generated.%' \
+             RETURNING path",
+        )
+        .bind(media_id)
+        .bind(kind.to_string())
+        .bind(language.as_str())
+        .fetch_optional(db)
+        .await
+    }
+
+    /// `kind` images in `language`'s fallback tags (`pt-br`, then `pt`) for
+    /// each of `ids`, most specific first.
+    pub async fn get_translated(
+        db: &SqlitePool,
+        ids: &[Uuid],
+        language: &remux_sdks::remux::MetadataLanguage,
+        kind: ImageKind,
+    ) -> Result<HashMap<Uuid, Self>, sqlx::Error> {
+        let mut out: HashMap<Uuid, (usize, Self)> = HashMap::new();
+        let fallbacks = language.fallbacks();
+        for chunk in ids.chunks(super::media::SQLITE_VAR_LIMIT - fallbacks.len() - 1) {
+            let mut qb = sqlx::QueryBuilder::new(
+                "SELECT id, media_id, image_type, image_index, path, width, height, language \
+                 FROM media_images WHERE image_index = 0 AND image_type = ",
+            );
+            qb.push_bind(kind.to_string());
+            qb.push(" AND language IN (");
+            let mut sep = qb.separated(", ");
+            for tag in &fallbacks {
+                sep.push_bind(*tag);
+            }
+            qb.push(") AND media_id IN (");
+            let mut sep = qb.separated(", ");
+            for id in chunk {
+                sep.push_bind(id);
+            }
+            qb.push(")");
+            let rows: Vec<(
+                Uuid,
+                Uuid,
+                String,
+                i64,
+                String,
+                Option<i64>,
+                Option<i64>,
+                String,
+            )> = qb
+                .build_query_as()
+                .fetch_all(db)
+                .await?;
+            for (id, media_id, image_type, image_index, path, width, height, tag) in
+                rows
+            {
+                let rank = fallbacks
+                    .iter()
+                    .position(|f| *f == tag)
+                    .unwrap_or(usize::MAX);
+                let image = Self {
+                    id,
+                    media_id,
+                    image_type,
+                    image_index,
+                    path,
+                    width,
+                    height,
+                };
+                match out.get(&media_id) {
+                    Some((best, _)) if *best <= rank => {}
+                    _ => {
+                        out.insert(media_id, (rank, image));
+                    }
+                }
+            }
+        }
+        Ok(out
+            .into_iter()
+            .map(|(id, (_, image))| (id, image))
+            .collect())
     }
 }
 
@@ -426,5 +650,72 @@ mod tests {
             .path
             .clone();
         assert_eq!(path, "/data/img/user.jpg");
+    }
+
+    #[tokio::test]
+    async fn delete_for_type_keeps_language_upload() {
+        let db = test_db().await;
+        let media_id = insert_stub_media(&db).await;
+        let pt: remux_sdks::remux::MetadataLanguage = "pt-br"
+            .parse()
+            .unwrap();
+        let fr: remux_sdks::remux::MetadataLanguage = "fr"
+            .parse()
+            .unwrap();
+
+        MediaImage::save(
+            &db,
+            media_id,
+            ImageKind::Primary,
+            "/data/img/user.jpg",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        MediaImage::save_translated(
+            &db,
+            media_id,
+            ImageKind::Primary,
+            &pt,
+            "/data/img/pt.jpg",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        MediaImage::upsert_translated(
+            &db,
+            &[(
+                media_id,
+                "fr",
+                ImageKind::Primary,
+                "https://tmdb.org/fr.jpg",
+            )],
+        )
+        .await
+        .unwrap();
+
+        MediaImage::delete_for_type(&db, media_id, ImageKind::Primary)
+            .await
+            .unwrap();
+
+        assert!(
+            MediaImage::get_for_media(&db, &media_id)
+                .await
+                .unwrap()
+                .get(ImageKind::Primary)
+                .is_none()
+        );
+        let kept =
+            MediaImage::get_translated(&db, &[media_id], &pt, ImageKind::Primary)
+                .await
+                .unwrap();
+        assert_eq!(kept[&media_id].path, "/data/img/pt.jpg");
+        let dropped =
+            MediaImage::get_translated(&db, &[media_id], &fr, ImageKind::Primary)
+                .await
+                .unwrap();
+        assert!(dropped.is_empty());
     }
 }

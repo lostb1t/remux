@@ -16,11 +16,21 @@ const MAX_RETRY_AFTER: Duration = Duration::from_secs(48 * 60 * 60);
 /// Give clones of one value to every [`RestClient`](crate::RestClient) that
 /// talks to the same upstream. After a 429, it parks all later requests until
 /// the shared cooldown has elapsed. It intentionally does not limit request
-/// concurrency; callers control that themselves.
+/// concurrency; callers control that themselves. A [`paced`](Self::paced)
+/// one also spaces the requests out, for an upstream with a known rate limit.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone)]
 pub struct SharedRateLimit {
     blocked_until: Arc<Mutex<Instant>>,
+    pace: Option<Pace>,
+}
+
+/// Evenly spaced request starts: each request takes the next free slot.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone)]
+struct Pace {
+    interval: Duration,
+    next_slot: Arc<Mutex<Instant>>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -28,7 +38,39 @@ impl SharedRateLimit {
     pub fn new() -> Self {
         Self {
             blocked_until: Arc::new(Mutex::new(Instant::now())),
+            pace: None,
         }
+    }
+
+    /// Also starts at most `per_second` requests a second, evenly spaced, so
+    /// a burst of concurrent requests queues here instead of drawing 429s
+    /// from the upstream. Requests answered from the response cache never get
+    /// this far and cost nothing.
+    pub fn paced(per_second: u32) -> Self {
+        Self {
+            pace: Some(Pace {
+                interval: Duration::from_secs(1) / per_second.max(1),
+                next_slot: Arc::new(Mutex::new(Instant::now())),
+            }),
+            ..Self::new()
+        }
+    }
+
+    /// Waits for this request's slot, when paced.
+    async fn wait_for_slot(&self) {
+        let Some(pace) = &self.pace else {
+            return;
+        };
+        let slot = {
+            let mut next_slot = pace
+                .next_slot
+                .lock()
+                .await;
+            let slot = (*next_slot).max(Instant::now());
+            *next_slot = slot + pace.interval;
+            slot
+        };
+        tokio::time::sleep_until(slot).await;
     }
 
     async fn block_for(&self, delay: Duration) {
@@ -128,6 +170,9 @@ impl reqwest_middleware::Middleware for RetryAfterMiddleware {
         if let Some(limit) = &self.shared_rate_limit {
             limit
                 .wait_for_cooldown()
+                .await;
+            limit
+                .wait_for_slot()
                 .await;
         }
         let response = next
@@ -290,6 +335,62 @@ mod tests {
                 Duration::ZERO,
                 "a limit that was never tripped must not delay callers"
             );
+        }
+
+        #[tokio::test(flavor = "current_thread", start_paused = true)]
+        async fn an_unpaced_limit_lets_a_burst_through_at_once() {
+            let limit = SharedRateLimit::new();
+            let started = Instant::now();
+            for _ in 0..10 {
+                limit
+                    .wait_for_slot()
+                    .await;
+            }
+            assert_eq!(started.elapsed(), Duration::ZERO);
+        }
+
+        /// Ten concurrent requests at four a second: the first goes at once,
+        /// the rest a quarter second apart, through every clone.
+        #[tokio::test(flavor = "current_thread", start_paused = true)]
+        async fn a_paced_limit_spaces_a_burst_out() {
+            let limit = SharedRateLimit::paced(4);
+            let started = Instant::now();
+            let mut burst = tokio::task::JoinSet::new();
+            for _ in 0..10 {
+                let limit = limit.clone();
+                burst.spawn(async move {
+                    limit
+                        .wait_for_slot()
+                        .await;
+                    started.elapsed()
+                });
+            }
+            let mut starts = burst
+                .join_all()
+                .await;
+            starts.sort();
+            assert_eq!(
+                starts,
+                (0..10)
+                    .map(|n| Duration::from_millis(250) * n)
+                    .collect::<Vec<_>>()
+            );
+        }
+
+        /// A slot left unused is not saved up: after a quiet spell the next
+        /// request goes at once, and only the ones after it wait.
+        #[tokio::test(flavor = "current_thread", start_paused = true)]
+        async fn a_paced_limit_does_not_bank_idle_time() {
+            let limit = SharedRateLimit::paced(4);
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            let started = Instant::now();
+            limit
+                .wait_for_slot()
+                .await;
+            limit
+                .wait_for_slot()
+                .await;
+            assert_eq!(started.elapsed(), Duration::from_millis(250));
         }
 
         #[tokio::test(flavor = "current_thread", start_paused = true)]

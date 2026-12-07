@@ -4,7 +4,7 @@ use chrono::NaiveDate;
 use std::{collections::HashMap, sync::Arc};
 use tracing::{debug, info, warn};
 
-use super::{ProgressReporter, Task, TaskCategory, TaskService};
+use super::{LibraryChange, ProgressReporter, Task, TaskCategory, TaskService};
 use crate::{AppContext, db};
 use remux_sdks::{
     ExponentialBackoff, JellyfinApiKeyAuth, RestClient,
@@ -41,7 +41,7 @@ impl Task for JellyfinImportTask {
         ctx: AppContext,
         _tasks: Arc<TaskService>,
         progress: ProgressReporter,
-    ) -> Result<()> {
+    ) -> Result<LibraryChange> {
         let config = db::Settings::get_config(&ctx.db).await?;
         let url = config
             .jellyfin_url
@@ -558,40 +558,37 @@ impl Task for JellyfinImportTask {
                 // For episodes/seasons: ID-based lookup rarely matches (Remux stores
                 // stremio/tmdb, Jellyfin stores imdb/tvdb). Fall back to positional
                 // lookup via (grandparent_series_uuid, season, episode).
-                let media_uuid = if let Some(uuid) =
-                    resolve_from_index(&index, imdb, tmdb, tvdb)
-                {
-                    uuid
-                } else if is_season_or_episode {
-                    let positional = if let Some(series_uuid) = resolve_from_index(
-                        &index,
-                        series_imdb,
-                        series_tmdb,
-                        series_tvdb,
-                    ) {
-                        match kind {
-                            db::MediaKind::Episode => {
-                                if let (Some(season_num), Some(ep_num)) =
-                                    (item.parent_index_number, item.index_number)
-                                {
-                                    sqlx::query_scalar(
-                                        "SELECT id FROM media WHERE kind = 'episode' \
-                                         AND grandparent_id = ? AND parent_idx = ? AND idx = ? LIMIT 1",
-                                    )
-                                    .bind(series_uuid)
-                                    .bind(season_num as i64)
-                                    .bind(ep_num as i64)
-                                    .fetch_optional(&ctx.db)
-                                    .await
-                                    .ok()
-                                    .flatten()
-                                } else {
-                                    None
+                let media_uuid =
+                    if let Some(uuid) = resolve_from_index(&index, imdb, tmdb, tvdb) {
+                        uuid
+                    } else if is_season_or_episode {
+                        let positional = if let Some(series_uuid) = resolve_from_index(
+                            &index,
+                            series_imdb,
+                            series_tmdb,
+                            series_tvdb,
+                        ) {
+                            match kind {
+                                db::MediaKind::Episode => {
+                                    if let (Some(season_num), Some(ep_num)) =
+                                        (item.parent_index_number, item.index_number)
+                                    {
+                                        db::Media::find_episode_id(
+                                            &ctx.db,
+                                            series_uuid,
+                                            season_num as i64,
+                                            ep_num as i64,
+                                        )
+                                        .await
+                                        .ok()
+                                        .flatten()
+                                    } else {
+                                        None
+                                    }
                                 }
-                            }
-                            db::MediaKind::Season => {
-                                if let Some(season_num) = item.index_number {
-                                    sqlx::query_scalar(
+                                db::MediaKind::Season => {
+                                    if let Some(season_num) = item.index_number {
+                                        sqlx::query_scalar(
                                         "SELECT id FROM media WHERE kind = 'season' \
                                          AND parent_id = ? AND idx = ? LIMIT 1",
                                     )
@@ -601,46 +598,46 @@ impl Task for JellyfinImportTask {
                                     .await
                                     .ok()
                                     .flatten()
-                                } else {
-                                    None
+                                    } else {
+                                        None
+                                    }
                                 }
+                                _ => None,
                             }
-                            _ => None,
-                        }
-                    } else {
-                        None
-                    };
-                    positional.unwrap_or_else(|| {
-                        // Derive a per-item stable UUID from series identity + position
-                        // so unresolved episodes/seasons don't all collapse to one row.
-                        let series_key = series_imdb
-                            .map(|s| s.to_string())
-                            .or_else(|| series_tmdb.map(|id| format!("tmdb:{id}")))
-                            .or_else(|| series_tvdb.map(|id| format!("tvdb:{id}")))
-                            .unwrap_or_default();
-                        let canonical = match kind {
-                            db::MediaKind::Episode => format!(
-                                "{}:{}:{}",
-                                series_key,
-                                item.parent_index_number
-                                    .unwrap_or(0),
-                                item.index_number
-                                    .unwrap_or(0)
-                            ),
-                            // Jellyfin seasons use index_number for the season number
-                            db::MediaKind::Season => format!(
-                                "{}:{}",
-                                series_key,
-                                item.index_number
-                                    .unwrap_or(0)
-                            ),
-                            _ => series_key,
+                        } else {
+                            None
                         };
-                        crate::common::stable_media_uuid(&kind, &canonical)
-                    })
-                } else {
-                    uuid::Uuid::from(&raw)
-                };
+                        positional.unwrap_or_else(|| {
+                            // Derive a per-item stable UUID from series identity + position
+                            // so unresolved episodes/seasons don't all collapse to one row.
+                            let series_key = series_imdb
+                                .map(|s| s.to_string())
+                                .or_else(|| series_tmdb.map(|id| format!("tmdb:{id}")))
+                                .or_else(|| series_tvdb.map(|id| format!("tvdb:{id}")))
+                                .unwrap_or_default();
+                            let canonical = match kind {
+                                db::MediaKind::Episode => format!(
+                                    "{}:{}:{}",
+                                    series_key,
+                                    item.parent_index_number
+                                        .unwrap_or(0),
+                                    item.index_number
+                                        .unwrap_or(0)
+                                ),
+                                // Jellyfin seasons use index_number for the season number
+                                db::MediaKind::Season => format!(
+                                    "{}:{}",
+                                    series_key,
+                                    item.index_number
+                                        .unwrap_or(0)
+                                ),
+                                _ => series_key,
+                            };
+                            crate::common::stable_media_uuid(&kind, &canonical)
+                        })
+                    } else {
+                        uuid::Uuid::from(&raw)
+                    };
 
                 let played_at = ud
                     .last_played_date
@@ -706,7 +703,7 @@ impl Task for JellyfinImportTask {
             users_created,
             states_imported, states_unresolved, "Jellyfin import complete"
         );
-        Ok(())
+        Ok(LibraryChange::Changed)
     }
 }
 

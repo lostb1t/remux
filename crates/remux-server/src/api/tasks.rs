@@ -118,6 +118,15 @@ fn cron_to_day_name(cron: &str) -> Option<&'static str> {
     })
 }
 
+/// A stored (UTC) task time as an ISO 8601 / RFC 3339 timestamp, the way
+/// Jellyfin serializes `StartTimeUtc` / `EndTimeUtc`
+/// (`2026-12-01T12:10:47.418Z`). `NaiveDateTime`'s `Display` gives
+/// `2026-12-01 12:10:47.418…` instead, which strict date parsers reject.
+fn utc_timestamp(at: chrono::NaiveDateTime) -> String {
+    at.and_utc()
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
 fn task_info(
     handler: &TaskView,
     triggers: Vec<api::db::TaskTrigger>,
@@ -155,23 +164,11 @@ fn task_info(
                     task.key()
                         .to_string(),
                 ),
-                start_time_utc: Some(
-                    r.start_at
-                        .to_string(),
-                ),
-                end_time_utc: Some(
-                    r.end_at
-                        .to_string(),
-                ),
+                start_time_utc: Some(utc_timestamp(r.start_at)),
+                end_time_utc: Some(utc_timestamp(r.end_at)),
                 ..Default::default()
             };
-            (
-                Some(result),
-                Some(
-                    r.end_at
-                        .to_string(),
-                ),
-            )
+            (Some(result), Some(utc_timestamp(r.end_at)))
         }
         None => (None, None),
     };
@@ -443,4 +440,51 @@ pub async fn update_task_triggers(
         .replace_triggers(&task_id, triggers)
         .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn last_execution_times_are_rfc3339_utc() {
+        let at = |s: &str| {
+            chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f").unwrap()
+        };
+        let view = TaskView {
+            task: Arc::new(crate::tasks::RefreshAllMetaTask),
+            status: TaskStatus::Idle,
+            progress: 0.0,
+        };
+        let last = api::db::TaskResult {
+            task_id: "RefreshAllMeta".to_string(),
+            start_at: at("2026-12-01 12:10:47.418123456"),
+            end_at: at("2026-12-01 12:11:02"),
+            status: api::db::TaskResultStatus::Completed,
+        };
+
+        let info = task_info(&view, Vec::new(), Some(last));
+
+        let result = info
+            .last_execution_result
+            .expect("last execution result");
+        assert_eq!(
+            result
+                .start_time_utc
+                .as_deref(),
+            Some("2026-12-01T12:10:47.418Z")
+        );
+        assert_eq!(
+            result
+                .end_time_utc
+                .as_deref(),
+            Some("2026-12-01T12:11:02.000Z")
+        );
+        assert_eq!(
+            info.last_execution_date
+                .as_deref(),
+            Some("2026-12-01T12:11:02.000Z")
+        );
+    }
 }

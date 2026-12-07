@@ -1,7 +1,7 @@
 use crate::{
     api, db,
     device_profile::{DeviceProfileExt, SubtitleCodec, VideoCodec},
-    playback::codec::CodecTarget,
+    playback::{codec::CodecTarget, session::SegmentContainer},
 };
 use remux_sdks::remux::{
     DlnaProfileType, EmbeddedSubtitleHandling, EncodingOptions, PlayMethod,
@@ -427,6 +427,41 @@ fn build_video_transcode(
             )
         })
         .unwrap_or_else(|| ("ts".to_string(), "hls".to_string()));
+    // HLS segments go in the container the client's HLS profiles prefer, the
+    // way Jellyfin picks it, and the session is told on the URL.
+    let segment_container = protocol
+        .eq_ignore_ascii_case("hls")
+        .then(|| {
+            let audio_index = q
+                .audio_stream_index
+                .or(source.default_audio_stream_index);
+            let source_audio = source
+                .media_streams
+                .iter()
+                .filter(|s| matches!(s.type_, api::MediaStreamType::Audio))
+                .find(|s| audio_index.is_none_or(|i| s.index == i));
+            SegmentContainer::for_client(
+                cfg.device_profile
+                    .as_ref(),
+                video_codec.is_copy(),
+                source
+                    .video_stream()
+                    .and_then(|s| {
+                        s.codec
+                            .as_deref()
+                    }),
+                audio_codec.is_copy(),
+                source_audio.and_then(|s| {
+                    s.codec
+                        .as_deref()
+                }),
+                cfg.is_live,
+            )
+        });
+    let container = segment_container.map_or(container, |c| {
+        c.as_query()
+            .to_string()
+    });
 
     // If policy constraints reduced both codecs to copy, this would be a no-op
     // remux. If the source container already matches the transcoding target
@@ -503,14 +538,15 @@ fn build_video_transcode(
         .map(|p| format!("&VideoCodecTag={}", p.hevc_copy_tag(source)))
         .unwrap_or_default();
 
-    let url = if protocol.eq_ignore_ascii_case("hls") {
+    let url = if let Some(segment_container) = segment_container {
         format!(
-            "/videos/{}/master.m3u8?PlaySessionId={}&MediaSourceId={}&VideoCodec={}&AudioCodec={}{}{}{}{}{}{}{}{}&ApiKey={}",
+            "/videos/{}/master.m3u8?PlaySessionId={}&MediaSourceId={}&VideoCodec={}&AudioCodec={}&SegmentContainer={}{}{}{}{}{}{}{}{}&ApiKey={}",
             cfg.item_id,
             cfg.play_session_id,
             source.id,
             video_codec,
             audio_codec,
+            segment_container.as_query(),
             bitrate,
             reasons_param,
             audio_idx,

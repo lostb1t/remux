@@ -254,6 +254,29 @@ impl StreamDescriptor {
             .then_some(url.as_str())
     }
 
+    /// The `-headers` value ffprobe expects (`"Name: value\r\n"` lines) for a
+    /// stream whose upstream needs request headers. `None` when there are no
+    /// headers to send, so a plain HTTP source still probes with the URL alone.
+    pub fn request_headers_string(&self) -> Option<String> {
+        let Self::Http {
+            request_headers, ..
+        } = self
+        else {
+            return None;
+        };
+        if request_headers.is_empty() {
+            return None;
+        }
+        let mut headers = String::new();
+        for (name, value) in request_headers {
+            headers.push_str(name);
+            headers.push_str(": ");
+            headers.push_str(value);
+            headers.push_str("\r\n");
+        }
+        Some(headers)
+    }
+
     /// The URL of an HLS playlist a client can open itself: an `.m3u8` it can
     /// reach (see `client_reachable_url`). A live master playlist ffmpeg
     /// refuses by mistake is handed to the client this way (see
@@ -471,6 +494,14 @@ pub struct StreamInfo {
     /// Extracted into `db::Media.probe_data` on conversion; not persisted here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub probe_data: Option<crate::api::MediaSourceInfo>,
+    /// Stremio `behaviorHints.notWebReady`: the URL is not meant to be opened
+    /// directly by a client (it needs a proxy, headers, or a referer).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub not_web_ready: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// Sizes shown to three significant digits ("11.9 GB") are off by up to 1/200.
@@ -484,17 +515,81 @@ impl StreamInfo {
         matches!(self.descriptor, StreamDescriptor::Torrent { .. })
     }
 
+    /// True when the file is fetched as it is, with no service in between:
+    /// not a torrent, not an NZB, and no debrid service named or reporting a
+    /// cache state. Such a stream is as ready to play as a confirmed cache
+    /// hit. Seeders or a torrent hash on an HTTP stream mean a torrent
+    /// fetched through a service that didn't name itself, so they count as
+    /// a service too. `usenet_indexer` doesn't: some addons fill it with the
+    /// source of any stream, plain HTTP included. Also holds on the
+    /// `to_public_json` view.
+    pub fn is_direct(&self) -> bool {
+        !self.is_p2p()
+            && self
+                .service_id
+                .is_none()
+            && self
+                .service_cached
+                .is_none()
+            && self
+                .seeders
+                .is_none()
+            && self
+                .torrent_info_hash
+                .is_none()
+            && self
+                .nzb_url
+                .is_none()
+            && self
+                .usenet_guid
+                .is_none()
+    }
+
+    /// The URL a client can open itself, or `None` when Stremio marked the
+    /// stream `notWebReady`: those URLs are for a proxy, not the client.
+    pub fn client_reachable_url(&self) -> Option<&str> {
+        if self.not_web_ready {
+            None
+        } else {
+            self.descriptor
+                .client_reachable_url()
+        }
+    }
+
+    pub fn passthrough_hls_url(&self) -> Option<&str> {
+        if self.not_web_ready {
+            None
+        } else {
+            self.descriptor
+                .passthrough_hls_url()
+        }
+    }
+
     /// Redacted view for `remux.provider_info` in API responses. `descriptor`
     /// carries provider credentials (debrid keys in the URL, IPTV
     /// username/password, upstream request headers) that must never reach a
     /// non-admin client — no client reads it, the only consumer is
-    /// `device_profile.rs` reading `filename` back out, which stays. Internal
+    /// `device_profile.rs` reading `filename` back out, which stays. A torrent
+    /// keeps only its kind and info hash (trackers can carry passkeys), so
+    /// ranking can tell it from a direct link. Internal
     /// persistence (`db::Media.stream_info`) uses `StreamInfo`'s own
     /// `Serialize` impl directly and keeps `descriptor` intact.
     pub fn to_public_json(&self) -> Option<serde_json::Value> {
         let mut value = serde_json::to_value(self).ok()?;
         if let Some(obj) = value.as_object_mut() {
             obj.remove("descriptor");
+            if let StreamDescriptor::Torrent { info_hash, .. } = &self.descriptor {
+                let torrent = StreamDescriptor::Torrent {
+                    info_hash: info_hash.clone(),
+                    file_hint: None,
+                    file_idx: None,
+                    trackers: Vec::new(),
+                };
+                obj.insert(
+                    "descriptor".to_string(),
+                    serde_json::to_value(torrent).ok()?,
+                );
+            }
         }
         Some(value)
     }
@@ -930,7 +1025,7 @@ impl HttpSource {
         for (k, v) in &upstream_headers {
             match k.as_str() {
                 "content-length" | "content-type" | "accept-ranges"
-                | "content-range" | "last-modified" => {
+                | "content-range" | "last-modified" | "retry-after" => {
                     out.insert(k, v.clone());
                 }
                 _ => {}
@@ -1391,6 +1486,69 @@ mod tests {
         );
     }
 
+    /// `notWebReady` means the addon itself says the URL is not for a client:
+    /// it may need a proxy, headers or a referer. Such a stream must stay on
+    /// the relay even when its host is public and it names an `.m3u8`.
+    #[test]
+    fn a_not_web_ready_stream_is_not_client_reachable() {
+        let info = StreamInfo {
+            descriptor: StreamDescriptor::http("https://cdn.example.com/movie.m3u8"),
+            not_web_ready: true,
+            ..Default::default()
+        };
+        assert_eq!(info.client_reachable_url(), None);
+        assert_eq!(info.passthrough_hls_url(), None);
+    }
+
+    /// A client can't send the headers an addon asks for, so a stream that
+    /// needs them stays on the relay even on a public host.
+    #[test]
+    fn a_stream_that_needs_request_headers_is_not_client_reachable() {
+        let url = "https://cdn.example.com/movie.mp4";
+        let plain = StreamInfo {
+            descriptor: StreamDescriptor::http(url),
+            ..Default::default()
+        };
+        assert_eq!(plain.client_reachable_url(), Some(url));
+        let with_headers = StreamInfo {
+            descriptor: StreamDescriptor::Http {
+                url: url.into(),
+                request_headers: [(
+                    "Referer".to_string(),
+                    "https://addon.example.com/".to_string(),
+                )]
+                .into(),
+                response_headers: Default::default(),
+            },
+            ..Default::default()
+        };
+        assert_eq!(with_headers.client_reachable_url(), None);
+    }
+
+    /// A stream that asks for headers must hand them to ffprobe too; without
+    /// this, probing a protected addon source fails even though playback
+    /// through the relay would have worked.
+    #[test]
+    fn request_headers_become_ffprobe_header_lines() {
+        let with_headers = StreamDescriptor::Http {
+            url: "https://example.com/movie.mkv".into(),
+            request_headers: [("User-Agent".to_string(), "AIOStreams/1.0".to_string())]
+                .into(),
+            response_headers: Default::default(),
+        };
+        assert_eq!(
+            with_headers
+                .request_headers_string()
+                .as_deref(),
+            Some("User-Agent: AIOStreams/1.0\r\n")
+        );
+        assert_eq!(
+            StreamDescriptor::http("https://example.com/movie.mkv")
+                .request_headers_string(),
+            None
+        );
+    }
+
     /// Dispatcharr's channel URLs name no `.m3u8`, and on a tailnet their host
     /// is CGNAT, which only we can reach.
     #[test]
@@ -1490,6 +1648,87 @@ mod tests {
     }
 
     #[test]
+    fn public_json_keeps_only_a_torrents_kind_and_hash() {
+        let torrent = StreamInfo {
+            descriptor: StreamDescriptor::Torrent {
+                info_hash: "abc".to_string(),
+                file_hint: Some("Movie.mkv".to_string()),
+                file_idx: Some(2),
+                trackers: vec![
+                    TrackerUrl::try_new("udp://t.example:1/passkey").unwrap(),
+                ],
+            },
+            ..Default::default()
+        };
+        let public = torrent
+            .to_public_json()
+            .unwrap();
+        assert_eq!(
+            public["descriptor"],
+            serde_json::json!({"Torrent": {
+                "info_hash": "abc", "file_hint": null, "file_idx": null, "trackers": []
+            }})
+        );
+        let round_trip: StreamInfo = serde_json::from_value(public).unwrap();
+        assert!(round_trip.is_p2p() && !round_trip.is_direct());
+
+        let http = StreamInfo {
+            descriptor: StreamDescriptor::http(
+                "https://user:pass@example.com/movie.mkv",
+            ),
+            ..Default::default()
+        };
+        let public = http
+            .to_public_json()
+            .unwrap();
+        assert!(
+            public
+                .get("descriptor")
+                .is_none()
+        );
+        let round_trip: StreamInfo = serde_json::from_value(public).unwrap();
+        assert!(round_trip.is_direct());
+    }
+
+    #[test]
+    fn a_stream_with_any_sign_of_a_service_is_not_direct() {
+        let direct = StreamInfo {
+            descriptor: StreamDescriptor::http("https://example.com/movie.mkv"),
+            ..Default::default()
+        };
+        assert!(direct.is_direct());
+        for service in [
+            StreamInfo {
+                service_id: Some("realdebrid".into()),
+                ..direct.clone()
+            },
+            StreamInfo {
+                service_cached: Some(false),
+                ..direct.clone()
+            },
+            StreamInfo {
+                seeders: Some(12),
+                ..direct.clone()
+            },
+            StreamInfo {
+                torrent_info_hash: Some("abc".into()),
+                ..direct.clone()
+            },
+            StreamInfo {
+                nzb_url: Some("https://indexer.example/getnzb?id=1".into()),
+                ..direct.clone()
+            },
+        ] {
+            assert!(!service.is_direct(), "{service:?}");
+        }
+        let labelled = StreamInfo {
+            usenet_indexer: Some("IPTV".into()),
+            ..direct
+        };
+        assert!(labelled.is_direct(), "a source label alone is no service");
+    }
+
+    #[test]
     fn stream_proxy_client_builds_without_panic() {
         let _ = &*STREAM_PROXY_CLIENT;
     }
@@ -1541,6 +1780,42 @@ mod tests {
                 alive,
                 "{path}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn http_proxy_preserves_rate_limit_backoff() {
+        let server = httpmock::MockServer::start();
+        for retry_after in ["120", "Wed, 21 Oct 2015 07:28:00 GMT"] {
+            let mut upstream = server.mock(|when, then| {
+                when.method(httpmock::Method::GET)
+                    .path("/limited");
+                then.status(429)
+                    .header("Retry-After", retry_after)
+                    .body("rate limited");
+            });
+            let source = HttpSource {
+                url: server.url("/limited"),
+                request_headers: Default::default(),
+                response_headers: Default::default(),
+            };
+            let response = source
+                .serve_inner(&http::HeaderMap::new(), false)
+                .await
+                .unwrap();
+            assert_eq!(response.status(), http::StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(
+                response
+                    .headers()
+                    .get(http::header::RETRY_AFTER),
+                Some(&http::HeaderValue::from_str(retry_after).unwrap())
+            );
+            let body = axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap();
+            assert_eq!(body.as_ref(), b"rate limited");
+            upstream.assert();
+            upstream.delete();
         }
     }
 

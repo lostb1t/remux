@@ -7,7 +7,7 @@ use std::{
 };
 use tracing::{info, warn};
 
-use super::{ProgressReporter, Task, TaskCategory, TaskService};
+use super::{LibraryChange, ProgressReporter, Task, TaskCategory, TaskService};
 use crate::AppContext;
 
 /// Cached files older than this are deleted. Same age Jellyfin's "Clean
@@ -41,7 +41,7 @@ impl Task for CleanCacheDirectoryTask {
         "Clean Cache Directory"
     }
     fn description(&self) -> &str {
-        "Deletes cached images and extracted subtitles and fonts that haven't been rewritten in 30 days. They are created again on demand."
+        "Deletes cached images and extracted subtitles and fonts that haven't been rewritten in 30 days, stream lists older than a day, and activity log entries older than the retention setting. Cached files are created again on demand."
     }
     fn short_description(&self) -> &str {
         "Deletes cache files older than 30 days"
@@ -55,7 +55,20 @@ impl Task for CleanCacheDirectoryTask {
         ctx: AppContext,
         _tasks: Arc<TaskService>,
         progress: ProgressReporter,
-    ) -> Result<()> {
+    ) -> Result<LibraryChange> {
+        let library = ctx
+            .config
+            .data_dir
+            .join("meta")
+            .join("library");
+        let rows = super::orphan_images::sweep_orphan_image_rows(&ctx.db).await?;
+        let folders = super::orphan_images::sweep_orphan_image_folders(
+            &ctx.db,
+            &library,
+            super::orphan_images::GRACE,
+        )
+        .await?;
+        info!(rows, folders, "swept orphaned images");
         let dirs = disk_cache_dirs(
             &ctx.config
                 .data_dir,
@@ -69,8 +82,49 @@ impl Task for CleanCacheDirectoryTask {
         })
         .await?;
         info!(removed, bytes, "cleaned cache directory");
+        progress.set(50.0);
+        let streams = prune_stale_streams(&ctx.db).await?;
+        info!(streams, "pruned stale stream rows");
+        progress.set(75.0);
+        // The activity log is otherwise only trimmed when a device is deleted.
+        crate::db::ActivityLog::rotate(
+            &ctx.db,
+            ctx.config
+                .activity_log_retention_days,
+        )
+        .await?;
         progress.set(100.0);
-        Ok(())
+        Ok(LibraryChange::Unchanged)
+    }
+}
+
+/// Stream rows deleted per statement, so the sweep never holds the write lock
+/// for long. It pauses between batches so waiting writers get their turn.
+const STREAM_PRUNE_BATCH: i64 = 1_000;
+
+/// Deletes stream rows older than a day, for every item. Refreshing an item's
+/// streams already deletes its own (`AddonService::refresh_streams`), and a
+/// row that old is past any stream TTL, so it is never served again; this
+/// catches the items nobody opens again. Returns the rows deleted.
+pub(super) async fn prune_stale_streams(db: &sqlx::SqlitePool) -> Result<u64> {
+    let mut deleted = 0;
+    loop {
+        let done = sqlx::query(
+            "DELETE FROM media WHERE id IN (
+                SELECT id FROM media
+                WHERE kind = 'stream' AND updated_at < datetime('now', '-1 days')
+                LIMIT ?
+            )",
+        )
+        .bind(STREAM_PRUNE_BATCH)
+        .execute(db)
+        .await?
+        .rows_affected();
+        deleted += done;
+        if done < STREAM_PRUNE_BATCH as u64 {
+            return Ok(deleted);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 
@@ -170,6 +224,173 @@ mod tests {
             .collect();
         left.sort();
         assert_eq!(left, ["fresh.ass", "running.sup.tmp", "subdir"]);
+    }
+
+    async fn save(
+        db: &sqlx::SqlitePool,
+        kind: crate::db::MediaKind,
+        parent: Option<uuid::Uuid>,
+    ) -> uuid::Uuid {
+        let id = uuid::Uuid::new_v4();
+        let mut m = crate::db::Media {
+            id,
+            title: "x".into(),
+            kind,
+            parent_id: parent,
+            external_ids: crate::db::ExternalIds {
+                imdb: crate::db::NonEmptyString::try_new(format!("tt{}", id.simple()))
+                    .ok(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        m.save(db)
+            .await
+            .unwrap();
+        m.id
+    }
+
+    async fn age(db: &sqlx::SqlitePool, id: uuid::Uuid, days: i64) {
+        sqlx::query("UPDATE media SET updated_at = datetime('now', ?) WHERE id = ?")
+            .bind(format!("-{days} days"))
+            .bind(id)
+            .execute(db)
+            .await
+            .unwrap();
+    }
+
+    // Refreshing an item deletes only its own stale stream rows, so the rows
+    // of items nobody opens again used to stay forever.
+    #[tokio::test]
+    async fn cleaning_prunes_stale_streams_of_every_item() {
+        use crate::db::MediaKind;
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        let movie = save(db, MediaKind::Movie, None).await;
+        let stale = save(db, MediaKind::Stream, Some(movie)).await;
+        let fresh = save(db, MediaKind::Stream, Some(movie)).await;
+        let other = save(db, MediaKind::Movie, None).await;
+        age(db, stale, 2).await;
+        age(db, movie, 2).await;
+        age(db, other, 30).await;
+
+        let ctx = &guard.0;
+        let tasks = Arc::new(
+            TaskService::new(ctx.clone())
+                .await
+                .unwrap(),
+        );
+        CleanCacheDirectoryTask
+            .run(
+                ctx.clone(),
+                tasks,
+                ProgressReporter::new(Default::default()),
+            )
+            .await
+            .unwrap();
+
+        let left: Vec<uuid::Uuid> =
+            sqlx::query_scalar("SELECT id FROM media WHERE id IN (?, ?, ?, ?)")
+                .bind(movie)
+                .bind(stale)
+                .bind(fresh)
+                .bind(other)
+                .fetch_all(db)
+                .await
+                .unwrap();
+        assert_eq!(left.len(), 3);
+        assert!(!left.contains(&stale));
+    }
+
+    // The activity log has a retention setting, but it was only applied when a
+    // device was deleted, so the log of a server that never deletes one grew
+    // without bound.
+    #[tokio::test]
+    async fn cleaning_applies_the_activity_log_retention() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let db = &ctx.db;
+        let uid = uuid::Uuid::new_v4();
+        let retention = ctx
+            .config
+            .activity_log_retention_days;
+        for action in ["old", "recent"] {
+            crate::db::ActivityLog::insert(
+                db, &uid, "u", action, None, None, None, None, None, None,
+            )
+            .await
+            .unwrap();
+        }
+        sqlx::query(
+            "UPDATE activity_log SET timestamp = datetime('now', ?) WHERE action = 'old'",
+        )
+        .bind(format!("-{} days", retention + 1))
+        .execute(db)
+        .await
+        .unwrap();
+
+        let tasks = Arc::new(
+            TaskService::new(ctx.clone())
+                .await
+                .unwrap(),
+        );
+        CleanCacheDirectoryTask
+            .run(
+                ctx.clone(),
+                tasks,
+                ProgressReporter::new(Default::default()),
+            )
+            .await
+            .unwrap();
+
+        let left: Vec<String> =
+            sqlx::query_scalar("SELECT action FROM activity_log WHERE user_id = ?")
+                .bind(uid.to_string())
+                .fetch_all(db)
+                .await
+                .unwrap();
+        assert_eq!(left, ["recent"]);
+    }
+
+    #[tokio::test]
+    async fn prunes_stale_streams_in_batches() {
+        use crate::db::MediaKind;
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        let movie = save(db, MediaKind::Movie, None).await;
+        let rows: Vec<crate::db::Media> = (0..STREAM_PRUNE_BATCH + 3)
+            .map(|_| crate::db::Media {
+                id: uuid::Uuid::new_v4(),
+                title: "x".into(),
+                kind: MediaKind::Stream,
+                parent_id: Some(movie),
+                ..Default::default()
+            })
+            .collect();
+        crate::db::Media::upsert(db, &rows)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE media SET updated_at = datetime('now', '-2 days') WHERE kind = 'stream'")
+            .execute(db)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            prune_stale_streams(db)
+                .await
+                .unwrap(),
+            STREAM_PRUNE_BATCH as u64 + 3
+        );
     }
 
     #[test]

@@ -70,9 +70,9 @@ pub fn AddonsPage(app_state: AppState) -> Element {
     // Catalogs loaded for the addon being edited
     let mut edit_catalogs: Signal<Vec<AddonCatalogDto>> = use_signal(Vec::new);
     let mut edit_catalogs_loading = use_signal(|| false);
-    // Per-catalog overrides: catalog_id -> (enabled, max_items_str, tags_str)
+    // Per-catalog overrides: catalog_id -> (enabled, max_items_str, tags_str, collection)
     let mut edit_catalog_settings: Signal<
-        std::collections::HashMap<String, (bool, String, String)>,
+        std::collections::HashMap<String, (bool, String, String, bool)>,
     > = use_signal(std::collections::HashMap::new);
 
     let mut edit_http_redirect_stream = use_signal(|| false);
@@ -274,7 +274,7 @@ pub fn AddonsPage(app_state: AppState) -> Element {
                                                                     spawn(async move {
                                                                         match c.execute(GetAddonCatalogs { id }).await {
                                                                             Ok(cats) => {
-                                                                                let settings: std::collections::HashMap<String, (bool, String, String)> = cats
+                                                                                let settings: std::collections::HashMap<String, (bool, String, String, bool)> = cats
                                                                                     .iter()
                                                                                     .map(|cat| (
                                                                                         cat.catalog_id.clone(),
@@ -282,6 +282,7 @@ pub fn AddonsPage(app_state: AppState) -> Element {
                                                                                             cat.enabled,
                                                                                             cat.max_items.map(|n| n.to_string()).unwrap_or_default(),
                                                                                             cat.tags.join(", "),
+                                                                                            cat.collection,
                                                                                         ),
                                                                                     ))
                                                                                     .collect();
@@ -723,6 +724,7 @@ pub fn AddonsPage(app_state: AppState) -> Element {
                                                             th { "Enabled" }
                                                             th { "Max items" }
                                                             th { "Tags" }
+                                                            th { title: "Keep a manual collection with this catalog's items, in catalog order", "Collection" }
                                                         }
                                                     }
                                                     tbody {
@@ -732,10 +734,11 @@ pub fn AddonsPage(app_state: AppState) -> Element {
                                                                 let cid_toggle = cid.clone();
                                                                 let cid_max = cid.clone();
                                                                 let cid_tags = cid.clone();
-                                                                let (enabled, max_str, tags_str) = edit_catalog_settings.read()
+                                                                let cid_collection = cid.clone();
+                                                                let (enabled, max_str, tags_str, collection) = edit_catalog_settings.read()
                                                                     .get(&cid)
                                                                     .cloned()
-                                                                    .unwrap_or((false, String::new(), String::new()));
+                                                                    .unwrap_or((false, String::new(), String::new(), false));
                                                                 rsx! {
                                                                     tr {
                                                                         td { class: "catalog-name", "{cat.name}" }
@@ -771,6 +774,17 @@ pub fn AddonsPage(app_state: AppState) -> Element {
                                                                                     let mut map = edit_catalog_settings.write();
                                                                                     let entry = map.entry(cid_tags.clone()).or_default();
                                                                                     entry.2 = e.value();
+                                                                                },
+                                                                            }
+                                                                        }
+                                                                        td {
+                                                                            Switch {
+                                                                                checked: collection,
+                                                                                disabled: !enabled,
+                                                                                on_change: move |v| {
+                                                                                    let mut map = edit_catalog_settings.write();
+                                                                                    let entry = map.entry(cid_collection.clone()).or_default();
+                                                                                    entry.3 = v;
                                                                                 },
                                                                             }
                                                                         }
@@ -817,7 +831,7 @@ pub fn AddonsPage(app_state: AppState) -> Element {
                                             let catalog_updates: Vec<UpdateAddonCatalogRequest> = edit_catalog_settings
                                                 .read()
                                                 .iter()
-                                                .map(|(catalog_id, (enabled, max_str, tags_str))| {
+                                                .map(|(catalog_id, (enabled, max_str, tags_str, collection))| {
                                                     let tags: Vec<String> = tags_str
                                                         .split(',')
                                                         .map(|t| t.trim().to_string())
@@ -828,6 +842,7 @@ pub fn AddonsPage(app_state: AppState) -> Element {
                                                         enabled: *enabled,
                                                         max_items: max_str.trim().parse::<i64>().ok().filter(|&n| n > 0),
                                                         tags: Some(tags),
+                                                        collection: Some(*collection),
                                                     }
                                                 })
                                                 .collect();

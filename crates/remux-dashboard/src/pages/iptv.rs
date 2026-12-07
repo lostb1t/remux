@@ -313,9 +313,11 @@ pub(crate) fn IptvChannelsTab(app_state: AppState, query: String) -> Element {
                                     let client1 = app_state.clone();
                                     let client2 = app_state.clone();
                                     let client3 = app_state.clone();
+                                    let client4 = app_state.clone();
                                     let sort_val = ch.sort_order.map(|n| n.to_string()).unwrap_or_default();
                                     let ch_placeholder = ch.channel_number.map(|n| n.to_string()).unwrap_or_else(|| "–".into());
                                     let name_val = ch.custom_name.clone().unwrap_or_default();
+                                    let guide_val = ch.guide_id.clone().unwrap_or_default();
 
                                     rsx! {
                                         div {
@@ -367,6 +369,31 @@ pub(crate) fn IptvChannelsTab(app_state: AppState, query: String) -> Element {
                                                                     id,
                                                                     // An empty name clears it; None would leave it as it is.
                                                                     patch: PatchChannelRequest { custom_name: Some(v), ..Default::default() },
+                                                                }).await;
+                                                            });
+                                                        }
+                                                    },
+                                                }
+                                                input {
+                                                    class: "form-input",
+                                                    style: "height:24px;font-size:.75rem;padding:2px 6px;margin-top:2px;width:100%",
+                                                    value: "{guide_val}",
+                                                    placeholder: "Guide id (XMLTV channel id)…",
+                                                    onchange: {
+                                                        let id = id.clone();
+                                                        move |e| {
+                                                            let v = e.value().trim().to_string();
+                                                            let guide = if v.is_empty() { None } else { Some(v.clone()) };
+                                                            if let Some(c) = channels.write().iter_mut().find(|c| c.id == id) {
+                                                                c.guide_id = guide;
+                                                            }
+                                                            let c = client4.clone();
+                                                            let id = id.clone();
+                                                            spawn(async move {
+                                                                let _ = c.execute(PatchChannel {
+                                                                    id,
+                                                                    // An empty guide id clears it; None would leave it as it is.
+                                                                    patch: PatchChannelRequest { guide_id: Some(v), ..Default::default() },
                                                                 }).await;
                                                             });
                                                         }

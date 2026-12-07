@@ -11,6 +11,26 @@ use uuid::Uuid;
 
 use crate::{AppState, common::get_uuid, db};
 
+/// A device has a row per sign-in (see [`Device::save_sign_in`]). Device lists
+/// read from this CTE, `device_rows`, which keeps each device's most recently
+/// active row, so a device shows up once.
+const DEVICE_ROWS: &str = r#"
+    WITH device_rows AS (
+        SELECT * FROM devices d0
+        WHERE d0.rowid = (
+            SELECT d1.rowid FROM devices d1
+            WHERE d1.user_id = d0.user_id AND d1.id = d0.id
+            ORDER BY d1.last_activity_at DESC, d1.rowid DESC
+            LIMIT 1
+        )
+    )
+"#;
+
+/// How stale a device's `last_activity_at` may get before a signed-in
+/// request writes it again. Device name, client, version and IP changes are
+/// written at once.
+const ACTIVITY_WRITE_INTERVAL: Duration = Duration::seconds(60);
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, sqlx::FromRow)]
 #[serde(rename_all = "PascalCase")]
 pub struct Device {
@@ -70,16 +90,91 @@ impl Device {
         crate::jellyfin_client::from_device(self)
     }
 
+    /// Sign this device in with its access token: insert a row for it and
+    /// delete the device's other rows, so their tokens stop working.
     pub async fn save(&self, db: &SqlitePool) -> Result<()> {
+        self.save_replacing(db, None)
+            .await
+    }
+
+    /// The tokens this user's device holds now. A sign-in reads them when it
+    /// starts and passes them to [`Self::save_sign_in`].
+    pub async fn tokens_at_sign_in(
+        db: &SqlitePool,
+        username: &str,
+        device_id: Option<&str>,
+    ) -> Result<Vec<String>> {
+        let Some(device_id) = device_id else {
+            return Ok(Vec::new());
+        };
+        let tokens = sqlx::query_scalar(
+            r#"
+            SELECT d.access_token
+            FROM devices d
+            WHERE d.id = ?2 AND d.user_id = (
+                -- The user `User::get_by_username` finds.
+                SELECT id
+                FROM users
+                WHERE username = ?1 COLLATE NOCASE
+                ORDER BY username = ?1 DESC
+                LIMIT 1
+            )
+            "#,
+        )
+        .bind(username)
+        .bind(device_id)
+        .fetch_all(db)
+        .await?;
+        Ok(tokens)
+    }
+
+    /// Insert a row for this sign-in and delete the device's rows whose tokens
+    /// are in `earlier_tokens` (from [`Self::tokens_at_sign_in`]).
+    ///
+    /// As in Jellyfin, each sign-in has its own row and logs out only the rows
+    /// that existed when it started, so sign-ins from one device that overlap
+    /// (a client starting several components at once, or retrying) all keep a
+    /// working token. The device's next sign-in ends them all.
+    pub async fn save_sign_in(
+        &self,
+        db: &SqlitePool,
+        earlier_tokens: &[String],
+    ) -> Result<()> {
+        self.save_replacing(db, Some(earlier_tokens))
+            .await
+    }
+
+    /// Insert this row, carrying over the device's per-device state, then
+    /// delete the device's other rows: those in `replace`, or all of them.
+    async fn save_replacing(
+        &self,
+        db: &SqlitePool,
+        replace: Option<&[String]>,
+    ) -> Result<()> {
+        let replace = replace
+            .map(serde_json::to_string)
+            .transpose()?;
+        let mut tx = db
+            .begin()
+            .await?;
         sqlx::query(
             r#"
             INSERT INTO devices
-                (user_id, access_token, id, name, app_name, app_version, created_at)
-            VALUES
-                (?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(id, user_id) DO UPDATE SET
-                name = excluded.name,
-                access_token = excluded.access_token,
+                (user_id, access_token, id, name, app_name, app_version, created_at,
+                 capabilities, device_profile, is_4k_capable, remote_ip)
+            SELECT ?1, ?2, ?3, ?4, ?5, ?6, COALESCE(prev.created_at, ?7),
+                prev.capabilities, prev.device_profile, prev.is_4k_capable,
+                prev.remote_ip
+            FROM (SELECT 1)
+            LEFT JOIN (
+                SELECT * FROM devices
+                WHERE user_id = ?1 AND id = ?3
+                ORDER BY last_activity_at DESC, rowid DESC
+                LIMIT 1
+            ) prev
+            WHERE true
+            ON CONFLICT(access_token) DO UPDATE SET
+                name        = excluded.name,
                 app_name    = excluded.app_name,
                 app_version = excluded.app_version
             "#,
@@ -91,8 +186,23 @@ impl Device {
         .bind(&self.app_name)
         .bind(&self.app_version)
         .bind(Utc::now())
-        .execute(db)
+        .execute(&mut *tx)
         .await?;
+        sqlx::query(
+            r#"
+            DELETE FROM devices
+            WHERE user_id = ?1 AND id = ?2 AND access_token != ?3
+                AND (?4 IS NULL OR access_token IN (SELECT value FROM json_each(?4)))
+            "#,
+        )
+        .bind(self.user_id)
+        .bind(&self.id)
+        .bind(&self.access_token)
+        .bind(replace)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit()
+            .await?;
 
         Ok(())
     }
@@ -144,7 +254,8 @@ impl Device {
 
     pub async fn get_by_id(db: &SqlitePool, device_id: &str) -> Result<Option<Self>> {
         sqlx::query_as::<_, Self>(
-            "SELECT * FROM devices WHERE lower(id) = lower(?1) LIMIT 1",
+            "SELECT * FROM devices WHERE lower(id) = lower(?1) \
+             ORDER BY last_activity_at DESC, rowid DESC LIMIT 1",
         )
         .bind(device_id)
         .fetch_optional(db)
@@ -163,34 +274,17 @@ impl Device {
                 - Duration::from_std(duration)
                     .map_err(|e| anyhow::anyhow!("invalid duration: {e}"))?;
 
-            sqlx::query_as::<_, Self>(
-                r#"
-
-            SELECT *
-
-            FROM devices
-
-            WHERE last_activity_at >= ?
-
-            ORDER BY name
-
-            "#,
-            )
+            sqlx::query_as::<_, Self>(&format!(
+                "{DEVICE_ROWS} SELECT * FROM device_rows \
+                 WHERE last_activity_at >= ? ORDER BY name"
+            ))
             .bind(since)
             .fetch_all(db)
             .await?
         } else {
-            sqlx::query_as::<_, Self>(
-                r#"
-
-            SELECT *
-
-            FROM devices
-
-            ORDER BY name
-
-            "#,
-            )
+            sqlx::query_as::<_, Self>(&format!(
+                "{DEVICE_ROWS} SELECT * FROM device_rows ORDER BY name"
+            ))
             .fetch_all(db)
             .await?
         };
@@ -208,16 +302,16 @@ impl Device {
         username_filter: Option<&str>,
     ) -> Result<(Vec<Self>, i64)> {
         let (total, items) = if let Some(pattern) = username_filter {
-            let total: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM devices d JOIN users u ON d.user_id = u.id WHERE lower(u.username) LIKE ?",
-            )
+            let total: i64 = sqlx::query_scalar(&format!(
+                "{DEVICE_ROWS} SELECT COUNT(*) FROM device_rows d JOIN users u ON d.user_id = u.id WHERE lower(u.username) LIKE ?"
+            ))
             .bind(pattern)
             .fetch_one(db)
             .await?;
 
-            let items = sqlx::query_as::<_, Self>(
-                "SELECT d.* FROM devices d JOIN users u ON d.user_id = u.id WHERE lower(u.username) LIKE ? ORDER BY d.name LIMIT ? OFFSET ?",
-            )
+            let items = sqlx::query_as::<_, Self>(&format!(
+                "{DEVICE_ROWS} SELECT d.* FROM device_rows d JOIN users u ON d.user_id = u.id WHERE lower(u.username) LIKE ? ORDER BY d.name LIMIT ? OFFSET ?"
+            ))
             .bind(pattern)
             .bind(limit)
             .bind(offset)
@@ -226,13 +320,15 @@ impl Device {
 
             (total, items)
         } else {
-            let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM devices")
-                .fetch_one(db)
-                .await?;
-
-            let items = sqlx::query_as::<_, Self>(
-                "SELECT * FROM devices ORDER BY name LIMIT ? OFFSET ?",
+            let total: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM (SELECT DISTINCT user_id, id FROM devices)",
             )
+            .fetch_one(db)
+            .await?;
+
+            let items = sqlx::query_as::<_, Self>(&format!(
+                "{DEVICE_ROWS} SELECT * FROM device_rows ORDER BY name LIMIT ? OFFSET ?"
+            ))
             .bind(limit)
             .bind(offset)
             .fetch_all(db)
@@ -244,6 +340,8 @@ impl Device {
         Ok((items, total))
     }
 
+    /// Log out one sign-in: delete the row of this token only, as in Jellyfin.
+    /// The device's other sign-ins keep working.
     pub async fn delete_by_access_token(db: &SqlitePool, token: &str) -> Result<bool> {
         let result = sqlx::query("DELETE FROM devices WHERE access_token = ?")
             .bind(token)
@@ -252,6 +350,7 @@ impl Device {
         Ok(result.rows_affected() > 0)
     }
 
+    /// Revoke a device: delete all of its rows.
     pub async fn delete_by_id(
         db: &SqlitePool,
         device_id: &str,
@@ -286,41 +385,70 @@ impl Device {
         Ok(result.rows_affected())
     }
 
-    fn merge_runtime_metadata_from_header(&mut self, header: &JellyfinAuthHeader) {
+    /// Take the device name, client and version from the auth header.
+    /// Returns true when any of them changed.
+    fn merge_runtime_metadata_from_header(
+        &mut self,
+        header: &JellyfinAuthHeader,
+    ) -> bool {
         // Only trust metadata updates for this exact device identity.
         if let Some(device_id) = header
             .device_id
             .as_deref()
         {
             if device_id != self.id {
-                return;
+                return false;
             }
         }
 
-        if let Some(device_name) = header
-            .device
-            .as_deref()
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-        {
-            self.name = device_name.to_string();
+        let mut changed = false;
+        for (field, value) in [
+            (&mut self.name, &header.device),
+            (&mut self.app_name, &header.client),
+            (&mut self.app_version, &header.version),
+        ] {
+            if let Some(value) = value
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                && *field != value
+            {
+                *field = value.to_string();
+                changed = true;
+            }
         }
-        if let Some(client_name) = header
-            .client
-            .as_deref()
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-        {
-            self.app_name = client_name.to_string();
+        changed
+    }
+
+    /// Record a signed-in request on this device. The row is written only
+    /// when the name, client, version or IP changed, or when the stored
+    /// activity time is at least `ACTIVITY_WRITE_INTERVAL` old, so a burst of
+    /// requests doesn't write the same row on every one of them. Returns
+    /// whether it wrote.
+    pub async fn record_activity(
+        &mut self,
+        db: &SqlitePool,
+        header: &JellyfinAuthHeader,
+        remote_ip: Option<&str>,
+    ) -> Result<bool> {
+        let metadata_changed = self.merge_runtime_metadata_from_header(header);
+        let ip_changed = remote_ip.is_some_and(|ip| {
+            self.remote_ip
+                .as_deref()
+                != Some(ip)
+        });
+        let recent = self
+            .last_activity_at
+            .is_some_and(|at| {
+                let age = Utc::now() - at;
+                age >= Duration::zero() && age < ACTIVITY_WRITE_INTERVAL
+            });
+        if recent && !metadata_changed && !ip_changed {
+            return Ok(false);
         }
-        if let Some(client_version) = header
-            .version
-            .as_deref()
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-        {
-            self.app_version = client_version.to_string();
-        }
+        self.touch(db, remote_ip)
+            .await?;
+        Ok(true)
     }
 
     /// Update last_activity_at to now and refresh runtime-identifying fields
@@ -352,9 +480,9 @@ impl Device {
         device_id: &str,
         caps: &crate::api::ClientCapabilitiesDto,
     ) -> Result<()> {
-        // devices' primary key is (user_id, id) — a client-supplied device id
-        // is not unique across users, so filtering by id alone can update
-        // another user's device row entirely.
+        // A device is (user_id, id): a client-supplied device id is not unique
+        // across users, so filtering by id alone can update another user's
+        // device. This updates all of the device's rows (one per sign-in).
         sqlx::query(
             "UPDATE devices SET capabilities = ? WHERE user_id = ? AND lower(id) = lower(?)",
         )
@@ -383,8 +511,8 @@ impl Device {
         device_id: &str,
         profile: &remux_sdks::remux::DeviceProfile,
     ) -> Result<()> {
-        // Same reasoning as save_capabilities: devices' primary key is
-        // (user_id, id), so a device id alone can match another user's row.
+        // Same reasoning as save_capabilities: a device is (user_id, id), so a
+        // device id alone can match another user's device.
         sqlx::query(
             "UPDATE devices SET device_profile = ? WHERE user_id = ? AND lower(id) = lower(?)",
         )
@@ -432,14 +560,9 @@ impl Device {
 
     /// Get devices by user ID
     pub async fn get_by_user_id(db: &SqlitePool, user_id: &Uuid) -> Result<Vec<Self>> {
-        let devices = sqlx::query_as::<_, Self>(
-            r#"
-            SELECT *
-            FROM devices
-            WHERE user_id = ?1
-            ORDER BY name
-            "#,
-        )
+        let devices = sqlx::query_as::<_, Self>(&format!(
+            "{DEVICE_ROWS} SELECT * FROM device_rows WHERE user_id = ?1 ORDER BY name"
+        ))
         .bind(user_id)
         .fetch_all(db)
         .await?;
@@ -452,6 +575,72 @@ impl Device {
 pub struct AuthSession {
     pub device: Device,
     pub user: db::User,
+}
+
+impl AuthSession {
+    /// This user's metadata language when it differs from the server
+    /// default.
+    pub async fn metadata_language(
+        &self,
+        db: &SqlitePool,
+    ) -> Option<remux_sdks::remux::MetadataLanguage> {
+        let config = &self
+            .user
+            .configuration
+            .as_ref()?
+            .0;
+        config
+            .remux
+            .as_ref()?
+            .metadata_language
+            .as_ref()?;
+        let server = db::Settings::get_config_or_default(db).await;
+        config.metadata_language_override(
+            server
+                .preferred_metadata_language
+                .as_deref(),
+        )
+    }
+    /// The language an admin's edit applies to: `requested` when given,
+    /// otherwise their own metadata language. `None` means the server
+    /// language, stored on the media row.
+    pub async fn editing_language(
+        &self,
+        db: &SqlitePool,
+        requested: Option<remux_sdks::remux::MetadataLanguage>,
+    ) -> Option<remux_sdks::remux::MetadataLanguage> {
+        let Some(language) = requested else {
+            return self
+                .metadata_language(db)
+                .await;
+        };
+        let server: Option<remux_sdks::remux::MetadataLanguage> =
+            db::Settings::get_config_or_default(db)
+                .await
+                .preferred_metadata_language
+                .and_then(|s| {
+                    s.parse()
+                        .ok()
+                });
+        (!server.is_some_and(|s| language.is_covered_by(&s))).then_some(language)
+    }
+
+    /// What this user sees instead of the server-language text and Primary
+    /// image of `media`, for turning it into a response.
+    pub async fn translations<'a>(
+        &self,
+        db: &SqlitePool,
+        media: impl IntoIterator<Item = &'a db::Media>,
+    ) -> db::Translations {
+        db::Translations::load(
+            db,
+            self.metadata_language(db)
+                .await
+                .as_ref(),
+            media,
+        )
+        .await
+    }
 }
 
 //#[async_trait]
@@ -510,12 +699,12 @@ impl FromRequestParts<AppState> for AuthSession {
         )
         .await?
         {
-            device.merge_runtime_metadata_from_header(&jfauth);
             let _ = device
-                .touch(
+                .record_activity(
                     &state
                         .ctx
                         .db,
+                    &jfauth,
                     remote_ip.as_deref(),
                 )
                 .await;
@@ -527,6 +716,11 @@ impl FromRequestParts<AppState> for AuthSession {
             )
             .await?
             .context_unauthorized("forbidden")?;
+            // A disabled account's existing tokens stop working, as in Jellyfin.
+            if user.is_disabled() {
+                return Err(anyhow!("user account is disabled")
+                    .context_unauthorized("User account has been disabled."));
+            }
             tracing::Span::current().record(
                 "user",
                 user.username
@@ -878,6 +1072,239 @@ mod tests {
         .save(db)
         .await
         .unwrap();
+    }
+
+    async fn token_works(db: &SqlitePool, token: &str) -> bool {
+        Device::get_by_access_token(db, token)
+            .await
+            .unwrap()
+            .is_some()
+    }
+
+    fn sign_in_device(user_id: Uuid, token: &str) -> Device {
+        Device {
+            id: "dev".to_string(),
+            access_token: token
+                .to_string()
+                .into(),
+            user_id,
+            name: "Test Device".to_string(),
+            app_name: "Test".to_string(),
+            app_version: "1.0".to_string(),
+            ..Default::default()
+        }
+    }
+
+    /// Counts the `devices` rows written by UPDATE.
+    async fn count_device_writes(db: &SqlitePool) {
+        sqlx::query("CREATE TABLE device_writes (n INTEGER)")
+            .execute(db)
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TRIGGER count_device_writes AFTER UPDATE ON devices \
+             BEGIN INSERT INTO device_writes VALUES (1); END",
+        )
+        .execute(db)
+        .await
+        .unwrap();
+    }
+
+    async fn device_writes(db: &SqlitePool) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM device_writes")
+            .fetch_one(db)
+            .await
+            .unwrap()
+    }
+
+    /// One signed-in request: load the device by token and record it.
+    async fn request(
+        db: &SqlitePool,
+        header: &JellyfinAuthHeader,
+        ip: Option<&str>,
+    ) -> bool {
+        Device::get_by_access_token(db, "tok")
+            .await
+            .unwrap()
+            .unwrap()
+            .record_activity(db, header, ip)
+            .await
+            .unwrap()
+    }
+
+    fn header(version: &str) -> JellyfinAuthHeader {
+        JellyfinAuthHeader {
+            client: Some("Test".to_string()),
+            device: Some("Test Device".to_string()),
+            device_id: Some("dev".to_string()),
+            version: Some(version.to_string()),
+            token: Some("tok".to_string()),
+        }
+    }
+
+    #[tokio::test]
+    async fn repeated_requests_write_the_device_once() {
+        let db = test_db().await;
+        sign_in_device(Uuid::new_v4(), "tok")
+            .save(&db)
+            .await
+            .unwrap();
+        count_device_writes(&db).await;
+
+        for _ in 0..100 {
+            request(&db, &header("1.0"), Some("10.0.0.1")).await;
+        }
+        assert_eq!(device_writes(&db).await, 1);
+        let device = Device::get_by_access_token(&db, "tok")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            device
+                .last_activity_at
+                .is_some()
+        );
+        assert_eq!(
+            device
+                .remote_ip
+                .as_deref(),
+            Some("10.0.0.1")
+        );
+    }
+
+    #[tokio::test]
+    async fn changed_ip_or_version_writes_at_once() {
+        let db = test_db().await;
+        sign_in_device(Uuid::new_v4(), "tok")
+            .save(&db)
+            .await
+            .unwrap();
+        count_device_writes(&db).await;
+
+        assert!(request(&db, &header("1.0"), Some("10.0.0.1")).await);
+        assert!(!request(&db, &header("1.0"), Some("10.0.0.1")).await);
+        // No IP (no proxy header) keeps the stored one, so nothing to write.
+        assert!(!request(&db, &header("1.0"), None).await);
+        assert!(request(&db, &header("1.0"), Some("10.0.0.2")).await);
+        assert!(request(&db, &header("1.1"), Some("10.0.0.2")).await);
+        assert_eq!(device_writes(&db).await, 3);
+        let device = Device::get_by_access_token(&db, "tok")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            device
+                .remote_ip
+                .as_deref(),
+            Some("10.0.0.2")
+        );
+        assert_eq!(device.app_version, "1.1");
+    }
+
+    #[tokio::test]
+    async fn stale_activity_is_written_again() {
+        let db = test_db().await;
+        sign_in_device(Uuid::new_v4(), "tok")
+            .save(&db)
+            .await
+            .unwrap();
+        // A sign-in has just set the activity time.
+        assert!(!request(&db, &header("1.0"), None).await);
+        sqlx::query(
+            "UPDATE devices SET last_activity_at = \
+             strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-61 seconds')",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        assert!(request(&db, &header("1.0"), None).await);
+        assert!(!request(&db, &header("1.0"), None).await);
+    }
+
+    /// As in Jellyfin, a sign-in deletes the device's rows that existed when
+    /// it started, not those of sign-ins that overlap it.
+    #[tokio::test]
+    async fn overlapping_sign_ins_keep_each_others_rows() {
+        let db = test_db().await;
+        let user_id = Uuid::new_v4();
+        sign_in_device(user_id, "old")
+            .save(&db)
+            .await
+            .unwrap();
+        // A and B start together, so both see only "old".
+        let earlier = vec!["old".to_string()];
+        sign_in_device(user_id, "a")
+            .save_sign_in(&db, &earlier)
+            .await
+            .unwrap();
+        sign_in_device(user_id, "b")
+            .save_sign_in(&db, &earlier)
+            .await
+            .unwrap();
+        assert!(!token_works(&db, "old").await);
+        assert!(token_works(&db, "a").await);
+        assert!(token_works(&db, "b").await);
+        assert_eq!(
+            Device::get_by_user_id(&db, &user_id)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // C starts after both and ends them.
+        sign_in_device(user_id, "c")
+            .save(&db)
+            .await
+            .unwrap();
+        assert!(!token_works(&db, "a").await);
+        assert!(!token_works(&db, "b").await);
+        assert!(token_works(&db, "c").await);
+    }
+
+    /// Per-device state is kept across sign-ins and set on all of the
+    /// device's rows.
+    #[tokio::test]
+    async fn per_device_state_survives_a_new_sign_in() {
+        let db = test_db().await;
+        let user_id = Uuid::new_v4();
+        sign_in_device(user_id, "a")
+            .save(&db)
+            .await
+            .unwrap();
+        Device::set_4k_support(
+            &db,
+            user_id,
+            "dev",
+            crate::api::FourKSupport::Unsupported,
+        )
+        .await
+        .unwrap();
+        sign_in_device(user_id, "b")
+            .save_sign_in(&db, &[])
+            .await
+            .unwrap();
+        let b = Device::get_by_access_token(&db, "b")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(b.is_4k_capable, Some(false));
+
+        Device::set_4k_support(
+            &db,
+            user_id,
+            "dev",
+            crate::api::FourKSupport::Supported,
+        )
+        .await
+        .unwrap();
+        for token in ["a", "b"] {
+            let device = Device::get_by_access_token(&db, token)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(device.is_4k_capable, Some(true));
+        }
     }
 
     /// An API key authenticates without a row in `devices`, so its session gets

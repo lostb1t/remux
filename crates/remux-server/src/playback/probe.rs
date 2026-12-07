@@ -482,6 +482,21 @@ impl FfprobeBool {
     }
 }
 
+/// A video stream's bit depth: its `BitDepth`, or else derived from its
+/// `PixelFormat` (remote probe data often carries only the latter, or a
+/// `BitDepth` of 0 for unknown).
+pub(crate) fn stream_bit_depth(stream: &remux_sdks::remux::MediaStream) -> Option<i64> {
+    stream
+        .bit_depth
+        .filter(|&d| d > 0)
+        .or_else(|| {
+            stream
+                .pixel_format
+                .as_deref()
+                .and_then(bit_depth_from_pix_fmt)
+        })
+}
+
 /// Derive bit depth from a pixel format string (e.g. "yuv420p10le" → 10, "yuv420p" → 8).
 pub(crate) fn bit_depth_from_pix_fmt(pix_fmt: &str) -> Option<i64> {
     // Check for explicit bit-depth suffixes: 9, 10, 12, 14, 16
@@ -1503,10 +1518,10 @@ pub(crate) async fn probe_stream(
         restrict_resolution,
         port,
         db,
-        move |url| {
+        move |url, headers| {
             probe_media_with(
                 &url,
-                None,
+                headers.as_deref(),
                 Some(std::time::Duration::from_secs(timeout_secs)),
             )
         },
@@ -1632,6 +1647,20 @@ pub(crate) fn is_rejected_master_playlist(error: &axum_anyhow::ApiError) -> bool
 /// Probe a stream URL, retrying with the next matching candidate on failure.
 ///
 /// Returns a 500 error if all candidates fail to probe.
+/// Whether a probe found something a player can actually start on.
+///
+/// ffprobe exits 0 for an HLS playlist whose segments are gone or placeholders
+/// (it reports only data or subtitle streams, or none at all), so an empty probe
+/// must fail like any other — otherwise the next source is never tried.
+fn has_playable_stream(probed: &api::MediaSourceInfo) -> bool {
+    probed
+        .video_stream()
+        .is_some()
+        || probed
+            .audio_stream()
+            .is_some()
+}
+
 async fn probe_with_fallback<F>(
     primary: db::Media,
     primary_url: Option<String>,
@@ -1647,6 +1676,7 @@ async fn probe_with_fallback<F>(
 where
     F: Fn(
             String,
+            Option<String>,
         )
             -> anyhow::Result<(api::MediaSourceInfo, remux_sdks::remux::MediaSegments)>
         + Clone
@@ -1694,12 +1724,21 @@ where
             );
         }
         let url2 = url.clone();
+        // Headers belong to the stream being probed, not to the one that
+        // started the cascade: a fallback candidate may need different ones.
+        let headers = stream
+            .stream_info
+            .as_ref()
+            .and_then(|si| {
+                si.descriptor
+                    .request_headers_string()
+            });
         let stream2 = stream.clone();
         let db2 = db.clone();
         let f = probe_fn.clone();
         let probe_result = tokio::time::timeout(
             std::time::Duration::from_secs(timeout_secs),
-            tokio::task::spawn_blocking(move || f(url2)),
+            tokio::task::spawn_blocking(move || f(url2, headers)),
         )
         .await;
 
@@ -1742,23 +1781,28 @@ where
                     }
                 }
 
-                if probed
-                    .video_stream()
-                    .is_some()
-                    || probed
-                        .audio_stream()
-                        .is_some()
+                if !has_playable_stream(&probed) {
+                    // ffprobe exits 0 for a playlist whose segments are gone or
+                    // placeholders, reporting no audio or video stream. Treating
+                    // that as success hands playback an empty source and skips
+                    // the fallback that could actually play.
+                    warn!(
+                        id = %stream2.id,
+                        "probe returned no audio or video stream, trying the next source"
+                    );
+                    if !is_retry {
+                        primary_error =
+                            Some(anyhow!("probe returned no audio or video stream"));
+                    }
+                    continue;
+                }
+                if !segments.is_empty() {
+                    probed.segments = Some(segments);
+                }
+                if let Err(e) =
+                    db::Media::save_probe_data(&db2, &stream2.id, &probed).await
                 {
-                    if !segments.is_empty() {
-                        probed.segments = Some(segments);
-                    }
-                    if let Err(e) =
-                        db::Media::save_probe_data(&db2, &stream2.id, &probed).await
-                    {
-                        warn!(id = %stream2.id, error = %e, "failed to save probe data");
-                    }
-                } else {
-                    warn!(id = %stream2.id, "probe returned no audio or video stream, not caching");
+                    warn!(id = %stream2.id, error = %e, "failed to save probe data");
                 }
                 if is_retry {
                     info!(
@@ -1819,6 +1863,23 @@ mod probe_tests {
     }
 
     #[test]
+    fn a_probe_without_audio_or_video_is_not_playable() {
+        let mut probed = api::MediaSourceInfo::default();
+        assert!(!has_playable_stream(&probed));
+        // A playlist of placeholders still reports its data stream.
+        probed.media_streams = vec![api::MediaStream {
+            type_: api::MediaStreamType::Data,
+            ..Default::default()
+        }];
+        assert!(!has_playable_stream(&probed));
+        probed.media_streams = vec![api::MediaStream {
+            type_: api::MediaStreamType::Audio,
+            ..Default::default()
+        }];
+        assert!(has_playable_stream(&probed));
+    }
+
+    #[test]
     fn media_stream_always_reports_its_required_fields() {
         // Jellyfin 12 clients (SDK 1.9) fail to decode a MediaStream without them.
         let value = serde_json::to_value(api::MediaStream::default()).unwrap();
@@ -1842,6 +1903,26 @@ mod probe_tests {
         assert_eq!(disposition.original, 1);
         let missing: FfprobeDisposition = serde_json::from_str("{}").unwrap();
         assert_eq!(missing.original, 0);
+    }
+
+    #[test]
+    fn stream_bit_depth_treats_zero_as_unknown() {
+        let stream =
+            |bit_depth, pixel_format: Option<&str>| remux_sdks::remux::MediaStream {
+                bit_depth,
+                pixel_format: pixel_format.map(Into::into),
+                ..Default::default()
+            };
+        assert_eq!(
+            stream_bit_depth(&stream(Some(0), Some("yuv420p10le"))),
+            Some(10)
+        );
+        assert_eq!(
+            stream_bit_depth(&stream(Some(8), Some("yuv420p10le"))),
+            Some(8)
+        );
+        assert_eq!(stream_bit_depth(&stream(None, Some("yuv420p"))), Some(8));
+        assert_eq!(stream_bit_depth(&stream(Some(0), None)), None);
     }
 
     #[test]
@@ -2355,14 +2436,32 @@ mod probe_tests {
         ))
     }
 
+    /// The result ffprobe gives for a playlist whose segments are gone: it
+    /// exits 0 with no audio or video stream, and maybe a data stream.
+    fn empty_probe() -> anyhow::Result<(api::MediaSourceInfo, MediaSegments)> {
+        Ok((
+            api::MediaSourceInfo {
+                media_streams: vec![MediaStream {
+                    type_: MediaStreamType::Data,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            Default::default(),
+        ))
+    }
+
     fn queued_probe(
         results: Vec<anyhow::Result<(api::MediaSourceInfo, MediaSegments)>>,
-    ) -> impl Fn(String) -> anyhow::Result<(api::MediaSourceInfo, MediaSegments)>
+    ) -> impl Fn(
+        String,
+        Option<String>,
+    ) -> anyhow::Result<(api::MediaSourceInfo, MediaSegments)>
     + Clone
     + Send
     + 'static {
         let q = Arc::new(Mutex::new(VecDeque::from(results)));
-        move |_url: String| {
+        move |_url: String, _headers: Option<String>| {
             q.lock()
                 .unwrap()
                 .pop_front()
@@ -2491,6 +2590,52 @@ mod probe_tests {
         );
     }
 
+    /// The headers sent to ffprobe are the probed stream's own. A fallback
+    /// candidate can need different ones from the stream that started the
+    /// cascade, so the headers are resolved inside the loop, not captured.
+    #[tokio::test]
+    async fn probe_passes_the_probed_streams_request_headers() {
+        let db = test_db().await;
+        let mut primary = http_media("http://a.example.com");
+        primary
+            .stream_info
+            .as_mut()
+            .unwrap()
+            .descriptor = StreamDescriptor::Http {
+            url: "http://a.example.com".to_string(),
+            request_headers: [("X-Test".to_string(), "1".to_string())].into(),
+            response_headers: Default::default(),
+        };
+        let all = vec![primary.clone()];
+        let seen: Arc<Mutex<Option<Option<String>>>> = Arc::new(Mutex::new(None));
+        let seen2 = seen.clone();
+        let result = probe_with_fallback(
+            primary,
+            Some("http://a.example.com".to_string()),
+            10,
+            false,
+            0,
+            &all,
+            false,
+            3000,
+            &db,
+            move |_url, headers| {
+                *seen2
+                    .lock()
+                    .unwrap() = Some(headers);
+                video_probe()
+            },
+        )
+        .await;
+        result.unwrap();
+        assert_eq!(
+            seen.lock()
+                .unwrap()
+                .clone(),
+            Some(Some("X-Test: 1\r\n".to_string()))
+        );
+    }
+
     #[tokio::test]
     async fn uncached_p2p_source_follows_the_normal_probe_flow() {
         let db = test_db().await;
@@ -2519,6 +2664,40 @@ mod probe_tests {
                 .is_some()
         );
         assert_eq!(effective.id, primary_id);
+    }
+
+    /// An empty probe is not a success: a source whose segments are gone would
+    /// otherwise be handed to playback, which starts a transcode that produces
+    /// no stream instead of trying the next source.
+    #[tokio::test]
+    async fn a_probe_with_no_streams_falls_back_to_the_next_source() {
+        let db = test_db().await;
+        let sources = vec![
+            http_media("http://dead.example.com"),
+            http_media("http://live.example.com"),
+        ];
+        let primary = sources[0].clone();
+        let fallback_id = sources[1].id;
+        let result = probe_with_fallback(
+            primary,
+            Some("http://dead.example.com".to_string()),
+            10,
+            true,
+            1,
+            &sources,
+            false,
+            3000,
+            &db,
+            queued_probe(vec![empty_probe(), video_probe()]),
+        )
+        .await;
+        let (probed, effective) = result.unwrap();
+        assert!(
+            probed
+                .video_stream()
+                .is_some()
+        );
+        assert_eq!(effective.id, fallback_id);
     }
 
     #[tokio::test]
