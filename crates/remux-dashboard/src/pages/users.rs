@@ -1,9 +1,16 @@
-use crate::{components::*, pages::streams::StreamFilterEditor, state::AppState};
+use crate::{
+    components::*,
+    pages::{addons::AddonOptionField, streams::StreamFilterEditor},
+    state::{fmt_datetime, AppState},
+};
 use dioxus::prelude::*;
 use remux_sdks::remux::{
-    AddonDto, AdminSetPassword, CollectionFilter, CreateUser, CultureDto, DeleteUser,
-    FilterGroup, FilterMatchMode, FilterRule, GetCultures, GetUserAddons, GetUsers,
-    ListAddons, SetUserAddons, StreamFilter, StreamRule, SubtitleMode, UpdateUser,
+    AddonDto, AdminSetPassword, BeginTrackerDeviceCode, CollectionFilter,
+    ConnectTrackerWithToken, CreateUser, CultureDto, DeleteUser, DisconnectTracker,
+    FilterGroup, FilterMatchMode, FilterRule, GetCultures, GetUserAddons,
+    GetUserTrackers, GetUsers, ListAddons, PollTrackerDeviceCode, SetTrackerEvents,
+    SetUserAddons, StreamFilter, StreamRule, SubtitleMode, TrackerConnection,
+    TrackerDeviceCode, TrackerDevicePollStatus, TrackerStatus, UpdateUser,
     UpdateUserConfiguration, UpdateUserPolicy, UserConfiguration,
     UserConfigurationRemux, UserDto,
 };
@@ -436,6 +443,7 @@ pub fn UserForm(
         });
     });
 
+    let trackers_client = app_state.clone();
     let on_submit = move |e: Event<FormData>| {
         e.prevent_default();
         let pw = password
@@ -1035,7 +1043,349 @@ pub fn UserForm(
                 }
             }
         }
+
+        // Outside the form: these apply at once, and Enter in a token field
+        // must not save the user.
+        if let Some(user_id) = edit_user_id {
+            UserTrackers { app_state: trackers_client, user_id }
+        }
     }
+}
+
+/// The user's tracking services (#207), one row per enabled tracker addon:
+/// its state, connect or reconnect, disconnect, and what it is sent.
+#[component]
+fn UserTrackers(app_state: AppState, user_id: Uuid) -> Element {
+    let mut trackers: Signal<Vec<TrackerConnection>> = use_signal(Vec::new);
+    let mut err = use_signal(|| Option::<String>::None);
+    let mut refresh = use_signal(|| 0_u32);
+    let mut connecting: Signal<Option<Uuid>> = use_signal(|| None);
+    let mut confirm_disconnect: Signal<Option<(Uuid, String)>> = use_signal(|| None);
+
+    let list_client = app_state.clone();
+    use_effect(move || {
+        let _r = *refresh.read();
+        let c = list_client.clone();
+        spawn(async move {
+            match c
+                .execute(GetUserTrackers { user_id })
+                .await
+            {
+                Ok(list) => trackers.set(list),
+                Err(e) => err.set(Some(format!(
+                    "Failed to load trackers: {}",
+                    e.user_message()
+                ))),
+            }
+        });
+    });
+
+    if trackers
+        .read()
+        .is_empty()
+        && err
+            .read()
+            .is_none()
+    {
+        return rsx! {};
+    }
+
+    let events_client = app_state.clone();
+    let disconnect_client = app_state.clone();
+    rsx! {
+        div { class: "field", style: "margin-top:18px;padding-top:14px;border-top:1px solid var(--border)",
+            span { class: "field-label", "Tracking" }
+            span { class: "field-hint", "Changes here apply at once." }
+            if let Some(e) = err.read().as_ref() {
+                ErrorAlert { message: e.clone() }
+            }
+            for t in trackers.read().clone() {
+                {
+                    let id = t.addon_id;
+                    let name = t.name.clone();
+                    let connected = t.status != TrackerStatus::Disconnected;
+                    let can_connect = matches!(t.auth_flow.as_str(), "token" | "oauth_device_code");
+                    let (state, color) = tracker_state(t.status);
+                    let events_client = events_client.clone();
+                    rsx! {
+                        div {
+                            key: "{id}",
+                            style: "display:flex;flex-direction:column;gap:4px;padding:8px 0;border-bottom:1px solid var(--border)",
+                            div { style: "display:flex;align-items:center;gap:8px",
+                                span { style: "flex:1;font-size:.8rem;font-weight:600", "{t.name}" }
+                                span { style: "font-size:.7rem;color:{color}", "{state}" }
+                                if can_connect {
+                                    button {
+                                        r#type: "button",
+                                        class: "btn btn-ghost",
+                                        style: "height:28px;font-size:.65rem;padding:0 8px",
+                                        onclick: move |_| connecting.set(Some(id)),
+                                        if connected { "Reconnect" } else { "Connect" }
+                                    }
+                                }
+                                if connected {
+                                    button {
+                                        r#type: "button",
+                                        class: "btn btn-ghost",
+                                        style: "height:28px;font-size:.65rem;padding:0 8px;color:var(--error);border-color:var(--error)",
+                                        onclick: move |_| confirm_disconnect.set(Some((id, name.clone()))),
+                                        "Disconnect"
+                                    }
+                                }
+                            }
+                            if let Some(at) = t.last_success_at {
+                                span { class: "field-hint", "Last synced {fmt_datetime(at)}" }
+                            }
+                            if let (Some(at), Some(msg)) = (t.last_error_at, t.last_error.as_ref()) {
+                                span { class: "field-hint", style: "color:var(--error)", "Last error {fmt_datetime(at)}: {msg}" }
+                            }
+                            if *connecting.read() == Some(id) {
+                                TrackerConnect {
+                                    app_state: app_state.clone(),
+                                    user_id,
+                                    tracker: t.clone(),
+                                    on_connected: move |c: TrackerConnection| {
+                                        if let Some(row) = trackers.write().iter_mut().find(|r| r.addon_id == c.addon_id) {
+                                            *row = c;
+                                        }
+                                        connecting.set(None);
+                                    },
+                                    on_cancel: move |_| connecting.set(None),
+                                }
+                            } else if connected {
+                                for kind in t.supported_events.clone() {
+                                    {
+                                        let on = t.event_filters.contains(&kind);
+                                        let filters = t.event_filters.clone();
+                                        let client = events_client.clone();
+                                        rsx! {
+                                            ToggleRow {
+                                                label: format!("Send {}", event_label(&kind)),
+                                                checked: on,
+                                                on_change: move |v| {
+                                                    let client = client.clone();
+                                                    let event_filters = with_event(&filters, &kind, v);
+                                                    spawn(async move {
+                                                        match client
+                                                            .execute(SetTrackerEvents { user_id, addon_id: id, event_filters })
+                                                            .await
+                                                        {
+                                                            Ok(c) => {
+                                                                if let Some(row) = trackers.write().iter_mut().find(|r| r.addon_id == c.addon_id) {
+                                                                    *row = c;
+                                                                }
+                                                            }
+                                                            Err(e) => err.set(Some(format!("Failed to save: {}", e.user_message()))),
+                                                        }
+                                                    });
+                                                },
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some((addon_id, name)) = confirm_disconnect.read().clone() {
+            ConfirmDialog {
+                message: format!("Disconnect {name}? Nothing is imported from it or sent to it until it is connected again."),
+                on_confirm: move |_| {
+                    let client = disconnect_client.clone();
+                    confirm_disconnect.set(None);
+                    spawn(async move {
+                        if let Err(e) = client.execute(DisconnectTracker { user_id, addon_id }).await {
+                            err.set(Some(format!("Failed to disconnect: {}", e.user_message())));
+                        }
+                        let v = *refresh.peek() + 1;
+                        refresh.set(v);
+                    });
+                },
+                on_cancel: move |_| confirm_disconnect.set(None),
+            }
+        }
+    }
+}
+
+/// Connects one tracker: its token form, or for a device-code sign-in the code
+/// to enter, polled until it is approved, declined or expired.
+#[component]
+fn TrackerConnect(
+    app_state: AppState,
+    user_id: Uuid,
+    tracker: TrackerConnection,
+    on_connected: EventHandler<TrackerConnection>,
+    on_cancel: EventHandler,
+) -> Element {
+    let addon_id = tracker.addon_id;
+    let device = tracker.auth_flow == "oauth_device_code";
+    let values =
+        use_signal(std::collections::HashMap::<String, serde_json::Value>::new);
+    let mut err = use_signal(|| Option::<String>::None);
+    let mut busy = use_signal(|| false);
+    let mut device_code: Signal<Option<TrackerDeviceCode>> = use_signal(|| None);
+
+    // The poll stops when this form closes: spawned tasks end with it.
+    let device_client = app_state.clone();
+    use_effect(move || {
+        if !device {
+            return;
+        }
+        let c = device_client.clone();
+        spawn(async move {
+            let start = match c
+                .execute(BeginTrackerDeviceCode { user_id, addon_id })
+                .await
+            {
+                Ok(start) => start,
+                Err(e) => return err.set(Some(e.user_message())),
+            };
+            device_code.set(Some(start.clone()));
+            let interval = start
+                .interval
+                .max(1);
+            for _ in 0..=start.expires_in / interval {
+                gloo_timers::future::sleep(std::time::Duration::from_secs(interval))
+                    .await;
+                let poll = c
+                    .execute(PollTrackerDeviceCode {
+                        user_id,
+                        addon_id,
+                        poll_token: start
+                            .poll_token
+                            .clone(),
+                    })
+                    .await;
+                match poll {
+                    Ok(p) => match (p.status, p.connection) {
+                        (TrackerDevicePollStatus::Connected, Some(c)) => {
+                            return on_connected.call(c)
+                        }
+                        (TrackerDevicePollStatus::Denied, _) => break,
+                        _ => {}
+                    },
+                    Err(e) => {
+                        device_code.set(None);
+                        return err.set(Some(e.user_message()));
+                    }
+                }
+            }
+            device_code.set(None);
+            err.set(Some(
+                "The sign-in was declined or the code expired. Try again.".into(),
+            ));
+        });
+    });
+
+    let token_client = app_state.clone();
+    let connect = move |_| {
+        let client = token_client.clone();
+        let fields = serde_json::Value::Object(
+            values
+                .read()
+                .clone()
+                .into_iter()
+                .collect(),
+        );
+        busy.set(true);
+        err.set(None);
+        spawn(async move {
+            match client
+                .execute(ConnectTrackerWithToken {
+                    user_id,
+                    addon_id,
+                    fields,
+                })
+                .await
+            {
+                Ok(c) => on_connected.call(c),
+                Err(e) => err.set(Some(e.user_message())),
+            }
+            busy.set(false);
+        });
+    };
+
+    rsx! {
+        div { style: "display:flex;flex-direction:column;gap:8px;padding:6px 0",
+            if device {
+                if let Some(start) = device_code.read().as_ref() {
+                    span { class: "field-hint",
+                        "Open "
+                        a { href: "{start.verification_url}", target: "_blank", rel: "noopener noreferrer", "{start.verification_url}" }
+                        " and enter the code "
+                        code { "{start.user_code}" }
+                        ". This updates once the sign-in is approved."
+                    }
+                } else if err.read().is_none() {
+                    LoadingText {}
+                }
+            } else {
+                for field in tracker.connect_fields.clone() {
+                    AddonOptionField { option: field, values }
+                }
+            }
+            if let Some(e) = err.read().as_ref() {
+                ErrorAlert { message: e.clone() }
+            }
+            FormActions {
+                button {
+                    r#type: "button",
+                    class: "btn btn-ghost",
+                    onclick: move |_| on_cancel.call(()),
+                    "Cancel"
+                }
+                if !device {
+                    button {
+                        r#type: "button",
+                        class: "btn btn-primary",
+                        disabled: *busy.read(),
+                        onclick: connect,
+                        if *busy.read() { "Connecting…" } else { "Connect" }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// What a connection's state reads as, and its colour.
+fn tracker_state(status: TrackerStatus) -> (&'static str, &'static str) {
+    match status {
+        TrackerStatus::Disconnected => ("Not connected", "var(--text-dim)"),
+        TrackerStatus::Connected => ("Connected", "var(--success)"),
+        TrackerStatus::Error => ("Connected, last sync failed", "var(--error)"),
+        TrackerStatus::AuthExpired => ("Reconnect needed", "var(--error)"),
+    }
+}
+
+fn event_label(kind: &str) -> &str {
+    match kind {
+        "playback_start" => "playback starts",
+        "playback_progress" => "playback progress",
+        "playback_stop" => "playback stops",
+        "mark_played" => "marked as played",
+        "mark_unplayed" => "marked as unplayed",
+        "mark_favorite" => "favorites",
+        "unmark_favorite" => "removed favorites",
+        "rating" => "ratings",
+        other => other,
+    }
+}
+
+/// `filters` with `kind` turned on or off.
+fn with_event(filters: &[String], kind: &str, on: bool) -> Vec<String> {
+    let mut out: Vec<String> = filters
+        .iter()
+        .filter(|k| *k != kind)
+        .cloned()
+        .collect();
+    if on {
+        out.push(kind.to_string());
+    }
+    out
 }
 
 /// Splits a policy filter into the media groups and the flat list of collection
@@ -1109,6 +1459,20 @@ fn merge_collection_rules(
 mod tests {
     use super::*;
     use remux_sdks::remux::SetOp;
+
+    #[test]
+    fn turning_an_event_on_or_off_keeps_the_others() {
+        let filters = vec!["mark_played".to_string(), "playback_stop".to_string()];
+        assert_eq!(
+            with_event(&filters, "playback_stop", false),
+            vec!["mark_played"]
+        );
+        assert_eq!(
+            with_event(&filters, "mark_unplayed", true),
+            vec!["mark_played", "playback_stop", "mark_unplayed"]
+        );
+        assert_eq!(with_event(&filters, "mark_played", true).len(), 2);
+    }
 
     fn collection(id: u128) -> FilterRule {
         FilterRule::CollectionId {
