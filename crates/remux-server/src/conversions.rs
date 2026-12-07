@@ -77,15 +77,43 @@ fn parse_channel_count(s: &str) -> Option<i64> {
     )
 }
 
-fn hunch_video_range_type(other: &[&str]) -> Option<api::VideoRangeType> {
-    other
-        .iter()
-        .find_map(|&o| match o {
-            "Dolby Vision" => Some(api::VideoRangeType::Dovi),
-            "HDR10+" => Some(api::VideoRangeType::Hdr10Plus),
-            "HDR10" => Some(api::VideoRangeType::Hdr10),
-            _ => None,
-        })
+/// The dynamic range a release name implies. A Dolby Vision name is read the
+/// way releases are labelled, so it gets the profile Jellyfin would name:
+/// "DV" with "HDR10" (or "HDR") is a profile 8 file with an HDR10 base layer,
+/// "DV" with "HDR10+" the same with HDR10+ metadata, and "DV" alone a profile
+/// 5 file (`DOVI`). A Dolby Vision Blu-ray remux keeps the disc's profile 7, an
+/// HDR10 base layer with an enhancement layer (and HDR10+ when named); a
+/// Blu-ray encode drops the enhancement layer, so its HDR tags decide as for a
+/// web release. Calling every one of
+/// them `DOVI` made a client that turns down only profile 5 transcode files
+/// it plays (#604). A real probe replaces the guess.
+fn hunch_video_range_type(
+    other: &[&str],
+    source: Option<&str>,
+) -> Option<api::VideoRangeType> {
+    let has = |tag: &str| other.contains(&tag);
+    if has("Dolby Vision") {
+        let blu_ray_remux =
+            has("Remux") && source.is_some_and(|s| s.contains("Blu-ray"));
+        return Some(if blu_ray_remux && has("HDR10+") {
+            api::VideoRangeType::DoviWithElHdr10Plus
+        } else if blu_ray_remux {
+            api::VideoRangeType::DoviWithEl
+        } else if has("HDR10+") {
+            api::VideoRangeType::DoviWithHdr10Plus
+        } else if has("HDR10") {
+            api::VideoRangeType::DoviWithHdr10
+        } else {
+            api::VideoRangeType::Dovi
+        });
+    }
+    if has("HDR10+") {
+        Some(api::VideoRangeType::Hdr10Plus)
+    } else if has("HDR10") {
+        Some(api::VideoRangeType::Hdr10)
+    } else {
+        None
+    }
 }
 
 /// Coarse `VideoRange` companion for `VideoRangeType`, mirroring how the real
@@ -117,7 +145,7 @@ pub(crate) fn guess_media_source_from_filename(filename: &str) -> FilenameProbeG
         .and_then(screen_size_to_dimensions)
         .map(|(w, h)| (Some(w), Some(h)))
         .unwrap_or((None, None));
-    let video_range_type = hunch_video_range_type(&parsed.other());
+    let video_range_type = hunch_video_range_type(&parsed.other(), parsed.source());
     let bit_depth = parsed
         .color_depth()
         .and_then(|s| {
@@ -1052,6 +1080,58 @@ mod tests {
                 .media_streams
                 .is_empty()
         );
+    }
+
+    /// A Dolby Vision name gets the profile its labels imply, not always
+    /// `DOVI` (profile 5), which a client that turns down only profile 5
+    /// transcodes (#604).
+    #[test]
+    fn dolby_vision_names_get_the_profile_their_labels_imply() {
+        let range = |name: &str| {
+            guess_media_source_from_filename(name)
+                .media_streams
+                .into_iter()
+                .find(|s| s.type_ == api::MediaStreamType::Video)
+                .and_then(|v| v.video_range_type)
+        };
+        use api::VideoRangeType as R;
+        for (name, expected) in [
+            (
+                "Movie.2023.2160p.WEB-DL.DV.HDR10.H.265-GRP.mkv",
+                R::DoviWithHdr10,
+            ),
+            (
+                "Movie.2023.2160p.WEB-DL.DV.HDR.H.265-GRP.mkv",
+                R::DoviWithHdr10,
+            ),
+            (
+                "Movie.2023.2160p.WEB-DL.Dolby.Vision.HDR10.HEVC-GRP.mkv",
+                R::DoviWithHdr10,
+            ),
+            (
+                "Movie.2023.2160p.NF.WEB-DL.DDP5.1.Atmos.DV.H.265-GRP.mkv",
+                R::Dovi,
+            ),
+            (
+                "Movie.2023.2160p.UHD.BluRay.REMUX.DV.HEVC.TrueHD-GRP.mkv",
+                R::DoviWithEl,
+            ),
+            (
+                "Movie.2023.2160p.BluRay.REMUX.DV.HDR10.HEVC.TrueHD.7.1-GRP.mkv",
+                R::DoviWithEl,
+            ),
+            (
+                "Movie.2023.2160p.BluRay.REMUX.DV.HDR10+.HEVC.TrueHD.7.1-GRP.mkv",
+                R::DoviWithElHdr10Plus,
+            ),
+            (
+                "Movie.2023.2160p.BluRay.DV.HDR10.x265-GRP.mkv",
+                R::DoviWithHdr10,
+            ),
+            ("Movie.2023.2160p.WEB-DL.HDR10.H.265-GRP.mkv", R::Hdr10),
+        ] {
+            assert_eq!(range(name), Some(expected), "{name}");
+        }
     }
 
     #[test]
