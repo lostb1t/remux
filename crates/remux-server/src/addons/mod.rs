@@ -1262,6 +1262,13 @@ pub trait StreamAddon: Send + Sync {
             .detail("serve_stream not implemented for this addon")
             .build())
     }
+
+    /// How many streams from this addon may play at once (an IPTV account's
+    /// connection limit). While that many sessions play its versions, its
+    /// versions are left out of other titles' lists. `None` or 0: no limit.
+    async fn max_concurrent_streams(&self, _ctx: &AppContext) -> Option<usize> {
+        None
+    }
 }
 
 #[async_trait]
@@ -1485,6 +1492,116 @@ fn stale_stream_addons(media_id: Uuid, addons: &[Uuid], ttl_secs: i64) -> Vec<Uu
                 .is_some_and(|r| (now - *r).num_seconds() < ttl_secs)
         })
         .collect()
+}
+
+/// [`stream_ids`] without the addons whose concurrent-stream limit
+/// ([`StreamAddon::max_concurrent_streams`]) is used up by sessions playing
+/// other titles, so a full IPTV account's versions are not offered. Sessions
+/// on `item_id` itself are not counted: a client asking again about the title
+/// it plays keeps its version. Scans sessions only when a limit is set.
+async fn stream_ids_with_capacity(
+    addons: &[AddonRuntime],
+    item_id: Uuid,
+    ctx: &AppContext,
+) -> Arc<[Uuid]> {
+    let ids = stream_ids(addons);
+    let mut limits: HashMap<Uuid, usize> = HashMap::new();
+    for r in addons {
+        let Some(stream) = r
+            .caps
+            .stream
+            .as_ref()
+        else {
+            continue;
+        };
+        if let Some(max) = stream
+            .max_concurrent_streams(ctx)
+            .await
+            .filter(|max| *max > 0)
+        {
+            limits.insert(
+                r.row
+                    .id,
+                max,
+            );
+        }
+    }
+    if limits.is_empty() {
+        return ids;
+    }
+    let mut playing: HashMap<Uuid, usize> = HashMap::new();
+    for session in ctx
+        .sessions
+        .get_all()
+        .into_iter()
+        .filter(|s| s.item_id != item_id)
+    {
+        // The version played, else the item itself: a live channel's
+        // session has no separate version.
+        let release = crate::services::StreamService::played_release(
+            ctx,
+            &session.play_session_id,
+            session.item_id,
+            session
+                .media_source_id
+                .as_deref(),
+        );
+        let mut addon = None;
+        for id in release
+            .into_iter()
+            .chain((release != Some(session.item_id)).then_some(session.item_id))
+        {
+            addon = db::Media::get_by_id(&ctx.db, &id)
+                .await
+                .ok()
+                .flatten()
+                .as_ref()
+                .and_then(playing_addon);
+            if addon.is_some() {
+                break;
+            }
+        }
+        if let Some(addon) = addon.filter(|a| limits.contains_key(a)) {
+            *playing
+                .entry(addon)
+                .or_default() += 1;
+        }
+    }
+    ids.iter()
+        .copied()
+        .filter(|id| {
+            limits
+                .get(id)
+                .is_none_or(|max| {
+                    playing
+                        .get(id)
+                        .copied()
+                        .unwrap_or(0)
+                        < *max
+                })
+        })
+        .collect()
+}
+
+/// The addon whose connection playing `media` uses: a version's own addon,
+/// or for a live channel (saved without one) the IPTV addon it came from.
+fn playing_addon(media: &db::Media) -> Option<Uuid> {
+    media
+        .stream_info
+        .as_ref()
+        .and_then(|si| si.addon_id)
+        .or_else(|| {
+            if media.kind != db::MediaKind::TvChannel {
+                return None;
+            }
+            Uuid::parse_str(
+                media
+                    .external_ids
+                    .iptv_source_id
+                    .as_deref()?,
+            )
+            .ok()
+        })
 }
 
 /// The ids of the stream addons among `addons`, in the same order.
@@ -4270,7 +4387,8 @@ impl AddonService {
         let scoped = self
             .scoped(&ctx.db, user_id)
             .await;
-        media.stream_scope = Some(stream_ids(&scoped));
+        media.stream_scope =
+            Some(stream_ids_with_capacity(&scoped, media.id, ctx).await);
 
         // A trailer plays its own URL; no addon has streams for it.
         if media.kind == db::MediaKind::Trailer {
@@ -7543,6 +7661,8 @@ mod tests {
         /// `url` as its info hash.
         mode: std::sync::atomic::AtomicU8,
         calls: std::sync::atomic::AtomicUsize,
+        /// [`StreamAddon::max_concurrent_streams`]; 0: none.
+        max_streams: std::sync::atomic::AtomicUsize,
     }
 
     impl FixedStream {
@@ -7560,6 +7680,12 @@ mod tests {
     impl StreamAddon for FixedStream {
         fn supports(&self, _media: &db::Media) -> bool {
             true
+        }
+        async fn max_concurrent_streams(&self, _ctx: &AppContext) -> Option<usize> {
+            Some(
+                self.max_streams
+                    .load(std::sync::atomic::Ordering::SeqCst),
+            )
         }
         async fn get_streams(
             &self,
@@ -7643,6 +7769,7 @@ mod tests {
                 url,
                 mode: Default::default(),
                 calls: Default::default(),
+                max_streams: Default::default(),
             });
             runtimes.push(AddonRuntime {
                 row,
@@ -7793,6 +7920,147 @@ mod tests {
         // own fetch is still current, so it isn't asked again.
         assert_eq!(urls_for(ctx, movie, earl).await, ["http://en/coco.mkv"]);
         assert_eq!(stubs[0].calls(), 1);
+    }
+
+    // An addon with a concurrent-stream limit (an IPTV account's connections)
+    // is left out of other titles' version lists while that many sessions play
+    // its streams, and comes back once one stops. Sessions on the title itself
+    // don't count, so a client asking again keeps the version it plays.
+    #[tokio::test]
+    async fn a_full_addon_is_left_out_of_other_titles_versions() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let (ids, stubs, movie) =
+            stream_fixture(ctx, &["http://iptv/coco.mkv", "http://other/coco.mkv"])
+                .await;
+        let user = user_with_addons(ctx, "earl", &ids).await;
+        stubs[0]
+            .max_streams
+            .store(1, std::sync::atomic::Ordering::SeqCst);
+        let both = ["http://iptv/coco.mkv", "http://other/coco.mkv"];
+        assert_eq!(urls_for(ctx, movie, user).await, both);
+
+        // One session plays the IPTV version of another title.
+        let playing = db::Media::get_by_id(&ctx.db, &movie)
+            .await
+            .unwrap()
+            .unwrap()
+            .streams(&ctx.db)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|s| {
+                s.stream_info
+                    .as_ref()
+                    .and_then(|si| si.addon_id)
+                    == Some(ids[0])
+            })
+            .unwrap();
+        let elsewhere = Uuid::new_v4();
+        ctx.sessions
+            .insert(crate::playback_session::PlaybackSession::playing_for_test(
+                "ps-iptv",
+                elsewhere,
+                Some(
+                    playing
+                        .id
+                        .to_string(),
+                ),
+            ))
+            .await;
+        assert_eq!(urls_for(ctx, movie, user).await, ["http://other/coco.mkv"]);
+
+        // A session on this title itself is not counted against it.
+        ctx.sessions
+            .stop("ps-iptv")
+            .await;
+        ctx.sessions
+            .insert(crate::playback_session::PlaybackSession::playing_for_test(
+                "ps-same",
+                movie,
+                Some(
+                    playing
+                        .id
+                        .to_string(),
+                ),
+            ))
+            .await;
+        assert_eq!(urls_for(ctx, movie, user).await, both);
+
+        // No limit: offered whatever plays.
+        stubs[0]
+            .max_streams
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        ctx.sessions
+            .insert(crate::playback_session::PlaybackSession::playing_for_test(
+                "ps-iptv",
+                elsewhere,
+                Some(
+                    playing
+                        .id
+                        .to_string(),
+                ),
+            ))
+            .await;
+        assert_eq!(urls_for(ctx, movie, user).await, both);
+    }
+
+    // A live channel uses one of the account's connections too: channel rows
+    // carry no addon in their stream info, so the session is matched to the
+    // addon through the channel's IPTV source.
+    #[tokio::test]
+    async fn a_live_channel_counts_towards_its_addons_limit() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let (ids, stubs, movie) =
+            stream_fixture(ctx, &["http://iptv/coco.mkv", "http://other/coco.mkv"])
+                .await;
+        let user = user_with_addons(ctx, "earl", &ids).await;
+        stubs[0]
+            .max_streams
+            .store(1, std::sync::atomic::Ordering::SeqCst);
+        let channel = db::Media {
+            id: Uuid::new_v4(),
+            title: "News".to_string(),
+            kind: db::MediaKind::TvChannel,
+            stream_info: Some(crate::stream::StreamInfo {
+                descriptor: crate::stream::StreamDescriptor::http(
+                    "http://iptv/live/1.ts".to_string(),
+                ),
+                ..Default::default()
+            }),
+            external_ids: db::ExternalIds {
+                iptv_source_id: Some(
+                    ids[0]
+                        .simple()
+                        .to_string(),
+                ),
+                ..Default::default()
+            },
+            enabled: true,
+            ..Default::default()
+        };
+        db::Media::upsert(&ctx.db, &[channel.clone()])
+            .await
+            .unwrap();
+        ctx.sessions
+            .insert(crate::playback_session::PlaybackSession::playing_for_test(
+                "ps-live", channel.id, None,
+            ))
+            .await;
+        assert_eq!(urls_for(ctx, movie, user).await, ["http://other/coco.mkv"]);
+
+        ctx.sessions
+            .stop("ps-live")
+            .await;
+        assert_eq!(
+            urls_for(ctx, movie, user).await,
+            ["http://iptv/coco.mkv", "http://other/coco.mkv"]
+        );
     }
 
     // With nothing configured, an addon's streams are reused for 60 s.
