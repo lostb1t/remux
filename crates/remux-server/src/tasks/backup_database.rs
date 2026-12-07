@@ -194,31 +194,10 @@ fn ensure_room(dir: &Path, db_bytes: u64, available: Option<u64>) -> Result<()> 
     }
 }
 
-/// Bytes available to this process on the volume holding `dir`.
-#[cfg(unix)]
+/// Bytes available to this process on the volume holding `dir`, on Linux,
+/// macOS and Windows alike.
 fn free_space(dir: &Path) -> Option<u64> {
-    use std::os::unix::ffi::OsStrExt;
-    let path = std::ffi::CString::new(
-        dir.as_os_str()
-            .as_bytes(),
-    )
-    .ok()?;
-    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
-    // SAFETY: `path` is a valid NUL-terminated string and `stat` points to
-    // writable memory for one `statvfs`, which the call fills on success.
-    if unsafe { libc::statvfs(path.as_ptr(), stat.as_mut_ptr()) } != 0 {
-        return None;
-    }
-    // SAFETY: statvfs returned 0, so it initialised `stat`.
-    let stat = unsafe { stat.assume_init() };
-    #[allow(clippy::unnecessary_cast)]
-    Some((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
-}
-
-/// Not measured on this platform; the run goes ahead without the check.
-#[cfg(not(unix))]
-fn free_space(_dir: &Path) -> Option<u64> {
-    None
+    fs4::available_space(dir).ok()
 }
 
 /// Opens the copy read-only and runs `PRAGMA quick_check` on it.
