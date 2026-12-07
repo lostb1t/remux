@@ -15,35 +15,22 @@ jobs:
     name: Test
     uses: ./.github/workflows/test.yml
 
+  # Hotfix release for the 0.43.x line. semantic-release can't publish a
+  # 0.43.x patch while main's latest release is 0.43.1, so the version is
+  # fixed here and the tag is created with the GitHub release.
   preview:
-    name: Preview release version
+    name: Release version
     needs: test
     runs-on: ubuntu-latest
     outputs:
-      new_release_published: ${{ steps.release.outputs.new_release_published }}
-      new_release_version: ${{ steps.release.outputs.new_release_version }}
+      new_release_published: "true"
+      new_release_version: "0.43.2"
     steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Semantic Release (dry run)
-        id: release
-        uses: cycjimmy/semantic-release-action@v4
-        with:
-          dry_run: true
-          extra_plugins: |
-            semantic-release-cargo
-            @semantic-release/changelog
-            @semantic-release/git
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          CARGO_REGISTRY_TOKEN: "not-publishing-to-crates-io"
+      - run: echo "Releasing 0.43.2 from ${{ github.ref_name }} at ${{ github.sha }}"
 
   build:
     name: Build
     needs: preview
-    if: needs.preview.outputs.new_release_published == 'true'
     uses: ./.github/workflows/build.yml
     with:
       version: ${{ needs.preview.outputs.new_release_version }}
@@ -53,40 +40,9 @@ jobs:
         -t ghcr.io/lostb1t/remux:latest
     secrets: inherit
 
-  semantic-release:
-    name: Semantic Release
-    needs: [preview, build]
-    if: needs.preview.outputs.new_release_published == 'true'
-    runs-on: ubuntu-latest
-    outputs:
-      new_release_version: ${{ steps.release.outputs.new_release_version }}
-      new_release_git_tag: ${{ steps.release.outputs.new_release_git_tag }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          ref: main
-          token: ${{ secrets.GH_TOKEN }}
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Semantic Release
-        id: release
-        uses: cycjimmy/semantic-release-action@v4
-        with:
-          extra_plugins: |
-            semantic-release-cargo
-            @semantic-release/changelog
-            @semantic-release/git
-        env:
-          GITHUB_TOKEN: ${{ secrets.GH_TOKEN }}
-          CARGO_REGISTRY_TOKEN: "not-publishing-to-crates-io"
-
   publish-release:
     name: Publish release
-    needs: [preview, semantic-release]
-    if: needs.preview.outputs.new_release_published == 'true'
+    needs: [preview, build]
     runs-on: ubuntu-latest
     steps:
       - name: Download server binary (linux-amd64)
@@ -137,12 +93,6 @@ jobs:
           pattern: remux-desktop-*
           merge-multiple: true
 
-      - name: Checkout source
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.semantic-release.outputs.new_release_git_tag }}
-          path: source
-
       - name: Prepare release assets
         run: |
           VERSION="${{ needs.preview.outputs.new_release_version }}"
@@ -156,23 +106,27 @@ jobs:
           tar -czf "remux-${VERSION}-jellyfin-web.tar.gz" -C artifacts/jellyfin-web .
           tar -czf "remux-${VERSION}-remux-web.tar.gz" -C artifacts/remux-web .
 
-      - name: Extract changelog for this release
+      - name: Write release notes
         run: |
-          VERSION="${{ needs.preview.outputs.new_release_version }}"
-          awk "/^#+ \[?${VERSION}\]?/{found=1; next} found && /^#+ \[/{exit} found{print}" \
-            source/CHANGELOG.md > release-notes.md
-          if [ ! -s release-notes.md ]; then
-            echo "Release ${VERSION}" > release-notes.md
-          fi
+          cat > release-notes.md <<'NOTES'
+          ## Bug fixes
+
+          Remux 0.43.2 is 0.43.1 with two fixes. Upgrading is recommended for every server.
+
+          * **db:** drop images of deleted items before migration 202611290002, so upgrading to 0.43 no longer fails on start with `FOREIGN KEY constraint failed` ([#914](https://github.com/lostb1t/remux/pull/914))
+          * **tasks:** read `media_images` ids as uuids in the orphan image sweep, so the Delete Cache Files task runs again: the disk cache cleanup, stale stream pruning and activity log rotation had stopped since 0.43.0 ([#903](https://github.com/lostb1t/remux/pull/903))
+          NOTES
+          sed -i 's/^          //' release-notes.md
 
       - name: Create release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           VERSION="${{ needs.preview.outputs.new_release_version }}"
-          TAG="${{ needs.semantic-release.outputs.new_release_git_tag }}"
+          TAG="v${VERSION}"
           gh release create "${TAG}" \
             --repo "${{ github.repository }}" \
+            --target "${{ github.sha }}" \
             --title "${TAG}" \
             --notes-file release-notes.md \
             "remux-${VERSION}-linux-amd64" \
