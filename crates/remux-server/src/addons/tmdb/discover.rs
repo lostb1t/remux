@@ -27,6 +27,10 @@ const ID_PREFIX: &str = "discover:";
 /// TMDB serves discover pages 1 to 500 only.
 pub const TMDB_LAST_PAGE: u32 = 500;
 
+/// A library-only catalog stops paging after this many pages in a row
+/// without a library match, unless set per catalog.
+pub const DEFAULT_MAX_EMPTY_PAGES: u32 = 5;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DiscoverKind {
@@ -98,6 +102,9 @@ pub struct DiscoverCatalog {
     /// Keep only titles already in the library, never add new ones.
     #[serde(default)]
     pub library_only: bool,
+    /// With `library_only`: stop after this many pages in a row without a
+    /// library match (default 5).
+    pub max_empty_pages: Option<u32>,
     /// Days of the year the catalog is in season.
     pub window: Option<YearlyWindow>,
 }
@@ -189,6 +196,16 @@ impl DiscoverCatalog {
         {
             bail!("discover catalog '{id}': max_pages must be 1 to {TMDB_LAST_PAGE}");
         }
+        if let Some(pages) = self.max_empty_pages {
+            if !self.library_only {
+                bail!("discover catalog '{id}': max_empty_pages needs library_only");
+            }
+            if !(1..=TMDB_LAST_PAGE).contains(&pages) {
+                bail!(
+                    "discover catalog '{id}': max_empty_pages must be 1 to {TMDB_LAST_PAGE}"
+                );
+            }
+        }
         for (field, min, max) in [
             ("vote_count", self.vote_count_min, self.vote_count_max),
             ("runtime", self.runtime_min, self.runtime_max),
@@ -254,6 +271,11 @@ impl DiscoverCatalog {
     pub fn max_pages(&self) -> u32 {
         self.max_pages
             .unwrap_or(TMDB_LAST_PAGE)
+    }
+
+    pub fn max_empty_pages(&self) -> u32 {
+        self.max_empty_pages
+            .unwrap_or(DEFAULT_MAX_EMPTY_PAGES)
     }
 
     /// The TMDB request, without the page. `today` anchors
@@ -366,6 +388,7 @@ impl DiscoverCatalog {
             .library_only
         {
             let kind = self.media_kind();
+            let max_empty = self.max_empty_pages();
             let failed = completeness.clone();
             Box::pin(
                     pages
@@ -382,6 +405,13 @@ impl DiscoverCatalog {
                                         vec![]
                                     })
                             }
+                        })
+                        // Library matches thin out deep in TMDB's order, so
+                        // a run of pages without one ends the scan.
+                        .scan(0u32, move |empty_run, kept| {
+                            *empty_run = if kept.is_empty() { *empty_run + 1 } else { 0 };
+                            let go_on = *empty_run < max_empty;
+                            futures::future::ready(go_on.then_some(kept))
                         })
                         .flat_map(futures::stream::iter),
                 )
@@ -571,6 +601,9 @@ mod tests {
             serde_json::json!([{"id": "a", "name": "x", "kind": "movie",
                                 "vote_count_min": 900, "vote_count_max": 30}]),
             serde_json::json!([{"id": "a", "name": "x", "kind": "movie", "max_pages": 501}]),
+            serde_json::json!([{"id": "a", "name": "x", "kind": "movie", "max_empty_pages": 3}]),
+            serde_json::json!([{"id": "a", "name": "x", "kind": "movie",
+                                "library_only": true, "max_empty_pages": 0}]),
             serde_json::json!([{"id": "a", "name": "x", "kind": "movie", "sort_by": "popularity"}]),
             serde_json::json!([{"id": "a", "name": "x", "kind": "movie", "typo": 1}]),
             serde_json::json!([{"id": "a", "name": "x", "kind": "movie"},
@@ -755,6 +788,65 @@ mod tests {
                 .tmdb,
             Some(502)
         );
+    }
+
+    /// A library-only catalog stops after `max_empty_pages` pages in a row
+    /// without a library match (default 5) instead of reading all of them.
+    #[tokio::test]
+    async fn library_only_stops_after_pages_without_a_match() {
+        let tmdb = httpmock::MockServer::start();
+        let first = tmdb.mock(|when, then| {
+            when.path("/discover/movie")
+                .query_param("page", "1");
+            then.status(200)
+                .json_body(serde_json::json!({"page": 1, "total_pages": 500, "total_results": 10000,
+                    "results": [{"id": 7, "title": "Stored"}]}));
+        });
+        let rest = tmdb.mock(|when, then| {
+            when.path("/discover/movie");
+            then.status(200)
+                .json_body(serde_json::json!({"page": 2, "total_pages": 500, "total_results": 10000,
+                    "results": [{"id": 8, "title": "Not stored"}]}));
+        });
+        let (_guard, db) = db().await;
+        let mut stored = db::Media {
+            id: Uuid::new_v4(),
+            kind: db::MediaKind::Movie,
+            title: "Stored".into(),
+            external_ids: db::ExternalIds {
+                tmdb: Some(7),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        stored
+            .save(&db)
+            .await
+            .unwrap();
+        let client = super::super::tmdb_client("key", &tmdb.base_url()).unwrap();
+        let today = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+
+        let set = catalog(serde_json::json!({
+            "id": "x", "name": "X", "kind": "movie", "library_only": true, "max_empty_pages": 2
+        }));
+        let items: Vec<db::Media> = set
+            .stream(client.clone(), db.clone(), today)
+            .collect()
+            .await;
+        assert_eq!(items.len(), 1);
+        first.assert_hits(1);
+        rest.assert_hits(2);
+
+        let default = catalog(serde_json::json!({
+            "id": "y", "name": "Y", "kind": "movie", "library_only": true
+        }));
+        let items: Vec<db::Media> = default
+            .stream(client, db, today)
+            .collect()
+            .await;
+        assert_eq!(items.len(), 1);
+        first.assert_hits(2);
+        rest.assert_hits(2 + DEFAULT_MAX_EMPTY_PAGES as usize);
     }
 
     /// A failed page marks the stream incomplete, so the import keeps the

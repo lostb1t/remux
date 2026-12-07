@@ -64,7 +64,7 @@ impl AddonPreset for TmdbPreset {
                     "JSON array of catalogs built from TMDB discover queries, e.g. \
                      [{\"id\": \"christmas\", \"name\": \"Christmas\", \"kind\": \"movie\", \
                      \"with_keywords\": \"207317\", \"library_only\": true, \
-                     \"window\": {\"from\": \"12-01\", \"to\": \"12-26\"}}]"
+                     \"max_pages\": 20, \"window\": {\"from\": \"12-01\", \"to\": \"12-26\"}}]"
                         .to_string(),
                 ),
                 required: false,
