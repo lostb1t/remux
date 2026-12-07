@@ -226,6 +226,8 @@ struct SourceSelection {
     saved_audio: Option<i64>,
     saved_subtitle: Option<i64>,
     saved_languages: remux_sdks::remux::RememberedLanguages,
+    /// The user's bitrate limit, which caps any device's.
+    bitrate_limit: Option<i64>,
 }
 
 impl SourceSelection {
@@ -269,6 +271,7 @@ impl SourceSelection {
             saved_audio,
             saved_subtitle,
             saved_languages,
+            bitrate_limit: user.bitrate_limit(),
         }
     }
 
@@ -305,7 +308,10 @@ impl SourceSelection {
                 is_4k_capable,
                 subtitle_mode: self.subtitle_mode,
                 explicit_subtitle_index,
-                max_bitrate,
+                max_bitrate: max_bitrate
+                    .into_iter()
+                    .chain(self.bitrate_limit)
+                    .min(),
             },
         )
     }
@@ -3144,6 +3150,101 @@ mod tests {
             .await
             .unwrap();
         (episode.id, ids)
+    }
+
+    /// A user's `RemoteClientBitrateLimit` puts the release under it first, for
+    /// PlaybackInfo and a download alike, on a device that sets no ceiling of
+    /// its own. Zero is no limit.
+    #[tokio::test]
+    async fn a_user_bitrate_limit_picks_the_version_that_fits() {
+        let upstream = httpmock::MockServer::start();
+        for (path, body) in [("/heavy.mkv", "heavy"), ("/light.mkv", "light")] {
+            upstream.mock(|when, then| {
+                when.method(httpmock::Method::GET)
+                    .path(path);
+                then.status(200)
+                    .body(body);
+            });
+        }
+
+        let (server, guard, token) = authenticated_server().await;
+        let ctx = &guard.0;
+        let auth = HeaderValue::from_str(&auth_header_with_token(&token)).unwrap();
+        let episode = async |imdb: &str| {
+            let (episode, ids) = episode_with_debrid_releases(
+                ctx,
+                &upstream,
+                imdb,
+                &[("/heavy.mkv", true), ("/light.mkv", true)],
+            )
+            .await;
+            for (id, bitrate) in ids
+                .into_iter()
+                .zip([50_000_000, 5_000_000])
+            {
+                let mut source = crate::db::Media::get_by_id(&ctx.db, &id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if let Some(probe) = source
+                    .probe_data
+                    .as_mut()
+                {
+                    probe.bitrate = Some(bitrate);
+                }
+                source
+                    .save(&ctx.db)
+                    .await
+                    .unwrap();
+            }
+            episode
+        };
+        let set_limit = async |limit: i64| {
+            let mut user =
+                crate::db::User::get_by_id(&ctx.db, &device_user(ctx, &token).await)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let mut policy = crate::api::UserPolicy::default();
+            policy.remote_client_bitrate_limit = limit;
+            user.policy = Some(sqlx::types::Json(policy));
+            user.save(&ctx.db)
+                .await
+                .unwrap();
+        };
+        let ranked = async |id: uuid::Uuid| {
+            let resp = server
+                .post(&format!("/items/{id}/playbackinfo"))
+                .add_header(http::header::AUTHORIZATION, auth.clone())
+                .json(&json!({}))
+                .await;
+            resp.assert_status_ok();
+            let body: serde_json::Value = resp.json();
+            body["MediaSources"][0]["Bitrate"]
+                .as_i64()
+                .unwrap()
+        };
+        let download = async |id: uuid::Uuid| {
+            let resp = server
+                .get(&format!("/items/{id}/download"))
+                .add_header(http::header::AUTHORIZATION, auth.clone())
+                .await;
+            resp.assert_status_ok();
+            resp.text()
+        };
+
+        let playback = episode("tt0000011").await;
+        set_limit(0).await;
+        assert_eq!(
+            ranked(playback).await,
+            50_000_000,
+            "no limit: the heavier leads"
+        );
+        assert_eq!(download(episode("tt0000012").await).await, "heavy");
+
+        set_limit(8_000_000).await;
+        assert_eq!(ranked(playback).await, 5_000_000);
+        assert_eq!(download(episode("tt0000013").await).await, "light");
     }
 
     #[tokio::test]
