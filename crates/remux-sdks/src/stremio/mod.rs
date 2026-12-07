@@ -1262,6 +1262,16 @@ pub struct StreamDataService {
     pub cached: Option<bool>,
 }
 
+/// AIOStreams extension: what the add-on parsed from the release name, within
+/// `streamData`. Only the fields remux uses are read.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamDataParsedFile {
+    /// Audio languages by English name ("English", "Latino", "Multi", ...).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub languages: Vec<String>,
+}
+
 /// AIOStreams extension: rich source metadata returned when `User-Agent: AIOStreams/...` is sent.
 #[skip_serializing_none]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1276,9 +1286,42 @@ pub struct StreamData {
     pub addon: Option<String>,
     pub filename: Option<String>,
     pub service: Option<StreamDataService>,
+    pub parsed_file: Option<StreamDataParsedFile>,
 }
 
 impl Stream {
+    /// Audio languages the add-on reports for this release, as ISO 639-2/B
+    /// codes, deduplicated in the order given. "Multi" / "Dual Audio" are kept
+    /// as `mul` (the release has more audio than listed); other labels that are
+    /// not a language ("Dubbed", ...) and unknown names are left out.
+    pub fn audio_languages(&self) -> Vec<String> {
+        let mut codes: Vec<String> = Vec::new();
+        let names = self
+            .stream_data
+            .as_ref()
+            .and_then(|data| {
+                data.parsed_file
+                    .as_ref()
+            })
+            .map(|parsed| {
+                parsed
+                    .languages
+                    .as_slice()
+            })
+            .unwrap_or_default();
+        for name in names {
+            if let Some(code) = crate::remux::language_code_from_name(name) {
+                if !codes
+                    .iter()
+                    .any(|c| c == code)
+                {
+                    codes.push(code.to_string());
+                }
+            }
+        }
+        codes
+    }
+
     /// Prefer the service-specific AIOStreams status when both hints exist.
     pub fn cached_status(&self) -> Option<bool> {
         self.stream_data
@@ -1591,6 +1634,48 @@ mod tests {
             let stream: Stream = serde_json::from_value(payload).unwrap();
             assert_eq!(stream.cached_status(), expected);
         }
+    }
+
+    #[test]
+    fn reads_the_addon_reported_audio_languages() {
+        let stream: Stream = serde_json::from_value(serde_json::json!({
+            "streamData": {
+                "parsedFile": {
+                    "resolution": "1080p",
+                    "languages": ["English", "Latino", "Multi", "Spanish", "Dual Audio"]
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            stream
+                .stream_data
+                .as_ref()
+                .and_then(|d| d
+                    .parsed_file
+                    .as_ref())
+                .map(|p| p
+                    .languages
+                    .len()),
+            Some(5)
+        );
+        // Latino and Spanish are one code; Multi and Dual Audio are one
+        // "more audio than listed" marker.
+        assert_eq!(stream.audio_languages(), vec!["eng", "spa", "mul"]);
+
+        let bare: Stream = serde_json::from_value(serde_json::json!({
+            "streamData": {"parsedFile": {}}
+        }))
+        .unwrap();
+        assert!(
+            bare.audio_languages()
+                .is_empty()
+        );
+        let none: Stream = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(
+            none.audio_languages()
+                .is_empty()
+        );
     }
 
     #[test]

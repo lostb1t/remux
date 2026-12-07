@@ -9228,6 +9228,7 @@ impl From<sdks::stremio::Stream> for Media {
             subtitles: source
                 .subtitles
                 .clone(),
+            languages: source.audio_languages(),
             probe_data: None,
             source: None,
             addon_id: None,
