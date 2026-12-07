@@ -2211,13 +2211,11 @@ async fn stremio_streams(
         None => return Err(last_err.unwrap_or_else(|| anyhow!("no streams found"))),
     };
 
-    // A valid entry always yields a descriptor below, so "no valid entry" is
-    // exactly "zero usable streams": say what the add-on sent instead.
-    if !streams
-        .iter()
-        .any(|s| s.is_valid())
-    {
-        warn_unusable_streams(manifest_url, &answered_id, &streams);
+    // A valid entry always yields a descriptor below, so "entries came back
+    // but none is valid" is exactly "every entry was dropped": say what the
+    // add-on sent. An empty reply is the normal "nothing for this title".
+    if all_streams_dropped(&streams) {
+        debug_unusable_streams(manifest_url, &answered_id, &streams);
     }
 
     Ok(streams
@@ -2392,7 +2390,7 @@ async fn stremio_streams(
         .collect())
 }
 
-/// Longest body preview, in bytes, written by [`warn_unusable_streams`].
+/// Longest body preview, in bytes, written by [`debug_unusable_streams`].
 const UNUSABLE_PREVIEW_BYTES: usize = 500;
 
 /// Why [`sdks::stremio::Stream::is_valid`] rejects `s`.
@@ -2462,15 +2460,25 @@ fn streams_body_preview(streams: &[sdks::stremio::Stream]) -> String {
     body[..end].to_string()
 }
 
-/// One warn line for an OK add-on reply with no usable stream, so an empty or
-/// all-error answer can be diagnosed from the logs. Not logged for replies
-/// that carry at least one usable stream.
-fn warn_unusable_streams(
+/// True when the add-on sent entries and every one of them is dropped. An
+/// empty reply (`{"streams": []}`) is not: it is the normal answer when the
+/// add-on has nothing for the title.
+fn all_streams_dropped(streams: &[sdks::stremio::Stream]) -> bool {
+    !streams.is_empty()
+        && !streams
+            .iter()
+            .any(|s| s.is_valid())
+}
+
+/// One debug line for an OK add-on reply whose entries were all dropped, so an
+/// all-error answer can be diagnosed from the logs. Not logged for empty
+/// replies or for replies that carry at least one usable stream.
+fn debug_unusable_streams(
     manifest_url: &StremioManifestUrl,
     item: &str,
     streams: &[sdks::stremio::Stream],
 ) {
-    warn!(
+    debug!(
         addon_host = %crate::playback::probe::redact_url(&manifest_url.to_string()),
         item = %item,
         status = "2xx",
@@ -3115,6 +3123,21 @@ mod tests {
             external_ids,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn only_a_non_empty_all_dropped_reply_is_reported() {
+        let parse = |v: serde_json::Value| -> Vec<sdks::stremio::Stream> {
+            serde_json::from_value(v).unwrap()
+        };
+        assert!(!all_streams_dropped(&parse(serde_json::json!([]))));
+        assert!(all_streams_dropped(&parse(serde_json::json!([
+            {"name": "Error", "description": "rate limited"}
+        ]))));
+        assert!(!all_streams_dropped(&parse(serde_json::json!([
+            {"name": "Error"},
+            {"url": "https://host.example/a.mkv"}
+        ]))));
     }
 
     #[test]
