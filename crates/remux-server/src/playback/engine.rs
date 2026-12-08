@@ -1077,13 +1077,23 @@ pub(crate) fn build_hls_args(params: &TranscodeParams) -> Vec<String> {
         _ => "aac",
     };
 
+    // A live channel is joined mid-stream: copying its HEVC into fMP4 needs
+    // the picture size, which only comes with the next keyframe's parameter
+    // sets. With a short probe ffmpeg gives up before that keyframe and the
+    // mp4 muxer fails with "dimensions not set". Probing stops as soon as
+    // every stream is known, so this only waits when it has to.
+    let (analyzeduration, probesize) = if params.is_live {
+        ("10000000", "20000000")
+    } else {
+        ("1000000", "1000000")
+    };
     let mut args: Vec<String> = vec![
         "-v".into(),
         "error".into(),
         "-analyzeduration".into(),
-        "1000000".into(),
+        analyzeduration.into(),
         "-probesize".into(),
-        "1000000".into(),
+        probesize.into(),
     ];
 
     args.extend(
@@ -2627,6 +2637,27 @@ mod tests {
         assert_eq!(arg_after(&vod, "-hls_list_size"), Some("0"));
         assert_eq!(arg_after(&vod, "-hls_playlist_type"), Some("event"));
         assert_eq!(arg_after(&vod, "-hls_flags"), None);
+    }
+
+    #[test]
+    fn live_hls_probes_long_enough_to_reach_the_next_keyframe() {
+        // Joined mid-GOP, an HEVC channel's picture size only arrives with
+        // the next keyframe; a short probe ends before it and the fMP4
+        // header cannot be written.
+        let args_for = |is_live| {
+            super::build_hls_args(&super::TranscodeParams {
+                is_live,
+                segment_length: 6,
+                ..Default::default()
+            })
+        };
+        let live = args_for(true);
+        assert_eq!(arg_after(&live, "-analyzeduration"), Some("10000000"));
+        assert_eq!(arg_after(&live, "-probesize"), Some("20000000"));
+
+        let vod = args_for(false);
+        assert_eq!(arg_after(&vod, "-analyzeduration"), Some("1000000"));
+        assert_eq!(arg_after(&vod, "-probesize"), Some("1000000"));
     }
 
     #[test]
