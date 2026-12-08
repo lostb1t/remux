@@ -546,7 +546,7 @@ pub enum DefaultWebClient {
 }
 
 impl DefaultWebClient {
-    pub const ALL: [Self; 2] = [Self::Jellyfin, Self::Remux];
+    pub const ALL: [Self; 2] = [Self::Remux, Self::Jellyfin];
 
     pub const fn as_str(self) -> &'static str {
         match self {
