@@ -164,6 +164,19 @@ impl UserMediaTracker {
         .await?)
     }
 
+    /// Connections the import skips, by status: what an import that found
+    /// nothing to do reports, so an admin can tell why.
+    pub async fn count_not_connected(
+        db: &SqlitePool,
+    ) -> Result<Vec<(MediaTrackerStatus, i64)>> {
+        Ok(sqlx::query_as::<_, (MediaTrackerStatus, i64)>(
+            "SELECT status, COUNT(*) FROM user_media_trackers \
+             WHERE status != 'connected' GROUP BY status ORDER BY status",
+        )
+        .fetch_all(db)
+        .await?)
+    }
+
     /// Every connection that wants `kind`, across all users. The dispatcher's
     /// fan-out query.
     pub async fn list_subscribed(
