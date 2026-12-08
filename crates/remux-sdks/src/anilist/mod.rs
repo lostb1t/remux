@@ -7,22 +7,32 @@
 //! into a [`ClientError`]. A rejected token comes back as HTTP 400 or 401 with
 //! the message "Invalid token" and is mapped to [`ClientError::Unauthorized`].
 
-use crate::{Body, ClientError, Endpoint, RestClient};
+use crate::{Auth, Body, ClientError, Endpoint, RestClient};
 use http::{HeaderMap, HeaderValue, Method, header};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::marker::PhantomData;
 
 pub const API_URL: &str = "https://graphql.anilist.co";
 
-/// The user's access token, sent on every call, with a User-Agent: AniList
-/// sits behind Cloudflare, which turns away some clients' defaults.
+/// What every call carries, whoever it is for. The User-Agent matters:
+/// AniList sits behind Cloudflare, which turns away some clients' defaults.
+#[derive(Clone, Debug)]
+pub struct AniListAuth;
+
+impl Auth for AniListAuth {
+    fn apply(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        req.header("Accept", "application/json")
+            .header("User-Agent", "remux")
+    }
+}
+
+/// The user's access token. It goes on each call rather than on the client,
+/// as with Trakt's `/sync` calls: one client serves every connected user.
 fn bearer(access_token: &str) -> HeaderMap {
     let mut headers = HeaderMap::new();
     if let Ok(value) = HeaderValue::from_str(&format!("Bearer {access_token}")) {
         headers.insert(header::AUTHORIZATION, value);
     }
-    headers.insert(header::ACCEPT, HeaderValue::from_static("application/json"));
-    headers.insert(header::USER_AGENT, HeaderValue::from_static("remux"));
     headers
 }
 
@@ -323,12 +333,14 @@ impl LastChangeData {
 }
 
 /// When the user last changed their anime list: one entry, newest first.
-/// Cheap enough to ask before every import.
+/// Cheap enough to ask before every import. Like [`anime_list`] it leaves
+/// "planning" entries out, so planning something does not start an import
+/// that finds nothing new.
 pub fn last_change(access_token: &str, user_id: i64) -> Query<LastChangeData> {
     Query::new(
         access_token,
         "query ($userId: Int) { Page(perPage: 1) {
-           mediaList(userId: $userId, type: ANIME, sort: UPDATED_TIME_DESC) { updatedAt }
+           mediaList(userId: $userId, type: ANIME, status_not_in: [PLANNING], sort: UPDATED_TIME_DESC) { updatedAt }
          } }",
         serde_json::json!({ "userId": user_id }),
     )
@@ -398,14 +410,20 @@ pub fn save_entry(
 
 /// Client for [`API_URL`] (or a test server). AniList sends `Retry-After` on
 /// its 429s, which the client's rate-limit handling honours.
-pub fn anilist_client(base_url: &str) -> Result<RestClient, url::ParseError> {
+pub fn anilist_client(
+    base_url: &str,
+) -> Result<RestClient<AniListAuth>, url::ParseError> {
     Ok(RestClient::new(base_url)?
+        .with_auth(AniListAuth)
         .with_error_mapper(map_error)
         .with_retry(crate::ExponentialBackoff::builder().build_with_max_retries(3)))
 }
 
 /// Runs `query` and unwraps its GraphQL `data`.
-pub async fn query<T>(client: &RestClient, query: Query<T>) -> Result<T, ClientError>
+pub async fn query<T>(
+    client: &RestClient<AniListAuth>,
+    query: Query<T>,
+) -> Result<T, ClientError>
 where
     T: DeserializeOwned + Clone + Serialize + Send + Sync + 'static,
 {
@@ -421,8 +439,31 @@ mod tests {
     use httpmock::{Method::POST, MockServer};
     use serde_json::json;
 
-    fn client(server: &MockServer) -> RestClient {
+    fn client(server: &MockServer) -> RestClient<AniListAuth> {
         anilist_client(&server.base_url()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_last_change_leaves_planning_out_like_the_list() {
+        let server = MockServer::start();
+        let mock = server.mock(|when, then| {
+            when.method(POST)
+                .header("authorization", "Bearer at")
+                .header("accept", "application/json")
+                .body_contains("status_not_in: [PLANNING]")
+                .body_contains("\"userId\":42");
+            then.status(200)
+                .json_body(json!({ "data": { "Page": {
+                    "mediaList": [{ "updatedAt": 1_711_000_000 }]
+                } } }));
+        });
+
+        let last = query(&client(&server), last_change("at", 42))
+            .await
+            .unwrap();
+
+        mock.assert();
+        assert_eq!(last.updated_at(), Some(1_711_000_000));
     }
 
     #[tokio::test]
