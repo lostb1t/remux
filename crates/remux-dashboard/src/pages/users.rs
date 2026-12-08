@@ -8,11 +8,11 @@ use remux_sdks::remux::{
     AddonDto, AdminSetPassword, BeginTrackerDeviceCode, CollectionFilter,
     ConnectTrackerWithToken, CreateUser, CultureDto, DeleteUser, DisconnectTracker,
     FilterGroup, FilterMatchMode, FilterRule, GetCultures, GetUserAddons,
-    GetUserTrackers, GetUsers, ListAddons, PollTrackerDeviceCode, SetTrackerEvents,
-    SetUserAddons, StreamFilter, StreamRule, SubtitleMode, TrackerConnection,
-    TrackerDeviceCode, TrackerDevicePollStatus, TrackerStatus, UpdateUser,
-    UpdateUserConfiguration, UpdateUserPolicy, UserConfiguration,
-    UserConfigurationRemux, UserDto,
+    GetUserTrackers, GetUsers, ListAddons, MediaTrackerEventKind, MediaTrackerStatus,
+    PollTrackerDeviceCode, SetTrackerEvents, SetUserAddons, StreamFilter, StreamRule,
+    SubtitleMode, TrackerAuthFlow, TrackerConnection, TrackerDeviceCode,
+    TrackerDevicePollStatus, UpdateUser, UpdateUserConfiguration, UpdateUserPolicy,
+    UserConfiguration, UserConfigurationRemux, UserDto,
 };
 use uuid::Uuid;
 
@@ -1103,8 +1103,8 @@ fn UserTrackers(app_state: AppState, user_id: Uuid) -> Element {
                 {
                     let id = t.addon_id;
                     let name = t.name.clone();
-                    let connected = t.status != TrackerStatus::Disconnected;
-                    let can_connect = matches!(t.auth_flow.as_str(), "token" | "oauth_device_code");
+                    let connected = t.status != MediaTrackerStatus::Disconnected;
+                    let can_connect = matches!(t.auth_flow, TrackerAuthFlow::Token | TrackerAuthFlow::OAuthDeviceCode);
                     let (state, color) = tracker_state(t.status);
                     let events_client = events_client.clone();
                     rsx! {
@@ -1160,11 +1160,11 @@ fn UserTrackers(app_state: AppState, user_id: Uuid) -> Element {
                                         let client = events_client.clone();
                                         rsx! {
                                             ToggleRow {
-                                                label: format!("Send {}", event_label(&kind)),
+                                                label: format!("Send {}", event_label(kind)),
                                                 checked: on,
                                                 on_change: move |v| {
                                                     let client = client.clone();
-                                                    let event_filters = with_event(&filters, &kind, v);
+                                                    let event_filters = with_event(&filters, kind, v);
                                                     spawn(async move {
                                                         match client
                                                             .execute(SetTrackerEvents { user_id, addon_id: id, event_filters })
@@ -1221,7 +1221,7 @@ fn TrackerConnect(
     on_cancel: EventHandler,
 ) -> Element {
     let addon_id = tracker.addon_id;
-    let device = tracker.auth_flow == "oauth_device_code";
+    let device = tracker.auth_flow == TrackerAuthFlow::OAuthDeviceCode;
     let values =
         use_signal(std::collections::HashMap::<String, serde_json::Value>::new);
     let mut err = use_signal(|| Option::<String>::None);
@@ -1352,38 +1352,42 @@ fn TrackerConnect(
 }
 
 /// What a connection's state reads as, and its colour.
-fn tracker_state(status: TrackerStatus) -> (&'static str, &'static str) {
+fn tracker_state(status: MediaTrackerStatus) -> (&'static str, &'static str) {
     match status {
-        TrackerStatus::Disconnected => ("Not connected", "var(--text-dim)"),
-        TrackerStatus::Connected => ("Connected", "var(--success)"),
-        TrackerStatus::Error => ("Connected, last sync failed", "var(--error)"),
-        TrackerStatus::AuthExpired => ("Reconnect needed", "var(--error)"),
+        MediaTrackerStatus::Disconnected => ("Not connected", "var(--text-dim)"),
+        MediaTrackerStatus::Connected => ("Connected", "var(--success)"),
+        MediaTrackerStatus::Error => ("Connected, last sync failed", "var(--error)"),
+        MediaTrackerStatus::AuthExpired => ("Reconnect needed", "var(--error)"),
     }
 }
 
-fn event_label(kind: &str) -> &str {
+fn event_label(kind: MediaTrackerEventKind) -> &'static str {
+    use MediaTrackerEventKind as K;
     match kind {
-        "playback_start" => "playback starts",
-        "playback_progress" => "playback progress",
-        "playback_stop" => "playback stops",
-        "mark_played" => "marked as played",
-        "mark_unplayed" => "marked as unplayed",
-        "mark_favorite" => "favorites",
-        "unmark_favorite" => "removed favorites",
-        "rating" => "ratings",
-        other => other,
+        K::PlaybackStart => "playback starts",
+        K::PlaybackProgress => "playback progress",
+        K::PlaybackStop => "playback stops",
+        K::MarkPlayed => "marked as played",
+        K::MarkUnplayed => "marked as unplayed",
+        K::MarkFavorite => "favorites",
+        K::UnmarkFavorite => "removed favorites",
+        K::Rating => "ratings",
     }
 }
 
 /// `filters` with `kind` turned on or off.
-fn with_event(filters: &[String], kind: &str, on: bool) -> Vec<String> {
-    let mut out: Vec<String> = filters
+fn with_event(
+    filters: &[MediaTrackerEventKind],
+    kind: MediaTrackerEventKind,
+    on: bool,
+) -> Vec<MediaTrackerEventKind> {
+    let mut out: Vec<MediaTrackerEventKind> = filters
         .iter()
+        .copied()
         .filter(|k| *k != kind)
-        .cloned()
         .collect();
     if on {
-        out.push(kind.to_string());
+        out.push(kind);
     }
     out
 }
@@ -1462,16 +1466,17 @@ mod tests {
 
     #[test]
     fn turning_an_event_on_or_off_keeps_the_others() {
-        let filters = vec!["mark_played".to_string(), "playback_stop".to_string()];
+        use MediaTrackerEventKind as K;
+        let filters = vec![K::MarkPlayed, K::PlaybackStop];
         assert_eq!(
-            with_event(&filters, "playback_stop", false),
-            vec!["mark_played"]
+            with_event(&filters, K::PlaybackStop, false),
+            vec![K::MarkPlayed]
         );
         assert_eq!(
-            with_event(&filters, "mark_unplayed", true),
-            vec!["mark_played", "playback_stop", "mark_unplayed"]
+            with_event(&filters, K::MarkUnplayed, true),
+            vec![K::MarkPlayed, K::PlaybackStop, K::MarkUnplayed]
         );
-        assert_eq!(with_event(&filters, "mark_played", true).len(), 2);
+        assert_eq!(with_event(&filters, K::MarkPlayed, true).len(), 2);
     }
 
     fn collection(id: u128) -> FilterRule {

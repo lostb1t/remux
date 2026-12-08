@@ -8125,38 +8125,143 @@ impl Endpoint for SetUserAddons {
     }
 }
 
+/// What a tracking service can be sent, and what a connection is sent.
+#[derive(
+    strum_macros::EnumString,
+    strum_macros::Display,
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum MediaTrackerEventKind {
+    PlaybackStart,
+    PlaybackProgress,
+    PlaybackStop,
+    MarkPlayed,
+    MarkUnplayed,
+    MarkFavorite,
+    UnmarkFavorite,
+    Rating,
+}
+
+/// The state of a user's connection to a tracker.
+#[derive(
+    strum_macros::EnumString,
+    strum_macros::Display,
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Default,
+    Serialize,
+    Deserialize,
+)]
+#[cfg_attr(
+    feature = "sqlx",
+    derive(sqlx::Type),
+    sqlx(type_name = "TEXT", rename_all = "snake_case")
+)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum MediaTrackerStatus {
+    #[default]
+    Disconnected,
+    Connected,
+    /// Last sync failed for a reason the user cannot fix.
+    Error,
+    /// Credentials rejected. The UI offers a reconnect.
+    AuthExpired,
+}
+
+/// Whether a tracker's last failure was a blip (retryable) or needs
+/// attention (permanent).
+#[derive(
+    strum_macros::EnumString,
+    strum_macros::Display,
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+)]
+#[cfg_attr(
+    feature = "sqlx",
+    derive(sqlx::Type),
+    sqlx(type_name = "TEXT", rename_all = "snake_case")
+)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum MediaTrackerErrorKind {
+    Retryable,
+    Permanent,
+}
+
+/// How a tracker signs in, which decides the connect UI.
+#[derive(
+    strum_macros::EnumString,
+    strum_macros::Display,
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+)]
+pub enum TrackerAuthFlow {
+    /// The user pastes a value, described by `connect_fields`.
+    #[serde(rename = "token")]
+    #[strum(serialize = "token")]
+    Token,
+    /// The user enters a code on the provider's site; the server polls.
+    #[serde(rename = "oauth_device_code")]
+    #[strum(serialize = "oauth_device_code")]
+    OAuthDeviceCode,
+    /// Redirect plus callback. Needs a publicly reachable server.
+    #[serde(rename = "oauth_redirect")]
+    #[strum(serialize = "oauth_redirect")]
+    OAuthRedirect,
+}
+
 /// A user's connection to one enabled tracker addon (#207), as listed by
 /// `GET /remux/users/{id}/trackers`. Addons the user has not connected are
-/// listed too, as `Disconnected`.
+/// listed too, as `Disconnected`, so a client knows what it can offer.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TrackerConnection {
     pub addon_id: Uuid,
     pub name: String,
-    /// `token`, `oauth_device_code` or `oauth_redirect`.
-    pub auth_flow: String,
+    /// Which connect UI to show.
+    pub auth_flow: TrackerAuthFlow,
     /// For `token`: the form to fill in, sent back keyed by field id.
     #[serde(default)]
     pub connect_fields: Vec<AddonOption>,
-    pub status: TrackerStatus,
+    pub status: MediaTrackerStatus,
     pub last_success_at: Option<NaiveDateTime>,
     pub last_error_at: Option<NaiveDateTime>,
     pub last_error: Option<String>,
-    /// Event kinds such as `mark_played`.
+    pub last_error_kind: Option<MediaTrackerErrorKind>,
+    /// What the tracker can be sent.
     #[serde(default)]
-    pub supported_events: Vec<String>,
+    pub supported_events: Vec<MediaTrackerEventKind>,
+    /// What this connection is sent. Empty turns pushing off. Before a
+    /// connection exists, what a new one would be sent.
     #[serde(default)]
-    pub event_filters: Vec<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TrackerStatus {
-    #[default]
-    Disconnected,
-    Connected,
-    Error,
-    AuthExpired,
+    pub event_filters: Vec<MediaTrackerEventKind>,
+    /// Whether an item no longer watched on the tracker is un-played here,
+    /// when an earlier import found it watched there. Off by default.
+    #[serde(default)]
+    pub mirror_unwatched: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -8164,6 +8269,7 @@ pub enum TrackerStatus {
 pub struct TrackerDeviceCode {
     pub verification_url: String,
     pub user_code: String,
+    /// Send back to the poll endpoint.
     pub poll_token: String,
     /// Seconds. Poll no faster than this.
     pub interval: u64,
@@ -8174,14 +8280,18 @@ pub struct TrackerDeviceCode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TrackerDevicePollStatus {
+    /// Not approved yet. Poll again after `interval`.
     Pending,
+    /// Declined or expired. Start over.
     Denied,
     Connected,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TrackerDevicePoll {
     pub status: TrackerDevicePollStatus,
+    /// Set once `connected`.
     pub connection: Option<TrackerConnection>,
 }
 
@@ -8272,7 +8382,7 @@ impl Endpoint for PollTrackerDeviceCode {
 pub struct SetTrackerEvents {
     pub user_id: Uuid,
     pub addon_id: Uuid,
-    pub event_filters: Vec<String>,
+    pub event_filters: Vec<MediaTrackerEventKind>,
 }
 
 impl Endpoint for SetTrackerEvents {

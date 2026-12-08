@@ -7172,6 +7172,7 @@ dependencies = [
  "serde_json",
  "serde_urlencoded",
  "serde_with",
+ "sqlx",
  "strum",
  "strum_macros",
  "thiserror 2.0.18",

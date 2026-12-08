@@ -28,6 +28,7 @@ uuid = { version = "1", features = ["v4", "v5", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 strum_macros = "0.27"
 strum = "0.27"
+sqlx = { version = "0.8", default-features = false, features = ["derive"], optional = true }
 tracing = "0.1"
 merge = "0.2"
 default2 = "1"
@@ -51,4 +52,6 @@ tokio = { version = "1", features = ["macros", "rt", "time", "test-util"] }
 
 [features]
 default = []
+# sqlx encoding for the enums the server stores as TEXT.
+sqlx = ["dep:sqlx"]
 native = ["reqwest/rustls-tls"]
