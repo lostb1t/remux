@@ -4707,7 +4707,8 @@ pub enum FilterRule {
     /// uses). Attributes most of the library has are dropped and only the
     /// strongest are kept. A title of the same kind as one of those plays
     /// matches when it shares enough of them (in `genre` mode, also a person
-    /// in common), the user may see it and hasn't played it; its rating,
+    /// in common; in `mixed` mode, an actor, director or writer), the
+    /// user may see it and hasn't played it; its rating,
     /// weighted by its vote count, scales its score. The best `limit`
     /// matches are kept. The collection lists them best first unless it or
     /// the client picks another sort. Every field has a default, so
@@ -4724,14 +4725,15 @@ pub enum FilterRule {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         window_days: Option<u32>,
         /// How many of the strongest attributes to keep (default 12, 4 for
-        /// genres).
+        /// genres). In `mixed` mode, per dimension, genres keeping at most 4.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         top_attributes: Option<u32>,
         /// Drop attributes carried by more than this share (0-1) of the
         /// titles of a kind.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_share: Option<f64>,
-        /// How many of the kept attributes a title must share.
+        /// How many of the kept attributes a title must share (default 1, 2
+        /// for genres).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         min_overlap: Option<u32>,
         /// How many of the best matches to keep; 0 keeps them all.
@@ -4796,6 +4798,10 @@ pub enum ForYouDimension {
     Director,
     Writer,
     Studio,
+    /// All of the above at once: the strongest attributes of each
+    /// dimension, each weighted by rarity, so a match shares several kinds
+    /// of taste rather than one.
+    Mixed,
 }
 
 /// What a `RecentSeed` row is about.
@@ -11128,6 +11134,24 @@ mod tests {
         };
         assert_eq!(filter.for_you_rule(), Some(&rule));
         assert_eq!(CollectionFilter::default().for_you_rule(), None);
+    }
+
+    #[test]
+    fn for_you_mixed_dimension_round_trips() {
+        let mixed: FilterRule =
+            serde_json::from_str(r#"{"field":"for_you","dimension":"mixed"}"#).unwrap();
+        assert!(matches!(
+            mixed,
+            FilterRule::ForYou {
+                dimension: ForYouDimension::Mixed,
+                min_overlap: None,
+                ..
+            }
+        ));
+        assert_eq!(
+            serde_json::to_value(&mixed).unwrap(),
+            serde_json::json!({"field": "for_you", "dimension": "mixed"})
+        );
     }
 
     #[test]
