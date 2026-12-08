@@ -68,7 +68,7 @@ impl StreamGroup {
         }
     }
 
-    fn from_media(m: Media) -> Option<Self> {
+    pub(crate) fn from_media(m: Media) -> Option<Self> {
         let data = m.stream_group_data?;
         Some(Self {
             id: m.id,

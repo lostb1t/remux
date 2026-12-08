@@ -170,7 +170,7 @@ pub(crate) struct StreamService {
     /// (`stream_groups_name_streams`); read in `load`.
     name_streams: bool,
     // Populated by resolve()
-    group: Option<(Uuid, String, Vec<db::Media>)>,
+    group: Option<(Uuid, db::StreamGroup, Vec<db::Media>)>,
     stream: Option<db::Media>,
     pub streams: Vec<db::Media>,
     /// Per listed stream group, what a probe of its representative falls back
@@ -827,9 +827,8 @@ impl StreamService {
         prefs: DefaultStreamPrefs<'_>,
     ) -> anyhow::Result<()> {
         let gid = media.id;
-        let gtitle = media
-            .title
-            .clone();
+        let group = db::StreamGroup::from_media(media)
+            .ok_or_else(|| anyhow::anyhow!("{} is not a stream group", gid))?;
         let scope = Some(
             self.ctx
                 .addons
@@ -875,18 +874,8 @@ impl StreamService {
                     .await,
             );
         }
-        // Named like the group's entry in the list (`StreamGroup::entry_title`).
-        let gtitle = if self.name_streams
-            && !candidates[0]
-                .title
-                .is_empty()
-        {
-            format!("{gtitle} {}", candidates[0].title)
-        } else {
-            gtitle
-        };
         self.stream = Some(candidates[0].clone());
-        self.group = Some((gid, gtitle, candidates));
+        self.group = Some((gid, group, candidates));
         Ok(())
     }
 
@@ -905,11 +894,13 @@ impl StreamService {
             .unwrap_or(effective.id)
     }
 
-    /// Display name for `MediaSources[idx].Name`.
+    /// Display name for `MediaSources[idx].Name`. A group's entry is named
+    /// after the stream that plays (`effective`), so it follows a probe
+    /// fallback.
     pub fn source_name_for(&self, effective: &db::Media) -> String {
         self.group
             .as_ref()
-            .map(|(_, t, _)| t.clone())
+            .map(|(_, g, _)| g.entry_title(&effective.title, self.name_streams))
             .unwrap_or_else(|| {
                 effective
                     .title
@@ -3349,6 +3340,54 @@ mod tests {
         );
     }
 
+    fn test_group(id: uuid::Uuid, name: &str) -> db::StreamGroup {
+        db::StreamGroup {
+            id,
+            name: name.to_string(),
+            filter: Default::default(),
+            priority: 0,
+            enabled: true,
+            hidden: false,
+            created_at: String::new(),
+        }
+    }
+
+    /// A group's entry names the stream that plays: when the probe falls back
+    /// from the representative to the next stream, the name follows it.
+    #[tokio::test]
+    async fn a_group_entry_is_named_after_the_stream_that_plays() {
+        use crate::integration_test::{authenticated_server, insert_test_source};
+        let (_server, guard, _token) = authenticated_server().await;
+        let ctx = &guard.0;
+        let group = uuid::Uuid::new_v4();
+        let mut dead = insert_test_source(ctx).await;
+        dead.title = "Dead.Release".to_string();
+        let mut alive = insert_test_source(ctx).await;
+        alive.title = "Alive.Release".to_string();
+        let mut service = StreamService::new(StreamServiceConfig {
+            ctx: ctx.clone(),
+            item_id: uuid::Uuid::new_v4(),
+            requested_id: Some(group),
+            show_ungrouped: false,
+            stream_filter: None,
+            user_id: None,
+        });
+        service.group = Some((
+            group,
+            test_group(group, "1080p"),
+            vec![dead.clone(), alive.clone()],
+        ));
+        service.name_streams = true;
+        assert_eq!(service.source_name_for(&dead), "1080p Dead.Release");
+        assert_eq!(
+            service.source_name_for(&alive),
+            "1080p Alive.Release",
+            "after a fallback the name follows the stream that plays"
+        );
+        service.name_streams = false;
+        assert_eq!(service.source_name_for(&alive), "1080p");
+    }
+
     /// With stream groups on, the initial PlaybackInfo lists one representative
     /// stream per group and is not a specific request, so a fallback is
     /// remembered under the item id exactly as without groups. A request for a
@@ -3403,7 +3442,7 @@ mod tests {
         });
         service.group = Some((
             group_a,
-            "Group A".to_string(),
+            test_group(group_a, "Group A"),
             vec![dead.clone(), alive.clone()],
         ));
         service.stream = Some(dead.clone());
