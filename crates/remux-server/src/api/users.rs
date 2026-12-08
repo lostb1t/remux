@@ -703,7 +703,7 @@ pub async fn unmark_favorite_modern(
 /// Sets or clears a remux-only mark (watchlist, ignored) for `user` and
 /// emits the signal that keeps WebSocket clients in step. Shared by the
 /// watchlist and ignore routes so neither can change the state silently.
-async fn set_user_flag(
+pub(crate) async fn set_user_flag(
     state: AppState,
     user: db::User,
     id: Uuid,
