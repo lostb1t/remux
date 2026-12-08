@@ -318,7 +318,7 @@ impl StreamService {
                 .continuation
                 .continued_by(source)
         };
-        Self::rank_sources(sources, ranking, same_release, |source| {
+        let describe = |source: &db::Media| {
             let allow_subtitle_extraction = extraction
                 .get(&source.id)
                 .copied()
@@ -345,7 +345,26 @@ impl StreamService {
                 prefs.remembered_languages,
             );
             (info, allow_subtitle_extraction)
+        };
+        // The group entries stay above the streams listed below them
+        // (`stream_groups_list_grouped`), each part ranked on its own, so a
+        // group entry never lands between the streams.
+        sources.sort_by_key(|source| {
+            source
+                .group_id
+                .is_none()
         });
+        let split = sources
+            .iter()
+            .position(|source| {
+                source
+                    .group_id
+                    .is_none()
+            })
+            .unwrap_or(sources.len());
+        let (groups, streams) = sources.split_at_mut(split);
+        Self::rank_sources(groups, ranking, &same_release, &describe);
+        Self::rank_sources(streams, ranking, &same_release, &describe);
         extraction
     }
 
@@ -2486,6 +2505,89 @@ mod tests {
         )
         .await;
         assert_eq!(ids(&on), vec![plain.id, with_pgs.id], "ranked like sources");
+    }
+
+    /// With group sorting on and the grouped streams listed too, the group
+    /// entries are ranked among themselves and stay above the streams, which
+    /// are ranked among themselves.
+    #[tokio::test]
+    async fn group_sorting_keeps_the_groups_above_the_listed_streams() {
+        use crate::integration_test::{authenticated_server, insert_test_source};
+
+        let (_server, guard, _token) = authenticated_server().await;
+        let ctx = &guard.0;
+        let mut with_pgs = insert_test_source(ctx).await;
+        with_pgs
+            .probe_data
+            .as_mut()
+            .unwrap()
+            .media_streams
+            .push(api::MediaStream {
+                codec: Some("pgssub".to_string()),
+                type_: MediaStreamType::Subtitle,
+                index: 2,
+                language: Some("eng".to_string()),
+                ..Default::default()
+            });
+        let plain = insert_test_source(ctx).await;
+        let group = |s: &db::Media| db::Media {
+            group_id: Some(Uuid::new_v4()),
+            ..s.clone()
+        };
+        let (group_pgs, group_plain) = (group(&with_pgs), group(&plain));
+
+        let user_cfg = api::UserConfiguration {
+            subtitle_language_preference: Some("eng".to_string()),
+            subtitle_mode: remux_sdks::remux::SubtitleMode::Always,
+            ..Default::default()
+        };
+        let prefs = DefaultStreamPrefs {
+            user_cfg: &user_cfg,
+            server_metadata_language: None,
+            original_language: None,
+            requested_audio: None,
+            requested_subtitle: None,
+            remembered_audio: None,
+            remembered_subtitle: None,
+            remembered_languages: &Default::default(),
+            continuation: Default::default(),
+        };
+        let ranking = SourceRankingContext {
+            mode: remux_sdks::remux::SortMediaSourcesMode::Compatibility,
+            device_profile: None,
+            is_4k_capable: true,
+            subtitle_mode: remux_sdks::remux::EmbeddedSubtitleHandling::Burn,
+            explicit_subtitle_index: None,
+            max_bitrate: None,
+        };
+
+        // The burn-in source ranks below the plain one, in both parts.
+        let mut sources = vec![
+            with_pgs.clone(),
+            group_pgs.clone(),
+            plain.clone(),
+            group_plain.clone(),
+        ];
+        StreamService::rank_media_sources_with_groups(
+            &ctx.db,
+            &mut sources,
+            ranking,
+            prefs,
+            true,
+        )
+        .await;
+        assert_eq!(
+            sources
+                .iter()
+                .map(|s| (s.id, s.group_id))
+                .collect::<Vec<_>>(),
+            vec![
+                (plain.id, group_plain.group_id),
+                (with_pgs.id, group_pgs.group_id),
+                (plain.id, None),
+                (with_pgs.id, None),
+            ]
+        );
     }
 
     /// Candidates come out in the order PlaybackInfo lists them, and the

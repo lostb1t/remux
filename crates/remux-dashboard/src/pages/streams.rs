@@ -570,8 +570,8 @@ pub fn StreamGroupsCard(app_state: AppState) -> Element {
                     }
                 }
                 ToggleRow {
-                    label: "Show ungrouped streams",
-                    description: "Show streams that don't match any group as individual entries.",
+                    label: "List ungrouped streams",
+                    description: "List the streams that match no group below the groups, under their own names.",
                     checked: *show_ungrouped.read(),
                     disabled: *saving_setting.read(),
                     on_change: {
@@ -596,8 +596,8 @@ pub fn StreamGroupsCard(app_state: AppState) -> Element {
                     }
                 }
                 ToggleRow {
-                    label: "List grouped streams too",
-                    description: "Also list the streams a group stands in for, below the groups, so the groups act as shortcuts above the full list.",
+                    label: "List grouped streams",
+                    description: "List the streams the groups stand for below the groups too, under their own names, so the groups act as shortcuts above the full list.",
                     checked: *list_grouped.read(),
                     disabled: *saving_setting.read(),
                     on_change: {
@@ -623,7 +623,7 @@ pub fn StreamGroupsCard(app_state: AppState) -> Element {
                 }
                 ToggleRow {
                     label: "Sort groups automatically",
-                    description: "Order the groups by their best stream for the viewing device, using the media source sort mode. Off keeps the order below.",
+                    description: "Order the groups by their best stream for the viewing device, using the media source sort mode. Off keeps the order below. The streams listed below the groups are always sorted that way, and stay below them.",
                     checked: *auto_sort_groups.read(),
                     disabled: *saving_setting.read(),
                     on_change: {
