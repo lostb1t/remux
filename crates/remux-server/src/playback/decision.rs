@@ -15,13 +15,55 @@ use uuid::Uuid;
 /// here so playback negotiation and the endpoints that actually start FFmpeg
 /// cannot disagree about what is allowed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct PlaybackPermissions {
+pub struct PlaybackPermissions {
     pub remuxing: bool,
     pub video_transcoding: bool,
     pub audio_transcoding: bool,
 }
 
+/// Everything allowed, as with no server setting or user policy against it.
+impl Default for PlaybackPermissions {
+    fn default() -> Self {
+        Self {
+            remuxing: true,
+            video_transcoding: true,
+            audio_transcoding: true,
+        }
+    }
+}
+
 impl PlaybackPermissions {
+    /// Whether playing a source with these transcode `reasons` needs a step
+    /// these permissions turn off: re-encoding its video, converting its
+    /// audio, or (with nothing to re-encode) remuxing it into another
+    /// container. Playback then serves the source as it is, which the
+    /// device can't play. A subtitle burn-in doesn't count: without video
+    /// transcoding playback leaves the subtitle out instead.
+    pub fn forbid(self, reasons: &remux_sdks::remux::TranscodeReasons) -> bool {
+        use remux_sdks::remux::TranscodeReason;
+        let reasons = || {
+            reasons
+                .0
+                .iter()
+                .filter(|reason| {
+                    !matches!(reason, TranscodeReason::SubtitleCodecNotSupported(_))
+                })
+        };
+        let video = reasons().any(|reason| {
+            reason.is_video()
+                || matches!(reason, TranscodeReason::ContainerBitrateExceedsLimit)
+        });
+        let audio = reasons().any(TranscodeReason::is_audio);
+        let remux_only = !video
+            && !audio
+            && reasons()
+                .next()
+                .is_some();
+        (video && !self.video_transcoding)
+            || (audio && !self.audio_transcoding)
+            || (remux_only && !self.remuxing)
+    }
+
     pub(crate) fn for_user(
         encoding: &EncodingOptions,
         user: Option<&db::User>,
@@ -890,6 +932,63 @@ mod tests {
             enable_direct_play: Some(false),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn forbid_names_the_turned_off_step_a_source_needs() {
+        use remux_sdks::remux::{TranscodeReason, TranscodeReasons};
+        let reasons = |list: &[TranscodeReason]| {
+            let mut reasons = TranscodeReasons::default();
+            for reason in list {
+                reasons.insert(reason.clone());
+            }
+            reasons
+        };
+        let container = TranscodeReason::ContainerNotSupported("mkv".to_string());
+        let audio = TranscodeReason::AudioCodecNotSupported("truehd".to_string());
+        let video = TranscodeReason::VideoCodecNotSupported("vc1".to_string());
+        let burn_in = TranscodeReason::SubtitleCodecNotSupported("pgssub".to_string());
+        let all = PlaybackPermissions::default();
+        let none = PlaybackPermissions {
+            remuxing: false,
+            video_transcoding: false,
+            audio_transcoding: false,
+        };
+
+        assert!(!none.forbid(&reasons(&[])), "direct play needs nothing");
+        assert!(
+            !none.forbid(&reasons(&[burn_in.clone()])),
+            "the subtitle is left out"
+        );
+        for list in [
+            vec![container.clone()],
+            vec![audio.clone()],
+            vec![video.clone()],
+            vec![TranscodeReason::ContainerBitrateExceedsLimit],
+        ] {
+            assert!(!all.forbid(&reasons(&list)));
+            assert!(none.forbid(&reasons(&list)));
+        }
+        let no_remuxing = PlaybackPermissions {
+            remuxing: false,
+            ..all
+        };
+        assert!(no_remuxing.forbid(&reasons(&[container.clone(), burn_in])));
+        assert!(
+            !no_remuxing.forbid(&reasons(&[container.clone(), audio.clone()])),
+            "converting the audio rewrites the container anyway"
+        );
+        let no_audio = PlaybackPermissions {
+            audio_transcoding: false,
+            ..all
+        };
+        assert!(no_audio.forbid(&reasons(&[container.clone(), audio])));
+        assert!(!no_audio.forbid(&reasons(&[container.clone(), video.clone()])));
+        let no_video = PlaybackPermissions {
+            video_transcoding: false,
+            ..all
+        };
+        assert!(no_video.forbid(&reasons(&[container, video])));
     }
 
     #[test]

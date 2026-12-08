@@ -960,13 +960,18 @@ impl ProfileConditionExt for ProfileCondition {
 /// Every field is "higher is better".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MediaSourceRank {
+    /// Playing it needs a step the server or user turned off.
+    forbidden: bool,
     four_k_fit: FourKFit,
     cached: bool,
-    /// A stream with no service behind it (`StreamInfo::is_direct`). Only
-    /// `AddonOrder` counts it as ready to play alongside a cache hit.
+    /// A stream with no service behind it (`StreamInfo::is_direct`), such as
+    /// a plain HTTP link. It plays at once, so it counts as ready like a
+    /// confirmed cache hit.
     direct: bool,
     bitrate_plausibility_tier: u8,
     transcode_cost_tier: u8,
+    /// `transcode_cost_tier` leaving a subtitle burn-in out, for Best.
+    cost_tier_without_burn_in: u8,
     resolution_tier: u8,
     hdr_class: u8,
     hdr_tier: u8,
@@ -983,8 +988,10 @@ pub struct MediaSourceRank {
 /// `same_release`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct MediaSourceSortKey {
+    /// Every mode puts a source that needs a turned-off step last.
+    allowed: bool,
     resolution_fit: u8,
-    /// A confirmed cache hit; under AddonOrder also a direct stream.
+    /// A confirmed cache hit, or a direct stream with no service behind it.
     ready: bool,
     plausibility_before_cost: u8,
     cost: u8,
@@ -994,6 +1001,10 @@ pub struct MediaSourceSortKey {
     resolution: u8,
     /// Ties on resolution go to the source the screen can show as is.
     native: bool,
+    /// Best only: ties on resolution go to the source that plays as is, then
+    /// to one that only converts its audio, then to one that burns in its
+    /// subtitle. Best ranks those with direct play on `cost`.
+    least_work: u8,
     hdr_class: u8,
     release_quality: u8,
     bitrate: i64,
@@ -1033,6 +1044,9 @@ pub struct SourceRankingContext<'a> {
     pub subtitle_mode: EmbeddedSubtitleHandling,
     pub explicit_subtitle_index: Option<i64>,
     pub max_bitrate: Option<i64>,
+    /// The server's and user's remuxing and transcoding settings. A source
+    /// that needs a step they turn off ranks last.
+    pub permissions: crate::playback::decision::PlaybackPermissions,
 }
 
 #[derive(Debug, Clone)]
@@ -1082,6 +1096,9 @@ impl SourceRankingContext<'_> {
         );
         let mut rank = source.capability_rank(self.device_profile, &reasons);
         rank.four_k_fit = four_k_fit(source, self.device_profile, self.is_4k_capable);
+        rank.forbidden = self
+            .permissions
+            .forbid(&reasons);
         SourceAssessment { reasons, rank }
     }
 
@@ -1148,15 +1165,24 @@ impl MediaSourceRank {
             SortMediaSourcesMode::Compatibility => self.transcode_cost_tier,
             // Collapse Direct Play (4) and Direct Stream (3) into one tier —
             // both are low-overhead, so quality (the rest of the tuple)
-            // picks the winner between them. Audio (2) and video (1)
-            // re-encodes stay distinct and still rank below both.
-            SortMediaSourcesMode::Best | SortMediaSourcesMode::AddonOrder => {
-                match self.transcode_cost_tier {
-                    4 | 3 => 2,
-                    2 => 1,
-                    _ => 0,
-                }
-            }
+            // picks the winner between them. Under Best an audio-only
+            // re-encode (2) and a subtitle burn-in join them: a 1080p source
+            // whose audio is converted, or whose subtitle is burned in, beats
+            // a 720p direct play. The burn-in follows the chosen subtitle,
+            // which a lesser source may simply lack, and playback may use an
+            // add-on text subtitle instead (ranking sees embedded tracks
+            // only). `least_work` still prefers the source with less to do at
+            // the same resolution. A video re-encode the source itself needs
+            // ranks below all of them.
+            SortMediaSourcesMode::Best => match self.cost_tier_without_burn_in {
+                2..=4 => 2,
+                _ => 0,
+            },
+            SortMediaSourcesMode::AddonOrder => match self.transcode_cost_tier {
+                4 | 3 => 2,
+                2 => 1,
+                _ => 0,
+            },
             // Every source ties on this field, so the rest of the tuple
             // (pure quality) decides the order.
             SortMediaSourcesMode::Quality => 0,
@@ -1190,6 +1216,7 @@ impl MediaSourceRank {
         };
         if mode == SortMediaSourcesMode::AddonOrder {
             return MediaSourceSortKey {
+                allowed: !self.forbidden,
                 resolution_fit,
                 ready: self.cached || self.direct,
                 plausibility_before_cost,
@@ -1198,8 +1225,9 @@ impl MediaSourceRank {
             };
         }
         MediaSourceSortKey {
+            allowed: !self.forbidden,
             resolution_fit,
-            ready: self.cached,
+            ready: self.cached || self.direct,
             plausibility_before_cost,
             cost,
             plausibility_after_cost,
@@ -1211,6 +1239,14 @@ impl MediaSourceRank {
                 self.resolution_tier
             },
             native: !downscaled,
+            least_work: match mode {
+                SortMediaSourcesMode::Best => match self.transcode_cost_tier {
+                    3 | 4 => 2,
+                    2 => 1,
+                    _ => 0,
+                },
+                _ => 0,
+            },
             hdr_class: self.hdr_class,
             release_quality: self.quality_source_tier,
             bitrate: self.bitrate,
@@ -1688,6 +1724,7 @@ impl MediaSourceCapabilityExt for MediaSourceInfo {
         };
 
         MediaSourceRank {
+            forbidden: false,
             four_k_fit: four_k_fit(self, profile, false),
             cached: stream_info
                 .as_ref()
@@ -1698,6 +1735,16 @@ impl MediaSourceCapabilityExt for MediaSourceInfo {
                 .is_some_and(crate::stream::StreamInfo::is_direct),
             bitrate_plausibility_tier: bitrate_plausibility_tier(self, video),
             transcode_cost_tier: transcode_cost_tier(reasons),
+            cost_tier_without_burn_in: transcode_cost_tier(&TranscodeReasons(
+                reasons
+                    .0
+                    .iter()
+                    .filter(|reason| {
+                        !matches!(reason, TranscodeReason::SubtitleCodecNotSupported(_))
+                    })
+                    .cloned()
+                    .collect(),
+            )),
             resolution_tier: raw_resolution_tier,
             // HDR vs SDR matters; Dolby Vision vs HDR10 only breaks otherwise
             // equal ranks after release quality, bitrate, bit depth and audio.
@@ -2890,6 +2937,193 @@ mod tests {
     }
 
     #[test]
+    fn best_mode_ranks_a_higher_resolution_audio_reencode_above_a_lower_resolution_direct_play()
+     {
+        let direct_play_720p = source_with_reasons(
+            video_stream(1280, Some(VideoRangeType::Sdr)),
+            audio_stream("ac3", 6),
+            &[],
+        );
+        let audio_reencode_1080p = source_with_reasons(
+            video_stream(1920, Some(VideoRangeType::Sdr)),
+            audio_stream("truehd", 8),
+            &[TranscodeReason::AudioCodecNotSupported(
+                "truehd".to_string(),
+            )],
+        );
+        let rank = |source: &MediaSourceInfo| {
+            best(source.capability_rank(None, &source.transcoding_reasons))
+        };
+        assert!(
+            rank(&audio_reencode_1080p) > rank(&direct_play_720p),
+            "the video is copied, so resolution decides"
+        );
+        assert!(
+            compat(
+                audio_reencode_1080p
+                    .capability_rank(None, &audio_reencode_1080p.transcoding_reasons)
+            ) < compat(
+                direct_play_720p
+                    .capability_rank(None, &direct_play_720p.transcoding_reasons)
+            ),
+            "Compatibility still prefers the direct play"
+        );
+    }
+
+    #[test]
+    fn best_mode_prefers_the_kept_audio_at_the_same_resolution() {
+        let direct_play = source_with_reasons(
+            video_stream(1920, Some(VideoRangeType::Sdr)),
+            audio_stream("ac3", 6),
+            &[],
+        );
+        let audio_reencode = source_with_reasons(
+            video_stream(1920, Some(VideoRangeType::Sdr)),
+            audio_stream("truehd", 8),
+            &[TranscodeReason::AudioCodecNotSupported(
+                "truehd".to_string(),
+            )],
+        );
+        assert!(
+            best(direct_play.capability_rank(None, &direct_play.transcoding_reasons))
+                > best(
+                    audio_reencode
+                        .capability_rank(None, &audio_reencode.transcoding_reasons)
+                ),
+            "the TrueHD track is converted anyway, so its better audio counts for nothing"
+        );
+    }
+
+    #[test]
+    fn best_mode_ranks_a_subtitle_burn_in_by_resolution_and_breaks_ties_with_it() {
+        let rank = |source: &MediaSourceInfo| {
+            best(source.capability_rank(None, &source.transcoding_reasons))
+        };
+        let burn_in = |width| {
+            source_with_reasons(
+                video_stream(width, Some(VideoRangeType::Sdr)),
+                audio_stream("ac3", 6),
+                &[TranscodeReason::SubtitleCodecNotSupported(
+                    "pgssub".to_string(),
+                )],
+            )
+        };
+        let plain = |width, reasons: &[TranscodeReason]| {
+            source_with_reasons(
+                video_stream(width, Some(VideoRangeType::Sdr)),
+                audio_stream("ac3", 6),
+                reasons,
+            )
+        };
+        assert!(
+            rank(&burn_in(1920)) > rank(&plain(1280, &[])),
+            "the 720p source only plays without the subtitle because it lacks it"
+        );
+        assert!(rank(&plain(1920, &[])) > rank(&burn_in(1920)));
+        assert!(
+            rank(&plain(
+                1920,
+                &[TranscodeReason::AudioCodecNotSupported(
+                    "truehd".to_string()
+                )]
+            )) > rank(&burn_in(1920)),
+            "converting the audio is cheaper than burning in a subtitle"
+        );
+        let mut needs_video_reencode = burn_in(1920);
+        needs_video_reencode
+            .transcoding_reasons
+            .insert(TranscodeReason::VideoCodecNotSupported("vc1".to_string()));
+        assert!(
+            rank(&plain(1280, &[])) > rank(&needs_video_reencode),
+            "a video re-encode the source needs anyway still ranks last"
+        );
+        let compat_rank = |source: &MediaSourceInfo| {
+            compat(source.capability_rank(None, &source.transcoding_reasons))
+        };
+        assert!(
+            compat_rank(&burn_in(1920)) < compat_rank(&plain(1280, &[])),
+            "Compatibility still avoids the burn-in"
+        );
+    }
+
+    #[test]
+    fn a_source_needing_a_turned_off_step_ranks_last_in_every_mode() {
+        use crate::playback::decision::PlaybackPermissions;
+        let direct_play_720p = source_with_reasons(
+            video_stream(1280, Some(VideoRangeType::Sdr)),
+            audio_stream("aac", 2),
+            &[],
+        );
+        let needs = |reason: TranscodeReason| {
+            source_with_reasons(
+                video_stream(3840, Some(VideoRangeType::Sdr)),
+                audio_stream("aac", 2),
+                &[reason],
+            )
+        };
+        let remux = needs(TranscodeReason::ContainerNotSupported("mkv".to_string()));
+        let audio = needs(TranscodeReason::AudioCodecNotSupported(
+            "truehd".to_string(),
+        ));
+        let video = needs(TranscodeReason::VideoCodecNotSupported("vc1".to_string()));
+        let burn_in = needs(TranscodeReason::SubtitleCodecNotSupported(
+            "pgssub".to_string(),
+        ));
+        // Without a device profile there are no reasons to work out, so the
+        // fixtures carry theirs and are judged on them directly, as `assess`
+        // does with the reasons it works out.
+        let rank = |source: &MediaSourceInfo,
+                    permissions: PlaybackPermissions,
+                    mode| {
+            let mut rank = source.capability_rank(None, &source.transcoding_reasons);
+            rank.forbidden = permissions.forbid(&source.transcoding_reasons);
+            rank.sort_key(mode)
+        };
+        let all = PlaybackPermissions::default();
+        let no_remuxing = PlaybackPermissions {
+            remuxing: false,
+            ..all
+        };
+        let no_audio = PlaybackPermissions {
+            audio_transcoding: false,
+            ..all
+        };
+        let no_video = PlaybackPermissions {
+            video_transcoding: false,
+            ..all
+        };
+        for mode in [
+            SortMediaSourcesMode::Best,
+            SortMediaSourcesMode::Quality,
+            SortMediaSourcesMode::Compatibility,
+            SortMediaSourcesMode::AddonOrder,
+        ] {
+            for (source, permissions) in [
+                (&remux, no_remuxing),
+                (&audio, no_audio),
+                (&video, no_video),
+            ] {
+                assert!(
+                    rank(&direct_play_720p, permissions, mode)
+                        > rank(source, permissions, mode),
+                    "mode={mode:?} permissions={permissions:?}"
+                );
+            }
+        }
+        // Allowed steps still win on resolution in Best, and a burn-in
+        // needs nothing turned on: playback leaves the subtitle out.
+        let best = SortMediaSourcesMode::Best;
+        assert!(rank(&remux, all, best) > rank(&direct_play_720p, all, best));
+        assert!(
+            rank(&audio, no_remuxing, best)
+                > rank(&direct_play_720p, no_remuxing, best)
+        );
+        assert!(
+            rank(&burn_in, no_video, best) > rank(&direct_play_720p, no_video, best)
+        );
+    }
+
+    #[test]
     fn best_mode_still_ranks_a_real_transcode_below_direct_play_and_direct_stream() {
         let direct_stream = source_with_reasons(
             video_stream(1920, Some(VideoRangeType::Sdr)),
@@ -3094,6 +3328,7 @@ mod tests {
         );
         let profile = streamyfin_mpv_profile();
         let ranking = SourceRankingContext {
+            permissions: Default::default(),
             mode: SortMediaSourcesMode::Compatibility,
             device_profile: Some(&profile),
             is_4k_capable: true,
@@ -3416,6 +3651,7 @@ mod tests {
         source.bitrate = Some(50_000_000);
 
         let assessment = super::SourceRankingContext {
+            permissions: Default::default(),
             mode: SortMediaSourcesMode::Best,
             device_profile: Some(&profile),
             is_4k_capable: false,
@@ -3456,6 +3692,7 @@ mod tests {
         source.bitrate = Some(50_000_000);
 
         let assessment = super::SourceRankingContext {
+            permissions: Default::default(),
             mode: SortMediaSourcesMode::Best,
             device_profile: Some(&profile),
             is_4k_capable: false,
@@ -3874,18 +4111,27 @@ mod tests {
         cached
             .transcoding_reasons
             .insert(TranscodeReason::VideoCodecNotSupported("test".to_string()));
-        let uncached = with_release(source(), "Movie.2160p.BDRemux.mkv", 90_000_000);
-        let mut explicitly_uncached = uncached.clone();
-        explicitly_uncached
-            .remux
-            .as_mut()
-            .unwrap()
-            .provider_info = serde_json::to_value(crate::stream::StreamInfo {
-            filename: Some("Movie.2160p.BDRemux.mkv".to_string()),
-            service_cached: Some(false),
-            ..Default::default()
-        })
-        .ok();
+        // A debrid stream whose cache state is unknown, and one known to be
+        // uncached. (A stream with no service at all is a direct link, which
+        // counts as ready.)
+        let debrid = |service_cached| {
+            let mut source =
+                with_release(source(), "Movie.2160p.BDRemux.mkv", 90_000_000);
+            source
+                .remux
+                .as_mut()
+                .unwrap()
+                .provider_info = serde_json::to_value(crate::stream::StreamInfo {
+                filename: Some("Movie.2160p.BDRemux.mkv".to_string()),
+                service_id: Some("realdebrid".to_string()),
+                service_cached,
+                ..Default::default()
+            })
+            .ok();
+            source
+        };
+        let uncached = debrid(None);
+        let explicitly_uncached = debrid(Some(false));
 
         let cached_rank = cached.capability_rank(None, &cached.transcoding_reasons);
         for other in [&uncached, &explicitly_uncached] {
@@ -4123,6 +4369,7 @@ mod tests {
             |mode: SortMediaSourcesMode,
              mut sources: Vec<(&'static str, MediaSourceInfo)>| {
                 let ranking = SourceRankingContext {
+                    permissions: Default::default(),
                     mode,
                     device_profile: Some(&profile),
                     is_4k_capable: true,
@@ -4317,6 +4564,7 @@ mod tests {
 
         let profile = jellyfin_web_real_profile();
         let ranking = SourceRankingContext {
+            permissions: Default::default(),
             mode: SortMediaSourcesMode::Best,
             device_profile: Some(&profile),
             is_4k_capable: true,
@@ -4340,7 +4588,13 @@ mod tests {
         assert_eq!(actual_order, expected_order);
 
         assert!(
-            ranked[0]
+            ranked[..2]
+                .iter()
+                .all(|(_, name, _, _)| name == "Jellio"),
+            "the direct links play at once, like a cache hit"
+        );
+        assert!(
+            ranked[2]
                 .1
                 .contains("3.2 Mbps"),
             "the confirmed cached source must rank before better uncached sources"
@@ -4415,6 +4669,7 @@ mod tests {
 
         let profile = jellyfin_web_real_profile();
         let ranking = SourceRankingContext {
+            permissions: Default::default(),
             mode: SortMediaSourcesMode::AddonOrder,
             device_profile: Some(&profile),
             is_4k_capable: true,

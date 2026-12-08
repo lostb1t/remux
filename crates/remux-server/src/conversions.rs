@@ -1004,6 +1004,7 @@ mod tests {
             ..Default::default()
         };
         let ranking = SourceRankingContext {
+            permissions: Default::default(),
             mode: SortMediaSourcesMode::Best,
             device_profile: Some(&profile),
             is_4k_capable: false,

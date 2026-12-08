@@ -226,6 +226,8 @@ struct SourceSelection {
     saved_languages: remux_sdks::remux::RememberedLanguages,
     /// The user's bitrate limit, which caps any device's.
     bitrate_limit: Option<i64>,
+    /// The server's and user's remuxing and transcoding settings.
+    permissions: PlaybackPermissions,
     /// The item's series and season, when it is an episode.
     series_id: Option<Uuid>,
     season_id: Option<Uuid>,
@@ -245,6 +247,7 @@ impl SourceSelection {
         item_language: Option<String>,
         probe_cfg: &api::ServerConfiguration,
         subtitle_mode: remux_sdks::remux::EmbeddedSubtitleHandling,
+        permissions: PlaybackPermissions,
     ) -> Self {
         let db = &ctx.db;
         let item = db::Media::get_by_id(db, &id)
@@ -299,6 +302,7 @@ impl SourceSelection {
             saved_subtitle,
             saved_languages,
             bitrate_limit: user.bitrate_limit(),
+            permissions,
             series_id,
             season_id,
             binge_group,
@@ -357,6 +361,7 @@ impl SourceSelection {
     ) -> Option<SourceRankingContext<'a>> {
         (self.sort_mode != remux_sdks::remux::SortMediaSourcesMode::Disabled).then(
             || SourceRankingContext {
+                permissions: self.permissions,
                 mode: self.sort_mode,
                 device_profile,
                 is_4k_capable,
@@ -626,6 +631,7 @@ async fn items_playbackinfo_inner(
         selected_source_language.clone(),
         &probe_cfg,
         subtitle_mode,
+        playback_permissions,
     )
     .await;
     let mut service = selection.service(&state.ctx, id, media_source_id);
@@ -1473,6 +1479,7 @@ async fn download_source(
         encoding_cfg
             .subtitle_mode
             .unwrap_or_default(),
+        PlaybackPermissions::for_user(&encoding_cfg, Some(user)),
     )
     .await;
     let mut service = selection.service(ctx, id, None);
@@ -2532,7 +2539,16 @@ mod tests {
         let movie = insert_test_source(ctx).await;
         let cfg = crate::api::ServerConfiguration::default();
         let load = async |user: &db::User, id| {
-            SourceSelection::load(ctx, user, id, None, &cfg, Default::default()).await
+            SourceSelection::load(
+                ctx,
+                user,
+                id,
+                None,
+                &cfg,
+                Default::default(),
+                Default::default(),
+            )
+            .await
         };
         let release = Release {
             binge_group: Some("addon|1080p|GROUP".into()),

@@ -2704,6 +2704,10 @@ async fn item_for_user(
                 .parsed_device_profile(),
         );
     let ranking_ctx = SourceRankingContext {
+        permissions: crate::playback::decision::PlaybackPermissions::for_user(
+            &encoding_cfg,
+            Some(&session.user),
+        ),
         mode: server_config
             .sort_media_sources
             .unwrap_or_default(),
@@ -3238,6 +3242,7 @@ async fn item_for_user(
     {
         if let Some(device_profile) = persisted_device_profile.as_ref() {
             let ranking = SourceRankingContext {
+                permissions: ranking_ctx.permissions,
                 mode: server_config
                     .sort_media_sources
                     .unwrap_or_default(),

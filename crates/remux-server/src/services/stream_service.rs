@@ -2409,6 +2409,7 @@ mod tests {
             continuation: Default::default(),
         };
         let ranking = SourceRankingContext {
+            permissions: Default::default(),
             mode: remux_sdks::remux::SortMediaSourcesMode::Compatibility,
             device_profile: None,
             is_4k_capable: true,
@@ -2478,6 +2479,7 @@ mod tests {
             continuation: Default::default(),
         };
         let ranking = SourceRankingContext {
+            permissions: Default::default(),
             mode: remux_sdks::remux::SortMediaSourcesMode::Compatibility,
             device_profile: None,
             is_4k_capable: true,
@@ -2553,6 +2555,7 @@ mod tests {
             continuation: Default::default(),
         };
         let ranking = SourceRankingContext {
+            permissions: Default::default(),
             mode: remux_sdks::remux::SortMediaSourcesMode::Compatibility,
             device_profile: None,
             is_4k_capable: true,
@@ -2625,6 +2628,7 @@ mod tests {
             user_id: None,
         });
         let ranking = SourceRankingContext {
+            permissions: Default::default(),
             mode: Default::default(),
             device_profile: None,
             is_4k_capable: true,
@@ -2666,6 +2670,7 @@ mod tests {
             "sorting enabled puts the ranking winner first"
         );
         let addon_order = SourceRankingContext {
+            permissions: Default::default(),
             mode: remux_sdks::remux::SortMediaSourcesMode::AddonOrder,
             ..ranking
         };
@@ -2725,6 +2730,7 @@ mod tests {
             "BBBB",
         );
         let ranking = SourceRankingContext {
+            permissions: Default::default(),
             mode: remux_sdks::remux::SortMediaSourcesMode::Best,
             device_profile: None,
             is_4k_capable: true,
@@ -2771,6 +2777,7 @@ mod tests {
             "the season's torrent wins among sources that play alike"
         );
         let addon_order = SourceRankingContext {
+            permissions: Default::default(),
             mode: remux_sdks::remux::SortMediaSourcesMode::AddonOrder,
             ..ranking
         };
@@ -2780,6 +2787,7 @@ mod tests {
             "addon order also keeps the season's torrent"
         );
         let quality = SourceRankingContext {
+            permissions: Default::default(),
             mode: remux_sdks::remux::SortMediaSourcesMode::Quality,
             ..ranking
         };
