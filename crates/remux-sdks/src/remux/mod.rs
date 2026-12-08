@@ -1,4 +1,5 @@
 pub mod codecs;
+pub mod discover_catalog;
 pub mod metadata_language;
 pub mod provider_ids;
 pub mod tmdb_lookup;
@@ -6,6 +7,7 @@ pub use codecs::{
     AudioCodec, AudioContainer, CodecProfileType, DlnaProfileType, SubtitleCodec,
     TranscodingProtocol, VideoCodec, VideoContainer,
 };
+pub use discover_catalog::*;
 pub use metadata_language::{InvalidMetadataLanguage, MetadataLanguage};
 pub use provider_ids::{AnyProviderIds, ExternalIdProvider};
 pub use tmdb_lookup::*;
@@ -488,6 +490,8 @@ pub struct AddonCatalogDto {
     /// is kept in sync on every library refresh.
     #[serde(default)]
     pub collection: bool,
+    /// Days of the year the catalog is in season; `None` is all year.
+    pub window: Option<YearlyWindow>,
 }
 
 /// Per-catalog settings update — one entry in `POST /addons/{id}/catalogs`.
@@ -504,6 +508,8 @@ pub struct UpdateAddonCatalogRequest {
     /// Keep a manual collection in sync with this catalog. `None` keeps the
     /// current setting.
     pub collection: Option<bool>,
+    /// Days of the year the catalog is in season; `None` is all year.
+    pub window: Option<YearlyWindow>,
 }
 
 fn deserialize_optional<'de, D, T>(d: D) -> Result<Option<T>, D::Error>

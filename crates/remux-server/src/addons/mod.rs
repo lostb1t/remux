@@ -67,8 +67,6 @@ pub struct CatalogInfo {
     pub collection_media_kind: Option<db::CollectionMediaKind>,
     /// The MediaKind of items this specific catalog yields.
     pub media_kind: Option<db::MediaKind>,
-    /// Days of the year the catalog is in season; `None` is all year.
-    pub window: Option<catalog_window::YearlyWindow>,
 }
 
 impl CatalogInfo {
@@ -83,7 +81,6 @@ impl CatalogInfo {
             default_max_items: None,
             collection_media_kind: None,
             media_kind: None,
-            window: None,
         }
     }
 }
@@ -1403,7 +1400,7 @@ impl AddonRuntime {
                     name: info.name,
                     media_kind: info.media_kind,
                     collection_media_kind: info.collection_media_kind,
-                    window: info.window,
+                    window: state.and_then(|s| s.window),
                 }
             })
             .collect())

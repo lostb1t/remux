@@ -1634,10 +1634,17 @@ mod tests {
             name: "tmdb-discover".to_string(),
             preset: AddonPresetRef {
                 kind: "tmdb".to_string(),
-                config: serde_json::json!({ "discover_catalogs": [
-                    {"id": "now", "name": "Now", "kind": "movie", "with_keywords": "1", "window": around},
-                    {"id": "later", "name": "Later", "kind": "movie", "with_keywords": "2", "window": away},
-                ]})
+                // The window is a catalog setting, like the cap.
+                config: serde_json::json!({
+                    "discover_catalogs": [
+                        {"id": "now", "name": "Now", "kind": "movie", "with_keywords": "1"},
+                        {"id": "later", "name": "Later", "kind": "movie", "with_keywords": "2"},
+                    ],
+                    "catalogs": {
+                        "discover:now": {"enabled": true, "max_items": null, "window": around},
+                        "discover:later": {"enabled": true, "max_items": null, "window": away},
+                    },
+                })
                 .into(),
             },
             resources: vec![ResourceType::Catalog],

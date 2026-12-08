@@ -62,8 +62,8 @@ impl AddonPreset for TmdbPreset {
                 id: discover::CFG_KEY.to_string(),
                 name: "Discover catalogs".to_string(),
                 description: Some(
-                    "Catalogs built from TMDB discover queries, e.g. Christmas movies \
-                     in December. Stored as a JSON array, which the JSON tab edits as text."
+                    "Custom catalogs built from TMDB discover queries. Added and edited \
+                     in the addon's catalog table."
                         .to_string(),
                 ),
                 required: false,
@@ -474,7 +474,7 @@ impl CatalogAddon for TmdbCatalogs {
         let defined = self
             .discover
             .iter()
-            .map(discover::DiscoverCatalog::catalog_info);
+            .map(discover::catalog_info);
         Ok(TMDB_CATALOGS
             .iter()
             .map(|c| CatalogInfo {
@@ -511,14 +511,13 @@ impl CatalogAddon for TmdbCatalogs {
             &ctx.config
                 .tmdb_base_url,
         )?;
-        Ok(Some(
-            def.stream(
-                client,
-                ctx.db
-                    .clone(),
-                chrono::Local::now().date_naive(),
-            ),
-        ))
+        Ok(Some(discover::stream(
+            def,
+            client,
+            ctx.db
+                .clone(),
+            chrono::Local::now().date_naive(),
+        )))
     }
 
     async fn catalog_stream(

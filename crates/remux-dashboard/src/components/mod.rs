@@ -14,7 +14,7 @@ pub mod tasks;
 
 pub use button::{Button, ButtonVariant};
 pub use card::Card;
-pub use discover_catalogs::DiscoverCatalogsField;
+pub use discover_catalogs::{DiscoverCatalogModal, WindowModal};
 pub use drag_and_drop_list::DragAndDropList;
 pub use filters::{CollectionRuleEditor, FilterRuleEditor, TagChipInput};
 pub use form::{FormActions, FormGroup, Switch, ToggleRow};

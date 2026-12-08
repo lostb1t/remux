@@ -464,7 +464,6 @@ impl CatalogAddon for OpendalAddon {
                     .parse()
                     .ok(),
             },
-            window: None,
         }])
     }
 
