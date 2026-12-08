@@ -36,6 +36,7 @@ pub mod stream_group;
 pub mod subtitles;
 pub mod system;
 pub mod tasks;
+pub mod tmdb;
 pub mod users;
 pub mod webhooks;
 

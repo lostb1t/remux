@@ -1,12 +1,14 @@
 pub mod codecs;
 pub mod metadata_language;
 pub mod provider_ids;
+pub mod tmdb_lookup;
 pub use codecs::{
     AudioCodec, AudioContainer, CodecProfileType, DlnaProfileType, SubtitleCodec,
     TranscodingProtocol, VideoCodec, VideoContainer,
 };
 pub use metadata_language::{InvalidMetadataLanguage, MetadataLanguage};
 pub use provider_ids::{AnyProviderIds, ExternalIdProvider};
+pub use tmdb_lookup::*;
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use http::{HeaderValue, Method};
@@ -318,6 +320,9 @@ pub enum AddonOptionType {
     },
     /// Repeatable input — e.g. multiple Deezer playlist IDs on one addon.
     StringList,
+    /// TMDB discover catalog definitions, stored as JSON text like
+    /// `Textarea` and edited with a form in the dashboard.
+    DiscoverCatalogs,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
