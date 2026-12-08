@@ -2,4 +2,8 @@
 # The bundled SQLite clamps `PRAGMA mmap_size` to SQLITE_MAX_MMAP_SIZE, which
 # defaults to 2 GB. Raise the ceiling (1 TiB) so `sqlite_mmap_size` can cover
 # a large database; SQLite never maps more than the file's size.
-LIBSQLITE3_FLAGS = "-DSQLITE_MAX_MMAP_SIZE=1099511627776"
+#
+# SQLITE_DEFAULT_MEMSTATUS=0: nothing reads SQLite's memory statistics, and
+# keeping them takes a process-wide mutex on every SQLite malloc and free, so
+# concurrent queries that build temp b-trees serialize on it.
+LIBSQLITE3_FLAGS = "-DSQLITE_MAX_MMAP_SIZE=1099511627776 -DSQLITE_DEFAULT_MEMSTATUS=0"
