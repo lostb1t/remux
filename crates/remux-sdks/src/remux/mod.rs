@@ -8125,6 +8125,185 @@ impl Endpoint for SetUserAddons {
     }
 }
 
+/// A user's connection to one enabled tracker addon (#207), as listed by
+/// `GET /remux/users/{id}/trackers`. Addons the user has not connected are
+/// listed too, as `Disconnected`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackerConnection {
+    pub addon_id: Uuid,
+    pub name: String,
+    /// `token`, `oauth_device_code` or `oauth_redirect`.
+    pub auth_flow: String,
+    /// For `token`: the form to fill in, sent back keyed by field id.
+    #[serde(default)]
+    pub connect_fields: Vec<AddonOption>,
+    pub status: TrackerStatus,
+    pub last_success_at: Option<NaiveDateTime>,
+    pub last_error_at: Option<NaiveDateTime>,
+    pub last_error: Option<String>,
+    /// Event kinds such as `mark_played`.
+    #[serde(default)]
+    pub supported_events: Vec<String>,
+    #[serde(default)]
+    pub event_filters: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrackerStatus {
+    #[default]
+    Disconnected,
+    Connected,
+    Error,
+    AuthExpired,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackerDeviceCode {
+    pub verification_url: String,
+    pub user_code: String,
+    pub poll_token: String,
+    /// Seconds. Poll no faster than this.
+    pub interval: u64,
+    /// Seconds until the code expires.
+    pub expires_in: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrackerDevicePollStatus {
+    Pending,
+    Denied,
+    Connected,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrackerDevicePoll {
+    pub status: TrackerDevicePollStatus,
+    pub connection: Option<TrackerConnection>,
+}
+
+#[derive(Debug, Clone)]
+pub struct GetUserTrackers {
+    pub user_id: Uuid,
+}
+
+impl Endpoint for GetUserTrackers {
+    type Output = Vec<TrackerConnection>;
+    fn path(&self) -> String {
+        format!("/remux/users/{}/trackers", self.user_id)
+    }
+}
+
+/// Connects a tracker that signs in with a pasted token. `fields` holds its
+/// `connectFields`, keyed by id.
+#[derive(Debug, Clone)]
+pub struct ConnectTrackerWithToken {
+    pub user_id: Uuid,
+    pub addon_id: Uuid,
+    pub fields: serde_json::Value,
+}
+
+impl Endpoint for ConnectTrackerWithToken {
+    type Output = TrackerConnection;
+    fn path(&self) -> String {
+        format!(
+            "/remux/users/{}/trackers/{}/token",
+            self.user_id, self.addon_id
+        )
+    }
+    fn method(&self) -> Method {
+        Method::POST
+    }
+    fn body(&self) -> Body {
+        Body::Json(
+            self.fields
+                .clone(),
+        )
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct BeginTrackerDeviceCode {
+    pub user_id: Uuid,
+    pub addon_id: Uuid,
+}
+
+impl Endpoint for BeginTrackerDeviceCode {
+    type Output = TrackerDeviceCode;
+    fn path(&self) -> String {
+        format!(
+            "/remux/users/{}/trackers/{}/device",
+            self.user_id, self.addon_id
+        )
+    }
+    fn method(&self) -> Method {
+        Method::POST
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PollTrackerDeviceCode {
+    pub user_id: Uuid,
+    pub addon_id: Uuid,
+    pub poll_token: String,
+}
+
+impl Endpoint for PollTrackerDeviceCode {
+    type Output = TrackerDevicePoll;
+    fn path(&self) -> String {
+        format!(
+            "/remux/users/{}/trackers/{}/device/poll",
+            self.user_id, self.addon_id
+        )
+    }
+    fn method(&self) -> Method {
+        Method::POST
+    }
+    fn body(&self) -> Body {
+        Body::Json(serde_json::json!({ "pollToken": self.poll_token }))
+    }
+}
+
+/// Chooses which events a connection is sent.
+#[derive(Debug, Clone)]
+pub struct SetTrackerEvents {
+    pub user_id: Uuid,
+    pub addon_id: Uuid,
+    pub event_filters: Vec<String>,
+}
+
+impl Endpoint for SetTrackerEvents {
+    type Output = TrackerConnection;
+    fn path(&self) -> String {
+        format!("/remux/users/{}/trackers/{}", self.user_id, self.addon_id)
+    }
+    fn method(&self) -> Method {
+        Method::PUT
+    }
+    fn body(&self) -> Body {
+        Body::Json(serde_json::json!({ "eventFilters": self.event_filters }))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DisconnectTracker {
+    pub user_id: Uuid,
+    pub addon_id: Uuid,
+}
+
+impl Endpoint for DisconnectTracker {
+    type Output = ();
+    fn path(&self) -> String {
+        format!("/remux/users/{}/trackers/{}", self.user_id, self.addon_id)
+    }
+    fn method(&self) -> Method {
+        Method::DELETE
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StreamResolution {

@@ -637,6 +637,11 @@ mod tests {
         let dto: MediaTrackerConnectionDto = resp.json();
         assert_eq!(dto.status, MediaTrackerStatus::Connected);
         assert_eq!(dto.event_filters, vec![MediaTrackerEventKind::MarkPlayed]);
+        // The dashboard reads the same answer through the SDK.
+        let read: remux_sdks::remux::TrackerConnection = resp.json();
+        assert_eq!(read.status, remux_sdks::remux::TrackerStatus::Connected);
+        assert_eq!(read.event_filters, vec!["mark_played"]);
+        assert_eq!(read.connect_fields[0].id, "token");
 
         server
             .put(&format!("/remux/users/{uid}/trackers/{addon_id}"))
@@ -802,6 +807,8 @@ mod tests {
         resp.assert_status_ok();
         let start: DeviceAuthStartDto = resp.json();
         assert_eq!(start.user_code, "ABCD");
+        let read: remux_sdks::remux::TrackerDeviceCode = resp.json();
+        assert_eq!(read.poll_token, start.poll_token);
         assert_eq!(start.interval, 5);
 
         let resp = server
@@ -814,6 +821,12 @@ mod tests {
         resp.assert_status_ok();
         let poll: DeviceAuthPollDto = resp.json();
         assert_eq!(poll.status, DeviceAuthPollStatus::Connected);
+        let read: remux_sdks::remux::TrackerDevicePoll = resp.json();
+        assert_eq!(
+            read.connection
+                .map(|c| c.status),
+            Some(remux_sdks::remux::TrackerStatus::Connected)
+        );
         assert_eq!(
             poll.connection
                 .unwrap()
