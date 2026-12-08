@@ -476,7 +476,8 @@ mod tests {
     async fn trakt(ctx: &AppContext, server: &MockServer) -> Uuid {
         let addon = TraktAddon::new(
             "cid".into(),
-            "secret".into(),
+            Some("secret".into()),
+            &server.base_url(),
             &server.base_url(),
             remux_sdks::SharedRateLimit::new(),
         )

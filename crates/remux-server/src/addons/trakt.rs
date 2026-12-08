@@ -83,8 +83,12 @@ impl AddonPreset for TraktPreset {
                 AddonOption {
                     id: "client_secret".to_string(),
                     name: "Client secret".to_string(),
-                    description: None,
-                    required: true,
+                    description: Some(
+                        "Only if your Trakt app has one. Apps created since \
+                         October 2026 don't, and work without it."
+                            .to_string(),
+                    ),
+                    required: false,
                     default: None,
                     kind: AddonOptionType::Password,
                 },
@@ -105,10 +109,16 @@ impl AddonPreset for TraktPreset {
                 .map(str::to_string)
                 .ok_or_else(|| anyhow!("trakt: {key} is required"))
         };
+        let client_secret = cfg["client_secret"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let addon = Arc::new(TraktAddon::new(
             field("client_id")?,
-            field("client_secret")?,
+            client_secret,
             trakt::API_URL,
+            trakt::AUTH_URL,
             crate::common::addon_rate_limit(addon_id),
         )?);
         Ok(AddonCapabilities {
@@ -162,7 +172,8 @@ impl From<trakt::TraktToken> for TraktCredentials {
 
 pub struct TraktAddon {
     client_id: String,
-    client_secret: String,
+    /// `None` for apps Trakt issued without one (new apps since 2026-10).
+    client_secret: Option<String>,
     /// `/sync` and `/users` reads: retried, and parked by the app's shared
     /// 429 cooldown.
     client: RestClient<TraktAuth>,
@@ -173,15 +184,17 @@ pub struct TraktAddon {
 impl TraktAddon {
     /// `rate_limit` is shared by every user of one Trakt app, since Trakt
     /// limits per app: a 429 for one user parks the others' calls too.
+    /// `auth_url` serves the `/oauth` calls, `api_url` everything else.
     pub fn new(
         client_id: String,
-        client_secret: String,
-        base_url: &str,
+        client_secret: Option<String>,
+        api_url: &str,
+        auth_url: &str,
         rate_limit: remux_sdks::SharedRateLimit,
     ) -> Result<Self> {
-        let client = trakt::trakt_client(&client_id, base_url)?
+        let client = trakt::trakt_client(&client_id, api_url)?
             .with_shared_rate_limit(rate_limit);
-        let oauth = trakt::trakt_oauth_client(&client_id, base_url)?;
+        let oauth = trakt::trakt_oauth_client(&client_id, auth_url)?;
         Ok(Self {
             client_id,
             client_secret,
@@ -375,13 +388,42 @@ fn map_err(err: ClientError) -> MediaTrackerError {
         }
         // Trakt answers 403 for an unknown client id and 423 for a locked account.
         ClientError::Http {
-            status: 403 | 423, ..
-        } => MediaTrackerError::reauth("Trakt refused this account or app"),
-        ClientError::Http { status, .. } => {
-            MediaTrackerError::permanent(format!("Trakt returned {status}"))
-        }
+            status: 403 | 423,
+            body,
+            ..
+        } => MediaTrackerError::reauth(with_oauth_error(
+            "Trakt refused this account or app".to_string(),
+            body.as_ref(),
+        )),
+        ClientError::Http { status, body, .. } => MediaTrackerError::permanent(
+            with_oauth_error(format!("Trakt returned {status}"), body.as_ref()),
+        ),
         ClientError::Transport(e) => MediaTrackerError::retryable(e.to_string()),
         other => MediaTrackerError::permanent(other.to_string()),
+    }
+}
+
+/// Appends the `error_description` (else `error`) of an OAuth error body,
+/// such as `invalid_grant: session not found`, so the connection's last error
+/// says what Trakt objected to. Other bodies are left out: they may echo
+/// request data.
+fn with_oauth_error(
+    message: String,
+    body: Option<&remux_utils::Secret<String>>,
+) -> String {
+    #[derive(Deserialize)]
+    struct OAuthError {
+        error: String,
+        error_description: Option<String>,
+    }
+    let Some(err) =
+        body.and_then(|b| serde_json::from_str::<OAuthError>(b.expose()).ok())
+    else {
+        return message;
+    };
+    match err.error_description {
+        Some(desc) if !desc.is_empty() => format!("{message}: {}: {desc}", err.error),
+        _ => format!("{message}: {}", err.error),
     }
 }
 
@@ -540,7 +582,7 @@ impl MediaTrackerAddon for TraktAddon {
             )),
             // Slowing down is the caller's job: it already polls at `interval`.
             Err(ClientError::RateLimited { .. }) => Ok(DeviceAuthPoll::Pending),
-            Err(ClientError::Http { status, .. }) => {
+            Err(e @ ClientError::Http { status, .. }) => {
                 match trakt::DevicePollStatus::from_status(status) {
                     Some(
                         trakt::DevicePollStatus::Pending
@@ -549,12 +591,9 @@ impl MediaTrackerAddon for TraktAddon {
                     Some(trakt::DevicePollStatus::Rejected) => {
                         Ok(DeviceAuthPoll::Denied)
                     }
-                    None => Err(map_err(ClientError::Http {
-                        status,
-                        message: String::new(),
-                        endpoint: None,
-                        body: None,
-                    })),
+                    // Keeps Trakt's OAuth error, which says what is wrong
+                    // with the app (an unknown client id, say).
+                    None => Err(map_err(e)),
                 }
             }
             Err(e) => Err(map_err(e)),
@@ -585,9 +624,14 @@ impl MediaTrackerAddon for TraktAddon {
             // A refresh token Trakt no longer accepts answers 400/401: only
             // signing in again fixes that.
             .map_err(|e| match e {
-                ClientError::Http { status: 400, .. } => {
-                    MediaTrackerError::reauth("Trakt refused the refresh token")
-                }
+                ClientError::Http {
+                    status: 400,
+                    ref body,
+                    ..
+                } => MediaTrackerError::reauth(with_oauth_error(
+                    "Trakt refused the refresh token".to_string(),
+                    body.as_ref(),
+                )),
                 e => map_err(e),
             })?;
         Ok(TraktCredentials::from(token).store())
@@ -909,7 +953,8 @@ mod tests {
     fn addon(server: &MockServer) -> TraktAddon {
         TraktAddon::new(
             "cid".into(),
-            "secret".into(),
+            Some("secret".into()),
+            &server.base_url(),
             &server.base_url(),
             remux_sdks::SharedRateLimit::new(),
         )
@@ -936,13 +981,28 @@ mod tests {
     }
 
     #[test]
-    fn the_preset_needs_both_app_credentials() {
+    fn the_preset_needs_a_client_id_and_takes_a_secret_only_if_there_is_one() {
         let config = crate::Config::default();
-        assert!(
-            TraktPreset
-                .from_cfg(Uuid::nil(), &json!({ "client_id": "cid" }), &config)
-                .is_err()
-        );
+        for cfg in [json!({}), json!({ "client_id": "", "client_secret": "s" })] {
+            assert!(
+                TraktPreset
+                    .from_cfg(Uuid::nil(), &cfg, &config)
+                    .is_err(),
+                "{cfg}"
+            );
+        }
+        // Trakt stopped issuing secrets to new apps in October 2026.
+        for cfg in [
+            json!({ "client_id": "cid" }),
+            json!({ "client_id": "cid", "client_secret": "" }),
+        ] {
+            assert!(
+                TraktPreset
+                    .from_cfg(Uuid::nil(), &cfg, &config)
+                    .is_ok(),
+                "{cfg}"
+            );
+        }
         let caps = TraktPreset
             .from_cfg(
                 Uuid::nil(),
@@ -1039,6 +1099,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_app_without_a_secret_connects_without_sending_one() {
+        let server = MockServer::start();
+        // `json_body` matches the whole body: a `client_secret` key fails it.
+        let mock = server.mock(|when, then| {
+            when.method(POST)
+                .path("/oauth/device/token")
+                .json_body(json!({ "code": "dev", "client_id": "cid" }));
+            then.status(200)
+                .json_body(json!({
+                    "access_token": "at", "token_type": "bearer",
+                    "expires_in": 604800, "refresh_token": "rt",
+                    "scope": "public", "created_at": 1_700_000_000
+                }));
+        });
+        let addon = TraktAddon::new(
+            "cid".into(),
+            None,
+            &server.base_url(),
+            &server.base_url(),
+            remux_sdks::SharedRateLimit::new(),
+        )
+        .unwrap();
+
+        let poll = addon
+            .poll_device_auth("dev", &ctx())
+            .await
+            .unwrap();
+
+        mock.assert();
+        assert!(matches!(poll, DeviceAuthPoll::Approved(_)));
+    }
+
+    #[tokio::test]
+    async fn an_unexpected_poll_answer_keeps_trakts_reason() {
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.path("/oauth/device/token");
+            then.status(403)
+                .json_body(json!({
+                    "error": "invalid_client",
+                    "error_description": "client not found"
+                }));
+        });
+
+        let err = addon(&server)
+            .poll_device_auth("dev", &ctx())
+            .await
+            .err()
+            .unwrap();
+
+        assert!(
+            err.to_string()
+                .contains("invalid_client: client not found"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
     async fn a_slow_down_poll_is_pending_at_once_and_sent_once() {
         let server = MockServer::start();
         let mock = server.mock(|when, then| {
@@ -1115,6 +1233,33 @@ mod tests {
             .unwrap_err();
 
         assert!(err.requires_reauth(), "{err}");
+    }
+
+    /// Trakt's answer for a refresh token issued before its sign-in moved to
+    /// auth.trakt.tv: the user has to sign in once more.
+    #[tokio::test]
+    async fn a_refused_refresh_says_what_trakt_objected_to() {
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.path("/oauth/token");
+            then.status(400)
+                .json_body(json!({
+                    "error": "invalid_grant",
+                    "error_description": "session not found"
+                }));
+        });
+
+        let err = addon(&server)
+            .refresh(&creds(0), &ctx())
+            .await
+            .unwrap_err();
+
+        assert!(err.requires_reauth(), "{err}");
+        assert!(
+            err.to_string()
+                .contains("invalid_grant: session not found"),
+            "{err}"
+        );
     }
 
     #[tokio::test]
