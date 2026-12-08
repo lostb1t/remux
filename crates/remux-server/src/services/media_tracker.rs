@@ -15,7 +15,7 @@ use crate::{
     AppContext,
     addons::media_tracker::{
         MediaTrackerAddon, MediaTrackerCredentials, MediaTrackerCtx, MediaTrackerError,
-        MediaTrackerEvent, MediaTrackerEventKind, MediaTrackerTarget, RemoteWatch,
+        MediaTrackerEvent, MediaTrackerTarget, RemoteWatch,
     },
     db,
     signals::{Event, EventType, Subscriber, backoff_seconds},
@@ -865,12 +865,13 @@ impl MediaTrackerSubscriber {
 
         // A scrobble only means something while the item plays: one sent
         // minutes late would show it playing after it stopped. Only a
-        // retryable failure of a lasting change is tried again.
+        // retryable failure of a lasting change is tried again, and a finished
+        // stop is one: nothing else tells the tracker the item was watched.
         let playback = matches!(
-            kind,
-            MediaTrackerEventKind::PlaybackStart
-                | MediaTrackerEventKind::PlaybackProgress
-                | MediaTrackerEventKind::PlaybackStop
+            tracker_event,
+            MediaTrackerEvent::PlaybackStart { .. }
+                | MediaTrackerEvent::PlaybackProgress { .. }
+                | MediaTrackerEvent::PlaybackStop { played: false, .. }
         );
         let mut failed = Vec::new();
         for tracker in &wanted {
@@ -1865,6 +1866,7 @@ mod tests {
                 history_import: true,
                 supported_events: vec![
                     MediaTrackerEventKind::PlaybackStart,
+                    MediaTrackerEventKind::PlaybackStop,
                     MediaTrackerEventKind::MarkPlayed,
                 ],
                 ..Default::default()
@@ -1935,6 +1937,7 @@ mod tests {
             Default::default(),
             vec![
                 MediaTrackerEventKind::PlaybackStart,
+                MediaTrackerEventKind::PlaybackStop,
                 MediaTrackerEventKind::MarkPlayed,
             ],
         );
@@ -2081,7 +2084,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_failed_scrobble_is_recorded_and_dropped_but_a_mark_is_retried() {
+    async fn a_failed_scrobble_is_recorded_and_dropped_but_a_mark_or_finish_is_retried()
+    {
         let (_s, guard) = new_test_server()
             .await
             .unwrap();
@@ -2108,9 +2112,24 @@ mod tests {
             .deliver(uid, media.id, &MediaTrackerEvent::MarkPlayed, None)
             .await
             .unwrap();
+        let stop = |played| MediaTrackerEvent::PlaybackStop {
+            position_ticks: 0,
+            played,
+        };
+        let abandoned = sub
+            .deliver(uid, media.id, &stop(false), None)
+            .await
+            .unwrap();
+        let finished = sub
+            .deliver(uid, media.id, &stop(true), None)
+            .await
+            .unwrap();
 
         assert!(scrobble.is_empty(), "a late scrobble is worse than none");
+        assert!(abandoned.is_empty());
         assert_eq!(mark, vec![row.id], "a played mark is worth retrying");
+        // Nothing else tells the tracker a finished item was watched.
+        assert_eq!(finished, vec![row.id]);
         let stored = UserMediaTracker::get(&ctx.db, row.id)
             .await
             .unwrap()
