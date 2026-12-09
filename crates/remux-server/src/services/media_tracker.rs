@@ -171,6 +171,11 @@ async fn find_local_ids(
         .collect();
     matched.sort_unstable();
     matched.dedup();
+    // A series a catalog import left without its episodes has none to match.
+    for series in &matched {
+        crate::services::MediaResolveService::walk_deferred_children(*series, ctx)
+            .await;
+    }
     let by_number = db::Media::episode_ids_by_number(&ctx.db, &matched).await?;
     let mut series_ids = series_ids.into_iter();
 
