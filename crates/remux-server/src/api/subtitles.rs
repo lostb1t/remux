@@ -1653,50 +1653,12 @@ async fn subtitles_stream_inner(
                 .clone()
                 .unwrap_or_default();
             let dedup = SubtitleDedupSettings::from_config(&server_cfg);
-            // With dedup on, PlaybackInfo's embedded set depends on the add-on
-            // list, so it's needed up front; otherwise only for an external.
-            let mut subs = if dedup.enabled {
-                Some(
-                    crate::services::StreamService::subtitles_for_stream(
-                        &state.ctx,
-                        &mut item_media,
-                        source,
-                        true,
-                        Some(
-                            session
-                                .user
-                                .id,
-                        ),
-                    )
-                    .await,
-                )
-            } else {
-                None
-            };
-            // Only the embedded streams PlaybackInfo kept, dropped by the same
-            // two steps in the same order: add-on externals are numbered after
-            // those, not after every probed stream.
+            // Add-on externals are numbered after every probed stream, kept for
+            // the device or not, as PlaybackInfo numbers them.
             let embedded_indices: std::collections::HashSet<i64> = source
                 .probe_data
-                .clone()
-                .map(|mut probe| {
-                    probe
-                        .media_streams
-                        .retain(|s| {
-                            crate::device_profile::keeps_embedded_subtitle(
-                                s,
-                                device_profile.as_ref(),
-                                allow_subtitle_extraction,
-                                subtitle_mode,
-                            )
-                        });
-                    if let Some(ref subs) = subs {
-                        drop_unsupported_embedded_subtitles_with_external_match(
-                            &mut probe,
-                            subs,
-                            device_profile.as_ref(),
-                        );
-                    }
+                .as_ref()
+                .map(|probe| {
                     probe
                         .media_streams
                         .iter()
@@ -1726,23 +1688,18 @@ async fn subtitles_stream_inner(
             let i = stream_index - next_idx;
             // Only attempt external resolution if the index is not an embedded stream.
             if i >= 0 && !embedded_indices.contains(&stream_index) {
-                let subs = match subs.take() {
-                    Some(subs) => subs,
-                    None => {
-                        crate::services::StreamService::subtitles_for_stream(
-                            &state.ctx,
-                            &mut item_media,
-                            source,
-                            true,
-                            Some(
-                                session
-                                    .user
-                                    .id,
-                            ),
-                        )
-                        .await
-                    }
-                };
+                let subs = crate::services::StreamService::subtitles_for_stream(
+                    &state.ctx,
+                    &mut item_media,
+                    source,
+                    true,
+                    Some(
+                        session
+                            .user
+                            .id,
+                    ),
+                )
+                .await;
                 // Match append_external_subtitles' filtering exactly, or the
                 // index a client requests (from the menu it was shown) won't
                 // line up with this reconstructed list. That means resolving

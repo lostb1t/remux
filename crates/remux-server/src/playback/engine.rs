@@ -1378,9 +1378,10 @@ pub(crate) fn build_hls_args(params: &TranscodeParams) -> Vec<String> {
             args.extend(["-vf".into(), filter.clone()]);
         }
         if let Some(audio) = params.audio_track {
+            // `?`: an audio-only input (music) has no video to map.
             args.extend([
                 "-map".into(),
-                "0:v:0".into(),
+                "0:v:0?".into(),
                 "-map".into(),
                 audio.to_string(),
             ]);
@@ -2199,9 +2200,10 @@ pub(crate) fn build_progressive_args(
         // Text subtitles are delivered separately; mapping one into the mp4
         // output makes ffmpeg fail ("no encoder for codec none").
         if let Some(audio) = params.audio_track {
+            // `?`: an audio-only input (music) has no video to map.
             args.extend([
                 "-map".into(),
-                "0:v:0".into(),
+                "0:v:0?".into(),
                 "-map".into(),
                 audio.to_string(),
             ]);
@@ -2740,7 +2742,25 @@ mod tests {
             ..default_hls(PathBuf::from("/tmp/out"))
         });
 
-        assert_eq!(mapped_streams(&args), ["0:v:0", "0:a:0"]);
+        assert_eq!(mapped_streams(&args), ["0:v:0?", "0:a:0"]);
+    }
+
+    /// Music has no video stream: mapping the probed audio must not make
+    /// the video map mandatory, or ffmpeg fails on every audio-only input.
+    #[test]
+    fn mapping_audio_leaves_video_optional_for_audio_only_inputs() {
+        let audio = Some(InputTrack::nth_audio(0));
+        let hls = build_hls_args(&TranscodeParams {
+            audio_track: audio,
+            ..default_hls(PathBuf::from("/tmp/out"))
+        });
+        let progressive = build_progressive_args(&ProgressiveTranscodeParams {
+            audio_track: audio,
+            ..default_progressive()
+        });
+
+        assert_eq!(mapped_streams(&hls), ["0:v:0?", "0:a:0"]);
+        assert_eq!(mapped_streams(&progressive), ["0:v:0?", "0:a:0"]);
     }
 
     /// Without a probed audio track ffmpeg picks the streams; it must not
@@ -3852,7 +3872,7 @@ mod tests {
         });
 
         assert!(args_contains(&args, "-vf"));
-        assert_eq!(mapped_streams(&args), ["0:v:0", "0:a:1"]);
+        assert_eq!(mapped_streams(&args), ["0:v:0?", "0:a:1"]);
     }
 
     #[test]
@@ -5339,7 +5359,7 @@ mod tests {
         });
 
         assert!(args_contains(&args, "-vf"));
-        assert_eq!(mapped_streams(&args), ["0:v:0", "0:a:1"]);
+        assert_eq!(mapped_streams(&args), ["0:v:0?", "0:a:1"]);
     }
 
     #[test]
@@ -5352,7 +5372,7 @@ mod tests {
             ..default_progressive()
         });
 
-        assert_eq!(mapped_streams(&args), ["0:v:0", "0:a:1"]);
+        assert_eq!(mapped_streams(&args), ["0:v:0?", "0:a:1"]);
     }
 
     #[test]
