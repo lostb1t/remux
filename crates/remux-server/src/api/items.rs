@@ -3481,7 +3481,12 @@ pub async fn items_get(
     Query(q): Query<api::GetItemsQuery>,
     Query(single): Query<SingleItemQuery>,
 ) -> Result<impl IntoResponse> {
-    crate::services::MediaResolveService::walk_deferred_children(id, &state.ctx).await;
+    crate::services::MediaResolveService::walk_deferred_children(
+        id,
+        crate::services::ChildrenWanted::First,
+        &state.ctx,
+    )
+    .await;
     return Ok(Json(
         item_for_user(
             state,
