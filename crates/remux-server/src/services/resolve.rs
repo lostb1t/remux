@@ -951,6 +951,38 @@ impl MediaResolveService {
         Ok(db::Media::get_by_id(&ctx.db, &actual_id).await?)
     }
 
+    /// Walks the seasons and episodes of a series that
+    /// `catalog_series_children_on_open` stored without them, before a request
+    /// for them is answered. Anything else is left alone. Requests for the same
+    /// series wait for one walk.
+    pub(crate) async fn walk_deferred_children(id: Uuid, ctx: &AppContext) {
+        let config = std::sync::Arc::new(
+            crate::db::Settings::get_config_or_default(&ctx.db).await,
+        );
+        if !config.catalog_series_children_on_open
+            || !db::Media::children_deferred(&ctx.db, id).await
+        {
+            return;
+        }
+        let _guard = WALK_LOCKS
+            .lock(id)
+            .await;
+        if !db::Media::children_deferred(&ctx.db, id).await {
+            return;
+        }
+        let Ok(Some(series)) = db::Media::get_by_id(&ctx.db, &id).await else {
+            return;
+        };
+        let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(
+            (config
+                .meta_concurrency
+                .max(1)) as usize,
+        ));
+        ctx.addons
+            .process_meta_item(series, ctx.clone(), false, config, semaphore)
+            .await;
+    }
+
     /// Persists a Track/Album clicked in search results and returns the
     /// clicked item itself — the client navigated to this item, not to its
     /// artist.
@@ -1360,6 +1392,7 @@ impl MediaResolveService {
 }
 
 static PERSIST_LOCKS: KeyedLock<Uuid> = KeyedLock::new();
+static WALK_LOCKS: KeyedLock<Uuid> = KeyedLock::new();
 
 /// Axum extractor for the `{id}` of a route that acts on an item: its id with a
 /// picked version mapped back to the item that version belongs to.

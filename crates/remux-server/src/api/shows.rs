@@ -40,6 +40,8 @@ pub async fn shows_seasons(
     Query(sq): Query<api::SeasonsQuery>,
 ) -> Result<impl IntoResponse> {
     let mut q = api::GetItemsQuery::from(sq);
+    crate::services::MediaResolveService::walk_deferred_children(item.id, &state.ctx)
+        .await;
     q.parent_id = Some(item.id);
     q.include_item_types = Some(vec![api::MediaType::Season]);
     q.sort_by
@@ -73,6 +75,8 @@ pub async fn shows_episodes(
     Query(eq): Query<api::EpisodesQuery>,
 ) -> Result<impl IntoResponse> {
     let mut q = api::GetItemsQuery::from(eq);
+    crate::services::MediaResolveService::walk_deferred_children(item.id, &state.ctx)
+        .await;
     // Filter episodes directly so seasons without release dates (notably specials)
     // do not disappear during a season-item lookup.
     if q.season_id
