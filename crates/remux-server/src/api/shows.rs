@@ -40,8 +40,12 @@ pub async fn shows_seasons(
     Query(sq): Query<api::SeasonsQuery>,
 ) -> Result<impl IntoResponse> {
     let mut q = api::GetItemsQuery::from(sq);
-    crate::services::MediaResolveService::walk_deferred_children(item.id, &state.ctx)
-        .await;
+    crate::services::MediaResolveService::walk_deferred_children(
+        item.id,
+        crate::services::ChildrenWanted::First,
+        &state.ctx,
+    )
+    .await;
     q.parent_id = Some(item.id);
     q.include_item_types = Some(vec![api::MediaType::Season]);
     q.sort_by
@@ -75,8 +79,32 @@ pub async fn shows_episodes(
     Query(eq): Query<api::EpisodesQuery>,
 ) -> Result<impl IntoResponse> {
     let mut q = api::GetItemsQuery::from(eq);
-    crate::services::MediaResolveService::walk_deferred_children(item.id, &state.ctx)
-        .await;
+    let wanted = match (
+        q.season_id,
+        q.parent_index_number
+            .or(q.season),
+    ) {
+        (Some(season_id), _) => {
+            match db::Media::season_idx(
+                &state
+                    .ctx
+                    .db,
+                item.id,
+                season_id,
+            )
+            .await
+            {
+                Some(n) => crate::services::ChildrenWanted::Season(n),
+                None => crate::services::ChildrenWanted::All,
+            }
+        }
+        (None, Some(n)) => crate::services::ChildrenWanted::Season(n as i64),
+        (None, None) => crate::services::ChildrenWanted::All,
+    };
+    crate::services::MediaResolveService::walk_deferred_children(
+        item.id, wanted, &state.ctx,
+    )
+    .await;
     // Filter episodes directly so seasons without release dates (notably specials)
     // do not disappear during a season-item lookup.
     if q.season_id
