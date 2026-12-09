@@ -24,6 +24,7 @@ use crate::{
     playback::{
         codec::CodecTarget,
         decision::{PlaybackPermissions, audio_is_passthrough, selected_audio_stream},
+        engine::InputTrack,
         hw_accel,
         session::{SegmentContainer, TranscodeSession, TranscodeState},
     },
@@ -388,6 +389,23 @@ async fn create_hls_session(
                         .map(i64::from),
                 )
             });
+        // ffmpeg maps the probed streams by their place in the file, never
+        // by the client's index (see `InputTrack`).
+        let audio_track = resolved_media
+            .probe_data
+            .as_ref()
+            .zip(source_audio)
+            .and_then(|(probe, audio)| InputTrack::of(probe, audio));
+        let subtitle_track = resolved_media
+            .probe_data
+            .as_ref()
+            .and_then(|probe| {
+                InputTrack::subtitle(
+                    probe,
+                    q.subtitle_stream_index
+                        .map(i64::from),
+                )
+            });
         let source_audio_codec = source_audio.and_then(|s| {
             s.codec
                 .clone()
@@ -689,6 +707,8 @@ async fn create_hls_session(
                 .await;
             session.audio_channels = audio_channels;
             session.source_audio_index = source_audio.map(|s| s.index as i32);
+            session.audio_track = audio_track;
+            session.subtitle_track = subtitle_track;
             session.segment_container = Some(segment_container);
             session.input_is_hls = resolved_media.probes_as_hls();
             session.source_video_bit_depth = source_video_bit_depth;
@@ -737,13 +757,8 @@ async fn create_hls_session(
                 .audio_bit_rate
                 .map(|v| v as u32),
             audio_channels,
-            audio_stream_index: q
-                .audio_stream_index
-                .map(|v| v as i32)
-                .filter(|&v| v >= 0),
-            subtitle_stream_index: q
-                .subtitle_stream_index
-                .map(|v| v as i32),
+            audio_track,
+            subtitle_track,
             burn_subtitle,
             subtitle_width: None,
             subtitle_height: None,
@@ -1865,9 +1880,9 @@ async fn hls_segment_inner(
                 let audio_codec = s
                     .audio_codec
                     .clone();
-                let audio_stream_index = s.audio_stream_index;
+                let audio_track = s.audio_track;
                 let audio_channels = s.audio_channels;
-                let subtitle_stream_index = s.subtitle_stream_index;
+                let subtitle_track = s.subtitle_track;
                 let burn_subtitle = s.burn_subtitle;
                 let video_bitrate = s.video_bitrate;
                 drop(s);
@@ -1932,8 +1947,8 @@ async fn hls_segment_inner(
                         .audio_bit_rate
                         .map(|v| v as u32),
                     audio_channels,
-                    audio_stream_index,
-                    subtitle_stream_index,
+                    audio_track,
+                    subtitle_track,
                     burn_subtitle,
                     subtitle_width: None,
                     subtitle_height: None,

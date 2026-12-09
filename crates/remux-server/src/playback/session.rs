@@ -209,6 +209,11 @@ pub struct TranscodeSession {
     /// Stream index of the audio track the session actually maps, which is the
     /// source's default when the client named none.
     pub source_audio_index: Option<i32>,
+    /// The input audio track ffmpeg maps, from the probe (see
+    /// `engine::InputTrack`); kept for seek restarts.
+    pub audio_track: Option<crate::playback::engine::InputTrack>,
+    /// The input subtitle ffmpeg burns in, from the probe.
+    pub subtitle_track: Option<crate::playback::engine::InputTrack>,
     /// The segment container chosen from the client's profile (see
     /// `SegmentContainer::for_client`), or `None` for the HEVC rule of
     /// `SegmentContainer::for_codecs`.
@@ -311,6 +316,8 @@ impl TranscodeSession {
             audio_stream_index,
             audio_channels: None,
             source_audio_index: None,
+            audio_track: None,
+            subtitle_track: None,
             segment_container: None,
             input_is_hls: false,
             subtitle_stream_index,

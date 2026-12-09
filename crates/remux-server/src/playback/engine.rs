@@ -17,7 +17,10 @@ use crate::{
     device_profile::{AudioCodec, VideoCodec},
     playback::hw_accel::{Accelerator, HdrTreatment, NoAccel, TonemapOptions},
 };
-use remux_sdks::remux::{EncodingPreset, HardwareAccelerationType, VideoRangeType};
+use remux_sdks::remux::{
+    EncodingPreset, HardwareAccelerationType, MediaSourceInfo, MediaStream,
+    MediaStreamType, VideoRangeType,
+};
 
 use super::{
     codec::{CodecTarget, EncodeQuality, VideoEncoder, video_encode_args},
@@ -606,6 +609,75 @@ fn default_audio_bitrate(channels: Option<u32>) -> u32 {
     }
 }
 
+/// A stream of the input, picked by its place among the input's embedded
+/// streams of its type: ffmpeg's `0:a:N` / `0:s:N`. Built only from the probe,
+/// so a client's stream index (numbered from a filename guess before the
+/// probe, or an external subtitle's) never reaches ffmpeg as an input index.
+/// Jellyfin maps by place in the file the same way (`EncodingHelper.FindIndex`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InputTrack {
+    kind: char,
+    position: usize,
+}
+
+impl InputTrack {
+    /// `stream` of `source` (its probe), or `None` for an external stream or
+    /// one that isn't audio or a subtitle.
+    pub fn of(source: &MediaSourceInfo, stream: &MediaStream) -> Option<Self> {
+        let kind = match stream.type_ {
+            MediaStreamType::Audio => 'a',
+            MediaStreamType::Subtitle => 's',
+            _ => return None,
+        };
+        if stream.is_external {
+            return None;
+        }
+        let same_type = std::mem::discriminant(&stream.type_);
+        let position = source
+            .media_streams
+            .iter()
+            .filter(|s| {
+                std::mem::discriminant(&s.type_) == same_type
+                    && !s.is_external
+                    && s.index < stream.index
+            })
+            .count();
+        Some(Self { kind, position })
+    }
+
+    /// The embedded subtitle numbered `index` in `source`, if there is one.
+    pub fn subtitle(source: &MediaSourceInfo, index: Option<i64>) -> Option<Self> {
+        let index = index.filter(|&i| i >= 0)?;
+        source
+            .media_streams
+            .iter()
+            .find(|s| s.index == index && matches!(s.type_, MediaStreamType::Subtitle))
+            .and_then(|s| Self::of(source, s))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn nth_audio(position: usize) -> Self {
+        Self {
+            kind: 'a',
+            position,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn nth_subtitle(position: usize) -> Self {
+        Self {
+            kind: 's',
+            position,
+        }
+    }
+}
+
+impl std::fmt::Display for InputTrack {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "0:{}:{}", self.kind, self.position)
+    }
+}
+
 /// Parameters for starting a new HLS transcode job.
 pub struct TranscodeParams {
     pub input_url: String,
@@ -621,8 +693,10 @@ pub struct TranscodeParams {
     pub video_bitrate: Option<u32>,
     pub audio_bitrate: Option<u32>,
     pub audio_channels: Option<u32>,
-    pub audio_stream_index: Option<i32>,
-    pub subtitle_stream_index: Option<i32>,
+    /// The audio track to map, from the probe; `None` keeps ffmpeg's default.
+    pub audio_track: Option<InputTrack>,
+    /// The subtitle to burn in, from the probe.
+    pub subtitle_track: Option<InputTrack>,
     pub burn_subtitle: bool,
     /// Native dimensions of the subtitle bitmap (PGS canvas size), used to
     /// scale the subtitle to match the output video resolution.
@@ -687,8 +761,8 @@ impl Default for TranscodeParams {
             video_bitrate: None,
             audio_bitrate: None,
             audio_channels: None,
-            audio_stream_index: None,
-            subtitle_stream_index: None,
+            audio_track: None,
+            subtitle_track: None,
             burn_subtitle: false,
             subtitle_width: None,
             subtitle_height: None,
@@ -857,7 +931,7 @@ fn build_cpu_main_video_filters(
 /// via `overlay`, then optionally passes through `hw_suffix` (e.g.
 /// `format=nv12,hwupload` for VAAPI) before the final `[v]` output.
 fn build_cpu_overlay_complex(
-    sub_idx: i32,
+    sub: InputTrack,
     sub_preproc: &str,
     main_video: &str,
     hw_suffix: Option<&str>,
@@ -866,19 +940,19 @@ fn build_cpu_overlay_complex(
     if main_video.is_empty() {
         match hw_suffix {
             Some(suf) => format!(
-                "[0:{sub_idx}]{sub_preproc}[sub];[0:v:0][sub]{overlay}[vraw];[vraw]{suf}[v]"
+                "[{sub}]{sub_preproc}[sub];[0:v:0][sub]{overlay}[vraw];[vraw]{suf}[v]"
             ),
             None => {
-                format!("[0:{sub_idx}]{sub_preproc}[sub];[0:v:0][sub]{overlay}[v]")
+                format!("[{sub}]{sub_preproc}[sub];[0:v:0][sub]{overlay}[v]")
             }
         }
     } else {
         match hw_suffix {
             Some(suf) => format!(
-                "[0:{sub_idx}]{sub_preproc}[sub];[0:v:0]{main_video}[main];[main][sub]{overlay}[vraw];[vraw]{suf}[v]"
+                "[{sub}]{sub_preproc}[sub];[0:v:0]{main_video}[main];[main][sub]{overlay}[vraw];[vraw]{suf}[v]"
             ),
             None => format!(
-                "[0:{sub_idx}]{sub_preproc}[sub];[0:v:0]{main_video}[main];[main][sub]{overlay}[v]"
+                "[{sub}]{sub_preproc}[sub];[0:v:0]{main_video}[main];[main][sub]{overlay}[v]"
             ),
         }
     }
@@ -999,8 +1073,8 @@ pub(crate) fn build_hls_args(params: &TranscodeParams) -> Vec<String> {
     // into a transcode here merely because SubtitleMethod=Encode was supplied.
     let burn_subtitle_filter = params.burn_subtitle
         && params
-            .subtitle_stream_index
-            .is_some_and(|index| index >= 0)
+            .subtitle_track
+            .is_some()
         && !params
             .video_codec
             .is_copy();
@@ -1157,7 +1231,7 @@ pub(crate) fn build_hls_args(params: &TranscodeParams) -> Vec<String> {
 
     // Stream mapping
     if burn_subtitle_filter {
-        if let Some(sub_idx) = params.subtitle_stream_index {
+        if let Some(sub) = params.subtitle_track {
             // Image subtitle (PGS/DVD): bitmap overlay via filter_complex.
             // Scale subtitle bitmap to output dimensions (matching Jellyfin's approach).
             // When output size is known, scale to that; otherwise pass through as-is.
@@ -1207,7 +1281,7 @@ pub(crate) fn build_hls_args(params: &TranscodeParams) -> Vec<String> {
                     params.max_height,
                 );
                 format!(
-                    "[0:{sub_idx}]{sub_preproc},{sub_upload}[sub];\
+                    "[{sub}]{sub_preproc},{sub_upload}[sub];\
                      [0:v:0]{main_video}[vmain];\
                      [vmain][sub]{overlay_qsv}[v]"
                 )
@@ -1221,7 +1295,7 @@ pub(crate) fn build_hls_args(params: &TranscodeParams) -> Vec<String> {
                     params.tonemapping_peak,
                 );
                 build_cpu_overlay_complex(
-                    sub_idx,
+                    sub,
                     &sub_preproc,
                     &main_video,
                     hw_suffix.as_deref(),
@@ -1229,8 +1303,8 @@ pub(crate) fn build_hls_args(params: &TranscodeParams) -> Vec<String> {
             };
             args.extend(["-filter_complex".into(), filter]);
             args.extend(["-map".into(), "[v]".into()]);
-            if let Some(audio_idx) = params.audio_stream_index {
-                args.extend(["-map".into(), format!("0:{}", audio_idx)]);
+            if let Some(audio) = params.audio_track {
+                args.extend(["-map".into(), audio.to_string()]);
             } else {
                 args.extend(["-map".into(), "0:a?".into()]);
             }
@@ -1303,13 +1377,19 @@ pub(crate) fn build_hls_args(params: &TranscodeParams) -> Vec<String> {
         if let Some(ref filter) = vf {
             args.extend(["-vf".into(), filter.clone()]);
         }
-        if let Some(audio_idx) = params.audio_stream_index {
+        if let Some(audio) = params.audio_track {
+            // `?`: an audio-only input (music) has no video to map.
             args.extend([
                 "-map".into(),
-                "0:v:0".into(),
+                "0:v:0?".into(),
                 "-map".into(),
-                format!("0:{}", audio_idx),
+                audio.to_string(),
             ]);
+        } else {
+            // ffmpeg picks the streams itself; keep it from picking a
+            // subtitle the output can't carry, as Jellyfin does without
+            // media info.
+            args.push("-sn".into());
         }
     }
 
@@ -1805,8 +1885,10 @@ pub struct ProgressiveTranscodeParams {
     pub video_bitrate: Option<u32>,
     pub audio_bitrate: Option<u32>,
     pub audio_channels: Option<u32>,
-    pub audio_stream_index: Option<i32>,
-    pub subtitle_stream_index: Option<i32>,
+    /// The audio track to map, from the probe; `None` keeps ffmpeg's default.
+    pub audio_track: Option<InputTrack>,
+    /// The subtitle to burn in, from the probe.
+    pub subtitle_track: Option<InputTrack>,
     pub burn_subtitle: bool,
     pub subtitle_width: Option<u32>,
     pub subtitle_height: Option<u32>,
@@ -1912,8 +1994,8 @@ pub(crate) fn build_progressive_args(
     // into a transcode here merely because SubtitleMethod=Encode was supplied.
     let burn_subtitle_filter = params.burn_subtitle
         && params
-            .subtitle_stream_index
-            .is_some_and(|index| index >= 0)
+            .subtitle_track
+            .is_some()
         && !params
             .video_codec
             .is_copy();
@@ -2007,7 +2089,7 @@ pub(crate) fn build_progressive_args(
     };
 
     if burn_subtitle_filter {
-        if let Some(sub_idx) = params.subtitle_stream_index {
+        if let Some(sub) = params.subtitle_track {
             // Image subtitle (PGS/DVD): bitmap overlay via filter_complex.
             let (out_w, out_h) = (params.max_width, params.max_height);
             let sub_scale = match (out_w, out_h) {
@@ -2040,7 +2122,7 @@ pub(crate) fn build_progressive_args(
                 let main_video =
                     build_vaapi_main_video(accel, treatment, &tonemap, out_w, out_h);
                 format!(
-                    "[0:{sub_idx}]{sub_preproc},{sub_upload}[sub];\
+                    "[{sub}]{sub_preproc},{sub_upload}[sub];\
                      [0:v:0]{main_video}[vmain];\
                      [vmain][sub]{overlay_qsv}[v]"
                 )
@@ -2054,7 +2136,7 @@ pub(crate) fn build_progressive_args(
                     params.tonemapping_peak,
                 );
                 build_cpu_overlay_complex(
-                    sub_idx,
+                    sub,
                     &sub_preproc,
                     &main_video,
                     hw_suffix.as_deref(),
@@ -2062,8 +2144,8 @@ pub(crate) fn build_progressive_args(
             };
             args.extend(["-filter_complex".into(), filter]);
             args.extend(["-map".into(), "[v]".into()]);
-            if let Some(audio_idx) = params.audio_stream_index {
-                args.extend(["-map".into(), format!("0:{}", audio_idx)]);
+            if let Some(audio) = params.audio_track {
+                args.extend(["-map".into(), audio.to_string()]);
             } else {
                 args.extend(["-map".into(), "0:a?".into()]);
             }
@@ -2117,13 +2199,19 @@ pub(crate) fn build_progressive_args(
         }
         // Text subtitles are delivered separately; mapping one into the mp4
         // output makes ffmpeg fail ("no encoder for codec none").
-        if let Some(audio_idx) = params.audio_stream_index {
+        if let Some(audio) = params.audio_track {
+            // `?`: an audio-only input (music) has no video to map.
             args.extend([
                 "-map".into(),
-                "0:v:0".into(),
+                "0:v:0?".into(),
                 "-map".into(),
-                format!("0:{}", audio_idx),
+                audio.to_string(),
             ]);
+        } else {
+            // ffmpeg picks the streams itself; keep it from picking a
+            // subtitle the output can't carry, as Jellyfin does without
+            // media info.
+            args.push("-sn".into());
         }
     }
 
@@ -2596,6 +2684,98 @@ mod tests {
             .collect()
     }
 
+    /// The #938 file: video, DTS-HD MA, then PGS tracks.
+    fn bluray_remux_probe() -> MediaSourceInfo {
+        let stream = |index, type_, codec: &str| MediaStream {
+            index,
+            type_,
+            codec: Some(codec.into()),
+            ..Default::default()
+        };
+        let mut media_streams = vec![
+            stream(0, MediaStreamType::Video, "h264"),
+            stream(1, MediaStreamType::Audio, "dts"),
+        ];
+        media_streams
+            .extend((2..=25).map(|i| stream(i, MediaStreamType::Subtitle, "pgssub")));
+        media_streams.push(MediaStream {
+            is_external: true,
+            ..stream(26, MediaStreamType::Subtitle, "webvtt")
+        });
+        MediaSourceInfo {
+            media_streams,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn an_input_track_is_its_place_among_the_embedded_streams_of_its_type() {
+        let probe = bluray_remux_probe();
+        let at = |index: usize| &probe.media_streams[index];
+
+        assert_eq!(
+            InputTrack::of(&probe, at(1)).map(|t| t.to_string()),
+            Some("0:a:0".into())
+        );
+        assert_eq!(
+            InputTrack::subtitle(&probe, Some(21)).map(|t| t.to_string()),
+            Some("0:s:19".into())
+        );
+        // Not an embedded subtitle: nothing to burn in.
+        assert_eq!(InputTrack::subtitle(&probe, Some(26)), None);
+        assert_eq!(InputTrack::subtitle(&probe, Some(1)), None);
+        assert_eq!(InputTrack::subtitle(&probe, Some(-1)), None);
+        assert_eq!(InputTrack::of(&probe, at(0)), None);
+    }
+
+    /// #938: a client asking for audio 2 (numbered before the probe) got
+    /// `-map 0:2`, the first PGS track. The request resolves against the
+    /// probe, falls back to its audio, and is mapped by place.
+    #[test]
+    fn an_audio_index_that_is_not_audio_maps_the_probed_audio() {
+        let probe = bluray_remux_probe();
+        let audio = crate::playback::decision::selected_audio_stream(&probe, Some(2))
+            .expect("falls back to the probed audio");
+        let args = build_hls_args(&TranscodeParams {
+            audio_codec: CodecTarget::Copy,
+            audio_track: InputTrack::of(&probe, audio),
+            ..default_hls(PathBuf::from("/tmp/out"))
+        });
+
+        assert_eq!(mapped_streams(&args), ["0:v:0?", "0:a:0"]);
+    }
+
+    /// Music has no video stream: mapping the probed audio must not make
+    /// the video map mandatory, or ffmpeg fails on every audio-only input.
+    #[test]
+    fn mapping_audio_leaves_video_optional_for_audio_only_inputs() {
+        let audio = Some(InputTrack::nth_audio(0));
+        let hls = build_hls_args(&TranscodeParams {
+            audio_track: audio,
+            ..default_hls(PathBuf::from("/tmp/out"))
+        });
+        let progressive = build_progressive_args(&ProgressiveTranscodeParams {
+            audio_track: audio,
+            ..default_progressive()
+        });
+
+        assert_eq!(mapped_streams(&hls), ["0:v:0?", "0:a:0"]);
+        assert_eq!(mapped_streams(&progressive), ["0:v:0?", "0:a:0"]);
+    }
+
+    /// Without a probed audio track ffmpeg picks the streams; it must not
+    /// pick a subtitle the HLS output can't carry.
+    #[test]
+    fn unmapped_input_drops_subtitles() {
+        let args = build_hls_args(&default_hls(PathBuf::from("/tmp/out")));
+
+        assert!(mapped_streams(&args).is_empty());
+        assert!(
+            args.iter()
+                .any(|a| a == "-sn")
+        );
+    }
+
     fn no_devices(_: &str) -> bool {
         false
     }
@@ -2950,8 +3130,8 @@ mod tests {
             video_bitrate: None,
             audio_bitrate: None,
             audio_channels: None,
-            audio_stream_index: None,
-            subtitle_stream_index: None,
+            audio_track: None,
+            subtitle_track: None,
             burn_subtitle: false,
             subtitle_width: None,
             subtitle_height: None,
@@ -3377,6 +3557,8 @@ mod tests {
             audio_stream_index: None,
             audio_channels: None,
             source_audio_index: None,
+            audio_track: None,
+            subtitle_track: None,
             segment_container: None,
             input_is_hls: false,
             subtitle_stream_index: None,
@@ -3609,6 +3791,8 @@ mod tests {
             audio_stream_index: None,
             audio_channels: None,
             source_audio_index: None,
+            audio_track: None,
+            subtitle_track: None,
             segment_container: None,
             input_is_hls: false,
             subtitle_stream_index: None,
@@ -3683,12 +3867,12 @@ mod tests {
         let args = build_hls_args(&TranscodeParams {
             video_codec: "libx264".into(),
             max_width: Some(1280),
-            audio_stream_index: Some(1),
+            audio_track: Some(InputTrack::nth_audio(1)),
             ..default_hls(PathBuf::from("/tmp/test_vf_audio"))
         });
 
         assert!(args_contains(&args, "-vf"));
-        assert_eq!(mapped_streams(&args), ["0:v:0", "0:1"]);
+        assert_eq!(mapped_streams(&args), ["0:v:0?", "0:a:1"]);
     }
 
     #[test]
@@ -3745,7 +3929,7 @@ mod tests {
         let args = build_hls_args(&TranscodeParams {
             video_codec: "libx264".into(),
             burn_subtitle: true,
-            subtitle_stream_index: Some(2),
+            subtitle_track: Some(InputTrack::nth_subtitle(2)),
             ..default_hls(dir)
         });
 
@@ -3754,7 +3938,7 @@ mod tests {
         let fc = arg_after(&args, "-filter_complex").expect("-filter_complex missing");
         assert!(fc.contains("overlay"), "filter_complex: {fc}");
         assert!(
-            fc.contains("[0:2]"),
+            fc.contains("[0:s:2]"),
             "filter_complex should reference sub stream: {fc}"
         );
         // map [v] output label
@@ -3769,7 +3953,7 @@ mod tests {
         let args = build_hls_args(&TranscodeParams {
             video_codec: "copy".into(),
             burn_subtitle: true,
-            subtitle_stream_index: Some(2),
+            subtitle_track: Some(InputTrack::nth_subtitle(2)),
             ..default_hls(PathBuf::from("/tmp/test_sub_copy"))
         });
 
@@ -3783,7 +3967,7 @@ mod tests {
         let args = build_hls_args(&TranscodeParams {
             video_codec: "libx264".into(),
             burn_subtitle: true,
-            subtitle_stream_index: Some(3),
+            subtitle_track: Some(InputTrack::nth_subtitle(3)),
             max_width: Some(1280),
             max_height: Some(720),
             ..default_hls(dir)
@@ -3900,7 +4084,7 @@ mod tests {
             source_video_range_type: Some(VideoRangeType::Hdr10),
             enable_tonemapping: true,
             burn_subtitle: true,
-            subtitle_stream_index: Some(2),
+            subtitle_track: Some(InputTrack::nth_subtitle(2)),
             ..default_hls(PathBuf::from("/tmp/test_nvenc_tonemap_sub"))
         });
         assert_h264_nvenc_yuv420p(&burned);
@@ -4027,7 +4211,7 @@ mod tests {
             enable_vpp_tonemapping: true,
             tonemapping_algorithm: "hable".into(),
             burn_subtitle: true,
-            subtitle_stream_index: Some(2),
+            subtitle_track: Some(InputTrack::nth_subtitle(2)),
             ..default_hls(dir)
         });
 
@@ -4061,7 +4245,7 @@ mod tests {
             accelerator: Box::new(vaapi()),
             source_video_range_type: Some(VideoRangeType::Sdr),
             burn_subtitle: true,
-            subtitle_stream_index: Some(2),
+            subtitle_track: Some(InputTrack::nth_subtitle(2)),
             ..default_hls(dir)
         });
 
@@ -4084,7 +4268,7 @@ mod tests {
             accelerator: Box::new(vaapi()),
             source_video_range_type: Some(VideoRangeType::Hdr10),
             burn_subtitle: true,
-            subtitle_stream_index: Some(2),
+            subtitle_track: Some(InputTrack::nth_subtitle(2)),
             ..default_hls(dir)
         });
 
@@ -4274,7 +4458,7 @@ mod tests {
             video_codec: "libx264".into(),
             source_video_codec: Some("h264".into()),
             burn_subtitle: true,
-            subtitle_stream_index: Some(2),
+            subtitle_track: Some(InputTrack::nth_subtitle(2)),
             accelerator: sw_decoding(qsv()),
             ..default_hls(PathBuf::from("/tmp/test_qsv_sw_decode_sub"))
         });
@@ -4438,7 +4622,7 @@ mod tests {
             tonemapping_desat: 0.0,
             tonemapping_peak: 0.0,
             burn_subtitle: true,
-            subtitle_stream_index: Some(2),
+            subtitle_track: Some(InputTrack::nth_subtitle(2)),
             ..default_hls(dir)
         });
 
@@ -4467,7 +4651,7 @@ mod tests {
             accelerator: Box::new(qsv()),
             source_video_range_type: Some(VideoRangeType::Hdr10),
             burn_subtitle: true,
-            subtitle_stream_index: Some(5),
+            subtitle_track: Some(InputTrack::nth_subtitle(5)),
             ..default_hls(dir)
         });
 
@@ -4536,7 +4720,7 @@ mod tests {
             enable_tonemapping: true,
             tonemapping_algorithm: "hable".into(),
             burn_subtitle: true,
-            subtitle_stream_index: Some(2),
+            subtitle_track: Some(InputTrack::nth_subtitle(2)),
             ..default_hls(dir)
         });
 
@@ -4563,7 +4747,7 @@ mod tests {
             enable_vpp_tonemapping: true,
             tonemapping_algorithm: "hable".into(),
             burn_subtitle: true,
-            subtitle_stream_index: Some(2),
+            subtitle_track: Some(InputTrack::nth_subtitle(2)),
             ..default_progressive()
         });
 
@@ -4681,7 +4865,7 @@ mod tests {
             enable_tonemapping: true,
             tonemapping_algorithm: "bt2390".into(),
             burn_subtitle: true,
-            subtitle_stream_index: Some(2),
+            subtitle_track: Some(InputTrack::nth_subtitle(2)),
             ..default_hls(dir)
         });
 
@@ -4846,7 +5030,7 @@ mod tests {
             enable_tonemapping: true,
             tonemapping_algorithm: "bt2390".into(),
             burn_subtitle: true,
-            subtitle_stream_index: Some(2),
+            subtitle_track: Some(InputTrack::nth_subtitle(2)),
             ..default_hls(dir)
         });
 
@@ -4936,7 +5120,7 @@ mod tests {
             accelerator: Box::new(qsv()),
             source_video_range_type: Some(VideoRangeType::Hdr10),
             burn_subtitle: true,
-            subtitle_stream_index: Some(2),
+            subtitle_track: Some(InputTrack::nth_subtitle(2)),
             ..default_progressive()
         });
 
@@ -4955,7 +5139,7 @@ mod tests {
             enable_tonemapping: true,
             tonemapping_algorithm: "hable".into(),
             burn_subtitle: true,
-            subtitle_stream_index: Some(2),
+            subtitle_track: Some(InputTrack::nth_subtitle(2)),
             ..default_progressive()
         });
 
@@ -4975,7 +5159,7 @@ mod tests {
             accelerator: Box::new(qsv()),
             source_video_range_type: Some(VideoRangeType::Sdr),
             burn_subtitle: true,
-            subtitle_stream_index: Some(2),
+            subtitle_track: Some(InputTrack::nth_subtitle(2)),
             ..default_hls(dir)
         });
 
@@ -5113,7 +5297,7 @@ mod tests {
             source_video_range_type: Some(VideoRangeType::Hdr10),
             enable_tonemapping: true,
             burn_subtitle: true,
-            subtitle_stream_index: Some(2),
+            subtitle_track: Some(InputTrack::nth_subtitle(2)),
             ..default_progressive()
         });
         assert_h264_nvenc_yuv420p(&burned);
@@ -5144,7 +5328,7 @@ mod tests {
         let args = build_progressive_args(&ProgressiveTranscodeParams {
             video_codec: "libx264".into(),
             burn_subtitle: true,
-            subtitle_stream_index: Some(1),
+            subtitle_track: Some(InputTrack::nth_subtitle(1)),
             ..default_progressive()
         });
         assert_eq!(arg_after(&args, "-c:v"), Some("libx264"));
@@ -5157,7 +5341,7 @@ mod tests {
         let args = build_progressive_args(&ProgressiveTranscodeParams {
             video_codec: "copy".into(),
             burn_subtitle: true,
-            subtitle_stream_index: Some(1),
+            subtitle_track: Some(InputTrack::nth_subtitle(1)),
             ..default_progressive()
         });
 
@@ -5170,12 +5354,12 @@ mod tests {
         let args = build_progressive_args(&ProgressiveTranscodeParams {
             video_codec: "libx264".into(),
             max_width: Some(1280),
-            audio_stream_index: Some(1),
+            audio_track: Some(InputTrack::nth_audio(1)),
             ..default_progressive()
         });
 
         assert!(args_contains(&args, "-vf"));
-        assert_eq!(mapped_streams(&args), ["0:v:0", "0:1"]);
+        assert_eq!(mapped_streams(&args), ["0:v:0?", "0:a:1"]);
     }
 
     #[test]
@@ -5183,12 +5367,12 @@ mod tests {
         let args = build_progressive_args(&ProgressiveTranscodeParams {
             video_codec: "libx264".into(),
             max_width: Some(1280),
-            audio_stream_index: Some(1),
-            subtitle_stream_index: Some(2),
+            audio_track: Some(InputTrack::nth_audio(1)),
+            subtitle_track: Some(InputTrack::nth_subtitle(2)),
             ..default_progressive()
         });
 
-        assert_eq!(mapped_streams(&args), ["0:v:0", "0:1"]);
+        assert_eq!(mapped_streams(&args), ["0:v:0?", "0:a:1"]);
     }
 
     #[test]
@@ -5393,7 +5577,7 @@ mod tests {
             .unwrap_or_else(|_| "/path/to/source.mkv".to_string());
         let output_dir = std::env::var("FFMPEG_TEST_OUTPUT_DIR")
             .unwrap_or_else(|_| "/tmp/qsv_hdr_sub_test".to_string());
-        let sub_index: i32 = std::env::var("FFMPEG_TEST_SUB_INDEX")
+        let sub_index: usize = std::env::var("FFMPEG_TEST_SUB_INDEX")
             .ok()
             .and_then(|s| {
                 s.parse()
@@ -5427,7 +5611,7 @@ mod tests {
             tonemapping_desat: 0.0,
             tonemapping_peak: 100.0,
             burn_subtitle: true,
-            subtitle_stream_index: Some(sub_index),
+            subtitle_track: Some(InputTrack::nth_subtitle(sub_index)),
             ..default_hls(PathBuf::from(&output_dir))
         });
 
@@ -5444,7 +5628,7 @@ mod tests {
             tonemapping_desat: 0.0,
             tonemapping_peak: 100.0,
             burn_subtitle: true,
-            subtitle_stream_index: Some(sub_index),
+            subtitle_track: Some(InputTrack::nth_subtitle(sub_index)),
             ..default_progressive()
         });
 

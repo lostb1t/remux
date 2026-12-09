@@ -1653,50 +1653,12 @@ async fn subtitles_stream_inner(
                 .clone()
                 .unwrap_or_default();
             let dedup = SubtitleDedupSettings::from_config(&server_cfg);
-            // With dedup on, PlaybackInfo's embedded set depends on the add-on
-            // list, so it's needed up front; otherwise only for an external.
-            let mut subs = if dedup.enabled {
-                Some(
-                    crate::services::StreamService::subtitles_for_stream(
-                        &state.ctx,
-                        &mut item_media,
-                        source,
-                        true,
-                        Some(
-                            session
-                                .user
-                                .id,
-                        ),
-                    )
-                    .await,
-                )
-            } else {
-                None
-            };
-            // Only the embedded streams PlaybackInfo kept, dropped by the same
-            // two steps in the same order: add-on externals are numbered after
-            // those, not after every probed stream.
+            // Add-on externals are numbered after every probed stream, kept for
+            // the device or not, as PlaybackInfo numbers them.
             let embedded_indices: std::collections::HashSet<i64> = source
                 .probe_data
-                .clone()
-                .map(|mut probe| {
-                    probe
-                        .media_streams
-                        .retain(|s| {
-                            crate::device_profile::keeps_embedded_subtitle(
-                                s,
-                                device_profile.as_ref(),
-                                allow_subtitle_extraction,
-                                subtitle_mode,
-                            )
-                        });
-                    if let Some(ref subs) = subs {
-                        drop_unsupported_embedded_subtitles_with_external_match(
-                            &mut probe,
-                            subs,
-                            device_profile.as_ref(),
-                        );
-                    }
+                .as_ref()
+                .map(|probe| {
                     probe
                         .media_streams
                         .iter()
@@ -1726,23 +1688,18 @@ async fn subtitles_stream_inner(
             let i = stream_index - next_idx;
             // Only attempt external resolution if the index is not an embedded stream.
             if i >= 0 && !embedded_indices.contains(&stream_index) {
-                let subs = match subs.take() {
-                    Some(subs) => subs,
-                    None => {
-                        crate::services::StreamService::subtitles_for_stream(
-                            &state.ctx,
-                            &mut item_media,
-                            source,
-                            true,
-                            Some(
-                                session
-                                    .user
-                                    .id,
-                            ),
-                        )
-                        .await
-                    }
-                };
+                let subs = crate::services::StreamService::subtitles_for_stream(
+                    &state.ctx,
+                    &mut item_media,
+                    source,
+                    true,
+                    Some(
+                        session
+                            .user
+                            .id,
+                    ),
+                )
+                .await;
                 // Match append_external_subtitles' filtering exactly, or the
                 // index a client requests (from the menu it was shown) won't
                 // line up with this reconstructed list. That means resolving
@@ -2101,13 +2058,29 @@ pub(crate) fn filter_external_subtitles_for_source<'a>(
     .collect()
 }
 
+/// The first stream index after every stream `source` lists.
+pub(crate) fn first_free_index(source: &api::MediaSourceInfo) -> i64 {
+    source
+        .media_streams
+        .iter()
+        .map(|s| s.index)
+        .max()
+        .map_or(0, |index| index + 1)
+}
+
 /// Add prefetched subtitles to real-probed sources. Only called from
 /// PlaybackInfo — Items detail shows only the sidecar block (see
 /// `local_sidecars`), which comes before these, so their index alignment
 /// only has to hold within a single PlaybackInfo response and the download
 /// endpoint that follows it.
+///
+/// `first_free` is the first index after every stream the probe found,
+/// taken before any was dropped for the device (see `first_free_index`), so
+/// an addon subtitle never takes the number of an embedded stream the device
+/// was not offered; `None` numbers after the streams listed now.
 pub(crate) fn append_external_subtitles(
     media_sources: &mut [api::MediaSourceInfo],
+    first_free: Option<i64>,
     subs: &[crate::addons::SubtitleInfo],
     sub_langs: &[String],
     device_profile: Option<&api::DeviceProfile>,
@@ -2119,12 +2092,7 @@ pub(crate) fn append_external_subtitles(
         if !has_real_probe_data(source) {
             continue;
         }
-        let next_idx = source
-            .media_streams
-            .iter()
-            .map(|s| s.index)
-            .max()
-            .map_or(0, |m| m + 1);
+        let next_idx = first_free_index(source).max(first_free.unwrap_or(0));
 
         let scored = filter_external_subtitles_for_source(
             source,
@@ -2560,6 +2528,68 @@ mod tests {
         assert_eq!(next_external_subtitle_index([0, 1], [2]), 3);
     }
 
+    /// An embedded subtitle dropped for the device keeps its number: an addon
+    /// subtitle after it must not take it, or a transcode asked for the addon
+    /// one would map the embedded stream (#938).
+    #[test]
+    fn addon_subtitles_are_numbered_after_streams_dropped_for_the_device() {
+        let mut source = api::MediaSourceInfo {
+            id: Uuid::new_v4(),
+            media_streams: vec![
+                api::MediaStream {
+                    index: 0,
+                    type_: api::MediaStreamType::Video,
+                    ..Default::default()
+                },
+                api::MediaStream {
+                    index: 1,
+                    type_: api::MediaStreamType::Audio,
+                    ..Default::default()
+                },
+            ],
+            remux: Some(api::MediaSourceRemuxInfo {
+                source: Some(api::ProbeOrigin::Ffprobe),
+                provider_info: Some(serde_json::json!({"filename": "Movie.mkv"})),
+            }),
+            ..Default::default()
+        };
+        // The probe also found PGS tracks 2..=4, dropped for this device.
+        let first_free = 5;
+        let addon = crate::addons::SubtitleInfo {
+            id: "addon-en".into(),
+            url: Some(crate::stream::StreamDescriptor::Http {
+                url: "https://subs.example/en.srt".into(),
+                request_headers: Default::default(),
+                response_headers: Default::default(),
+            }),
+            lang: Some("eng".into()),
+            is_forced: false,
+            is_hi: false,
+            filename: Some("en.srt".into()),
+            from_trusted: None,
+            ai_translated: None,
+        };
+
+        append_external_subtitles(
+            std::slice::from_mut(&mut source),
+            Some(first_free),
+            &[addon],
+            &["en".into()],
+            None,
+            Uuid::new_v4(),
+            "key",
+            DEDUP_ON,
+        );
+
+        let external: Vec<i64> = source
+            .media_streams
+            .iter()
+            .filter(|s| s.is_external)
+            .map(|s| s.index)
+            .collect();
+        assert_eq!(external, [5]);
+    }
+
     /// A local sidecar outside the preferred languages is listed, but it must
     /// not become the default subtitle.
     #[test]
@@ -2593,6 +2623,7 @@ mod tests {
         let mut sources = vec![source()];
         append_external_subtitles(
             &mut sources,
+            None,
             &[local("Movie.fr.srt", "fre")],
             &["en".into()],
             None,
@@ -2612,6 +2643,7 @@ mod tests {
         let mut sources = vec![source()];
         append_external_subtitles(
             &mut sources,
+            None,
             &[local("Movie.fr.srt", "fre"), local("Movie.en.srt", "eng")],
             &["en".into()],
             None,
@@ -2692,6 +2724,7 @@ mod tests {
 
         append_external_subtitles(
             &mut sources,
+            None,
             &subs,
             &[],
             None,
@@ -2773,6 +2806,7 @@ mod tests {
         let mut sources = vec![source.clone()];
         append_external_subtitles(
             &mut sources,
+            None,
             &[external.clone()],
             &[],
             Some(&embed_profile),
@@ -2791,6 +2825,7 @@ mod tests {
             let mut sources = vec![source.clone()];
             append_external_subtitles(
                 &mut sources,
+                None,
                 &[external.clone()],
                 &[],
                 profile,
@@ -2811,6 +2846,7 @@ mod tests {
         let mut sources = vec![source.clone()];
         append_external_subtitles(
             &mut sources,
+            None,
             &[forced],
             &[],
             Some(&embed_profile),
@@ -2831,6 +2867,7 @@ mod tests {
         let mut sources = vec![external_source];
         append_external_subtitles(
             &mut sources,
+            None,
             &[external],
             &[],
             Some(&embed_profile),
@@ -2884,6 +2921,7 @@ mod tests {
         let mut sources = vec![source];
         append_external_subtitles(
             &mut sources,
+            None,
             &[external],
             &[],
             Some(&profile),
@@ -2942,6 +2980,7 @@ mod tests {
         let mut sources = vec![source.clone()];
         append_external_subtitles(
             &mut sources,
+            None,
             &[regular.clone(), forced.clone()],
             &[],
             Some(&embed_profile),
@@ -2963,6 +3002,7 @@ mod tests {
         let mut sources = vec![source];
         append_external_subtitles(
             &mut sources,
+            None,
             &[regular, forced],
             &[],
             Some(&embed_profile),
