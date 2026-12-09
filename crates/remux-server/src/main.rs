@@ -111,6 +111,7 @@ async fn main() -> Result<()> {
         config
             .otlp_endpoint
             .as_deref(),
+        config.otlp_traces,
     );
 
     if let Some(log_dir) = log_dir {

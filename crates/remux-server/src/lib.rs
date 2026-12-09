@@ -373,6 +373,12 @@ pub async fn init_app(
         signals,
         started_at: Utc::now(),
     };
+    // A no-op unless `otlp_endpoint` installed a meter provider.
+    playback_session::register_metrics(
+        &opentelemetry::global::meter("remux-server"),
+        ctx.sessions
+            .clone(),
+    );
     ctx.signals
         .register(services::media_tracker::MediaTrackerSubscriber { ctx: ctx.clone() });
     ctx.signals
@@ -702,6 +708,10 @@ pub struct Config {
     /// tracing spans and metrics to. `None` (the default) disables OTLP
     /// export entirely — normal log output is unaffected either way.
     pub otlp_endpoint: Option<String>,
+    /// Whether `otlp_endpoint` also gets tracing spans (`OTLP_TRACES`). Off
+    /// sends only metrics. On by default.
+    #[serde(default = "default_otlp_traces")]
+    pub otlp_traces: bool,
     /// Anonymous analytics (`ANALYTICS_ENABLED`), sent once a day: server id, version,
     /// OS/arch and the number of movies, series and tracks. On by default.
     #[serde(default = "default_analytics_enabled")]
@@ -712,6 +722,10 @@ pub struct Config {
 }
 
 /// Off in this crate's unit tests, so they never ping the real endpoint.
+fn default_otlp_traces() -> bool {
+    true
+}
+
 fn default_analytics_enabled() -> bool {
     !cfg!(test)
 }
@@ -894,6 +908,7 @@ impl Default for Config {
             log_file_max_files: default_log_file_max_files(),
             log_file_retention_days: default_log_file_retention_days(),
             otlp_endpoint: None,
+            otlp_traces: default_otlp_traces(),
             analytics_enabled: default_analytics_enabled(),
             analytics_endpoint: default_analytics_endpoint(),
         }
@@ -1132,8 +1147,9 @@ where
         .with_writer(writer)
 }
 
-/// `otlp_endpoint`: when set (e.g. `http://jaeger-collector:4317`), tracing spans
-/// and metrics are also exported via OTLP — see `Config::otlp_endpoint`. Spans
+/// `otlp_endpoint`: when set (e.g. `http://jaeger-collector:4317`), metrics and,
+/// unless `otlp_traces` is off, tracing spans are also exported via OTLP — see
+/// `Config::otlp_endpoint` and `Config::otlp_traces`. Spans
 /// are gated by the same `RUST_LOG`/`EnvFilter` as normal log output, so
 /// raising the level to see more logs also sends more spans. File logging is best-effort: an unavailable
 /// directory or rolling appender leaves stdout logging active.
@@ -1141,6 +1157,7 @@ pub fn setup_logging(
     log_dir: Option<&std::path::Path>,
     max_log_files: usize,
     otlp_endpoint: Option<&str>,
+    otlp_traces: bool,
 ) {
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new("warn,remux=info"));
@@ -1189,7 +1206,9 @@ pub fn setup_logging(
                 .with_target("remux_server::metadata_refresh", tracing::Level::TRACE),
         );
 
-    let otel_layer = otlp_endpoint.and_then(build_otel_layer);
+    let otel_layer = otlp_endpoint
+        .filter(|_| otlp_traces)
+        .and_then(build_otel_layer);
     if let Some(endpoint) = otlp_endpoint {
         init_otel_metrics(endpoint);
     }
