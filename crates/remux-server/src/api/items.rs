@@ -1818,6 +1818,18 @@ pub async fn items_ancestors(
     ))
 }
 
+/// The seeded watchlist playlist is shared by every user, so it can't be deleted.
+fn refuse_watchlist_delete(ids: &[Uuid]) -> Result<()> {
+    if ids
+        .iter()
+        .any(crate::api::playlists::WatchlistPlaylist::is)
+    {
+        return Err(anyhow::anyhow!("The watchlist playlist can't be deleted")
+            .context_forbidden("The watchlist playlist can't be deleted"));
+    }
+    Ok(())
+}
+
 /// Delete a media item
 #[delete("/items/{id}")]
 pub async fn delete_item(
@@ -1825,10 +1837,7 @@ pub async fn delete_item(
     _session: auth::AdminSession,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode> {
-    if crate::api::playlists::WatchlistPlaylist::is(&id) {
-        return Err(anyhow::anyhow!("The watchlist playlist can't be deleted")
-            .context_forbidden("The watchlist playlist can't be deleted"));
-    }
+    refuse_watchlist_delete(std::slice::from_ref(&id))?;
     db::Media::delete(
         &state
             .ctx
@@ -1840,6 +1849,43 @@ pub async fn delete_item(
         .ctx
         .signals
         .emit(crate::signals::Event::LibraryChanged);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[query]
+#[derive(Debug)]
+pub struct DeleteItemsQuery {
+    #[serde(default)]
+    pub ids: remux_sdks::CommaSeparatedList<Uuid>,
+}
+
+/// Delete several media items at once (`DELETE /Items?ids=a,b,c`).
+///
+/// Clients are told to refetch once for the whole batch, instead of once per
+/// item as with repeated `DELETE /Items/{id}` calls.
+#[delete("/items")]
+pub async fn delete_items(
+    State(state): State<AppState>,
+    _session: auth::AdminSession,
+    Query(q): Query<DeleteItemsQuery>,
+) -> Result<StatusCode> {
+    let ids: Vec<Uuid> = q
+        .ids
+        .to_vec();
+    refuse_watchlist_delete(&ids)?;
+    let deleted = db::Media::delete_many(
+        &state
+            .ctx
+            .db,
+        &ids,
+    )
+    .await?;
+    if deleted > 0 {
+        state
+            .ctx
+            .signals
+            .emit(crate::signals::Event::LibraryChanged);
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -5270,6 +5316,26 @@ pub async fn media_segments(
 mod tests {
     use crate::ids::{ItemId, StreamGroupId, UserId};
     use std::collections::HashMap;
+
+    #[test]
+    fn batch_delete_refuses_the_watchlist_playlist() {
+        use super::refuse_watchlist_delete;
+        use axum::response::IntoResponse;
+        let other = uuid::Uuid::new_v4();
+        assert!(refuse_watchlist_delete(&[other]).is_ok());
+        assert!(refuse_watchlist_delete(&[]).is_ok());
+        for ids in [
+            vec![crate::db::WATCHLIST_PLAYLIST_ID],
+            vec![other, crate::db::WATCHLIST_PLAYLIST_ID],
+        ] {
+            let err = refuse_watchlist_delete(&ids).unwrap_err();
+            assert_eq!(
+                err.into_response()
+                    .status(),
+                axum::http::StatusCode::FORBIDDEN
+            );
+        }
+    }
 
     #[test]
     fn person_filmography_query_is_one_person_without_other_filters() {
@@ -12130,5 +12196,81 @@ mod tests {
                 .json();
             assert!(!has_real_source(&fast), "{path}: {fast}");
         }
+    }
+
+    /// `DELETE /Items?ids=` removes every listed item and tells connected
+    /// clients to refetch once, not once per item.
+    #[tokio::test]
+    async fn batch_delete_removes_items_and_sends_one_library_changed() {
+        let (server, guard, token) = authenticated_server().await;
+        let auth = HeaderValue::from_str(&auth_header_with_token(&token)).unwrap();
+        let db = &guard
+            .0
+            .db;
+        let now = Utc::now().naive_utc();
+        let mut ids = Vec::new();
+        for (title, kind) in [
+            ("Person A", db::MediaKind::Person),
+            ("Person B", db::MediaKind::Person),
+            ("Studio C", db::MediaKind::Studio),
+        ] {
+            let mut m = db::Media {
+                id: Uuid::new_v4(),
+                title: title.to_string(),
+                kind,
+                created_at: now,
+                updated_at: now,
+                ..Default::default()
+            };
+            m.save(db)
+                .await
+                .unwrap();
+            ids.push(m.id);
+        }
+        let kept = insert_media(db, "Heat", db::MediaKind::Movie, "tt0113277").await;
+
+        let mut clients = guard
+            .0
+            .ws_tx
+            .subscribe();
+        let list = ids
+            .iter()
+            .map(|id| id.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        server
+            .delete("/items")
+            .add_query_param("ids", &list)
+            .add_header(http::header::AUTHORIZATION, auth)
+            .await
+            .assert_status(http::StatusCode::NO_CONTENT);
+
+        for id in &ids {
+            assert!(
+                db::Media::get_by_id(db, id)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert!(
+            db::Media::get_by_id(db, &kept.id)
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        // The websocket subscriber forwards events on a spawned task.
+        let deadline =
+            tokio::time::Instant::now() + std::time::Duration::from_millis(500);
+        let mut library_changed = 0;
+        while let Ok(Ok(event)) =
+            tokio::time::timeout_at(deadline, clients.recv()).await
+        {
+            if matches!(event, crate::ws::WsEvent::LibraryChanged) {
+                library_changed += 1;
+            }
+        }
+        assert_eq!(library_changed, 1);
     }
 }

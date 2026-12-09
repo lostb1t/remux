@@ -8235,6 +8235,25 @@ impl Media {
         Ok(())
     }
 
+    /// [`Self::delete`] for many rows in one transaction. Returns how many
+    /// rows were deleted; ids that don't exist are skipped.
+    pub async fn delete_many(db: &SqlitePool, ids: &[Uuid]) -> Result<u64> {
+        let mut tx = db
+            .begin()
+            .await?;
+        let mut deleted = 0;
+        for id in ids {
+            deleted += sqlx::query("DELETE FROM media WHERE id = ?1")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+        }
+        tx.commit()
+            .await?;
+        Ok(deleted)
+    }
+
     pub async fn parent(&self, db: &sqlx::SqlitePool) -> Result<Option<Self>> {
         if let Some(parent_id) = &self.parent_id {
             Ok(Self::get_by_id(db, parent_id).await?)
