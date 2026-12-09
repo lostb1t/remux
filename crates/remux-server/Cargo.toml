@@ -145,9 +145,10 @@ imageproc = { version = "0.26", default-features = false, features = ["text"] }
 ab_glyph = "0.2"
 opentelemetry = "0.32.0"
 opentelemetry_sdk = { version = "0.32.1", features = ["rt-tokio", "metrics"] }
-# grpc-tonic (async, non-blocking) rather than the default reqwest-blocking-client —
-# span export must not block a tokio worker thread.
-opentelemetry-otlp = { version = "0.32.0", default-features = false, features = ["grpc-tonic", "trace", "metrics"] }
+# grpc-tonic (async) for gRPC. OTLP/HTTP uses the blocking reqwest client:
+# the batch span processor and the periodic metric reader export from their
+# own threads, never from a tokio worker.
+opentelemetry-otlp = { version = "0.32.0", default-features = false, features = ["grpc-tonic", "http-proto", "reqwest-blocking-client", "trace", "metrics"] }
 tracing-opentelemetry = "0.33.0"
 [features]
 default = ["jemalloc"]
