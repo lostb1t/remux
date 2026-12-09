@@ -774,6 +774,20 @@ fn child_refresh_force(
     }
 }
 
+/// How far a metadata batch walks a series' seasons and episodes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SeriesWalk {
+    /// Every season.
+    Full,
+    /// A scheduled refresh: closed seasons are left out (see
+    /// [`closed_seasons`]), and so is a series whose children are deferred
+    /// while nobody has state on it.
+    Scheduled,
+    /// A catalog import of new items: a series is stored without its children
+    /// when `catalog_series_children_on_open` is on.
+    NewCatalogItem,
+}
+
 /// The seasons a scheduled refresh of a series leaves out: every season
 /// except the last one whose stored episodes all aired more than
 /// [`db::CLOSED_SEASON_DAYS`] ago. A season with no stored episodes, or with
@@ -2788,8 +2802,14 @@ impl AddonService {
         force_refresh: bool,
         on_item_done: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Result<HashMap<Uuid, Uuid>> {
-        self.process_meta_batch_with(media, ctx, force_refresh, on_item_done, false)
-            .await
+        self.process_meta_batch_with(
+            media,
+            ctx,
+            force_refresh,
+            on_item_done,
+            SeriesWalk::Full,
+        )
+        .await
     }
 
     /// [`Self::process_meta_batch`] for a scheduled refresh that isn't
@@ -2801,7 +2821,20 @@ impl AddonService {
         media: Vec<db::Media>,
         ctx: &AppContext,
     ) -> Result<HashMap<Uuid, Uuid>> {
-        self.process_meta_batch_with(media, ctx, false, None, true)
+        self.process_meta_batch_with(media, ctx, false, None, SeriesWalk::Scheduled)
+            .await
+    }
+
+    /// [`Self::process_meta_batch`] for the new items of a catalog import. With
+    /// `catalog_series_children_on_open` on, a series is stored without its
+    /// seasons and episodes; [`Self::process_meta_item`] walks them on first
+    /// open (see `MediaResolveService::walk_deferred_children`).
+    pub async fn process_new_catalog_batch(
+        &self,
+        media: Vec<db::Media>,
+        ctx: &AppContext,
+    ) -> Result<HashMap<Uuid, Uuid>> {
+        self.process_meta_batch_with(media, ctx, true, None, SeriesWalk::NewCatalogItem)
             .await
     }
 
@@ -2811,7 +2844,7 @@ impl AddonService {
         ctx: &AppContext,
         force_refresh: bool,
         on_item_done: Option<Arc<dyn Fn() + Send + Sync>>,
-        skip_closed_seasons: bool,
+        walk: SeriesWalk,
     ) -> Result<HashMap<Uuid, Uuid>> {
         use futures::StreamExt;
 
@@ -2855,7 +2888,7 @@ impl AddonService {
                                 force_refresh,
                                 cfg,
                                 sem,
-                                skip_closed_seasons,
+                                walk,
                             )
                             .await;
                         (original_id, final_id)
@@ -3010,7 +3043,7 @@ impl AddonService {
             force_refresh,
             config,
             semaphore,
-            false,
+            SeriesWalk::Full,
         )
         .await
     }
@@ -3028,7 +3061,7 @@ impl AddonService {
         force_refresh: bool,
         config: Arc<api::ServerConfiguration>,
         semaphore: Arc<tokio::sync::Semaphore>,
-        skip_closed_seasons: bool,
+        walk: SeriesWalk,
     ) -> Uuid {
         use futures::StreamExt;
 
@@ -3217,6 +3250,25 @@ impl AddonService {
 
         let is_continuing = series_is_active(&media.status);
 
+        // A series whose children are left for its first open: see
+        // `catalog_series_children_on_open`. Its own metadata is done.
+        if media.kind == db::MediaKind::Series
+            && config.catalog_series_children_on_open
+            && match walk {
+                SeriesWalk::Full => false,
+                SeriesWalk::NewCatalogItem => {
+                    db::Media::children_deferred(&ctx.db, actual_root_id).await
+                }
+                SeriesWalk::Scheduled => {
+                    db::Media::children_deferred(&ctx.db, actual_root_id).await
+                        && !db::Media::has_user_state(&ctx.db, actual_root_id).await
+                }
+            }
+        {
+            self.notify_series_done(&media);
+            return actual_root_id;
+        }
+
         // Level 1: direct children (Seasons, Albums, etc.) — see
         // `get_direct_children`'s own span for fetch timing.
         let raw_level1 = self
@@ -3387,7 +3439,7 @@ impl AddonService {
         // trace viewer groups one season's work together.
         // A scheduled refresh leaves out closed seasons, except on the
         // series' monthly full walk. Any other refresh walks every season.
-        let walk_all = !skip_closed_seasons
+        let walk_all = walk != SeriesWalk::Scheduled
             || media.kind != db::MediaKind::Series
             || db::Media::seasons_walk_due(&ctx.db, actual_root_id).await;
         let closed = if walk_all {
@@ -6461,6 +6513,186 @@ mod tests {
             tree.take_walked(),
             [2, 4],
             "a new season is walked at once and season 3 is closed now"
+        );
+    }
+
+    /// A test server whose only addon is a [`SeasonsTree`] with two seasons,
+    /// with `catalog_series_children_on_open` set as asked.
+    async fn deferred_children_fixture(
+        option: bool,
+    ) -> (
+        std::sync::Arc<SeasonsTree>,
+        AppContext,
+        impl Sized,
+        db::Media,
+    ) {
+        let tree = std::sync::Arc::new(SeasonsTree {
+            seasons: std::sync::Mutex::new(vec![(1, 400), (2, 10)]),
+            walked: Default::default(),
+        });
+        let now = chrono::Utc::now().naive_utc();
+        let runtime = AddonRuntime {
+            row: addon::Addon {
+                id: uuid::Uuid::new_v4(),
+                name: "seasons".into(),
+                preset: AddonPresetRef {
+                    kind: "scripted".into(),
+                    config: serde_json::Value::Null.into(),
+                },
+                resources: vec![ResourceType::Meta],
+                types: None,
+                enabled: true,
+                priority: 0,
+                created_at: now,
+                updated_at: now,
+                system: false,
+                is_default: false,
+                http_redirect_stream: false,
+                subtitle_extraction: false,
+                probe_on_scan: false,
+                service_filter: vec![],
+            },
+            caps: AddonCapabilities {
+                tree: Some(tree.clone()),
+                meta: Some(std::sync::Arc::new(EchoMeta)),
+                ..Default::default()
+            },
+        };
+        let (server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = guard
+            .0
+            .clone();
+        ctx.addons
+            .inner
+            .store(std::sync::Arc::new(vec![runtime]));
+        let mut config = db::Settings::get_config_or_default(&ctx.db).await;
+        config.catalog_series_children_on_open = option;
+        db::Settings::set_config(&ctx.db, &config)
+            .await
+            .unwrap();
+        let series = db::Media {
+            id: uuid::Uuid::new_v4(),
+            kind: db::MediaKind::Series,
+            title: "Catalog Series".into(),
+            status: Some(db::MediaStatus::Continuing),
+            external_ids: db::ExternalIds {
+                tmdb: Some(545454),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        (tree, ctx, (server, guard), series)
+    }
+
+    async fn stored_children(ctx: &AppContext, series: Uuid) -> i64 {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM media WHERE parent_id = ? OR grandparent_id = ?",
+        )
+        .bind(series)
+        .bind(series)
+        .fetch_one(&ctx.db)
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_catalog_import_stores_new_series_without_children_when_on() {
+        let (tree, ctx, _guard, series) = deferred_children_fixture(true).await;
+        let ids = ctx
+            .addons
+            .process_new_catalog_batch(vec![series.clone()], &ctx)
+            .await
+            .unwrap();
+        let id = ids[&series.id];
+        assert!(
+            db::Media::get_by_id(&ctx.db, &id)
+                .await
+                .unwrap()
+                .is_some(),
+            "the series itself is stored"
+        );
+        assert_eq!(stored_children(&ctx, id).await, 0);
+        assert!(
+            tree.take_walked()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_catalog_import_walks_new_series_when_off() {
+        let (tree, ctx, _guard, series) = deferred_children_fixture(false).await;
+        let ids = ctx
+            .addons
+            .process_new_catalog_batch(vec![series.clone()], &ctx)
+            .await
+            .unwrap();
+        assert_eq!(tree.take_walked(), [1, 2]);
+        assert_eq!(stored_children(&ctx, ids[&series.id]).await, 6);
+    }
+
+    #[tokio::test]
+    async fn a_scheduled_refresh_does_not_walk_a_deferred_series() {
+        let (tree, ctx, _guard, series) = deferred_children_fixture(true).await;
+        let ids = ctx
+            .addons
+            .process_new_catalog_batch(vec![series.clone()], &ctx)
+            .await
+            .unwrap();
+        let id = ids[&series.id];
+        let mut stored = db::Media::get_by_id(&ctx.db, &id)
+            .await
+            .unwrap()
+            .unwrap();
+        ctx.addons
+            .process_scheduled_batch(vec![stored.clone()], &ctx)
+            .await
+            .unwrap();
+        assert!(
+            tree.take_walked()
+                .is_empty()
+        );
+        assert_eq!(stored_children(&ctx, id).await, 0);
+
+        // A series someone has state on is walked again.
+        sqlx::query(
+            "INSERT INTO user_media_state (user_id, media_id, favorite) VALUES (?, ?, 1)",
+        )
+        .bind(uuid::Uuid::new_v4())
+        .bind(id)
+        .execute(&ctx.db)
+        .await
+        .unwrap();
+        stored.id = id;
+        ctx.addons
+            .process_scheduled_batch(vec![stored], &ctx)
+            .await
+            .unwrap();
+        assert_eq!(tree.take_walked(), [1, 2]);
+    }
+
+    #[tokio::test]
+    async fn opening_a_deferred_series_walks_its_children() {
+        let (tree, ctx, _guard, series) = deferred_children_fixture(true).await;
+        let ids = ctx
+            .addons
+            .process_new_catalog_batch(vec![series.clone()], &ctx)
+            .await
+            .unwrap();
+        let id = ids[&series.id];
+        assert!(db::Media::children_deferred(&ctx.db, id).await);
+
+        crate::services::MediaResolveService::walk_deferred_children(id, &ctx).await;
+        assert_eq!(tree.take_walked(), [1, 2]);
+        assert_eq!(stored_children(&ctx, id).await, 6);
+        assert!(!db::Media::children_deferred(&ctx.db, id).await);
+
+        crate::services::MediaResolveService::walk_deferred_children(id, &ctx).await;
+        assert!(
+            tree.take_walked()
+                .is_empty(),
+            "walked once"
         );
     }
 

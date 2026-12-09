@@ -7526,6 +7526,35 @@ impl Media {
         .unwrap_or(true)
     }
 
+    /// Whether `series_id` is a series stored without its seasons, as
+    /// `catalog_series_children_on_open` leaves a new catalog title: no season
+    /// rows and no full season walk yet. Opening it walks them.
+    pub async fn children_deferred(db: &SqlitePool, series_id: Uuid) -> bool {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT m.kind = 'series' AND m.seasons_walked_at IS NULL \
+                 AND NOT EXISTS (SELECT 1 FROM media c WHERE c.parent_id = m.id) \
+             FROM media m WHERE m.id = ?",
+        )
+        .bind(series_id)
+        .fetch_optional(db)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(false)
+    }
+
+    /// Whether any user has watch state (played, favorite, progress) on the
+    /// item itself.
+    pub async fn has_user_state(db: &SqlitePool, media_id: Uuid) -> bool {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM user_media_state WHERE media_id = ?)",
+        )
+        .bind(media_id)
+        .fetch_one(db)
+        .await
+        .unwrap_or(false)
+    }
+
     /// Records that a refresh just walked every season of `series_id`.
     pub async fn mark_seasons_walked(db: &SqlitePool, series_id: Uuid) -> Result<()> {
         let _permit = DB_WRITE_SEMAPHORE
