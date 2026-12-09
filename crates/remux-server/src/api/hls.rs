@@ -67,8 +67,8 @@ async fn version_as_source(
 /// segment, because the segment URL's `runtimeTicks` is what tells us where to
 /// start. An fMP4 client asks for `init.mp4` (the `EXT-X-MAP`) before any
 /// media segment, so a recorded fMP4 session has to start here too: otherwise
-/// the init file waits 10 s for an ffmpeg no segment request has started and
-/// answers 404, and no segment request follows.
+/// the init file waits out `init_wait` for an ffmpeg no segment request has
+/// started and answers 404, and no segment request follows.
 fn starts_on_playlist(is_live: bool, use_fmp4: bool) -> bool {
     is_live || use_fmp4
 }
@@ -1688,6 +1688,13 @@ fn segment_wait(is_live: bool) -> std::time::Duration {
     std::time::Duration::from_secs(if is_live { LIVE_SECS } else { VOD_SECS })
 }
 
+/// How long a request for `init.mp4` waits for ffmpeg to write it: as long as
+/// a media segment, but never less than the 10 s it always had, which a live
+/// re-request after an ffmpeg restart still needs.
+fn init_wait(is_live: bool) -> std::time::Duration {
+    segment_wait(is_live).max(std::time::Duration::from_secs(10))
+}
+
 async fn hls_segment_inner(
     state: AppState,
     segment_id: String,
@@ -1732,11 +1739,15 @@ async fn hls_segment_inner(
         // is not enough: ffmpeg creates init.mp4 before buffering its content
         // out, so serving it in that window yields an empty init segment that
         // breaks the browser's decoder. Wait until the file is non-empty and
-        // stable.
-        if session.is_some() {
-            if !wait_for_file_ready(&init_path, std::time::Duration::from_secs(10))
+        // stable, as long as for a media segment: a torrent can take longer
+        // than 10 s to deliver its first bytes, and a 404 here makes the web
+        // client give up and start the whole playback over.
+        if let Some(s) = &session {
+            let is_live = s
+                .read()
                 .await
-            {
+                .is_live;
+            if !wait_for_file_ready(&init_path, init_wait(is_live)).await {
                 None::<()>.context_not_found("fMP4 init segment not ready")?;
             }
         } else if !init_path.exists() {
@@ -2843,6 +2854,16 @@ mod tests {
         assert!(super::starts_on_playlist(false, true));
         assert!(super::starts_on_playlist(true, false));
         assert!(super::starts_on_playlist(true, true));
+    }
+
+    #[test]
+    fn init_segment_waits_as_long_as_a_media_segment_and_at_least_10_s() {
+        use std::time::Duration;
+        // VOD: a torrent can take longer than 10 s to deliver its first
+        // bytes, and a 404 for init.mp4 makes the web client start over.
+        assert_eq!(super::init_wait(false), super::segment_wait(false));
+        assert!(super::init_wait(false) > Duration::from_secs(10));
+        assert_eq!(super::init_wait(true), Duration::from_secs(10));
     }
 
     #[test]
