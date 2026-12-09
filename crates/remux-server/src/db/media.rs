@@ -1662,6 +1662,13 @@ impl ExternalIds {
     }
 }
 
+/// The seeded playlist that holds the requesting user's watchlist (migration
+/// `202612080001_add_watchlist_playlist`). It stores no items: like a smart
+/// collection its smart filter lists them, and adding or removing one sets or
+/// clears the user's watchlist mark.
+pub const WATCHLIST_PLAYLIST_ID: Uuid =
+    Uuid::from_u128(0xa1b2c3d4_0000_4000_8000_000000000005);
+
 /// Update a playlist's `collection_media_kind` based on its first item's kind.
 /// Called after items are added or removed so the playlist's `MediaType` stays accurate.
 pub async fn sync_playlist_media_kind(db: &SqlitePool, playlist_id: &Uuid) {
@@ -6707,10 +6714,14 @@ impl Media {
                 }
             }
 
-            // For playlists: count items via media_relations
+            // For playlists: count items via media_relations. A smart one (the
+            // watchlist playlist) stores none and is counted by its filter below.
             let playlist_ids: Vec<Uuid> = records
                 .iter()
-                .filter(|m| m.kind == MediaKind::Playlist)
+                .filter(|m| {
+                    m.kind == MediaKind::Playlist
+                        && !matches!(m.collection_kind, Some(CollectionKind::Smart))
+                })
                 .map(|m| m.id)
                 .collect();
             if !playlist_ids.is_empty() {
@@ -6751,7 +6762,7 @@ impl Media {
                             cc_map.insert(pid, cnt);
                         }
                         for media in &mut records {
-                            if media.kind == MediaKind::Playlist {
+                            if playlist_ids.contains(&media.id) {
                                 media.child_count = Some(
                                     *cc_map
                                         .get(&media.id)
@@ -6776,7 +6787,7 @@ impl Media {
             )> = records
                 .iter()
                 .filter(|m| {
-                    m.kind == MediaKind::Collection
+                    matches!(m.kind, MediaKind::Collection | MediaKind::Playlist)
                         && matches!(m.collection_kind, Some(CollectionKind::Smart))
                 })
                 .map(|m| {

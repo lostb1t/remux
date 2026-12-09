@@ -22,7 +22,7 @@ use tracing::{debug, info, warn};
 use uuid::{Uuid, uuid};
 
 use crate::{
-    AppState, OptionExt, ResultExt, api,
+    AppState, IntoApiError, OptionExt, ResultExt, api,
     common::{TickUnit, ToRunTimeTicks},
     db,
     db::auth,
@@ -68,7 +68,8 @@ fn apply_permissions(item: &mut api::BaseItemDto, user: &db::User) {
             && !matches!(
                 item.type_,
                 api::MediaType::TvChannel | api::MediaType::Program
-            ),
+            )
+            && !crate::api::playlists::WatchlistPlaylist::is(&item.id),
     );
     let allow_download = user
         .policy
@@ -960,6 +961,18 @@ pub async fn get_items(
             // The same check as `GET /Playlists/{id}/Items`: another user's
             // private playlist is not readable by its id.
             crate::api::playlists::require_playlist_read(parent, &session)?;
+            if let Some(watchlist) =
+                crate::api::playlists::WatchlistPlaylist::of(parent)
+            {
+                let (items, total) = watchlist
+                    .items(&state, &session, q.clone(), hide_sources)
+                    .await?;
+                return Ok(ItemsQueryResultBuilder::with_dtos(session, items, total)
+                    .with_fields(
+                        q.fields
+                            .clone(),
+                    ));
+            }
             let relations = db::MediaRelation::get_playlist_items(
                 &state
                     .ctx
@@ -1812,6 +1825,10 @@ pub async fn delete_item(
     _session: auth::AdminSession,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode> {
+    if crate::api::playlists::WatchlistPlaylist::is(&id) {
+        return Err(anyhow::anyhow!("The watchlist playlist can't be deleted")
+            .context_forbidden("The watchlist playlist can't be deleted"));
+    }
     db::Media::delete(
         &state
             .ctx
