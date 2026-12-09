@@ -781,6 +781,11 @@ pub struct ServerConfiguration {
     /// [`ServerConfiguration::series_cast_limit`].
     #[default(Some(Self::DEFAULT_SERIES_CAST_LIMIT))]
     pub series_cast_limit: Option<i64>,
+    /// A series a catalog import adds is stored without its seasons and
+    /// episodes, and they are fetched the first time it is opened (default:
+    /// off). A scheduled refresh leaves such a series alone until then.
+    #[default(false)]
+    pub catalog_series_children_on_open: bool,
     #[default(Some(true))]
     pub p2p_enabled: Option<bool>,
     #[default(Some(0_i64))]
