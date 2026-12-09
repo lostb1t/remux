@@ -7837,7 +7837,7 @@ impl Media {
                         for n in names {
                             sep.push_bind(n);
                         }
-                        qb.push(")");
+                        qb.push("))");
                     }
                     qb.push(")");
                     let rows = qb
