@@ -1329,9 +1329,12 @@ pub async fn get_items(
         );
     }
 
+    // A person's page lists their remote titles after the library ones, so it
+    // needs the library count to place them even when no total was asked for.
     let want_total = q
         .enable_total_record_count
-        .unwrap_or(true);
+        .unwrap_or(true)
+        || person_filmography_query(&q).is_some();
     let mut result = db::Media::get_by_jellyfin_filter(
         &state
             .ctx
@@ -1403,29 +1406,20 @@ pub async fn get_items(
         let limit = q
             .limit
             .map(|l| l as usize);
-        // Without a total, only a short page shows the library ran out.
-        let local_total = if want_total {
-            Some(result.total_count)
-        } else if limit.is_none_or(|l| local_on_page < l) {
-            Some(start + local_on_page)
-        } else {
-            None
-        };
-        if let Some(local_total) = local_total {
-            let (remote, titles) =
-                remote_person_credits(&state, &session, &q, &server_config, person_id)
-                    .await;
-            remote_titles = titles;
-            result.total_count += remote.len();
-            let page: Vec<db::Media> =
-                remote_credits_page(remote, start, limit, local_total, local_on_page)
-                    .collect();
-            // Only the listed stubs can be opened from this page.
-            crate::addons::stash_remote_stubs(&state.ctx, &page);
-            result
-                .records
-                .extend(page);
-        }
+        let local_total = result.total_count;
+        let (remote, titles) =
+            remote_person_credits(&state, &session, &q, &server_config, person_id)
+                .await;
+        remote_titles = titles;
+        result.total_count += remote.len();
+        let page: Vec<db::Media> =
+            remote_credits_page(remote, start, limit, local_total, local_on_page)
+                .collect();
+        // Only the listed stubs can be opened from this page.
+        crate::addons::stash_remote_stubs(&state.ctx, &page);
+        result
+            .records
+            .extend(page);
     }
 
     // handle details request
@@ -11449,6 +11443,105 @@ mod tests {
         assert_eq!(second["Items"][0]["Name"], "Forrest Gump");
         assert_eq!(second["TotalRecordCount"], 2);
         assert!(held("tmdb:13"));
+    }
+
+    /// Without a total record count, a person page still pages through the
+    /// remote credits: the library part used to be taken as filling every
+    /// earlier page, so each page after the first listed the first stubs
+    /// again.
+    #[tokio::test]
+    async fn person_page_pages_remote_credits_without_a_total() {
+        let tmdb = httpmock::MockServer::start_async().await;
+        tmdb.mock(|when, then| {
+            when.path("/person/34/combined_credits");
+            then.status(200)
+                .json_body(serde_json::json!({
+                    "cast": [
+                        { "id": 13, "media_type": "movie", "title": "Forrest Gump", "release_date": "1994-06-23", "popularity": 50.0 },
+                        { "id": 129, "media_type": "movie", "title": "Spirited Away", "release_date": "2001-07-20", "popularity": 40.0 },
+                        { "id": 680, "media_type": "movie", "title": "Pulp Fiction", "release_date": "1994-09-10", "popularity": 30.0 }
+                    ],
+                    "crew": []
+                }));
+        });
+        let (server, guard) =
+            crate::integration_test::new_test_server_with_config(crate::Config {
+                database_url: Some("sqlite::memory:".into()),
+                torrent_http_port: None,
+                torrent_peer_port: None,
+                disable_dht: true,
+                disable_startup_tasks: true,
+                tmdb_base_url: tmdb.base_url(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let token = server
+            .post("/users/authenticatebyname")
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_static(crate::integration_test::AUTH_HEADER),
+            )
+            .json(&serde_json::json!({ "Username": "test", "Pw": "test" }))
+            .await
+            .json::<serde_json::Value>()["AccessToken"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let auth = HeaderValue::from_str(&auth_header_with_token(&token)).unwrap();
+        let ctx = &guard.0;
+        let external_ids = db::ExternalIds {
+            tmdb: Some(34),
+            ..Default::default()
+        };
+        let mut person = db::Media {
+            id: Uuid::from(&db::MediaIdRaw {
+                kind: db::MediaKind::Person,
+                external_ids: external_ids.clone(),
+                season: None,
+                episode: None,
+            }),
+            title: "Tom Hanks".into(),
+            kind: db::MediaKind::Person,
+            external_ids,
+            ..Default::default()
+        };
+        person
+            .save(&ctx.db)
+            .await
+            .unwrap();
+
+        let mut names = Vec::new();
+        for start in 0..4 {
+            let page: serde_json::Value = server
+                .get("/items")
+                .add_header(http::header::AUTHORIZATION, auth.clone())
+                .add_query_param(
+                    "PersonIds",
+                    person
+                        .id
+                        .to_string(),
+                )
+                .add_query_param("Recursive", "true")
+                .add_query_param("EnableTotalRecordCount", "false")
+                .add_query_param("StartIndex", start.to_string())
+                .add_query_param("Limit", "1")
+                .await
+                .json();
+            names.extend(
+                page["Items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|i| {
+                        i["Name"]
+                            .as_str()
+                            .unwrap()
+                            .to_string()
+                    }),
+            );
+        }
+        assert_eq!(names, ["Spirited Away", "Pulp Fiction", "Forrest Gump"]);
     }
 
     /// Dropping POST /items/{id} part-way (the client disconnects or times
