@@ -10,7 +10,7 @@ use librqbit::{
     http_api::HttpApi,
 };
 use librqbit_dualstack_sockets::{BindOpts, TcpListener};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 #[derive(Clone, Debug)]
 struct TorrentFile {
@@ -95,11 +95,24 @@ impl TorrentManager {
         tokio::spawn(http_api.make_http_api_and_run(listener, None));
 
         debug!(port = bound_port, "torrent HTTP server listening");
-        Ok(Self {
+        let manager = Self {
             session,
             http_port: bound_port,
             leases: Default::default(),
-        })
+        };
+        // Session persistence brings back the torrents that were still
+        // managed at shutdown. Nothing holds a lease on them, so they would
+        // keep their peers and downloads running against new streams until
+        // the daily cleanup task.
+        match manager
+            .delete_unused_with_files(&Default::default())
+            .await
+        {
+            Ok(0) => {}
+            Ok(count) => info!(count, "deleted torrents restored from the last run"),
+            Err(error) => warn!("failed to delete restored torrents: {error:#}"),
+        }
+        Ok(manager)
     }
 
     /// librqbit 9 listens on exactly one port, where 8 walked a range. Keep the
@@ -841,6 +854,53 @@ mod tests {
         .expect("resolve_url fetched the metadata of a managed torrent")
         .unwrap();
         assert!(url.ends_with("/stream/0"), "{url}");
+    }
+
+    #[tokio::test]
+    async fn restart_deletes_torrents_restored_from_the_last_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let start = || {
+            TorrentManager::new(
+                dir.path()
+                    .join("data"),
+                dir.path()
+                    .join("cache"),
+                None,
+                true,
+                None,
+            )
+        };
+        let list = |manager: &TorrentManager| {
+            Api::new(
+                manager
+                    .session
+                    .clone(),
+                None,
+                None,
+            )
+            .api_torrent_list()
+            .torrents
+            .len()
+        };
+
+        let manager = start()
+            .await
+            .unwrap();
+        manager.session.add_torrent(
+            AddTorrent::from_bytes(&b"d4:infod6:lengthi1e4:name1:x12:piece lengthi16384e6:pieces20:....................ee"[..]),
+            Some(AddTorrentOptions { paused: true, disable_trackers: true, ..Default::default() }),
+        ).await.unwrap();
+        assert_eq!(list(&manager), 1);
+        manager
+            .session
+            .stop()
+            .await;
+        drop(manager);
+
+        let manager = start()
+            .await
+            .unwrap();
+        assert_eq!(list(&manager), 0);
     }
 
     #[tokio::test]
