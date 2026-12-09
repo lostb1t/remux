@@ -167,6 +167,10 @@ impl User {
         Ok(results)
     }
 
+    /// The user with this name, ignoring case as Jellyfin does
+    /// (`UserManager.GetUserByName`). If users whose names differ only in case
+    /// already exist, the exact match wins. SQLite's `NOCASE` folds ASCII
+    /// letters only.
     pub async fn get_by_username(
         db: &SqlitePool,
         username: &str,
@@ -175,7 +179,9 @@ impl User {
             r#"
         SELECT *
         FROM users
-        WHERE username = ?1
+        WHERE username = ?1 COLLATE NOCASE
+        ORDER BY username = ?1 DESC
+        LIMIT 1
         "#,
         )
         .bind(username)
@@ -306,6 +312,16 @@ impl User {
             .execute(db)
             .await?;
         Ok(result.rows_affected() > 0)
+    }
+
+    /// The most a source picked for this user should need, from the policy's
+    /// `RemoteClientBitrateLimit`; `None` when it is 0 (no limit). Remux has
+    /// no local network to exempt, so it holds for all of the user's clients.
+    pub fn bitrate_limit(&self) -> Option<i64> {
+        self.policy
+            .as_deref()
+            .map(|p| p.remote_client_bitrate_limit)
+            .filter(|b| *b > 0)
     }
 
     pub fn can_remote_control_others(&self) -> bool {

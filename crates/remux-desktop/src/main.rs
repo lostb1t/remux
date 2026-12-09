@@ -71,6 +71,8 @@ fn main() -> Result<()> {
         config
             .otlp_endpoint
             .as_deref(),
+        config.otlp_traces,
+        config.otlp_protocol,
     );
     if let Some(log_dir) = &log_dir {
         remux_server::logging::cleanup_old_logs(

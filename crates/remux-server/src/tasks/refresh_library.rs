@@ -7,8 +7,8 @@ use uuid::Uuid;
 use super::{
     LibraryChange, ProgressReporter, Task, TaskCategory, TaskService,
     catalog_import_shared::{
-        CatalogImport, import_catalog_items, prune_orphaned_playlists,
-        remove_stale_catalog_memberships,
+        CatalogImport, empty_catalog_collection, import_catalog_items,
+        prune_orphaned_playlists, remove_stale_catalog_memberships,
     },
 };
 use crate::{AppContext, common::ItemProgress, db, services::image::ImageService};
@@ -54,10 +54,16 @@ struct CatalogPlan {
     /// Every catalog collection the in-scope addons own, enabled or not. Stale
     /// cleanup only touches collections inside this set.
     domain_collection_ids: HashSet<Uuid>,
+    /// Enabled catalogs outside their yearly window. They are not imported
+    /// (no provider calls); their members are dropped like a disabled
+    /// catalog's, and a collection kept in sync with one is emptied, so the
+    /// views built on them are empty and hidden until the window opens.
+    out_of_season: Vec<crate::addons::ResolvedCatalog>,
     total_items: usize,
 }
 
 async fn plan_catalogs(ctx: &AppContext, scope: CatalogScope) -> CatalogPlan {
+    let today = chrono::Local::now().date_naive();
     let global_max = db::Settings::get_config_or_default(&ctx.db)
         .await
         .catalog_max_items
@@ -77,6 +83,7 @@ async fn plan_catalogs(ctx: &AppContext, scope: CatalogScope) -> CatalogPlan {
     // thousands of items — several of those landing back to back could jump
     // the bar forward well before any real work happened.
     let mut work: Vec<(crate::addons::ResolvedCatalog, usize)> = Vec::new();
+    let mut out_of_season = Vec::new();
     for (runtime, available) in &addons {
         if !scope.includes(
             runtime
@@ -105,10 +112,15 @@ async fn plan_catalogs(ctx: &AppContext, scope: CatalogScope) -> CatalogPlan {
         {
             continue;
         }
-        let enabled: Vec<_> = available
+        let (enabled, dormant): (Vec<_>, Vec<_>) = available
             .iter()
             .filter(|cat_info| cat_info.enabled)
-            .collect();
+            .partition(|cat_info| cat_info.in_season(today));
+        out_of_season.extend(
+            dormant
+                .into_iter()
+                .cloned(),
+        );
         debug!(
             addon = %addon_id,
             total = available.len(),
@@ -130,6 +142,7 @@ async fn plan_catalogs(ctx: &AppContext, scope: CatalogScope) -> CatalogPlan {
     CatalogPlan {
         work,
         domain_collection_ids,
+        out_of_season,
         total_items,
     }
 }
@@ -229,6 +242,18 @@ async fn import_catalogs(
         &plan.domain_collection_ids,
     )
     .await;
+    for catalog in &plan.out_of_season {
+        debug!(catalog = %catalog.catalog_id, "catalog is out of season, not importing");
+        if catalog.collection {
+            match empty_catalog_collection(&ctx.db, catalog).await {
+                Ok(emptied) => change |= emptied,
+                Err(e) => {
+                    change = LibraryChange::Changed;
+                    warn!(catalog = %catalog.catalog_id, error = %e, "failed to empty out-of-season catalog collection");
+                }
+            }
+        }
+    }
 
     Ok((cumulative, change))
 }
@@ -1541,6 +1566,173 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(meta_prefixes(), Some(vec!["new".to_string()]));
+    }
+
+    /// An enabled catalog outside its yearly window is not imported, so it
+    /// makes no TMDB call, and loses its members; one in season imports.
+    #[tokio::test]
+    async fn out_of_season_catalog_makes_no_calls_and_is_emptied() {
+        use crate::addons::addon::Addon;
+        use remux_sdks::remux::AddonPresetRef;
+
+        let tmdb = httpmock::MockServer::start();
+        let (_server, guard) =
+            crate::integration_test::new_test_server_with_config(crate::Config {
+                database_url: Some("sqlite::memory:".into()),
+                torrent_http_port: None,
+                disable_dht: true,
+                tmdb_base_url: tmdb.base_url(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let ctx = guard
+            .0
+            .clone();
+        sqlx::query("UPDATE addons SET enabled = 0")
+            .execute(&ctx.db)
+            .await
+            .unwrap();
+        let in_season = tmdb.mock(|when, then| {
+            when.path("/discover/movie")
+                .query_param("with_keywords", "1");
+            then.status(200)
+                .json_body(
+                    serde_json::json!({"page": 1, "total_pages": 1, "total_results": 1,
+                    "results": [{"id": 9001, "title": "In season"}]}),
+                );
+        });
+        let out_of_season = tmdb.mock(|when, then| {
+            when.path("/discover/movie")
+                .query_param("with_keywords", "2");
+            then.status(200)
+                .json_body(
+                    serde_json::json!({"page": 1, "total_pages": 1, "total_results": 0,
+                    "results": []}),
+                );
+        });
+
+        let today = chrono::Local::now().date_naive();
+        let md = |d: chrono::NaiveDate| {
+            d.format("%m-%d")
+                .to_string()
+        };
+        // Always around today, and always away from it (a window may wrap
+        // the year end).
+        let around = serde_json::json!({
+            "from": md(today - chrono::Days::new(1)),
+            "to": md(today + chrono::Days::new(1)),
+        });
+        let away = serde_json::json!({
+            "from": md(today + chrono::Days::new(10)),
+            "to": md(today + chrono::Days::new(20)),
+        });
+        let now = chrono::Utc::now().naive_utc();
+        let addon_id = Uuid::new_v4();
+        Addon {
+            id: addon_id,
+            name: "tmdb-discover".to_string(),
+            preset: AddonPresetRef {
+                kind: "tmdb".to_string(),
+                // The window is a catalog setting, like the cap.
+                config: serde_json::json!({
+                    "discover_catalogs": [
+                        {"id": "now", "name": "Now", "kind": "movie", "with_keywords": "1"},
+                        {"id": "later", "name": "Later", "kind": "movie", "with_keywords": "2"},
+                    ],
+                    "catalogs": {
+                        "discover:now": {"enabled": true, "max_items": null, "window": around},
+                        "discover:later": {"enabled": true, "max_items": null, "window": away},
+                    },
+                })
+                .into(),
+            },
+            resources: vec![ResourceType::Catalog],
+            types: None,
+            enabled: true,
+            priority: 0,
+            system: false,
+            is_default: true,
+            http_redirect_stream: false,
+            subtitle_extraction: false,
+            probe_on_scan: false,
+            service_filter: vec![],
+            created_at: now,
+            updated_at: now,
+        }
+        .insert(&ctx.db)
+        .await
+        .unwrap();
+        ctx.addons
+            .reload(&ctx.db, &ctx.config)
+            .await
+            .unwrap();
+
+        // Members left from last season.
+        let later_collection = Uuid::new_v5(&addon_id, b"discover:later");
+        let mut left_over = db::Media {
+            id: Uuid::new_v4(),
+            kind: db::MediaKind::Movie,
+            title: "Last season".into(),
+            external_ids: db::ExternalIds {
+                tmdb: Some(9100),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        left_over
+            .save(&ctx.db)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO media_relations (relation_id, left_media_id, right_media_id, role, weight) \
+             VALUES (?, ?, ?, 'catalog', 0)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(later_collection)
+        .bind(left_over.id)
+        .execute(&ctx.db)
+        .await
+        .unwrap();
+
+        let plan = plan_catalogs(&ctx, CatalogScope::All).await;
+        let planned: Vec<&str> = plan
+            .work
+            .iter()
+            .map(|(c, _)| {
+                c.provider_catalog_id
+                    .as_str()
+            })
+            .collect();
+        assert_eq!(planned, ["discover:now"]);
+        assert_eq!(
+            plan.out_of_season
+                .len(),
+            1
+        );
+
+        let (_, change) = import_catalogs(
+            &ctx,
+            &plan,
+            &ItemProgress::new(ProgressReporter::new(Default::default()), 1),
+            0,
+        )
+        .await
+        .unwrap();
+        assert!(
+            change.is_changed(),
+            "dropping the members changes the library"
+        );
+        in_season.assert_hits(1);
+        out_of_season.assert_hits(0);
+        let members: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM media_relations WHERE left_media_id = ? AND role = 'catalog'",
+        )
+        .bind(later_collection)
+        .fetch_one(&ctx.db)
+        .await
+        .unwrap();
+        assert_eq!(members, 0, "an out-of-season catalog keeps no members");
     }
 }
 

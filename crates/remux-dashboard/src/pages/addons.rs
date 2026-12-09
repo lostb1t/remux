@@ -1,6 +1,8 @@
 use crate::{
     components::{
-        DragAndDropList, EmptyState, FormGroup, LoadingText, Switch, ToggleRow,
+        discover_catalogs::{summary, window_label},
+        DiscoverCatalogModal, DragAndDropList, EmptyState, ErrorAlert, FormGroup,
+        LoadingText, Switch, ToggleRow, WindowModal,
     },
     state::AppState,
 };
@@ -8,15 +10,27 @@ use dioxus::prelude::*;
 use dioxus_icons::lucide::Settings2;
 use remux_sdks::{
     remux::{
-        AddonCatalogDto, AddonDto, AddonMetadata, AddonOption, AddonOptionType,
-        AddonPresetRef, CreateAddon, CreateAddonRequest, DeleteAddon, GetAddonCatalogs,
+        discover_catalogs_text, parse_discover_catalogs, AddonCatalogDto, AddonDto,
+        AddonMetadata, AddonOption, AddonOptionType, AddonPresetRef, CreateAddon,
+        CreateAddonRequest, DeleteAddon, DiscoverCatalog, GetAddonCatalogs,
         ListAddonKinds, ListAddons, UpdateAddon, UpdateAddonCatalogRequest,
-        UpdateAddonCatalogs, UpdateAddonRequest,
+        UpdateAddonCatalogs, UpdateAddonRequest, YearlyWindow, DISCOVER_CATALOGS_KEY,
+        DISCOVER_ID_PREFIX,
     },
     stremio::ResourceType,
 };
 use url::Url;
 use uuid::Uuid;
+
+/// One catalog's settings as edited in the addon form's catalog table.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct CatalogSettings {
+    enabled: bool,
+    max_items: String,
+    tags: String,
+    collection: bool,
+    window: Option<YearlyWindow>,
+}
 
 #[component]
 pub fn AddonsPage(app_state: AppState) -> Element {
@@ -70,10 +84,15 @@ pub fn AddonsPage(app_state: AppState) -> Element {
     // Catalogs loaded for the addon being edited
     let mut edit_catalogs: Signal<Vec<AddonCatalogDto>> = use_signal(Vec::new);
     let mut edit_catalogs_loading = use_signal(|| false);
-    // Per-catalog overrides: catalog_id -> (enabled, max_items_str, tags_str, collection)
+    // Per-catalog settings, by catalog_id.
     let mut edit_catalog_settings: Signal<
-        std::collections::HashMap<String, (bool, String, String, bool)>,
+        std::collections::HashMap<String, CatalogSettings>,
     > = use_signal(std::collections::HashMap::new);
+    // The custom catalog dialog: `Some(None)` adds one, `Some(Some(id))`
+    // edits the one with that id.
+    let mut custom_dialog: Signal<Option<Option<String>>> = use_signal(|| None);
+    // The catalog whose yearly window is being set.
+    let mut window_dialog: Signal<Option<(String, String)>> = use_signal(|| None);
 
     let mut edit_http_redirect_stream = use_signal(|| false);
     let mut edit_subtitle_extraction = use_signal(|| false);
@@ -267,16 +286,17 @@ pub fn AddonsPage(app_state: AppState) -> Element {
                                                                     spawn(async move {
                                                                         match c.execute(GetAddonCatalogs { id }).await {
                                                                             Ok(cats) => {
-                                                                                let settings: std::collections::HashMap<String, (bool, String, String, bool)> = cats
+                                                                                let settings: std::collections::HashMap<String, CatalogSettings> = cats
                                                                                     .iter()
                                                                                     .map(|cat| (
                                                                                         cat.catalog_id.clone(),
-                                                                                        (
-                                                                                            cat.enabled,
-                                                                                            cat.max_items.map(|n| n.to_string()).unwrap_or_default(),
-                                                                                            cat.tags.join(", "),
-                                                                                            cat.collection,
-                                                                                        ),
+                                                                                        CatalogSettings {
+                                                                                            enabled: cat.enabled,
+                                                                                            max_items: cat.max_items.map(|n| n.to_string()).unwrap_or_default(),
+                                                                                            tags: cat.tags.join(", "),
+                                                                                            collection: cat.collection,
+                                                                                            window: cat.window,
+                                                                                        },
                                                                                     ))
                                                                                     .collect();
                                                                                 edit_catalog_settings.set(settings);
@@ -448,7 +468,7 @@ pub fn AddonsPage(app_state: AppState) -> Element {
                                 }
                             }
                             if let Some(meta) = &selected_kind_meta {
-                                for opt in meta.options.iter().cloned() {
+                                for opt in meta.options.iter().filter(|o| !matches!(o.kind, AddonOptionType::DiscoverCatalogs)).cloned() {
                                     AddonOptionField {
                                         option: opt,
                                         values: form_values,
@@ -561,7 +581,7 @@ pub fn AddonsPage(app_state: AppState) -> Element {
                                     }
                                 }
                                 if let Some(meta) = &edit_kind_meta {
-                                    for opt in meta.options.iter().cloned() {
+                                    for opt in meta.options.iter().filter(|o| !matches!(o.kind, AddonOptionType::DiscoverCatalogs)).cloned() {
                                         AddonOptionField {
                                             option: opt,
                                             values: edit_form_values,
@@ -692,88 +712,231 @@ pub fn AddonsPage(app_state: AppState) -> Element {
                                 }
                                 // Catalogs section (only shown for global addons with catalog resource active)
                                 if *edit_is_default.read() && edit_resources.read().contains("catalog") {
-                                    div { class: "form-group",
-                                        label { class: "form-label", "Catalogs" }
-                                        if *edit_catalogs_loading.read() {
-                                            span { class: "field-hint", "Loading catalogs…" }
-                                        } else if edit_catalogs.read().is_empty() {
-                                            span { class: "field-hint", "No catalogs found." }
-                                        } else {
-                                            div { class: "catalog-table-wrap",
-                                                table { class: "catalog-table",
-                                                    thead {
-                                                        tr {
-                                                            th { "Catalog" }
-                                                            th { "Enabled" }
-                                                            th { "Max items" }
-                                                            th { "Tags" }
-                                                            th { title: "Keep a manual collection with this catalog's items, in catalog order", "Collection" }
-                                                        }
-                                                    }
-                                                    tbody {
-                                                        for cat in edit_catalogs.read().clone() {
-                                                            {
-                                                                let cid = cat.catalog_id.clone();
-                                                                let cid_toggle = cid.clone();
-                                                                let cid_max = cid.clone();
-                                                                let cid_tags = cid.clone();
-                                                                let cid_collection = cid.clone();
-                                                                let (enabled, max_str, tags_str, collection) = edit_catalog_settings.read()
-                                                                    .get(&cid)
-                                                                    .cloned()
-                                                                    .unwrap_or((false, String::new(), String::new(), false));
-                                                                rsx! {
-                                                                    tr {
-                                                                        td { class: "catalog-name", "{cat.name}" }
-                                                                        td {
-                                                                            Switch {
-                                                                                checked: enabled,
-                                                                                on_change: move |v| {
-                                                                                    let mut map = edit_catalog_settings.write();
-                                                                                    let entry = map.entry(cid_toggle.clone()).or_default();
-                                                                                    entry.0 = v;
-                                                                                },
-                                                                            }
-                                                                        }
-                                                                        td {
-                                                                            input {
-                                                                                r#type: "number",
-                                                                                placeholder: "Max items",
-                                                                                value: "{max_str}",
-                                                                                min: "1",
-                                                                                oninput: move |e| {
-                                                                                    let mut map = edit_catalog_settings.write();
-                                                                                    let entry = map.entry(cid_max.clone()).or_default();
-                                                                                    entry.1 = e.value();
-                                                                                },
-                                                                            }
-                                                                        }
-                                                                        td {
-                                                                            input {
-                                                                                class: "form-input",
-                                                                                placeholder: "tag1, tag2",
-                                                                                value: "{tags_str}",
-                                                                                oninput: move |e| {
-                                                                                    let mut map = edit_catalog_settings.write();
-                                                                                    let entry = map.entry(cid_tags.clone()).or_default();
-                                                                                    entry.2 = e.value();
-                                                                                },
-                                                                            }
-                                                                        }
-                                                                        td {
-                                                                            Switch {
-                                                                                checked: collection,
-                                                                                disabled: !enabled,
-                                                                                on_change: move |v| {
-                                                                                    let mut map = edit_catalog_settings.write();
-                                                                                    let entry = map.entry(cid_collection.clone()).or_default();
-                                                                                    entry.3 = v;
-                                                                                },
+                                    {
+                                        let has_custom = edit_kind_meta
+                                            .as_ref()
+                                            .is_some_and(|m| m.options.iter().any(|o| matches!(o.kind, AddonOptionType::DiscoverCatalogs)));
+                                        let custom = parse_discover_catalogs(edit_form_values.read().get(DISCOVER_CATALOGS_KEY));
+                                        let custom_error = custom.as_ref().err().cloned();
+                                        let custom = custom.unwrap_or_default();
+                                        let prefix = format!("addon:{edit_id}:{DISCOVER_ID_PREFIX}");
+                                        // Built-in catalogs as the server lists them; custom ones as
+                                        // defined here, including those not saved yet.
+                                        let mut rows: Vec<(String, String, Option<DiscoverCatalog>)> = edit_catalogs
+                                            .read()
+                                            .iter()
+                                            .filter_map(|cat| match cat.catalog_id.strip_prefix(&prefix) {
+                                                Some(def_id) => custom
+                                                    .iter()
+                                                    .find(|d| d.id == def_id)
+                                                    .map(|d| (cat.catalog_id.clone(), d.name.clone(), Some(d.clone()))),
+                                                None => Some((cat.catalog_id.clone(), cat.name.clone(), None)),
+                                            })
+                                            .collect();
+                                        for d in &custom {
+                                            let cid = format!("{prefix}{}", d.id);
+                                            if !rows.iter().any(|(id, ..)| *id == cid) {
+                                                rows.push((cid, d.name.clone(), Some(d.clone())));
+                                            }
+                                        }
+                                        let dialog_custom = custom.clone();
+                                        let dialog_prefix = prefix.clone();
+                                        rsx! {
+                                            div { class: "form-group",
+                                                label { class: "form-label", "Catalogs" }
+                                                if let Some(e) = custom_error.clone() {
+                                                    ErrorAlert { message: format!("The custom catalogs could not be read: {e}") }
+                                                }
+                                                if *edit_catalogs_loading.read() {
+                                                    span { class: "field-hint", "Loading catalogs…" }
+                                                } else if rows.is_empty() {
+                                                    span { class: "field-hint", "No catalogs found." }
+                                                } else {
+                                                    div { class: "catalog-table-wrap",
+                                                        table { class: "catalog-table",
+                                                            thead {
+                                                                tr {
+                                                                    th { "Catalog" }
+                                                                    th { "Enabled" }
+                                                                    th { "Max items" }
+                                                                    th { "Tags" }
+                                                                    th { title: "Keep a manual collection with this catalog's items, in catalog order", "Collection" }
+                                                                    th { title: "Days of the year the catalog is imported; outside them its collections are empty and hidden", "In season" }
+                                                                }
+                                                            }
+                                                            tbody {
+                                                                for (cid , name , def) in rows {
+                                                                    {
+                                                                        let settings = edit_catalog_settings.read().get(&cid).cloned().unwrap_or_default();
+                                                                        let cid_toggle = cid.clone();
+                                                                        let cid_max = cid.clone();
+                                                                        let cid_tags = cid.clone();
+                                                                        let cid_collection = cid.clone();
+                                                                        let cid_window = cid.clone();
+                                                                        let cid_delete = cid.clone();
+                                                                        let window_name = name.clone();
+                                                                        rsx! {
+                                                                            tr { key: "{cid}",
+                                                                                td { class: "catalog-name",
+                                                                                    "{name}"
+                                                                                    if let Some(d) = def.clone() {
+                                                                                        {
+                                                                                            let edit_def_id = d.id.clone();
+                                                                                            let delete_def_id = d.id.clone();
+                                                                                            rsx! {
+                                                                                                div { class: "field-hint", "{summary(&d)}" }
+                                                                                                div { style: "display:flex;gap:4px;margin-top:4px",
+                                                                                                    button {
+                                                                                                        r#type: "button",
+                                                                                                        class: "btn btn-ghost btn-sm",
+                                                                                                        onclick: move |_| custom_dialog.set(Some(Some(edit_def_id.clone()))),
+                                                                                                        "Edit"
+                                                                                                    }
+                                                                                                    button {
+                                                                                                        r#type: "button",
+                                                                                                        class: "btn btn-ghost btn-sm",
+                                                                                                        onclick: move |_| {
+                                                                                                            let mut list = parse_discover_catalogs(edit_form_values.peek().get(DISCOVER_CATALOGS_KEY)).unwrap_or_default();
+                                                                                                            list.retain(|c| c.id != delete_def_id);
+                                                                                                            edit_form_values.write().insert(
+                                                                                                                DISCOVER_CATALOGS_KEY.to_string(),
+                                                                                                                serde_json::Value::String(discover_catalogs_text(&list)),
+                                                                                                            );
+                                                                                                            edit_catalog_settings.write().remove(&cid_delete);
+                                                                                                        },
+                                                                                                        "Delete"
+                                                                                                    }
+                                                                                                }
+                                                                                            }
+                                                                                        }
+                                                                                    }
+                                                                                }
+                                                                                td {
+                                                                                    Switch {
+                                                                                        checked: settings.enabled,
+                                                                                        on_change: move |v| {
+                                                                                            edit_catalog_settings.write().entry(cid_toggle.clone()).or_default().enabled = v;
+                                                                                        },
+                                                                                    }
+                                                                                }
+                                                                                td {
+                                                                                    input {
+                                                                                        r#type: "number",
+                                                                                        placeholder: "Max items",
+                                                                                        value: "{settings.max_items}",
+                                                                                        min: "1",
+                                                                                        oninput: move |e| {
+                                                                                            edit_catalog_settings.write().entry(cid_max.clone()).or_default().max_items = e.value();
+                                                                                        },
+                                                                                    }
+                                                                                }
+                                                                                td {
+                                                                                    input {
+                                                                                        class: "form-input",
+                                                                                        placeholder: "tag1, tag2",
+                                                                                        value: "{settings.tags}",
+                                                                                        oninput: move |e| {
+                                                                                            edit_catalog_settings.write().entry(cid_tags.clone()).or_default().tags = e.value();
+                                                                                        },
+                                                                                    }
+                                                                                }
+                                                                                td {
+                                                                                    Switch {
+                                                                                        checked: settings.collection,
+                                                                                        disabled: !settings.enabled,
+                                                                                        on_change: move |v| {
+                                                                                            edit_catalog_settings.write().entry(cid_collection.clone()).or_default().collection = v;
+                                                                                        },
+                                                                                    }
+                                                                                }
+                                                                                td {
+                                                                                    button {
+                                                                                        r#type: "button",
+                                                                                        class: "btn btn-ghost btn-sm",
+                                                                                        style: "white-space:nowrap",
+                                                                                        onclick: move |_| window_dialog.set(Some((cid_window.clone(), window_name.clone()))),
+                                                                                        "{window_label(settings.window.as_ref())}"
+                                                                                    }
+                                                                                }
                                                                             }
                                                                         }
                                                                     }
                                                                 }
                                                             }
+                                                        }
+                                                    }
+                                                }
+                                                if has_custom && custom_error.is_none() {
+                                                    div { style: "margin-top:8px",
+                                                        button {
+                                                            r#type: "button",
+                                                            class: "btn btn-secondary btn-sm",
+                                                            onclick: move |_| custom_dialog.set(Some(None)),
+                                                            "+ Add catalog"
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            if let Some(editing) = custom_dialog.read().clone() {
+                                                {
+                                                    let initial = editing
+                                                        .as_ref()
+                                                        .and_then(|id| dialog_custom.iter().find(|d| d.id == *id).cloned());
+                                                    let taken_ids: Vec<String> = dialog_custom
+                                                        .iter()
+                                                        .filter(|d| Some(&d.id) != editing.as_ref())
+                                                        .map(|d| d.id.clone())
+                                                        .collect();
+                                                    let prefix = dialog_prefix.clone();
+                                                    rsx! {
+                                                        DiscoverCatalogModal {
+                                                            initial,
+                                                            taken_ids,
+                                                            on_done: move |d: DiscoverCatalog| {
+                                                                let mut list = parse_discover_catalogs(edit_form_values.peek().get(DISCOVER_CATALOGS_KEY)).unwrap_or_default();
+                                                                match editing.as_ref().and_then(|id| list.iter().position(|c| c.id == *id)) {
+                                                                    Some(i) => list[i] = d.clone(),
+                                                                    None => list.push(d.clone()),
+                                                                }
+                                                                edit_form_values.write().insert(
+                                                                    DISCOVER_CATALOGS_KEY.to_string(),
+                                                                    serde_json::Value::String(discover_catalogs_text(&list)),
+                                                                );
+                                                                // A new catalog, or one whose id changed, is a new row:
+                                                                // on, with the settings it had under its old id.
+                                                                let new_cid = format!("{prefix}{}", d.id);
+                                                                let mut settings = edit_catalog_settings.write();
+                                                                let carried = editing
+                                                                    .as_ref()
+                                                                    .filter(|old| **old != d.id)
+                                                                    .and_then(|old| settings.remove(&format!("{prefix}{old}")));
+                                                                if let Some(carried) = carried {
+                                                                    settings.insert(new_cid, carried);
+                                                                } else {
+                                                                    settings.entry(new_cid).or_insert(CatalogSettings {
+                                                                        enabled: true,
+                                                                        ..Default::default()
+                                                                    });
+                                                                }
+                                                                custom_dialog.set(None);
+                                                            },
+                                                            on_cancel: move |_| custom_dialog.set(None),
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            if let Some((cid, name)) = window_dialog.read().clone() {
+                                                {
+                                                    let initial = edit_catalog_settings.read().get(&cid).and_then(|c| c.window);
+                                                    rsx! {
+                                                        WindowModal {
+                                                            name,
+                                                            initial,
+                                                            on_done: move |w: Option<YearlyWindow>| {
+                                                                edit_catalog_settings.write().entry(cid.clone()).or_default().window = w;
+                                                                window_dialog.set(None);
+                                                            },
+                                                            on_cancel: move |_| window_dialog.set(None),
                                                         }
                                                     }
                                                 }
@@ -814,18 +977,20 @@ pub fn AddonsPage(app_state: AppState) -> Element {
                                             let catalog_updates: Vec<UpdateAddonCatalogRequest> = edit_catalog_settings
                                                 .read()
                                                 .iter()
-                                                .map(|(catalog_id, (enabled, max_str, tags_str, collection))| {
-                                                    let tags: Vec<String> = tags_str
+                                                .map(|(catalog_id, c)| {
+                                                    let tags: Vec<String> = c
+                                                        .tags
                                                         .split(',')
                                                         .map(|t| t.trim().to_string())
                                                         .filter(|t| !t.is_empty())
                                                         .collect();
                                                     UpdateAddonCatalogRequest {
                                                         catalog_id: catalog_id.clone(),
-                                                        enabled: *enabled,
-                                                        max_items: max_str.trim().parse::<i64>().ok().filter(|&n| n > 0),
+                                                        enabled: c.enabled,
+                                                        max_items: c.max_items.trim().parse::<i64>().ok().filter(|&n| n > 0),
                                                         tags: Some(tags),
-                                                        collection: Some(*collection),
+                                                        collection: Some(c.collection),
+                                                        window: c.window,
                                                     }
                                                 })
                                                 .collect();
@@ -1079,6 +1244,8 @@ pub(crate) fn AddonOptionField(
                         }
                     }
                 },
+                // Edited in the addon's catalog table.
+                AddonOptionType::DiscoverCatalogs => rsx! {},
                 AddonOptionType::MultiSelect { .. } => rsx! {
                     div { class: "field-hint", "(multi-select not yet supported in dashboard)" }
                 },

@@ -595,6 +595,17 @@ fn hls_keyframe_args(
     args
 }
 
+/// Audio bitrate when the client asks for none, as Jellyfin sizes it
+/// (`EncodingHelper.GetAudioBitrateParam`): 640 kbps for 5.1 and up, else
+/// 128 kbps per channel.
+fn default_audio_bitrate(channels: Option<u32>) -> u32 {
+    match channels {
+        Some(c) if c >= 6 => 640_000,
+        Some(c) if c > 0 => c * 128_000,
+        _ => 128_000,
+    }
+}
+
 /// Parameters for starting a new HLS transcode job.
 pub struct TranscodeParams {
     pub input_url: String,
@@ -1066,13 +1077,23 @@ pub(crate) fn build_hls_args(params: &TranscodeParams) -> Vec<String> {
         _ => "aac",
     };
 
+    // A live channel is joined mid-stream: copying its HEVC into fMP4 needs
+    // the picture size, which only comes with the next keyframe's parameter
+    // sets. With a short probe ffmpeg gives up before that keyframe and the
+    // mp4 muxer fails with "dimensions not set". Probing stops as soon as
+    // every stream is known, so this only waits when it has to.
+    let (analyzeduration, probesize) = if params.is_live {
+        ("10000000", "20000000")
+    } else {
+        ("1000000", "1000000")
+    };
     let mut args: Vec<String> = vec![
         "-v".into(),
         "error".into(),
         "-analyzeduration".into(),
-        "1000000".into(),
+        analyzeduration.into(),
         "-probesize".into(),
-        "1000000".into(),
+        probesize.into(),
     ];
 
     args.extend(
@@ -1353,7 +1374,7 @@ pub(crate) fn build_hls_args(params: &TranscodeParams) -> Vec<String> {
     } else {
         let audio_bitrate = params
             .audio_bitrate
-            .unwrap_or(128_000);
+            .unwrap_or_else(|| default_audio_bitrate(params.audio_channels));
         args.extend(["-b:a".into(), audio_bitrate.to_string()]);
         if let Some(ch) = params.audio_channels {
             args.extend(["-ac".into(), ch.to_string()]);
@@ -2619,6 +2640,27 @@ mod tests {
     }
 
     #[test]
+    fn live_hls_probes_long_enough_to_reach_the_next_keyframe() {
+        // Joined mid-GOP, an HEVC channel's picture size only arrives with
+        // the next keyframe; a short probe ends before it and the fMP4
+        // header cannot be written.
+        let args_for = |is_live| {
+            super::build_hls_args(&super::TranscodeParams {
+                is_live,
+                segment_length: 6,
+                ..Default::default()
+            })
+        };
+        let live = args_for(true);
+        assert_eq!(arg_after(&live, "-analyzeduration"), Some("10000000"));
+        assert_eq!(arg_after(&live, "-probesize"), Some("20000000"));
+
+        let vod = args_for(false);
+        assert_eq!(arg_after(&vod, "-analyzeduration"), Some("1000000"));
+        assert_eq!(arg_after(&vod, "-probesize"), Some("1000000"));
+    }
+
+    #[test]
     fn segment_index_parses_ts_and_m4s_and_rejects_non_segment_files() {
         assert_eq!(segment_index("segment_00042.ts"), Some(42));
         assert_eq!(segment_index("segment_00042.m4s"), Some(42));
@@ -3660,6 +3702,23 @@ mod tests {
 
         assert_eq!(arg_after(&args, "-b:a"), Some("192000"));
         assert_eq!(arg_after(&args, "-ac"), Some("2"));
+    }
+
+    #[test]
+    fn hls_audio_bitrate_follows_channels_when_not_requested() {
+        let bitrate = |channels| {
+            let args = build_hls_args(&TranscodeParams {
+                audio_channels: channels,
+                ..default_hls(PathBuf::from("/tmp/test_audio_default"))
+            });
+            arg_after(&args, "-b:a").map(str::to_string)
+        };
+
+        assert_eq!(bitrate(Some(6)).as_deref(), Some("640000"));
+        assert_eq!(bitrate(Some(8)).as_deref(), Some("640000"));
+        assert_eq!(bitrate(Some(2)).as_deref(), Some("256000"));
+        assert_eq!(bitrate(Some(1)).as_deref(), Some("128000"));
+        assert_eq!(bitrate(None).as_deref(), Some("128000"));
     }
 
     #[test]

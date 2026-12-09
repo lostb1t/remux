@@ -17,6 +17,9 @@ pub struct CatalogState {
     /// Keep a manual collection in sync with this catalog (items and order).
     #[serde(default)]
     pub collection: bool,
+    /// Days of the year the catalog is in season; `None` is all year.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<super::catalog_window::YearlyWindow>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]

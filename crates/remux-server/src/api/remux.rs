@@ -174,9 +174,13 @@ async fn streams_metadata(
     let show_ungrouped = config
         .stream_groups_show_ungrouped
         .unwrap_or(true);
+    let list_grouped = config
+        .stream_groups_list_grouped
+        .unwrap_or(false);
 
     let mut result: Vec<StreamMetadataDto> = vec![];
     let mut matched_ids: HashSet<Uuid> = HashSet::new();
+    let mut hidden_ids: HashSet<Uuid> = HashSet::new();
 
     for group in &enabled_groups {
         let matching: Vec<&db::Media> = sources
@@ -201,6 +205,9 @@ async fn streams_metadata(
 
         for s in &matching {
             matched_ids.insert(s.id);
+            if group.hidden {
+                hidden_ids.insert(s.id);
+            }
         }
 
         let best = matching[0];
@@ -273,9 +280,15 @@ async fn streams_metadata(
         });
     }
 
-    if show_ungrouped {
+    // As `StreamGroup::lay_out` lists them below the groups.
+    if show_ungrouped || list_grouped {
         for s in &sources {
-            if !matched_ids.contains(&s.id) {
+            let stays = if matched_ids.contains(&s.id) {
+                list_grouped && !hidden_ids.contains(&s.id)
+            } else {
+                show_ungrouped
+            };
+            if stays {
                 result.push(source_to_dto(s));
             }
         }

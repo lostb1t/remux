@@ -32,6 +32,7 @@ pub mod api;
 mod common;
 pub mod jellyfin_client;
 pub use common::stable_media_uuid;
+pub mod alloc_stats;
 pub mod db;
 #[cfg(feature = "desktop")]
 pub mod embedded_static;
@@ -372,6 +373,12 @@ pub async fn init_app(
         signals,
         started_at: Utc::now(),
     };
+    // A no-op unless `otlp_endpoint` installed a meter provider.
+    playback_session::register_metrics(
+        &opentelemetry::global::meter("remux-server"),
+        ctx.sessions
+            .clone(),
+    );
     ctx.signals
         .register(services::media_tracker::MediaTrackerSubscriber { ctx: ctx.clone() });
     ctx.signals
@@ -380,6 +387,8 @@ pub async fn init_app(
         .register(services::playback_activity::PlaybackActivitySubscriber {
             ctx: ctx.clone(),
         });
+    ctx.signals
+        .register(api::subtitles::SubtitleExtractionSubscriber { ctx: ctx.clone() });
     ctx.signals
         .register(services::four_k_capability::FourKCapabilitySubscriber::new(
             ctx.clone(),
@@ -696,9 +705,19 @@ pub struct Config {
     #[serde(default = "default_log_file_retention_days")]
     pub log_file_retention_days: u32,
     /// OTLP gRPC endpoint (e.g. `http://jaeger-collector:4317`) to export
-    /// tracing spans to. `None` (the default) disables tracing export
-    /// entirely — normal log output is unaffected either way.
+    /// tracing spans and metrics to. `None` (the default) disables OTLP
+    /// export entirely — normal log output is unaffected either way.
     pub otlp_endpoint: Option<String>,
+    /// Whether `otlp_endpoint` also gets tracing spans (`OTLP_TRACES`). Off
+    /// sends only metrics. On by default.
+    #[serde(default = "default_otlp_traces")]
+    pub otlp_traces: bool,
+    /// How `otlp_endpoint` is reached (`OTLP_PROTOCOL`): `grpc` (the default,
+    /// the endpoint as given) or `http` (OTLP/HTTP protobuf, the endpoint a
+    /// base URL that `/v1/metrics` and `/v1/traces` are appended to, e.g.
+    /// `http://victoriametrics:8428/opentelemetry`).
+    #[serde(default)]
+    pub otlp_protocol: OtlpProtocol,
     /// Anonymous analytics (`ANALYTICS_ENABLED`), sent once a day: server id, version,
     /// OS/arch and the number of movies, series and tracks. On by default.
     #[serde(default = "default_analytics_enabled")]
@@ -709,6 +728,31 @@ pub struct Config {
 }
 
 /// Off in this crate's unit tests, so they never ping the real endpoint.
+/// Transport of the OTLP export; see `Config::otlp_protocol`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OtlpProtocol {
+    #[default]
+    Grpc,
+    /// OTLP/HTTP with protobuf bodies.
+    Http,
+}
+
+impl OtlpProtocol {
+    /// Where `signal` (`traces` or `metrics`) is sent: gRPC takes the
+    /// endpoint as given, OTLP/HTTP appends the signal's path to it.
+    fn url(self, endpoint: &str, signal: &str) -> String {
+        match self {
+            Self::Grpc => endpoint.to_string(),
+            Self::Http => format!("{}/v1/{signal}", endpoint.trim_end_matches('/')),
+        }
+    }
+}
+
+fn default_otlp_traces() -> bool {
+    true
+}
+
 fn default_analytics_enabled() -> bool {
     !cfg!(test)
 }
@@ -891,6 +935,8 @@ impl Default for Config {
             log_file_max_files: default_log_file_max_files(),
             log_file_retention_days: default_log_file_retention_days(),
             otlp_endpoint: None,
+            otlp_traces: default_otlp_traces(),
+            otlp_protocol: OtlpProtocol::default(),
             analytics_enabled: default_analytics_enabled(),
             analytics_endpoint: default_analytics_endpoint(),
         }
@@ -995,6 +1041,7 @@ pub fn rewrite_request_uri<B>(mut req: http::Request<B>) -> http::Request<B> {
 /// silently stop span export. `endpoint` is e.g. `http://jaeger:4317`.
 fn build_otel_layer<S>(
     endpoint: &str,
+    protocol: OtlpProtocol,
 ) -> Option<impl tracing_subscriber::Layer<S> + Send + Sync + 'static>
 where
     S: tracing::Subscriber
@@ -1005,14 +1052,22 @@ where
     use opentelemetry::trace::TracerProvider as _;
     use opentelemetry_otlp::WithExportConfig;
 
-    let exporter = match opentelemetry_otlp::SpanExporter::builder()
-        .with_tonic()
-        .with_endpoint(endpoint)
-        .build()
-    {
+    let url = protocol.url(endpoint, "traces");
+    let builder = opentelemetry_otlp::SpanExporter::builder();
+    let exporter = match protocol {
+        OtlpProtocol::Grpc => builder
+            .with_tonic()
+            .with_endpoint(&url)
+            .build(),
+        OtlpProtocol::Http => builder
+            .with_http()
+            .with_endpoint(&url)
+            .build(),
+    };
+    let exporter = match exporter {
         Ok(exporter) => exporter,
         Err(e) => {
-            eprintln!("failed to build OTLP exporter for {endpoint}: {e}");
+            eprintln!("failed to build OTLP exporter for {url}: {e}");
             return None;
         }
     };
@@ -1029,6 +1084,58 @@ where
     let tracer = provider.tracer("remux-server");
     opentelemetry::global::set_tracer_provider(provider);
     Some(tracing_opentelemetry::layer().with_tracer(tracer))
+}
+
+/// Builds the OTLP metrics pipeline on the same endpoint as the span
+/// exporter and registers its meter provider globally so it stays alive for
+/// the process lifetime.
+fn init_otel_metrics(endpoint: &str, protocol: OtlpProtocol) {
+    use opentelemetry_otlp::WithExportConfig;
+
+    let url = protocol.url(endpoint, "metrics");
+    let builder = opentelemetry_otlp::MetricExporter::builder();
+    let exporter = match protocol {
+        OtlpProtocol::Grpc => builder
+            .with_tonic()
+            .with_endpoint(&url)
+            .build(),
+        OtlpProtocol::Http => builder
+            .with_http()
+            .with_endpoint(&url)
+            .build(),
+    };
+    let exporter = match exporter {
+        Ok(exporter) => exporter,
+        Err(e) => {
+            eprintln!("failed to build OTLP metric exporter for {url}: {e}");
+            return;
+        }
+    };
+    opentelemetry::global::set_meter_provider(otel_meter_provider(exporter));
+}
+
+/// Meter provider that pushes to `exporter` on the default periodic
+/// interval, with the allocator gauges registered.
+pub(crate) fn otel_meter_provider<E>(
+    exporter: E,
+) -> opentelemetry_sdk::metrics::SdkMeterProvider
+where
+    E: opentelemetry_sdk::metrics::exporter::PushMetricExporter,
+{
+    use opentelemetry::metrics::MeterProvider as _;
+
+    let provider = opentelemetry_sdk::metrics::SdkMeterProvider::builder()
+        .with_reader(
+            opentelemetry_sdk::metrics::PeriodicReader::builder(exporter).build(),
+        )
+        .with_resource(
+            opentelemetry_sdk::Resource::builder()
+                .with_service_name("remux-server")
+                .build(),
+        )
+        .build();
+    alloc_stats::register_gauges(&provider.meter("remux-server"));
+    provider
 }
 
 /// Field formatter that is a distinct type per layer. Every `fmt` layer
@@ -1085,15 +1192,18 @@ where
         .with_writer(writer)
 }
 
-/// `otlp_endpoint`: when set (e.g. `http://jaeger-collector:4317`), tracing spans are
-/// also exported via OTLP — see `Config::otlp_endpoint`. Gated by the same
-/// `RUST_LOG`/`EnvFilter` as normal log output, so raising the level to see
-/// more logs also sends more spans. File logging is best-effort: an unavailable
+/// `otlp_endpoint`: when set (e.g. `http://jaeger-collector:4317`), metrics and,
+/// unless `otlp_traces` is off, tracing spans are also exported via OTLP — see
+/// `Config::otlp_endpoint` and `Config::otlp_traces`. Spans
+/// are gated by the same `RUST_LOG`/`EnvFilter` as normal log output, so
+/// raising the level to see more logs also sends more spans. File logging is best-effort: an unavailable
 /// directory or rolling appender leaves stdout logging active.
 pub fn setup_logging(
     log_dir: Option<&std::path::Path>,
     max_log_files: usize,
     otlp_endpoint: Option<&str>,
+    otlp_traces: bool,
+    otlp_protocol: OtlpProtocol,
 ) {
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new("warn,remux=info"));
@@ -1142,7 +1252,12 @@ pub fn setup_logging(
                 .with_target("remux_server::metadata_refresh", tracing::Level::TRACE),
         );
 
-    let otel_layer = otlp_endpoint.and_then(build_otel_layer);
+    let otel_layer = otlp_endpoint
+        .filter(|_| otlp_traces)
+        .and_then(|endpoint| build_otel_layer(endpoint, otlp_protocol));
+    if let Some(endpoint) = otlp_endpoint {
+        init_otel_metrics(endpoint, otlp_protocol);
+    }
 
     tracing_subscriber::registry()
         .with(filter)
@@ -1223,6 +1338,70 @@ fn log_api_error(err: &axum_anyhow::ApiError) {
             detail = %err.detail(),
             "api error"
         );
+    }
+}
+
+#[cfg(test)]
+mod otlp_tests {
+    use super::OtlpProtocol;
+
+    #[test]
+    fn otlp_http_appends_the_signal_path_and_grpc_keeps_the_endpoint() {
+        assert_eq!(
+            OtlpProtocol::Http.url("http://vm:8428/opentelemetry/", "metrics"),
+            "http://vm:8428/opentelemetry/v1/metrics"
+        );
+        assert_eq!(
+            OtlpProtocol::Http.url("http://collector:4318", "traces"),
+            "http://collector:4318/v1/traces"
+        );
+        assert_eq!(
+            OtlpProtocol::Grpc.url("http://collector:4317", "metrics"),
+            "http://collector:4317"
+        );
+    }
+
+    /// The blocking HTTP client runs on the periodic reader's own thread, so
+    /// an export from inside a tokio runtime works.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn otlp_http_exports_metrics_to_the_metrics_path() {
+        use opentelemetry_otlp::WithExportConfig;
+        let server = httpmock::MockServer::start();
+        let mock = server.mock(|when, then| {
+            when.method(httpmock::Method::POST)
+                .path("/opentelemetry/v1/metrics")
+                .header("content-type", "application/x-protobuf");
+            then.status(200);
+        });
+        let exporter = opentelemetry_otlp::MetricExporter::builder()
+            .with_http()
+            .with_endpoint(
+                OtlpProtocol::Http.url(&server.url("/opentelemetry"), "metrics"),
+            )
+            .build()
+            .unwrap();
+        let provider = super::otel_meter_provider(exporter);
+        tokio::task::spawn_blocking(move || {
+            provider
+                .force_flush()
+                .unwrap();
+            provider
+                .shutdown()
+                .unwrap();
+        })
+        .await
+        .unwrap();
+        assert!(mock.hits() >= 1);
+    }
+
+    #[test]
+    fn otlp_protocol_reads_from_config() {
+        let cfg: super::Config =
+            serde_json::from_value(serde_json::json!({ "otlp_protocol": "http" }))
+                .unwrap();
+        assert_eq!(cfg.otlp_protocol, OtlpProtocol::Http);
+        let cfg: super::Config = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(cfg.otlp_protocol, OtlpProtocol::Grpc);
     }
 }
 

@@ -1,0 +1,540 @@
+//! Catalogs an admin defines as a TMDB discover query, in the TMDB addon's
+//! `discover_catalogs` option. Each one is a catalog like the built-in TMDB
+//! ones: the library refresh imports it on its own schedule, collections and
+//! smart collections (the `catalog` rule, `CatalogOrder` sort) are built on
+//! it, and views read the stored members, never TMDB. The definition itself
+//! and its checks live in the SDK, shared with the dashboard.
+
+use anyhow::{Result, anyhow};
+use chrono::NaiveDate;
+use futures::{Stream, StreamExt};
+use std::collections::HashMap;
+use tracing::warn;
+use uuid::Uuid;
+
+use super::{movie_result_to_stub, series_result_to_stub};
+use crate::{
+    addons::{CatalogCompleteness, CatalogInfo, CatalogStream},
+    db, sdks,
+};
+pub use sdks::remux::{
+    DISCOVER_CATALOGS_KEY as CFG_KEY, DISCOVER_ID_PREFIX, DiscoverCatalog,
+    DiscoverKind, TMDB_LAST_PAGE,
+};
+
+fn media_kind(kind: DiscoverKind) -> db::MediaKind {
+    match kind {
+        DiscoverKind::Movie => db::MediaKind::Movie,
+        DiscoverKind::Series => db::MediaKind::Series,
+    }
+}
+
+/// Reads the definitions from the addon config; an invalid one rejects the
+/// whole config, so a mistake is reported when it is saved.
+pub fn parse_cfg(cfg: &serde_json::Value) -> Result<Vec<DiscoverCatalog>> {
+    sdks::remux::parse_discover_catalogs(cfg.get(CFG_KEY)).map_err(|e| anyhow!(e))
+}
+
+/// The definition a `discover:` local catalog id refers to.
+pub fn find<'a>(
+    catalogs: &'a [DiscoverCatalog],
+    local_id: &str,
+) -> Option<&'a DiscoverCatalog> {
+    let id = local_id.strip_prefix(DISCOVER_ID_PREFIX)?;
+    catalogs
+        .iter()
+        .find(|c| c.id == id)
+}
+
+/// The catalog a definition stands for. Its cap and yearly window are
+/// catalog settings, like any other catalog's.
+pub fn catalog_info(def: &DiscoverCatalog) -> CatalogInfo {
+    let kind = media_kind(def.kind);
+    CatalogInfo {
+        // Defined on purpose, so on until switched off.
+        default_enabled: true,
+        collection_media_kind: Some(match kind {
+            db::MediaKind::Movie => db::CollectionMediaKind::Movie,
+            _ => db::CollectionMediaKind::Series,
+        }),
+        media_kind: Some(kind),
+        ..CatalogInfo::new(
+            def.local_id(),
+            def.name
+                .clone(),
+        )
+    }
+}
+
+/// The catalog's titles in TMDB's order, reading at most `max_pages`
+/// pages. A failed page ends the stream marked incomplete, so the import
+/// keeps the members it did not see this time.
+pub fn stream(
+    def: &DiscoverCatalog,
+    client: sdks::RestClient<sdks::BearerAuth>,
+    db: sqlx::SqlitePool,
+    today: NaiveDate,
+) -> CatalogStream {
+    let completeness = CatalogCompleteness::default();
+    let pages = discover_pages(
+        client,
+        def.kind,
+        def.query(today),
+        def.max_pages(),
+        completeness.clone(),
+    );
+    let stream: std::pin::Pin<Box<dyn Stream<Item = db::Media> + Send>> = if def
+        .library_only
+    {
+        let kind = media_kind(def.kind);
+        let max_empty = def.max_empty_pages();
+        let failed = completeness.clone();
+        Box::pin(
+            pages
+                .then(move |page| {
+                    let db = db.clone();
+                    let kind = kind.clone();
+                    let failed = failed.clone();
+                    async move {
+                        keep_in_library(&db, &kind, page)
+                            .await
+                            .unwrap_or_else(|e| {
+                                warn!(error = %e, "could not match TMDB discover titles to the library");
+                                failed.mark_incomplete();
+                                vec![]
+                            })
+                    }
+                })
+                // Library matches thin out deep in TMDB's order, so a run of
+                // pages without one ends the scan.
+                .scan(0u32, move |empty_run, kept| {
+                    *empty_run = if kept.is_empty() { *empty_run + 1 } else { 0 };
+                    let go_on = *empty_run < max_empty;
+                    futures::future::ready(go_on.then_some(kept))
+                })
+                .flat_map(futures::stream::iter),
+        )
+    } else {
+        Box::pin(pages.flat_map(futures::stream::iter))
+    };
+    CatalogStream::new(stream, completeness)
+}
+
+/// Discover results one page at a time, pages 1 to `last_page` (at most
+/// TMDB's 500). Pages are only requested while the consumer pulls, so an
+/// import that reached its cap stops paging.
+pub fn discover_pages(
+    client: sdks::RestClient<sdks::BearerAuth>,
+    kind: DiscoverKind,
+    query: sdks::tmdb::DiscoverQuery,
+    last_page: u32,
+    completeness: CatalogCompleteness,
+) -> impl Stream<Item = Vec<db::Media>> + Send {
+    let last_page = last_page.min(TMDB_LAST_PAGE);
+    futures::stream::unfold(
+        (client, query, Some(1u32)),
+        move |(client, query, maybe_page)| {
+            let completeness = completeness.clone();
+            async move {
+                let page = maybe_page.filter(|p| *p <= last_page)?;
+                let page_query = sdks::tmdb::DiscoverQuery {
+                    page: Some(page),
+                    ..query.clone()
+                };
+                let (items, total_pages) = match kind {
+                    DiscoverKind::Movie => client
+                        .execute(sdks::tmdb::DiscoverMovieEndpoint {
+                            query: page_query,
+                        })
+                        .await
+                        .map(|r| {
+                            (
+                                r.results
+                                    .into_iter()
+                                    .map(movie_result_to_stub)
+                                    .collect::<Vec<_>>(),
+                                r.total_pages,
+                            )
+                        }),
+                    DiscoverKind::Series => client
+                        .execute(sdks::tmdb::DiscoverTvEndpoint { query: page_query })
+                        .await
+                        .map(|r| {
+                            (
+                                r.results
+                                    .into_iter()
+                                    .map(series_result_to_stub)
+                                    .collect::<Vec<_>>(),
+                                r.total_pages,
+                            )
+                        }),
+                }
+                .inspect_err(|e| {
+                    warn!(page, error = %e, "TMDB discover page failed");
+                    completeness.mark_incomplete();
+                })
+                .ok()?;
+                if items.is_empty() {
+                    return None;
+                }
+                let next = (page < total_pages).then_some(page + 1);
+                Some((items, (client, query, next)))
+            }
+        },
+    )
+}
+
+/// The titles of `page` that are already in the library, pointed at their
+/// stored rows so the import only links them. One indexed lookup per page.
+async fn keep_in_library(
+    db: &sqlx::SqlitePool,
+    kind: &db::MediaKind,
+    page: Vec<db::Media>,
+) -> Result<Vec<db::Media>> {
+    let tmdb_ids: Vec<i64> = page
+        .iter()
+        .filter_map(|m| {
+            m.external_ids
+                .tmdb
+        })
+        .collect();
+    if tmdb_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    // The kind is a literal so SQLite can use the partial unique index on
+    // (kind, tmdb id).
+    let kind_sql = match kind {
+        db::MediaKind::Movie => "movie",
+        _ => "series",
+    };
+    let stored: HashMap<i64, Uuid> = sqlx::query_as::<_, (i64, Uuid)>(&format!(
+        "SELECT json_extract(external_ids, '$.tmdb'), id FROM media \
+         WHERE kind = '{kind_sql}' \
+         AND json_extract(external_ids, '$.tmdb') IS NOT NULL \
+         AND json_extract(external_ids, '$.tmdb') IN (SELECT value FROM json_each(?))"
+    ))
+    .bind(serde_json::to_string(&tmdb_ids)?)
+    .fetch_all(db)
+    .await?
+    .into_iter()
+    .collect();
+    Ok(page
+        .into_iter()
+        .filter_map(|mut m| {
+            m.id = *stored.get(
+                &m.external_ids
+                    .tmdb?,
+            )?;
+            Some(m)
+        })
+        .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn catalog(json: serde_json::Value) -> DiscoverCatalog {
+        let cfg = serde_json::json!({ CFG_KEY: [json] });
+        parse_cfg(&cfg)
+            .unwrap()
+            .remove(0)
+    }
+
+    fn page(results: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({"page": 1, "total_pages": 1, "total_results": 2, "results": results})
+    }
+
+    async fn db() -> (crate::integration_test::TestGuard, sqlx::SqlitePool) {
+        let guard = crate::integration_test::new_test_server()
+            .await
+            .unwrap()
+            .1;
+        let db = guard
+            .0
+            .db
+            .clone();
+        (guard, db)
+    }
+
+    /// The definitions are read from the option's text; a discover catalog is
+    /// on by default and its cap follows the catalog settings, like any other.
+    #[test]
+    fn config_is_read_from_text_and_checked() {
+        let text = r#"[{"id": "home", "name": "Home Makeover", "kind": "series",
+                        "with_networks": "210|625|4519", "library_only": true}]"#;
+        let parsed = parse_cfg(&serde_json::json!({ CFG_KEY: text })).unwrap();
+        let info = catalog_info(&parsed[0]);
+        assert_eq!(info.provider_catalog_id, "discover:home");
+        assert!(info.default_enabled);
+        assert_eq!(info.default_max_items, None);
+        assert_eq!(info.media_kind, Some(db::MediaKind::Series));
+        assert_eq!(parsed[0].max_pages(), TMDB_LAST_PAGE);
+        assert!(
+            parse_cfg(&serde_json::json!({}))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            parse_cfg(&serde_json::json!({ CFG_KEY: [{"id": "a", "name": "x", "kind": "movie", "typo": 1}] }))
+                .is_err()
+        );
+    }
+
+    /// Every parameter of a definition reaches the TMDB request, the
+    /// release window under the kind's own date filter; the relative bounds
+    /// count from today and the tighter of the two upper bounds wins.
+    #[tokio::test]
+    async fn parameters_reach_the_tmdb_request() {
+        let tmdb = httpmock::MockServer::start();
+        let movies = tmdb.mock(|when, then| {
+            when.path("/discover/movie")
+                .query_param("page", "1")
+                .query_param("sort_by", "vote_average.desc")
+                .query_param("with_keywords", "207317")
+                .query_param("without_keywords", "9715")
+                .query_param("with_genres", "10751|35")
+                .query_param("without_genres", "27")
+                .query_param("with_companies", "2")
+                .query_param("with_people", "287")
+                .query_param("with_origin_country", "MX")
+                .query_param("with_original_language", "es")
+                .query_param("region", "MX")
+                .query_param("watch_region", "MX")
+                .query_param("with_watch_monetization_types", "flatrate|free")
+                .query_param("primary_release_date.gte", "2025-12-01")
+                .query_param("primary_release_date.lte", "2026-11-01")
+                .query_param("vote_count.gte", "50")
+                .query_param("vote_count.lte", "800")
+                .query_param("with_runtime.gte", "60")
+                .query_param("with_runtime.lte", "100")
+                .query_param("vote_average.gte", "6.5");
+            then.status(200)
+                .json_body(page(serde_json::json!([{"id": 1, "title": "One"}])));
+        });
+        let tv = tmdb.mock(|when, then| {
+            when.path("/discover/tv")
+                .query_param("sort_by", "popularity.desc")
+                .query_param("with_networks", "210|625")
+                .query_param("with_type", "2")
+                .query_param("first_air_date.gte", "2025-12-01")
+                .query_param("first_air_date.lte", "2026-11-01");
+            then.status(200)
+                .json_body(page(serde_json::json!([{"id": 2, "name": "Two"}])));
+        });
+        let (_guard, db) = db().await;
+        let client = super::super::tmdb_client("key", &tmdb.base_url()).unwrap();
+        let today = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+
+        let movie = catalog(serde_json::json!({
+            "id": "m", "name": "M", "kind": "movie",
+            "with_keywords": "207317", "without_keywords": "9715",
+            "with_genres": "10751|35", "without_genres": "27",
+            "with_companies": "2", "with_people": "287",
+            "with_origin_country": "MX", "with_original_language": "es",
+            "region": "MX", "watch_region": "MX",
+            "with_watch_monetization_types": "flatrate|free",
+            "released_from": "2020-01-01", "released_within_days": 365,
+            "released_to": "2026-11-30",
+            "sort_by": "vote_average.desc", "vote_count_min": 50, "vote_count_max": 800,
+            "vote_average_min": 6.5, "runtime_min": 60, "runtime_max": 100,
+            "released_before_days": 30
+        }));
+        let items: Vec<db::Media> = stream(&movie, client.clone(), db.clone(), today)
+            .collect()
+            .await;
+        movies.assert();
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            items[0]
+                .external_ids
+                .tmdb,
+            Some(1)
+        );
+
+        let series = catalog(serde_json::json!({
+            "id": "s", "name": "S", "kind": "series",
+            "with_networks": "210|625", "with_type": "2", "released_within_days": 365,
+            "released_before_days": 30
+        }));
+        let items: Vec<db::Media> = stream(&series, client, db, today)
+            .collect()
+            .await;
+        tv.assert();
+        assert_eq!(items[0].kind, db::MediaKind::Series);
+    }
+
+    /// `max_pages` bounds the paging even when TMDB has more.
+    #[tokio::test]
+    async fn paging_stops_at_max_pages() {
+        let tmdb = httpmock::MockServer::start();
+        let pages = tmdb.mock(|when, then| {
+            when.path("/discover/movie");
+            then.status(200)
+                .json_body(serde_json::json!({"page": 1, "total_pages": 50, "total_results": 1000,
+                    "results": [{"id": 1, "title": "One"}]}));
+        });
+        let (_guard, db) = db().await;
+        let client = super::super::tmdb_client("key", &tmdb.base_url()).unwrap();
+        let def = catalog(
+            serde_json::json!({"id": "m", "name": "M", "kind": "movie", "max_pages": 3}),
+        );
+        let today = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let stream = stream(&def, client, db, today);
+        let completeness = stream.completeness();
+        let n = stream
+            .count()
+            .await;
+        assert_eq!(n, 3);
+        pages.assert_hits(3);
+        assert!(completeness.is_complete());
+    }
+
+    /// A library-only catalog keeps the titles the library has, pointed at
+    /// their stored rows, and never yields a new one.
+    #[tokio::test]
+    async fn library_only_keeps_stored_titles() {
+        let tmdb = httpmock::MockServer::start();
+        tmdb.mock(|when, then| {
+            when.path("/discover/tv");
+            then.status(200)
+                .json_body(page(serde_json::json!([
+                    {"id": 501, "name": "Not in the library"},
+                    {"id": 502, "name": "Fixer Upper"},
+                ])));
+        });
+        let (_guard, db) = db().await;
+        let mut stored = db::Media {
+            id: Uuid::new_v4(),
+            kind: db::MediaKind::Series,
+            title: "Fixer Upper".into(),
+            external_ids: db::ExternalIds {
+                tmdb: Some(502),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        stored
+            .save(&db)
+            .await
+            .unwrap();
+        // A movie with the same TMDB id is a different title.
+        let mut movie = db::Media {
+            id: Uuid::new_v4(),
+            kind: db::MediaKind::Movie,
+            title: "Movie 501".into(),
+            external_ids: db::ExternalIds {
+                tmdb: Some(501),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        movie
+            .save(&db)
+            .await
+            .unwrap();
+
+        let client = super::super::tmdb_client("key", &tmdb.base_url()).unwrap();
+        let def = catalog(serde_json::json!({
+            "id": "home", "name": "Home", "kind": "series", "library_only": true
+        }));
+        let today = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let items: Vec<db::Media> = stream(&def, client, db, today)
+            .collect()
+            .await;
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, stored.id);
+        assert_eq!(
+            items[0]
+                .external_ids
+                .tmdb,
+            Some(502)
+        );
+    }
+
+    /// A library-only catalog stops after `max_empty_pages` pages in a row
+    /// without a library match (default 5) instead of reading all of them.
+    #[tokio::test]
+    async fn library_only_stops_after_pages_without_a_match() {
+        let tmdb = httpmock::MockServer::start();
+        let first = tmdb.mock(|when, then| {
+            when.path("/discover/movie")
+                .query_param("page", "1");
+            then.status(200)
+                .json_body(serde_json::json!({"page": 1, "total_pages": 500, "total_results": 10000,
+                    "results": [{"id": 7, "title": "Stored"}]}));
+        });
+        let rest = tmdb.mock(|when, then| {
+            when.path("/discover/movie");
+            then.status(200)
+                .json_body(serde_json::json!({"page": 2, "total_pages": 500, "total_results": 10000,
+                    "results": [{"id": 8, "title": "Not stored"}]}));
+        });
+        let (_guard, db) = db().await;
+        let mut stored = db::Media {
+            id: Uuid::new_v4(),
+            kind: db::MediaKind::Movie,
+            title: "Stored".into(),
+            external_ids: db::ExternalIds {
+                tmdb: Some(7),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        stored
+            .save(&db)
+            .await
+            .unwrap();
+        let client = super::super::tmdb_client("key", &tmdb.base_url()).unwrap();
+        let today = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+
+        let set = catalog(serde_json::json!({
+            "id": "x", "name": "X", "kind": "movie", "library_only": true, "max_empty_pages": 2
+        }));
+        let items: Vec<db::Media> = stream(&set, client.clone(), db.clone(), today)
+            .collect()
+            .await;
+        assert_eq!(items.len(), 1);
+        first.assert_hits(1);
+        rest.assert_hits(2);
+
+        let default = catalog(serde_json::json!({
+            "id": "y", "name": "Y", "kind": "movie", "library_only": true
+        }));
+        let items: Vec<db::Media> = stream(&default, client, db, today)
+            .collect()
+            .await;
+        assert_eq!(items.len(), 1);
+        first.assert_hits(2);
+        rest.assert_hits(2 + sdks::remux::DEFAULT_MAX_EMPTY_PAGES as usize);
+    }
+
+    /// A failed page marks the stream incomplete, so the import keeps the
+    /// catalog's members instead of dropping everything it did not see.
+    #[tokio::test]
+    async fn failed_page_marks_the_stream_incomplete() {
+        let tmdb = httpmock::MockServer::start();
+        tmdb.mock(|when, then| {
+            when.path("/discover/movie");
+            then.status(401)
+                .json_body(serde_json::json!({"status_code": 7}));
+        });
+        let (_guard, db) = db().await;
+        let client = super::super::tmdb_client("key", &tmdb.base_url()).unwrap();
+        let def = catalog(serde_json::json!({"id": "m", "name": "M", "kind": "movie"}));
+        let stream = stream(
+            &def,
+            client,
+            db,
+            NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(),
+        );
+        let completeness = stream.completeness();
+        assert_eq!(
+            stream
+                .count()
+                .await,
+            0
+        );
+        assert!(!completeness.is_complete());
+    }
+}

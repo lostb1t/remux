@@ -650,13 +650,15 @@ pub async fn get_addon_catalogs(
             tags: c.tags,
             collection_id: Some(c.collection_id),
             collection: c.collection,
+            window: c.window,
         })
         .collect();
 
     Ok(Json(result))
 }
 
-/// Batch-update enabled/max_items for an addon's catalogs.
+/// Batch-update the settings of an addon's catalogs: enabled, cap, tags,
+/// collection and yearly window (`None` is all year).
 #[post("/addons/{id}/catalogs")]
 pub async fn update_addon_catalogs(
     State(state): State<AppState>,
@@ -708,6 +710,7 @@ pub async fn update_addon_catalogs(
                 max_items: req.max_items,
                 tags: new_tags.clone(),
                 collection,
+                window: req.window,
             },
         );
 
@@ -874,6 +877,78 @@ mod test {
                 .1
                 .is_empty()
         );
+    }
+
+    /// A discover catalog is listed with the built-in TMDB ones, on by
+    /// default, and its yearly window is a catalog setting saved and listed
+    /// like the cap.
+    #[tokio::test]
+    async fn catalog_window_is_saved_and_listed() {
+        let (server, guard, token) = authenticated_server().await;
+        let ctx = &guard.0;
+        let (h, v) = auth(&token);
+        let now = chrono::Utc::now().naive_utc();
+        let addon_id = Uuid::new_v4();
+        Addon {
+            id: addon_id,
+            name: "tmdb-discover".to_string(),
+            preset: remux_sdks::remux::AddonPresetRef {
+                kind: "tmdb".to_string(),
+                config: json!({ "discover_catalogs": [
+                    {"id": "xmas", "name": "Christmas", "kind": "movie", "with_keywords": "207317"},
+                ]})
+                .into(),
+            },
+            resources: vec![remux_sdks::stremio::ResourceType::Catalog],
+            types: None,
+            enabled: true,
+            priority: 0,
+            system: false,
+            is_default: true,
+            http_redirect_stream: false,
+            subtitle_extraction: false,
+            probe_on_scan: false,
+            service_filter: vec![],
+            created_at: now,
+            updated_at: now,
+        }
+        .insert(&ctx.db)
+        .await
+        .unwrap();
+        ctx.addons
+            .reload(&ctx.db, &ctx.config)
+            .await
+            .unwrap();
+        let list = async || -> Vec<AddonCatalogDto> {
+            server
+                .get(&format!("/addons/{addon_id}/catalogs"))
+                .add_header(h.clone(), v.clone())
+                .await
+                .json()
+        };
+        let xmas = |cats: Vec<AddonCatalogDto>| {
+            cats.into_iter()
+                .find(|c| c.catalog_id == format!("addon:{addon_id}:discover:xmas"))
+                .unwrap()
+        };
+
+        let listed = xmas(list().await);
+        assert!(listed.enabled);
+        assert_eq!(listed.window, None);
+
+        let window: remux_sdks::remux::YearlyWindow =
+            serde_json::from_value(json!({"from": "12-01", "to": "12-26"})).unwrap();
+        server
+            .post(&format!("/addons/{addon_id}/catalogs"))
+            .add_header(h.clone(), v.clone())
+            .json(&json!([{
+                "catalogId": format!("addon:{addon_id}:discover:xmas"),
+                "enabled": true,
+                "window": window,
+            }]))
+            .await
+            .assert_status(StatusCode::NO_CONTENT);
+        assert_eq!(xmas(list().await).window, Some(window));
     }
 
     #[tokio::test]

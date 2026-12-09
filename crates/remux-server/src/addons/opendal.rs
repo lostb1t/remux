@@ -2431,6 +2431,27 @@ fn webdav_dir_path(path: &str) -> String {
     }
 }
 
+/// Whether a configured WebDAV path can name a single media file. Only such a path
+/// is checked with a depth-0 PROPFIND: some servers answer that request on a folder
+/// with the props of a file inside it, which made the folder look like a file and
+/// left it unindexed.
+fn has_media_extension(path: &str) -> bool {
+    let name = path
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or("");
+    std::path::Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_lowercase)
+        .is_some_and(|ext| {
+            ext == "strm"
+                || remux_sdks::remux::VideoContainer::parse_known(&ext).is_some()
+                || remux_sdks::remux::AudioContainer::parse_known(&ext).is_some()
+        })
+}
+
 /// An entry produced by a scan: either from a lister or a path that is a single file.
 struct ScanEntry {
     path: String,
@@ -2598,6 +2619,7 @@ async fn open_scan_source(
     }
     let dir = webdav_dir_path(list_from);
     if dir != "/"
+        && has_media_extension(&dir)
         && let Ok(meta) = operator
             .stat(dir.trim_end_matches('/'))
             .await
@@ -3185,6 +3207,67 @@ mod tests {
                 .unwrap()
                 .contains(&"/".to_string())
         );
+    }
+
+    // Some servers answer a depth-0 PROPFIND on a folder with the props of a file
+    // inside it. The folder must still be listed, not taken for that one file.
+    #[tokio::test]
+    async fn webdav_folder_path_is_listed_when_the_server_stats_it_as_a_file() {
+        let (base, _hits) = mock_webdav(vec![
+            (
+                "/Movie.2024.1080p.x265",
+                propfind_body(&[("/Movie.2024.1080p.x265/m.mkv", false)]),
+            ),
+            (
+                "/Movie.2024.1080p.x265/",
+                propfind_body(&[
+                    ("/Movie.2024.1080p.x265/", true),
+                    ("/Movie.2024.1080p.x265/m.mkv", false),
+                ]),
+            ),
+        ])
+        .await;
+        let op = opendal::Operator::new(
+            opendal::services::Webdav::default().endpoint(&base),
+        )
+        .unwrap()
+        .finish();
+
+        let (mut single, mut lister) = open_scan_source(
+            &op,
+            "/Movie.2024.1080p.x265/",
+            false,
+            None,
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap();
+        let mut seen = Vec::new();
+        while let Some(e) = next_scan_entry(&mut single, &mut lister)
+            .await
+            .unwrap()
+        {
+            if e.metadata()
+                .mode()
+                == EntryMode::FILE
+            {
+                seen.push(
+                    e.path()
+                        .to_string(),
+                );
+            }
+        }
+        assert_eq!(seen, vec!["Movie.2024.1080p.x265/m.mkv"]);
+    }
+
+    #[test]
+    fn only_paths_with_a_media_extension_can_be_single_files() {
+        assert!(has_media_extension("/a/Movie (2024).mkv/"));
+        assert!(has_media_extension("/b.MP4"));
+        assert!(has_media_extension("/c.strm"));
+        assert!(!has_media_extension("/Movie.2024.1080p.x265/"));
+        assert!(!has_media_extension("/Movie 2009 DTS-HD MA 5.1 x265-E/"));
+        assert!(!has_media_extension("/"));
     }
 
     fn tmdb_test_client(base_url: &str) -> Option<sdks::RestClient<sdks::BearerAuth>> {
@@ -6340,6 +6423,7 @@ mod tests {
             max_items: None,
             tags: vec![],
             collection: false,
+            window: None,
         };
         db::Media {
             id: collection_id,

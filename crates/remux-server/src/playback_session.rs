@@ -53,6 +53,41 @@ pub struct PlaybackSession {
 }
 
 impl PlaybackSession {
+    /// A session on its own device playing `media_source_id` of `item_id`.
+    #[cfg(test)]
+    pub(crate) fn playing_for_test(
+        play_session_id: &str,
+        item_id: Uuid,
+        media_source_id: Option<String>,
+    ) -> Self {
+        Self {
+            play_session_id: play_session_id.to_string(),
+            user_id: Uuid::nil(),
+            item_id,
+            media_source_id,
+            device_id: play_session_id.to_string(),
+            client_name: String::new(),
+            position_ticks: 0,
+            can_seek: true,
+            is_paused: false,
+            last_paused_at: None,
+            is_muted: false,
+            volume_level: None,
+            audio_stream_index: None,
+            subtitle_stream_index: None,
+            play_method: None,
+            served: None,
+            now_playing_queue: None,
+            playlist_item_id: None,
+            started_at: Utc::now(),
+            last_activity: Utc::now(),
+            transcode: None,
+            group_id: None,
+            item_kind: None,
+            torrents: Vec::new(),
+        }
+    }
+
     /// What a stream endpoint served for this session, if one has recorded it.
     pub fn served(&self) -> Option<&ServedPlayback> {
         self.served
@@ -81,6 +116,71 @@ impl PlaybackSession {
             .item_id
             .is_nil()
     }
+}
+
+/// How a playback reaches the client, as the playback metrics count it:
+/// unlike Jellyfin's `PlayMethod`, a remux (FFmpeg copying the video) is told
+/// apart from a transcode that re-encodes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum_macros::IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
+pub enum MetricPlayMethod {
+    DirectPlay,
+    Remux,
+    Transcode,
+    /// No stream served yet and the client did not say.
+    Unknown,
+}
+
+impl MetricPlayMethod {
+    const ALL: [Self; 4] = [
+        Self::DirectPlay,
+        Self::Remux,
+        Self::Transcode,
+        Self::Unknown,
+    ];
+
+    /// What a stream endpoint served wins; otherwise the client's report.
+    fn of(session: &PlaybackSession) -> Self {
+        match session.served() {
+            Some(ServedPlayback::Direct) => Self::DirectPlay,
+            Some(ServedPlayback::Ffmpeg { video, .. }) if video.copied => Self::Remux,
+            Some(ServedPlayback::Ffmpeg { .. }) => Self::Transcode,
+            None => match session
+                .play_method
+                .as_deref()
+                .and_then(|m| {
+                    m.parse::<PlayMethod>()
+                        .ok()
+                }) {
+                Some(PlayMethod::DirectPlay) => Self::DirectPlay,
+                Some(PlayMethod::DirectStream) => Self::Remux,
+                Some(PlayMethod::Transcode) => Self::Transcode,
+                None => Self::Unknown,
+            },
+        }
+    }
+}
+
+/// Registers `remux.playback.sessions`: reported playbacks per play method,
+/// read from `sessions` only when the metrics are exported.
+pub fn register_metrics(
+    meter: &opentelemetry::metrics::Meter,
+    sessions: PlaybackSessionManager,
+) {
+    meter
+        .u64_observable_gauge("remux.playback.sessions")
+        .with_description("Active playbacks by how they reach the client")
+        .with_unit("{session}")
+        .with_callback(move |observer| {
+            for (method, count) in sessions.play_method_counts() {
+                let method: &'static str = method.into();
+                observer.observe(
+                    count,
+                    &[opentelemetry::KeyValue::new("play_method", method)],
+                );
+            }
+        })
+        .build();
 }
 
 /// What a stream endpoint actually served for a playback session.
@@ -1244,6 +1344,26 @@ impl PlaybackSessionManager {
         &self.base_dir
     }
 
+    /// Reported playbacks per [`MetricPlayMethod`], every method included
+    /// (zero when none), for the `remux.playback.sessions` gauge.
+    pub fn play_method_counts(&self) -> [(MetricPlayMethod, u64); 4] {
+        let mut counts = MetricPlayMethod::ALL.map(|m| (m, 0));
+        for session in self
+            .sessions
+            .iter()
+            .filter(|e| e.is_reported())
+        {
+            let method = MetricPlayMethod::of(&session);
+            if let Some((_, n)) = counts
+                .iter_mut()
+                .find(|(m, _)| *m == method)
+            {
+                *n += 1;
+            }
+        }
+        counts
+    }
+
     pub fn active_session_ids(&self) -> Vec<String> {
         self.sessions
             .iter()
@@ -1431,6 +1551,93 @@ mod tests {
         };
         assert_eq!(remux.play_method(), PlayMethod::Transcode);
         assert!(remux.video_copied());
+    }
+
+    #[tokio::test]
+    async fn sessions_are_counted_by_how_they_reach_the_client() {
+        let temp = tempfile::tempdir().unwrap();
+        let sessions = PlaybackSessionManager::new(temp.path());
+        let remuxed = ServedPlayback::Ffmpeg {
+            video: FfmpegTrack::new(&"copy".into(), Some("hevc")),
+            audio: FfmpegTrack::new(&"aac".into(), Some("dts")),
+        };
+        for (id, reported, served) in [
+            (
+                "direct",
+                PlayMethod::DirectPlay,
+                Some(ServedPlayback::Direct),
+            ),
+            ("remux", PlayMethod::Transcode, Some(remuxed)),
+            ("transcode", PlayMethod::DirectPlay, Some(transcoded())),
+            // Nothing served yet: the client's report counts.
+            ("reported", PlayMethod::DirectStream, None),
+        ] {
+            if let Some(served) = served {
+                sessions.record_server_play_method(id, served);
+            }
+            sessions
+                .insert(playback_session(id, reported))
+                .await;
+        }
+        let mut unreported = playback_session("stub", PlayMethod::Transcode);
+        unreported.item_id = Uuid::nil();
+        sessions
+            .insert(unreported)
+            .await;
+
+        let counts: Vec<(&str, u64)> = sessions
+            .play_method_counts()
+            .into_iter()
+            .map(|(m, n)| (m.into(), n))
+            .collect();
+        assert_eq!(
+            counts,
+            vec![
+                ("direct_play", 1),
+                ("remux", 2),
+                ("transcode", 1),
+                ("unknown", 0)
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_sessions_gauge_is_exported_per_play_method() {
+        use opentelemetry::metrics::MeterProvider as _;
+        let temp = tempfile::tempdir().unwrap();
+        let sessions = PlaybackSessionManager::new(temp.path());
+        sessions
+            .insert(playback_session("a", PlayMethod::DirectPlay))
+            .await;
+        let exporter = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
+        let provider = opentelemetry_sdk::metrics::SdkMeterProvider::builder()
+            .with_reader(
+                opentelemetry_sdk::metrics::PeriodicReader::builder(exporter.clone())
+                    .build(),
+            )
+            .build();
+        register_metrics(&provider.meter("test"), sessions);
+        provider
+            .force_flush()
+            .unwrap();
+        let names: Vec<String> = exporter
+            .get_finished_metrics()
+            .unwrap()
+            .iter()
+            .flat_map(|rm| rm.scope_metrics())
+            .flat_map(|sm| sm.metrics())
+            .map(|m| {
+                m.name()
+                    .to_string()
+            })
+            .collect();
+        assert!(
+            names.contains(&"remux.playback.sessions".to_string()),
+            "{names:?}"
+        );
+        provider
+            .shutdown()
+            .unwrap();
     }
 
     fn transcoded() -> ServedPlayback {

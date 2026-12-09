@@ -33,53 +33,7 @@ impl TrackedItem {
 
 /// Health of one user's connection to a media tracker, as shown on their
 /// connected services page.
-#[derive(
-    strum_macros::EnumString,
-    strum_macros::Display,
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Default,
-    Serialize,
-    Deserialize,
-    sqlx::Type,
-)]
-#[serde(rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
-#[sqlx(type_name = "TEXT", rename_all = "snake_case")]
-pub enum MediaTrackerStatus {
-    #[default]
-    Disconnected,
-    Connected,
-    /// Last sync failed for a reason the user cannot fix.
-    Error,
-    /// Credentials rejected. The UI offers a reconnect.
-    AuthExpired,
-}
-
-/// Which half of `MediaTrackerError` the last failure was, so the UI can tell a
-/// blip from something needing attention.
-#[derive(
-    strum_macros::EnumString,
-    strum_macros::Display,
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Serialize,
-    Deserialize,
-    sqlx::Type,
-)]
-#[serde(rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
-#[sqlx(type_name = "TEXT", rename_all = "snake_case")]
-pub enum MediaTrackerErrorKind {
-    Retryable,
-    Permanent,
-}
+pub use remux_sdks::remux::{MediaTrackerErrorKind, MediaTrackerStatus};
 
 impl From<&MediaTrackerError> for MediaTrackerErrorKind {
     fn from(err: &MediaTrackerError) -> Self {
@@ -206,6 +160,19 @@ impl UserMediaTracker {
             "SELECT {COLS} FROM user_media_trackers WHERE status = 'connected' \
              ORDER BY created_at ASC"
         ))
+        .fetch_all(db)
+        .await?)
+    }
+
+    /// Connections the import skips, by status: what an import that found
+    /// nothing to do reports, so an admin can tell why.
+    pub async fn count_not_connected(
+        db: &SqlitePool,
+    ) -> Result<Vec<(MediaTrackerStatus, i64)>> {
+        Ok(sqlx::query_as::<_, (MediaTrackerStatus, i64)>(
+            "SELECT status, COUNT(*) FROM user_media_trackers \
+             WHERE status != 'connected' GROUP BY status ORDER BY status",
+        )
         .fetch_all(db)
         .await?)
     }

@@ -51,7 +51,7 @@ struct Cli {
     ffprobe: Option<PathBuf>,
     #[arg(
         long,
-        help = "OTLP gRPC endpoint for tracing spans (e.g. http://jaeger:4317)"
+        help = "OTLP gRPC endpoint for tracing spans and metrics (e.g. http://jaeger:4317)"
     )]
     otlp_endpoint: Option<String>,
 }
@@ -111,6 +111,8 @@ async fn main() -> Result<()> {
         config
             .otlp_endpoint
             .as_deref(),
+        config.otlp_traces,
+        config.otlp_protocol,
     );
 
     if let Some(log_dir) = log_dir {

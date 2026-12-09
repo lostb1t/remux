@@ -182,6 +182,15 @@ pub fn ServerSettingsCard(app_state: AppState) -> Element {
         error.set(None);
         saved.set(false);
         spawn(async move {
+            // The backup card on this page saves its own fields; keep the
+            // stored values so this save does not revert them.
+            if let Ok(latest) = client
+                .execute(GetSystemConfiguration)
+                .await
+            {
+                cfg.database_backup_path = latest.database_backup_path;
+                cfg.database_backup_keep = latest.database_backup_keep;
+            }
             match client
                 .execute(UpdateSystemConfiguration { config: cfg })
                 .await

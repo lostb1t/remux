@@ -14,11 +14,6 @@ use super::{
 };
 use crate::{AppContext, db};
 
-/// Shared by every guide download. Guides can be large, so like the
-/// `Client::new()` this replaces it sets no overall request timeout.
-static EPG_CLIENT: std::sync::LazyLock<reqwest::Client> =
-    std::sync::LazyLock::new(reqwest::Client::new);
-
 pub struct RefreshIptvTask;
 
 #[async_trait]
@@ -196,7 +191,9 @@ impl Task for RefreshIptvTask {
         }
 
         let epg_progress = progress.scaled(50.0, 100.0);
-        let client = &*EPG_CLIENT;
+        // The provider client: some Xtream panels refuse a guide request
+        // without its User-Agent (`xmltv.php` answers 454).
+        let client = &*crate::addons::iptv::IPTV_CLIENT;
 
         for (idx, (runtime, catalogs)) in iptv_runtimes
             .iter()

@@ -4,8 +4,8 @@ use crate::{
 };
 use dioxus::prelude::*;
 use remux_sdks::remux::{
-    ActivityLogEntry, BaseItemDto, GetActivityLog, GetSessions, MediaStream,
-    MediaStreamType, SessionInfoDto, TranscodeReason, TranscodingInfo,
+    ActivityLogEntry, BaseItemDto, GetActivityLog, GetSessions, MediaSourceInfo,
+    MediaStream, MediaStreamType, SessionInfoDto, TranscodeReason, TranscodingInfo,
 };
 use uuid::Uuid;
 
@@ -141,6 +141,48 @@ fn track_label(stream: Option<&MediaStream>, fallback: &str) -> String {
     }
 }
 
+/// The source being played: the reported one, else the item's first.
+fn played_source(session: &SessionInfoDto) -> Option<&MediaSourceInfo> {
+    let source_id = session
+        .play_state
+        .as_ref()
+        .and_then(|p| {
+            p.media_source_id
+                .as_deref()
+        })
+        .and_then(|id| Uuid::parse_str(id).ok());
+    let sources = session
+        .now_playing_item
+        .as_ref()?
+        .media_sources
+        .as_deref()?;
+    sources
+        .iter()
+        .find(|s| Some(s.id) == source_id)
+        .or(sources.first())
+}
+
+/// The played version's name as clients list it, on one line; none when it is
+/// just the item's name.
+fn version_name(session: &SessionInfoDto) -> Option<String> {
+    let name = played_source(session)?
+        .name
+        .as_deref()?
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ");
+    let item_name = session
+        .now_playing_item
+        .as_ref()
+        .and_then(|i| {
+            i.name
+                .as_deref()
+        });
+    (!name.is_empty() && Some(name.as_str()) != item_name).then_some(name)
+}
+
 /// The source's video track and the audio track being played: the reported
 /// audio index, else the default audio track, else the first one.
 fn source_tracks(
@@ -152,21 +194,7 @@ fn source_tracks(
     let play_state = session
         .play_state
         .as_ref();
-    let source_id = play_state
-        .and_then(|p| {
-            p.media_source_id
-                .as_deref()
-        })
-        .and_then(|id| Uuid::parse_str(id).ok());
-    let streams: &[MediaStream] = item
-        .media_sources
-        .as_deref()
-        .and_then(|sources| {
-            sources
-                .iter()
-                .find(|s| Some(s.id) == source_id)
-                .or(sources.first())
-        })
+    let streams: &[MediaStream] = played_source(session)
         .map(|s| {
             s.media_streams
                 .as_slice()
@@ -301,12 +329,12 @@ pub fn SessionsCard(app_state: AppState) -> Element {
             } else {
                 div { class: "data-table-container",
                     div { style: "overflow-x:auto;-webkit-overflow-scrolling:touch",
-                        div { class: "row-list", style: "min-width:480px",
+                        div { class: "row-list session-list",
                             for session in sessions.read().iter() {
                                 div {
-                                    class: "flex items-center border-b border-[var(--border)] hover:bg-[var(--hover-overlay)]",
+                                    class: "session-item flex items-center border-b border-[var(--border)] hover:bg-[var(--hover-overlay)]",
                                     key: "{session.id.as_deref().unwrap_or(\"\")}",
-                                    div { class: "flex-1 min-w-0 px-3 py-[10px]",
+                                    div { class: "session-col-main flex-1 min-w-0 px-3 py-[10px]",
                                         div { class: "session-name",
                                             "{session.device_name.as_deref().unwrap_or(\"Unknown device\")}"
                                         }
@@ -349,7 +377,10 @@ pub fn SessionsCard(app_state: AppState) -> Element {
                                                         if paused { "⏸ " } else { "▶ " }
                                                         "{now_playing_title(item)}"
                                                         if let Some(runtime) = runtime {
-                                                            " · {fmt_ticks(position)} / {fmt_ticks(runtime)}"
+                                                            " · "
+                                                            span { class: "session-position",
+                                                                "{fmt_ticks(position)} / {fmt_ticks(runtime)}"
+                                                            }
                                                         }
                                                     }
                                                     if let Some(runtime) = runtime {
@@ -371,16 +402,23 @@ pub fn SessionsCard(app_state: AppState) -> Element {
                                                     if !reasons.is_empty() {
                                                         div { class: "session-user mt-0.5", "{reasons}" }
                                                     }
+                                                    if let Some(version) = version_name(session) {
+                                                        div {
+                                                            class: "session-user mt-0.5",
+                                                            style: "overflow-wrap:anywhere",
+                                                            "{version}"
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
                                     }
-                                    div { class: "shrink-0 px-3 py-[10px]",
+                                    div { class: "session-col-user shrink-0 px-3 py-[10px]",
                                         if let Some(user) = &session.user_name {
                                             div { class: "session-user", "{user}" }
                                         }
                                     }
-                                    div { class: "shrink-0 px-3 py-[10px]",
+                                    div { class: "session-col-client shrink-0 px-3 py-[10px]",
                                         if let Some(client_name) = &session.client {
                                             div { class: "session-client-badge",
                                                 "{client_name}"
@@ -390,7 +428,7 @@ pub fn SessionsCard(app_state: AppState) -> Element {
                                             }
                                         }
                                     }
-                                    div { class: "shrink-0 px-3 py-[10px] text-right font-mono text-[var(--text-dim)] text-xs",
+                                    div { class: "session-col-time shrink-0 px-3 py-[10px] text-right font-mono text-[var(--text-dim)] text-xs",
                                         "{fmt_time(session.last_activity_date)}"
                                     }
                                 }
