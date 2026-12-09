@@ -1341,6 +1341,21 @@ fn db_media_to_item_inner(
             item.tags
                 .push(group.clone());
         }
+        // Clients that build channel categories read `Genres`, so the group
+        // is listed there too.
+        if let Some(group) = media
+            .external_ids
+            .iptv_group
+            .as_ref()
+            .filter(|g| !g.is_empty())
+            && !item
+                .genres
+                .iter()
+                .any(|g| g.eq_ignore_ascii_case(group))
+        {
+            item.genres
+                .push(group.clone());
+        }
         if include_sources {
             // Channels use direct-play passthrough — no GStreamer probe needed.
             item.media_sources = Some(vec![MediaSourceInfo {
@@ -1706,6 +1721,27 @@ mod channel_for_collection_tests {
             .unwrap()[0];
         assert_eq!(source.type_, MediaSourceType::Default);
         assert!(source.is_infinite_stream);
+    }
+
+    #[test]
+    fn a_channel_lists_its_iptv_group_as_a_genre() {
+        let mut media = db::Media {
+            kind: db::MediaKind::TvChannel,
+            title: "News 24".into(),
+            ..Default::default()
+        };
+        media
+            .external_ids
+            .iptv_group = Some("News".to_string());
+        let channel =
+            db_media_to_item_inner(media, false, false, &db::Translations::none());
+        assert_eq!(channel.genres, vec!["News".to_string()]);
+        assert!(
+            channel
+                .tags
+                .iter()
+                .any(|t| t == "News")
+        );
     }
 
     #[test]
