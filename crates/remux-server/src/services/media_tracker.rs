@@ -253,6 +253,16 @@ fn tracked_item(watch: &RemoteWatch) -> Option<db::TrackedItem> {
     })
 }
 
+/// Whether a play here has any date recorded.
+fn has_play_date(state: &db::UserMediaState) -> bool {
+    state
+        .played_at
+        .is_some()
+        || state
+            .last_played_at
+            .is_some()
+}
+
 /// [`apply_remote_watches`], also returning what was found watched, so
 /// mirroring un-watched items needs no lookups of its own.
 async fn apply_watches(
@@ -321,7 +331,12 @@ async fn apply_watches(
                 || state
                     .played_at
                     .is_some();
-            if is_played || (restores && state.playback_position > 0) {
+            let fills_date = watch.watched
+                && watch
+                    .watched_at
+                    .is_some()
+                && !has_play_date(state);
+            if (is_played && !fills_date) || (restores && state.playback_position > 0) {
                 continue;
             }
         }
@@ -336,6 +351,19 @@ async fn apply_watches(
                 .is_some();
         if watch.watched {
             if is_played {
+                // Played here with no date at all: take the tracker's, so
+                // date-based rules see the play. A date already here wins,
+                // and the play count is left alone.
+                if let Some(at) = watch
+                    .watched_at
+                    .filter(|_| !has_play_date(&state))
+                {
+                    state.played_at = Some(at);
+                    state.last_played_at = Some(at);
+                    state
+                        .save(&ctx.db)
+                        .await?;
+                }
                 continue;
             }
             let at = watch
@@ -1494,6 +1522,84 @@ mod tests {
         let state = state_of(ctx, &movie).await;
         assert_eq!(state.play_count, 1);
         assert_eq!(state.playback_position, 0);
+    }
+
+    /// An item that is played here but has no play date at all (an older
+    /// import that only had a play count, say) takes the tracker's date, so
+    /// date-based rules can see it. The play count is left as it is.
+    #[tokio::test]
+    async fn a_played_item_with_no_date_takes_the_tracker_date() {
+        let (_s, guard) = new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let movie = crate::integration_test::seed_movie(ctx).await;
+        let user = test_user(ctx).await;
+        let mut state = state_of(ctx, &movie).await;
+        state.play_count = 2;
+        state.played_at = None;
+        state.last_played_at = None;
+        state
+            .save(&ctx.db)
+            .await
+            .unwrap();
+        let watch = remote(
+            movie
+                .external_ids
+                .clone(),
+            None,
+            None,
+        );
+
+        let summary = apply_remote_watches(ctx, &user, std::slice::from_ref(&watch))
+            .await
+            .unwrap();
+
+        assert_eq!(summary.marked_played, 0);
+        let state = state_of(ctx, &movie).await;
+        assert_eq!(state.play_count, 2);
+        assert_eq!(state.played_at, watch.watched_at);
+        assert_eq!(state.last_played_at, watch.watched_at);
+    }
+
+    /// A date already here came from a real play and is never replaced.
+    #[tokio::test]
+    async fn an_existing_play_date_is_never_overwritten() {
+        let (_s, guard) = new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let movie = crate::integration_test::seed_movie(ctx).await;
+        let user = test_user(ctx).await;
+        let local = chrono::NaiveDate::from_ymd_opt(2025, 6, 7)
+            .and_then(|d| d.and_hms_opt(8, 9, 10));
+        let mut state = state_of(ctx, &movie).await;
+        state.play_count = 1;
+        state.played_at = None;
+        state.last_played_at = local;
+        state
+            .save(&ctx.db)
+            .await
+            .unwrap();
+
+        apply_remote_watches(
+            ctx,
+            &user,
+            &[remote(
+                movie
+                    .external_ids
+                    .clone(),
+                None,
+                None,
+            )],
+        )
+        .await
+        .unwrap();
+
+        let state = state_of(ctx, &movie).await;
+        assert_eq!(state.play_count, 1);
+        assert_eq!(state.played_at, None);
+        assert_eq!(state.last_played_at, local);
     }
 
     /// Hands back one watch for Heat and swaps the token on refresh.
