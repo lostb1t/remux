@@ -4330,6 +4330,9 @@ fn match_probe_version<'a>(
         {
             return Some(v);
         }
+        // The hash identifies the release. Sizes from scrapers are often rounded,
+        // so a size or filename hit here is usually a different release.
+        return None;
     }
 
     // Usenet: match by indexer_guid (+ indexer name when available) against version sources
@@ -8441,5 +8444,80 @@ mod tests {
                 .len(),
             2
         );
+    }
+
+    fn probe_version(
+        hash: &str,
+        file_idx: i32,
+        filename: &str,
+        size: i64,
+    ) -> remuxdb::MediaInfo {
+        remuxdb::MediaInfo {
+            content_hash: None,
+            container: None,
+            duration: None,
+            size: Some(size),
+            bitrate: None,
+            virtual_chapters: false,
+            chapters: Vec::new(),
+            sources: vec![remuxdb::ProbeSource {
+                kind: "torrent".to_string(),
+                filename: Some(filename.to_string()),
+                indexer: None,
+                indexer_guid: None,
+                torrent_info_hash: Some(hash.to_string()),
+                torrent_file_idx: Some(file_idx),
+            }],
+            tracks: Vec::new(),
+        }
+    }
+
+    fn sized(mut media: db::Media, size: i64) -> db::Media {
+        if let Some(si) = media
+            .stream_info
+            .as_mut()
+        {
+            si.size = Some(size);
+        }
+        media
+    }
+
+    #[test]
+    fn probe_version_matches_a_torrent_by_hash() {
+        let versions = vec![
+            probe_version("aaa", 0, "Show.S01E01.mkv", 3_575_560_274),
+            probe_version("bbb", 0, "Show.S01E01.mkv", 3_575_560_274),
+        ];
+        let stream = sized(torrent_stream("bbb", "Show.S01E01.mkv", 0), 3_575_560_274);
+        let found = match_probe_version(&versions, &stream).unwrap();
+        assert_eq!(
+            found.sources[0]
+                .torrent_info_hash
+                .as_deref(),
+            Some("bbb")
+        );
+    }
+
+    // Scraper sizes are often rounded (e.g. "3.33 GB"), so unrelated releases of
+    // the same episode share a size and a filename. A torrent whose hash RemuxDB
+    // has never seen must not borrow another release's probe.
+    #[test]
+    fn probe_version_does_not_match_another_torrent_by_size_or_filename() {
+        let versions = vec![probe_version("aaa", 0, "Show.S01E01.mkv", 3_575_560_274)];
+        let stream = sized(torrent_stream("ccc", "Show.S01E01.mkv", 0), 3_575_560_274);
+        assert!(match_probe_version(&versions, &stream).is_none());
+    }
+
+    #[test]
+    fn probe_version_still_matches_a_plain_http_stream_by_size() {
+        let versions = vec![probe_version("aaa", 0, "Show.S01E01.mkv", 3_575_560_274)];
+        let stream = db::Media {
+            stream_info: Some(crate::stream::StreamInfo {
+                size: Some(3_575_560_274),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(match_probe_version(&versions, &stream).is_some());
     }
 }
