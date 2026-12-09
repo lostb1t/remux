@@ -1083,7 +1083,7 @@ fn hls_transcoding_profile(
 /// can be copied into the segments. No list (or an empty one) means the client
 /// declared no restriction, and a source without a codec is left alone. A codec
 /// that cannot be recognised is not accepted when the client listed codecs.
-fn client_accepts_audio(
+pub(crate) fn client_accepts_audio(
     source_audio_codec: Option<&str>,
     client_audio_codecs: Option<&[AudioCodec]>,
 ) -> bool {

@@ -455,6 +455,36 @@ fn build_video_transcode(
                 profile.video_transcoding_profile()
             }
         });
+    // Jellyfin copies audio into a transcode only when the transcoding
+    // profile lists the source codec. Safari's HLS profile has no DTS, so a
+    // copied DTS track would leave its segments unplayable.
+    let source_audio_codec = selected_audio_stream(
+        source,
+        q.audio_stream_index
+            .or(source.default_audio_stream_index),
+    )
+    .and_then(|s| {
+        s.codec
+            .as_deref()
+    });
+    let mut reasons = reasons.clone();
+    let audio_codec = if audio_codec.is_copy()
+        && permissions.audio_transcoding
+        && !crate::api::hls::client_accepts_audio(
+            source_audio_codec,
+            trans_profile.and_then(|p| {
+                p.audio_codec
+                    .as_deref()
+            }),
+        ) {
+        reasons.insert(api::TranscodeReason::AudioCodecNotSupported(format!(
+            "source={}",
+            source_audio_codec.unwrap_or_default()
+        )));
+        CodecTarget::Transcode("aac".into())
+    } else {
+        audio_codec
+    };
     let (container, protocol) = trans_profile
         .map(|p| {
             (
@@ -1465,6 +1495,64 @@ mod tests {
             panic!("expected transcode outcome for container remux");
         };
         assert_eq!(outcome.container, "ts");
+    }
+
+    fn dts_outcome(transcode_audio: Vec<remux_sdks::remux::AudioCodec>) -> String {
+        let session =
+            make_session_with_policy(remux_sdks::remux::UserPolicy::default());
+        let mut source = make_video_source(VideoContainer::Mkv);
+        source.media_streams[1].codec = Some("dts".to_string());
+        let mut reasons = api::TranscodeReasons::default();
+        reasons.insert(api::TranscodeReason::ContainerNotSupported(
+            "source=mkv".to_string(),
+        ));
+        let cfg = PlaybackConfig {
+            device_profile: Some(api::DeviceProfile {
+                transcoding_profiles: vec![remux_sdks::remux::TranscodingProfile {
+                    container: Some(VideoContainer::Mp4),
+                    protocol: Some(TranscodingProtocol::Hls),
+                    type_: Some(DlnaProfileType::Video),
+                    audio_codec: Some(transcode_audio),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..base_cfg(EncodingOptions::default())
+        };
+        let TranscodeDecision::Transcode(outcome) = build_transcode_decision(
+            &source,
+            &reasons,
+            None,
+            &force_transcode_query(),
+            &session,
+            &cfg,
+            true,
+        ) else {
+            panic!("an mkv the client cannot play must be transcoded");
+        };
+        outcome.url
+    }
+
+    #[test]
+    fn audio_the_transcoding_profile_does_not_list_is_converted() {
+        use remux_sdks::remux::AudioCodec;
+        let url = dts_outcome(vec![
+            AudioCodec::Aac,
+            AudioCodec::Mp3,
+            AudioCodec::Ac3,
+            AudioCodec::Eac3,
+        ]);
+        assert!(url.contains("AudioCodec=aac"), "{url}");
+        assert!(url.contains("AudioCodecNotSupported"), "{url}");
+    }
+
+    #[test]
+    fn audio_the_transcoding_profile_lists_is_copied() {
+        use remux_sdks::remux::AudioCodec;
+        let url = dts_outcome(vec![AudioCodec::Aac, AudioCodec::Dts]);
+        assert!(url.contains("AudioCodec=copy"), "{url}");
+        let url = dts_outcome(vec![]);
+        assert!(url.contains("AudioCodec=copy"), "{url}");
     }
 
     #[test]
