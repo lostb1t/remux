@@ -4314,9 +4314,13 @@ pub struct GetSimilarItemsQuery {
 pub async fn items_similar(
     State(state): State<AppState>,
     auth::TargetUser(user): auth::TargetUser,
-    PlayableItemId { id, .. }: PlayableItemId,
+    Path(requested): Path<Uuid>,
     Query(q): Query<GetSimilarItemsQuery>,
 ) -> Result<impl IntoResponse> {
+    // A stream group's title is the one the named user browsed it under.
+    let id =
+        MediaResolveService::playable_item_id(&state.ctx, UserId(user.id), requested)
+            .await;
     let limit = q
         .limit
         .unwrap_or(12)

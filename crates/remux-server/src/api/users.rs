@@ -1061,6 +1061,24 @@ async fn item_user_data(
         MediaResolveService::resolve_playable_item(id, UserId(user.id), &state.ctx)
             .await?
             .context_not_found("not found")?;
+    // A series' or season's unplayed count and played percentage are the
+    // named user's, as in the item's own UserData.
+    let media = db::Media::get_by_filter(
+        &state
+            .ctx
+            .db,
+        &db::MediaFilter {
+            id: Some(vec![media.id]),
+            include_user_state: true,
+            user_id: Some(user.id),
+            ..Default::default()
+        },
+    )
+    .await?
+    .records
+    .into_iter()
+    .next()
+    .unwrap_or(media);
     let ms = db::UserMediaState::get_or_new(
         &state
             .ctx
@@ -6726,7 +6744,7 @@ mod e2e_tests {
             .await
             .unwrap();
         insert_state(db, kid_uuid, movie.id, 0, 100, Some(now), Some(now)).await;
-        let (_, episodes) =
+        let (series, episodes) =
             insert_series_with_episodes(db, "KidSeries", &["Ep1", "Ep2"]).await;
         insert_state(db, kid_uuid, episodes[0].id, 1, 0, Some(now), Some(now)).await;
         server
@@ -6856,6 +6874,10 @@ mod e2e_tests {
             assert_eq!(data["IsFavorite"], true, "{path}");
             assert_eq!(data["PlaybackPositionTicks"], 1_000_000_000, "{path}");
         }
+        // A series' counts are the kid's: one of two episodes played.
+        let data = get(format!("/useritems/{}/userdata?userId={kid}", series.id)).await;
+        data.assert_status_ok();
+        assert_eq!(data.json::<serde_json::Value>()["UnplayedItemCount"], 1);
         let own = get(format!("/useritems/{}/userdata", movie.id)).await;
         own.assert_status_ok();
         assert_eq!(own.json::<serde_json::Value>()["IsFavorite"], false);
