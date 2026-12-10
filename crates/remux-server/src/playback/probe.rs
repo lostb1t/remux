@@ -1405,6 +1405,30 @@ fn can_fallback_to_stale_probe_cache(cached: &api::MediaSourceInfo) -> bool {
                 .is_some())
 }
 
+/// How long a release whose probe failed (dead, an error clip, too short, or
+/// timed out) is ranked below the others: as long as the stream lists are
+/// usually kept, so a broken release that still looks best on its filename
+/// isn't probed again on every PlaybackInfo before the fallback that plays.
+const FAILED_PROBE_TTL: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+fn failed_probe_key(id: &uuid::Uuid) -> String {
+    format!("probe_failed:{id}")
+}
+
+/// Whether `id`'s last probe failed within [`FAILED_PROBE_TTL`].
+pub(crate) fn probe_failed_recently(
+    store: &remux_utils::Store,
+    id: &uuid::Uuid,
+) -> bool {
+    store
+        .get::<()>(failed_probe_key(id))
+        .is_some()
+}
+
+fn note_failed_probe(store: &remux_utils::Store, id: &uuid::Uuid) {
+    store.save(failed_probe_key(id), (), FAILED_PROBE_TTL);
+}
+
 /// How long a probe of another file than listed is reused before probing
 /// again, in case the resolver now serves the listed file.
 const MISMATCHED_PROBE_TTL: std::time::Duration =
@@ -1540,6 +1564,13 @@ pub(crate) async fn probe_stream(
             "probed file is not the listed release"
         );
         store.save(mismatched_probe_key(effective), (), MISMATCHED_PROBE_TTL);
+    }
+    match &result {
+        Ok((_, effective)) if effective.id != stream.id => {
+            note_failed_probe(store, &stream.id)
+        }
+        Err(_) => note_failed_probe(store, &stream.id),
+        Ok(_) => {}
     }
     match result {
         Ok((info, effective)) => Ok((info, effective, ProbeOutcome::Probed)),
