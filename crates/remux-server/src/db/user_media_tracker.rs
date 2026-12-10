@@ -71,13 +71,16 @@ pub struct UserMediaTracker {
     /// other app also reports to is told only what it does not have. 0 sends
     /// at once.
     pub defer_minutes: i64,
+    /// With a deferred push, leave out finishes that look like an app syncing
+    /// an offline watch. Off unless the user turns it on.
+    pub skip_syncs: bool,
     pub created_at: NaiveDateTime,
     pub updated_at: NaiveDateTime,
 }
 
 const COLS: &str = "id, addon_id, user_id, status, credentials, event_filters, \
      last_success_at, last_error_at, last_error, last_error_kind, activity_marker, \
-     imported_at, mirror_unwatched, defer_minutes, created_at, updated_at";
+     imported_at, mirror_unwatched, defer_minutes, skip_syncs, created_at, updated_at";
 
 impl UserMediaTracker {
     pub fn new(
@@ -102,6 +105,7 @@ impl UserMediaTracker {
             imported_at: None,
             mirror_unwatched: false,
             defer_minutes: 0,
+            skip_syncs: false,
             created_at: now,
             updated_at: now,
         }
@@ -290,6 +294,18 @@ impl UserMediaTracker {
         Ok(())
     }
 
+    pub async fn set_skip_syncs(db: &SqlitePool, id: Uuid, on: bool) -> Result<()> {
+        sqlx::query(
+            "UPDATE user_media_trackers SET skip_syncs = ?2, updated_at = ?3 WHERE id = ?1",
+        )
+        .bind(id)
+        .bind(on)
+        .bind(Utc::now().naive_utc())
+        .execute(db)
+        .await?;
+        Ok(())
+    }
+
     /// Turn mirroring of un-watched items on or off. Turning it off drops the
     /// record of what was imported, so turning it on again starts from the
     /// next import rather than from a stale list.
@@ -473,27 +489,37 @@ pub struct DeferredWatch {
     pub media_id: Uuid,
     pub happened_at: NaiveDateTime,
     pub due_at: NaiveDateTime,
+    /// `None` for a finished watch; else where playback stopped.
+    pub position_ticks: Option<i64>,
     pub attempts: i64,
 }
 
 impl DeferredWatch {
-    /// Holds a watch, replacing one already held for the same item.
+    /// Holds a watch, replacing one already held for the same item. A resume
+    /// point (`position_ticks`) never replaces a finished watch.
     pub async fn hold(
         db: &SqlitePool,
         tracker_id: Uuid,
         media_id: Uuid,
         happened_at: NaiveDateTime,
         due_at: NaiveDateTime,
+        position_ticks: Option<i64>,
     ) -> Result<()> {
         sqlx::query(
-            "INSERT OR REPLACE INTO user_media_tracker_deferred \
-             (tracker_id, media_id, happened_at, due_at, attempts) \
-             VALUES (?1, ?2, ?3, ?4, 0)",
+            "INSERT INTO user_media_tracker_deferred \
+             (tracker_id, media_id, happened_at, due_at, position_ticks, attempts) \
+             VALUES (?1, ?2, ?3, ?4, ?5, 0) \
+             ON CONFLICT (tracker_id, media_id) DO UPDATE SET \
+             happened_at = excluded.happened_at, due_at = excluded.due_at, \
+             position_ticks = excluded.position_ticks, attempts = 0 \
+             WHERE excluded.position_ticks IS NULL \
+             OR user_media_tracker_deferred.position_ticks IS NOT NULL",
         )
         .bind(tracker_id)
         .bind(media_id)
         .bind(happened_at)
         .bind(due_at)
+        .bind(position_ticks)
         .execute(db)
         .await?;
         Ok(())
@@ -510,7 +536,7 @@ impl DeferredWatch {
 
     pub async fn due(db: &SqlitePool, now: NaiveDateTime) -> Result<Vec<Self>> {
         Ok(sqlx::query_as::<_, Self>(
-            "SELECT tracker_id, media_id, happened_at, due_at, attempts \
+            "SELECT tracker_id, media_id, happened_at, due_at, position_ticks, attempts \
              FROM user_media_tracker_deferred WHERE due_at <= ?1 ORDER BY due_at ASC",
         )
         .bind(now)

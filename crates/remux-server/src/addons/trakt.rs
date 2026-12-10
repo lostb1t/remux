@@ -347,6 +347,29 @@ fn history_items(target: &MediaTrackerTarget) -> MediaTrackerResult<serde_json::
     }
 }
 
+/// Whether a play or paused playback read from Trakt is of `target`.
+fn is_item(
+    target: &MediaTrackerTarget,
+    movie: Option<&trakt::TraktMovie>,
+    episode: Option<&trakt::TraktEpisode>,
+    show: Option<&trakt::TraktShow>,
+) -> bool {
+    if target.kind == db::MediaKind::Episode {
+        let Some(ep) = episode else {
+            return false;
+        };
+        show.zip(show_episode(target))
+            .is_some_and(|(show, (series, season, number))| {
+                ids_match(&series.ids, &show.ids)
+                    && season == ep.season
+                    && number == ep.number
+            })
+            || ids_match(&target.ids, &ep.ids)
+    } else {
+        movie.is_some_and(|m| ids_match(&target.ids, &m.ids))
+    }
+}
+
 /// Whether the two share an id Trakt knows items by.
 fn ids_match(local: &db::ExternalIds, remote: &trakt::TraktItemIds) -> bool {
     local
@@ -814,20 +837,48 @@ impl MediaTrackerAddon for TraktAddon {
         Ok(plays
             .iter()
             .any(|p| {
-                if episodes {
-                    let (Some(show), Some(ep)) = (&p.show, &p.episode) else {
-                        return false;
-                    };
-                    show_episode(target).is_some_and(|(series, season, number)| {
-                        ids_match(&series.ids, &show.ids)
-                            && season == ep.season
-                            && number == ep.number
-                    }) || ids_match(&target.ids, &ep.ids)
-                } else {
+                is_item(
+                    target,
                     p.movie
-                        .as_ref()
-                        .is_some_and(|m| ids_match(&target.ids, &m.ids))
-                }
+                        .as_ref(),
+                    p.episode
+                        .as_ref(),
+                    p.show
+                        .as_ref(),
+                )
+            }))
+    }
+
+    async fn already_paused(
+        &self,
+        target: &MediaTrackerTarget,
+        since: chrono::DateTime<chrono::Utc>,
+        creds: &MediaTrackerCredentials,
+        _ctx: &MediaTrackerCtx,
+    ) -> MediaTrackerResult<bool> {
+        let episodes = target.kind == db::MediaKind::Episode;
+        let paused = self
+            .client
+            .execute(trakt::PlaybackWindowEndpoint {
+                access_token: TraktCredentials::parse(creds)?.access_token,
+                episodes,
+                start_at: since,
+                end_at: chrono::Utc::now(),
+            })
+            .await
+            .map_err(map_err)?;
+        Ok(paused
+            .iter()
+            .any(|p| {
+                is_item(
+                    target,
+                    p.movie
+                        .as_ref(),
+                    p.episode
+                        .as_ref(),
+                    p.show
+                        .as_ref(),
+                )
             }))
     }
 
@@ -1934,6 +1985,48 @@ mod tests {
                 .await
                 .unwrap(),
             "another episode of the show is not this one"
+        );
+        movies.assert();
+        episodes.assert();
+    }
+
+    #[tokio::test]
+    async fn a_playback_paused_by_another_app_in_the_window_is_found() {
+        let server = MockServer::start();
+        let since = chrono::Utc::now() - chrono::Duration::hours(2);
+        let movies = server.mock(|when, then| {
+            when.method(GET)
+                .path("/sync/playback/movies")
+                .query_param_exists("start_at")
+                .query_param_exists("end_at");
+            then.status(200)
+                .json_body(json!([{
+                    "progress": 40.0,
+                    "paused_at": "2024-03-01T11:00:00.000Z",
+                    "type": "movie",
+                    "movie": { "title": "Heat", "ids": { "tmdb": 949 } }
+                }]));
+        });
+        let episodes = server.mock(|when, then| {
+            when.method(GET)
+                .path("/sync/playback/episodes");
+            then.status(200)
+                .json_body(json!([]));
+        });
+        let trakt = addon(&server);
+        let creds = creds(far_future());
+
+        assert!(
+            trakt
+                .already_paused(&movie(None), since, &creds, &ctx())
+                .await
+                .unwrap()
+        );
+        assert!(
+            !trakt
+                .already_paused(&episode(), since, &creds, &ctx())
+                .await
+                .unwrap()
         );
         movies.assert();
         episodes.assert();

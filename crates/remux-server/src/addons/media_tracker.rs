@@ -403,6 +403,18 @@ pub trait MediaTrackerAddon: AddonKind + Send + Sync {
         Err(MediaTrackerError::unsupported("deferred push"))
     }
 
+    /// Whether the provider already has a paused playback of the item from
+    /// `since` on, from any app. Needs `deferred_push`.
+    async fn already_paused(
+        &self,
+        _target: &MediaTrackerTarget,
+        _since: chrono::DateTime<chrono::Utc>,
+        _creds: &MediaTrackerCredentials,
+        _ctx: &MediaTrackerCtx,
+    ) -> MediaTrackerResult<bool> {
+        Err(MediaTrackerError::unsupported("deferred push"))
+    }
+
     /// Adds one finished watch at the time it happened, not the time it is
     /// sent. Needs `deferred_push`.
     async fn push_watch(

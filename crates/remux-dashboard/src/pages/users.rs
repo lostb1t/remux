@@ -9,10 +9,11 @@ use remux_sdks::remux::{
     ConnectTrackerWithToken, CreateUser, CultureDto, DeleteUser, DisconnectTracker,
     FilterGroup, FilterMatchMode, FilterRule, GetCultures, GetUserAddons,
     GetUserTrackers, GetUsers, ListAddons, MediaTrackerEventKind, MediaTrackerStatus,
-    PollTrackerDeviceCode, SetTrackerDefer, SetTrackerEvents, SetUserAddons,
-    StreamFilter, StreamRule, SubtitleMode, TrackerAuthFlow, TrackerConnection,
-    TrackerDeviceCode, TrackerDevicePollStatus, UpdateUser, UpdateUserConfiguration,
-    UpdateUserPolicy, UserConfiguration, UserConfigurationRemux, UserDto,
+    PollTrackerDeviceCode, SetTrackerDefer, SetTrackerEvents, SetTrackerSkipSyncs,
+    SetUserAddons, StreamFilter, StreamRule, SubtitleMode, TrackerAuthFlow,
+    TrackerConnection, TrackerDeviceCode, TrackerDevicePollStatus, UpdateUser,
+    UpdateUserConfiguration, UpdateUserPolicy, UserConfiguration,
+    UserConfigurationRemux, UserDto,
 };
 use uuid::Uuid;
 
@@ -1168,6 +1169,33 @@ fn UserTrackers(app_state: AppState, user_id: Uuid) -> Element {
                                                     spawn(async move {
                                                         match client
                                                             .execute(SetTrackerEvents { user_id, addon_id: id, event_filters })
+                                                            .await
+                                                        {
+                                                            Ok(c) => {
+                                                                if let Some(row) = trackers.write().iter_mut().find(|r| r.addon_id == c.addon_id) {
+                                                                    *row = c;
+                                                                }
+                                                            }
+                                                            Err(e) => err.set(Some(format!("Failed to save: {}", e.user_message()))),
+                                                        }
+                                                    });
+                                                },
+                                            }
+                                        }
+                                    }
+                                }
+                                if t.can_defer && t.defer_minutes > 0 {
+                                    {
+                                        let client = events_client.clone();
+                                        rsx! {
+                                            ToggleRow {
+                                                label: "Leave out watches an app syncs from offline",
+                                                checked: t.skip_syncs,
+                                                on_change: move |v: bool| {
+                                                    let client = client.clone();
+                                                    spawn(async move {
+                                                        match client
+                                                            .execute(SetTrackerSkipSyncs { user_id, addon_id: id, skip_syncs: v })
                                                             .await
                                                         {
                                                             Ok(c) => {

@@ -39,6 +39,10 @@ pub struct UpdateTrackerRequest {
     /// Minutes to hold a finished watch; 0 turns the deferred push off.
     #[serde(default)]
     pub defer_minutes: Option<u32>,
+    /// With a deferred push, leave out finishes that look like an app syncing
+    /// an offline watch.
+    #[serde(default)]
+    pub skip_syncs: Option<bool>,
 }
 
 /// A day is longer than any watch needs to wait for another app to report.
@@ -86,6 +90,7 @@ fn connection_dto(
         mirror_unwatched: tracker.is_some_and(|t| t.mirror_unwatched),
         can_defer: caps.deferred_push,
         defer_minutes: tracker.map_or(0, |t| t.defer_minutes as u32),
+        skip_syncs: tracker.is_some_and(|t| t.skip_syncs),
     }
 }
 
@@ -431,6 +436,20 @@ pub async fn update_tracker(
         )
         .await?;
         tracker.defer_minutes = i64::from(minutes);
+    }
+    if let Some(on) = req
+        .skip_syncs
+        .filter(|on| *on != tracker.skip_syncs)
+    {
+        UserMediaTracker::set_skip_syncs(
+            &state
+                .ctx
+                .db,
+            tracker.id,
+            on,
+        )
+        .await?;
+        tracker.skip_syncs = on;
     }
     Ok(Json(connection_dto(
         addon_id,

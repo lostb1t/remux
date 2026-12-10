@@ -745,6 +745,9 @@ impl Subscriber for MediaTrackerSubscriber {
     /// The retry unit is the connection, not the event, so the bus delivers
     /// once and the retries happen here.
     async fn handle(&self, event: Event) -> anyhow::Result<()> {
+        if let Event::PlaybackStarted(i) = &event {
+            note_start(i.user_id, i.media_id, i.position_ticks);
+        }
         let Some((user_id, media_id, tracker_event)) = tracker_event(event) else {
             return Ok(());
         };
@@ -842,6 +845,70 @@ fn holds(tracker: &db::UserMediaTracker, event: &MediaTrackerEvent) -> bool {
 /// time and not at the one it first slept for.
 static HELD: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
+/// Where and when each item's playback started, by user, so a stop can be told
+/// from an app syncing a watch it made offline. Kept in memory: after a restart
+/// a stop has no start and counts as a watch.
+static STARTS: OnceLock<
+    std::sync::Mutex<HashMap<(uuid::Uuid, uuid::Uuid), (std::time::Instant, i64)>>,
+> = OnceLock::new();
+
+/// Items whose finish was just taken for a sync, so the mark that follows it is
+/// not read as a watch.
+static SYNCS: OnceLock<
+    std::sync::Mutex<HashMap<(uuid::Uuid, uuid::Uuid), std::time::Instant>>,
+> = OnceLock::new();
+
+/// How long after a sync a mark is still part of it.
+const SYNC_MARK_WINDOW: std::time::Duration = std::time::Duration::from_secs(120);
+
+fn note_start(user_id: uuid::Uuid, media_id: uuid::Uuid, position_ticks: i64) {
+    let mut starts = STARTS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap();
+    // A playback that never reports its stop is dropped after a day.
+    starts.retain(|_, (at, _)| at.elapsed() < std::time::Duration::from_secs(86_400));
+    starts.insert(
+        (user_id, media_id),
+        (std::time::Instant::now(), position_ticks),
+    );
+}
+
+/// Whether the playback that ends here moved through the item much faster than
+/// real time. Takes the start of the session, so it is asked once per stop.
+fn is_sync(user_id: uuid::Uuid, media_id: uuid::Uuid, stop_ticks: i64) -> bool {
+    let started = STARTS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap()
+        .remove(&(user_id, media_id));
+    let Some((at, start_ticks)) = started else {
+        return false;
+    };
+    let elapsed_ticks = at
+        .elapsed()
+        .as_nanos() as i64
+        / 100;
+    let sync = elapsed_ticks.saturating_mul(2) < stop_ticks - start_ticks;
+    if sync {
+        SYNCS
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap()
+            .insert((user_id, media_id), std::time::Instant::now());
+    }
+    sync
+}
+
+fn recently_synced(user_id: uuid::Uuid, media_id: uuid::Uuid) -> bool {
+    SYNCS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap()
+        .get(&(user_id, media_id))
+        .is_some_and(|at| at.elapsed() < SYNC_MARK_WINDOW)
+}
+
 /// How far back from the stop a play by another app can have begun: the
 /// runtime, plus half an hour for pauses.
 fn report_window(target: &MediaTrackerTarget) -> chrono::Duration {
@@ -871,14 +938,23 @@ impl MediaTrackerSubscriber {
             )
             .await;
         }
-        let finished = matches!(
-            event,
+        let resume = match event {
             MediaTrackerEvent::MarkPlayed
-                | MediaTrackerEvent::PlaybackStop { played: true, .. }
-        );
-        if !finished {
-            return Ok(());
-        }
+            | MediaTrackerEvent::PlaybackStop { played: true, .. } => None,
+            MediaTrackerEvent::PlaybackStop {
+                position_ticks,
+                played: false,
+            } => Some(*position_ticks),
+            _ => return Ok(()),
+        };
+        let synced = match event {
+            MediaTrackerEvent::PlaybackStop {
+                position_ticks,
+                played: true,
+            } => is_sync(user_id, media_id, *position_ticks),
+            MediaTrackerEvent::MarkPlayed => recently_synced(user_id, media_id),
+            _ => false,
+        };
         let now = chrono::Utc::now().naive_utc();
         let mut held = false;
         for t in db::UserMediaTracker::list_for_user(
@@ -897,6 +973,9 @@ impl MediaTrackerSubscriber {
                     a.capabilities()
                         .deferred_push
                 });
+            if synced && t.skip_syncs {
+                continue;
+            }
             if t.defer_minutes > 0 && supported && t.wants(event.kind()) {
                 let due = now + chrono::Duration::minutes(t.defer_minutes);
                 db::DeferredWatch::hold(
@@ -907,6 +986,7 @@ impl MediaTrackerSubscriber {
                     media_id,
                     now,
                     due,
+                    resume,
                 )
                 .await?;
                 held = true;
@@ -1187,9 +1267,25 @@ async fn send_one(
     let at = held
         .happened_at
         .and_utc();
+    let since = at - report_window(&target);
     let result = async {
+        if let Some(position_ticks) = held.position_ticks {
+            if addon
+                .already_paused(&target, since, &creds, &tctx)
+                .await?
+            {
+                return Ok(());
+            }
+            let stop = MediaTrackerEvent::PlaybackStop {
+                position_ticks,
+                played: false,
+            };
+            return addon
+                .on_event(&stop, &target, &creds, &tctx)
+                .await;
+        }
         if addon
-            .already_reported(&target, at - report_window(&target), &creds, &tctx)
+            .already_reported(&target, since, &creds, &tctx)
             .await?
         {
             return Ok(());
@@ -1536,6 +1632,7 @@ mod tests {
     /// `reported`.
     struct DeferTracker {
         reported: bool,
+        paused: std::sync::atomic::AtomicBool,
         scrobbled: std::sync::atomic::AtomicUsize,
         pushed: std::sync::Mutex<Vec<chrono::DateTime<chrono::Utc>>>,
     }
@@ -1582,6 +1679,18 @@ mod tests {
             Ok(self.reported)
         }
 
+        async fn already_paused(
+            &self,
+            _target: &MediaTrackerTarget,
+            _since: chrono::DateTime<chrono::Utc>,
+            _creds: &MediaTrackerCredentials,
+            _ctx: &MediaTrackerCtx,
+        ) -> MediaTrackerResult<bool> {
+            Ok(self
+                .paused
+                .load(std::sync::atomic::Ordering::SeqCst))
+        }
+
         async fn push_watch(
             &self,
             _target: &MediaTrackerTarget,
@@ -1604,6 +1713,7 @@ mod tests {
     ) -> (Arc<DeferTracker>, UserMediaTracker, db::Media) {
         let tracker = Arc::new(DeferTracker {
             reported,
+            paused: Default::default(),
             scrobbled: Default::default(),
             pushed: Default::default(),
         });
@@ -1706,6 +1816,161 @@ mod tests {
                 .is_none()
         );
         let _ = row;
+    }
+
+    fn stopped_at(user_id: Uuid, media: &db::Media, position_ticks: i64) -> Event {
+        Event::PlaybackStopped(crate::signals::PlaybackContext {
+            user_id,
+            media_id: media.id,
+            position_ticks,
+            played: false,
+            ..Default::default()
+        })
+    }
+
+    #[tokio::test]
+    async fn a_resume_point_is_held_and_sent_unless_another_app_has_one() {
+        let (_s, guard) = new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let uid = user_id(ctx).await;
+        let (tracker, _row, media) = connect_deferring(ctx, false).await;
+        let sub = MediaTrackerSubscriber { ctx: ctx.clone() };
+        let later = chrono::Utc::now().naive_utc() + chrono::Duration::minutes(6);
+        let sent = |t: &DeferTracker| {
+            t.scrobbled
+                .load(std::sync::atomic::Ordering::SeqCst)
+        };
+
+        sub.handle(stopped_at(uid, &media, 5000))
+            .await
+            .unwrap();
+        assert_eq!(sent(&tracker), 0, "held, not sent at once");
+        send_deferred(ctx, later).await;
+        assert_eq!(sent(&tracker), 1);
+        assert!(
+            tracker
+                .pushed
+                .lock()
+                .unwrap()
+                .is_empty(),
+            "a resume point is not a watch"
+        );
+
+        tracker
+            .paused
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        sub.handle(stopped_at(uid, &media, 6000))
+            .await
+            .unwrap();
+        send_deferred(ctx, later + chrono::Duration::minutes(10)).await;
+        assert_eq!(sent(&tracker), 1, "another app already has a resume point");
+    }
+
+    #[tokio::test]
+    async fn a_resume_point_never_replaces_a_finished_watch() {
+        let (_s, guard) = new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let uid = user_id(ctx).await;
+        let (tracker, _row, media) = connect_deferring(ctx, false).await;
+        let sub = MediaTrackerSubscriber { ctx: ctx.clone() };
+
+        sub.handle(finished(ctx, uid, &media))
+            .await
+            .unwrap();
+        sub.handle(stopped_at(uid, &media, 5000))
+            .await
+            .unwrap();
+        send_deferred(
+            ctx,
+            chrono::Utc::now().naive_utc() + chrono::Duration::minutes(6),
+        )
+        .await;
+
+        assert_eq!(
+            tracker
+                .pushed
+                .lock()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    /// An app syncing a watch it made offline starts and stops the playback
+    /// in a moment, at the end of the item.
+    #[tokio::test]
+    async fn a_synced_offline_watch_is_left_out_only_when_asked() {
+        let (_s, guard) = new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let uid = user_id(ctx).await;
+        let (tracker, row, media) = connect_deferring(ctx, false).await;
+        let sub = MediaTrackerSubscriber { ctx: ctx.clone() };
+        let later = chrono::Utc::now().naive_utc() + chrono::Duration::minutes(6);
+        let hour = 36_000_000_000;
+        let started = || {
+            Event::PlaybackStarted(crate::signals::PlaybackContext {
+                user_id: uid,
+                media_id: media.id,
+                ..Default::default()
+            })
+        };
+        let finished_at_the_end = || {
+            Event::PlaybackStopped(crate::signals::PlaybackContext {
+                user_id: uid,
+                media_id: media.id,
+                position_ticks: hour,
+                played: true,
+                ..Default::default()
+            })
+        };
+        let pushed = |t: &DeferTracker| {
+            t.pushed
+                .lock()
+                .unwrap()
+                .len()
+        };
+
+        // Off: a sync is a watch like any other.
+        sub.handle(started())
+            .await
+            .unwrap();
+        sub.handle(finished_at_the_end())
+            .await
+            .unwrap();
+        send_deferred(ctx, later).await;
+        assert_eq!(pushed(&tracker), 1);
+
+        UserMediaTracker::set_skip_syncs(&ctx.db, row.id, true)
+            .await
+            .unwrap();
+        sub.handle(started())
+            .await
+            .unwrap();
+        sub.handle(finished_at_the_end())
+            .await
+            .unwrap();
+        // The mark that comes with the sync is part of it.
+        sub.handle(Event::MarkPlayed(MarkPlayedInfo {
+            user_id: uid,
+            media_id: media.id,
+        }))
+        .await
+        .unwrap();
+        send_deferred(ctx, later + chrono::Duration::minutes(10)).await;
+        assert_eq!(pushed(&tracker), 1, "the sync is left out");
+
+        // A stop with no start, or one that took as long as the item moved, is a watch.
+        sub.handle(finished_at_the_end())
+            .await
+            .unwrap();
+        send_deferred(ctx, later + chrono::Duration::minutes(20)).await;
+        assert_eq!(pushed(&tracker), 2);
     }
 
     #[tokio::test]

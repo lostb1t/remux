@@ -616,6 +616,41 @@ impl Endpoint for PlaybackEndpoint {
     }
 }
 
+/// `GET /sync/playback/{movies,episodes}` limited to playbacks paused between
+/// `start_at` and `end_at`.
+#[derive(Clone)]
+pub struct PlaybackWindowEndpoint {
+    pub access_token: String,
+    /// Episodes when true, movies when false.
+    pub episodes: bool,
+    pub start_at: DateTime<Utc>,
+    pub end_at: DateTime<Utc>,
+}
+
+impl Endpoint for PlaybackWindowEndpoint {
+    type Output = Vec<PlaybackItem>;
+
+    fn path(&self) -> String {
+        if self.episodes {
+            "sync/playback/episodes".to_string()
+        } else {
+            "sync/playback/movies".to_string()
+        }
+    }
+
+    fn query_params(&self) -> impl serde::Serialize + '_ {
+        WindowParams {
+            start_at: self.start_at,
+            end_at: self.end_at,
+            limit: 100,
+        }
+    }
+
+    fn headers(&self) -> HeaderMap {
+        bearer(&self.access_token)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Pushing the user's activity
 // ---------------------------------------------------------------------------
