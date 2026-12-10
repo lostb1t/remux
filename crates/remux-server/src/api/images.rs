@@ -455,21 +455,35 @@ async fn items_images_inner(
             }
         } else {
             // Not in DB — cached search result.
-            let url = state
+            // Or a catalog placeholder whose hour in memory is up.
+            let held = state
                 .ctx
                 .store
                 .get::<db::Media>(key.clone())
-                .and_then(|m| match image_type {
-                    api::ImageType::Primary | api::ImageType::Thumb => m
-                        .get_image(ImageKind::Primary)
-                        .map(str::to_owned),
-                    api::ImageType::Backdrop => m
-                        .get_image(ImageKind::Backdrop)
-                        .map(str::to_owned),
-                    api::ImageType::Logo | api::ImageType::LogoImageAspectRatio => m
-                        .get_image(ImageKind::Logo)
-                        .map(str::to_owned),
-                });
+                .map(|m| (*m).clone());
+            let held = match held {
+                Some(m) => Some(m),
+                None => db::catalog_placeholders::find(
+                    &state
+                        .ctx
+                        .db,
+                    id,
+                )
+                .await
+                .ok()
+                .flatten(),
+            };
+            let url = held.and_then(|m| match image_type {
+                api::ImageType::Primary | api::ImageType::Thumb => m
+                    .get_image(ImageKind::Primary)
+                    .map(str::to_owned),
+                api::ImageType::Backdrop => m
+                    .get_image(ImageKind::Backdrop)
+                    .map(str::to_owned),
+                api::ImageType::Logo | api::ImageType::LogoImageAspectRatio => m
+                    .get_image(ImageKind::Logo)
+                    .map(str::to_owned),
+            });
             let url = url.context_not_found("media image not found")?;
             let (b, ct) = fetch_upstream(&url)
                 .await

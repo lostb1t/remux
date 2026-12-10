@@ -896,12 +896,18 @@ impl MediaResolveService {
     ) -> anyhow::Result<Option<db::Media>> {
         // Mutated below (IMDB/Deezer resolution rewrites ids), so this one needs its
         // own copy rather than the shared handle.
-        let Some(mut media) = ctx
+        let held = ctx
             .store
             .get::<db::Media>(id.to_string())
-            .map(|m| (*m).clone())
-        else {
-            return Ok(None);
+            .map(|m| (*m).clone());
+        let mut media = match held {
+            Some(media) => media,
+            // A catalog placeholder whose hour in memory is up: it is still in
+            // the catalog's list, so it is opened from there.
+            None => match db::catalog_placeholders::find(&ctx.db, id).await? {
+                Some(placeholder) => placeholder,
+                None => return Ok(None),
+            },
         };
         ctx.store
             .delete(id.to_string());
