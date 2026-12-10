@@ -266,7 +266,9 @@ pub fn query(_args: TokenStream, input: TokenStream) -> TokenStream {
                     .contains("Deserialize")
         });
 
-    // Drop struct-level #[serde(rename_all = "...")] — aliases cover all cases.
+    // Drop struct-level #[serde(rename_all = "...")] — aliases cover all cases
+    // when reading. A serialize-only rename_all stays: it sets the names an
+    // SDK writes, e.g. `ParentId`.
     item.attrs
         .retain(|a| {
             if !a
@@ -275,9 +277,11 @@ pub fn query(_args: TokenStream, input: TokenStream) -> TokenStream {
             {
                 return true;
             }
-            !a.to_token_stream()
-                .to_string()
-                .contains("rename_all")
+            let tokens = a
+                .to_token_stream()
+                .to_string();
+            !tokens.contains("rename_all")
+                || (tokens.contains("serialize") && !tokens.contains("deserialize"))
         });
 
     // Inject per-field aliases.

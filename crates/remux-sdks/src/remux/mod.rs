@@ -17,7 +17,6 @@ use http::{HeaderValue, Method};
 use nutype::nutype;
 use remux_macros::{dto, query};
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_alias::serde_alias;
 use serde_aux::prelude::*;
 use serde_with::{serde_as, skip_serializing_none};
 use std::{collections::HashMap, str::FromStr};
@@ -1686,16 +1685,7 @@ pub struct SpecialViewOptionDto {
 }
 
 // ordering of macros is very important. keep as is
-#[serde_alias(
-    CamelCase,
-    PascalCase,
-    LowerCase,
-    UpperCase,
-    SnakeCase,
-    ScreamingSnakeCase,
-    KebabCase,
-    ScreamingKebabCase
-)]
+#[query]
 #[serde_as]
 #[derive(default2::Default, Debug, Serialize, Deserialize, Clone)]
 #[serde(rename_all(serialize = "PascalCase"))]
@@ -9830,6 +9820,13 @@ mod tests {
                 "StartIndex",
                 "SearchTerm",
                 "IsWatchlist",
+            ),
+            (
+                "includeitemtypes",
+                "parentid",
+                "startindex",
+                "searchterm",
+                "iswatchlist",
             ),
         ] {
             let qs = format!(
