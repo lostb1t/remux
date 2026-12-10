@@ -2109,6 +2109,101 @@ async fn hls_segment_inner(
     serve_file_with_length(&segment_path, content_type, if_none_match.as_deref()).await
 }
 
+/// The HTTP stream behind a stream row, for a recording in progress, unless
+/// the user's policy hides its title.
+async fn recording_descriptor(
+    state: &AppState,
+    user: &db::User,
+    id: Uuid,
+) -> Result<crate::stream::StreamDescriptor> {
+    let db = &state
+        .ctx
+        .db;
+    let stream = db::Media::get_by_id(db, &id)
+        .await?
+        .context_not_found("stream not found")?;
+    if stream
+        .is_hidden_by_policy(db, user)
+        .await?
+    {
+        return Err(anyhow::anyhow!("not found").context_not_found("not found"));
+    }
+    stream
+        .stream_info
+        .map(|si| si.descriptor)
+        .context_not_found("stream has no source")
+}
+
+/// A recording still in progress, as its own EVENT playlist with the segments
+/// proxied through us and starting at `StartTimeTicks` (see
+/// `playback::recording`). Re-fetched on every request, so the player follows
+/// it as it grows and sees `#EXT-X-ENDLIST` once it ends.
+#[get("/videos/{id}/recording/playlist.m3u8")]
+pub async fn recording_playlist(
+    State(state): State<AppState>,
+    auth: auth::AuthSession,
+    Path(id): Path<Uuid>,
+    Query(q): Query<api::HlsVideoQuery>,
+) -> Result<impl IntoResponse> {
+    let descriptor = recording_descriptor(&state, &auth.user, id).await?;
+    let playlist = crate::playback::recording::fetch(&descriptor)
+        .await
+        .map_err(|e| {
+            e.context_bad_request("failed to fetch the recording's playlist")
+        })?;
+    let start_secs = q
+        .start_time_ticks
+        .map_or(0.0, |ticks| ticks as f64 / 10_000_000.0);
+    let body = crate::playback::recording::rewrite(
+        &playlist.body,
+        start_secs,
+        auth.device
+            .access_token
+            .expose(),
+    );
+    crate::playback::recording::remember(id, playlist);
+    Ok(Response::builder()
+        .status(StatusCode::OK)
+        .header("Content-Type", "application/vnd.apple.mpegurl")
+        .header("Cache-Control", "no-cache, no-store")
+        .body(Body::from(body))
+        .unwrap())
+}
+
+/// A segment of a recording's playlist, by its position in the provider's
+/// playlist, proxied with the stream's request headers.
+#[get("/videos/{id}/recording/{segment_file}")]
+pub async fn recording_segment(
+    State(state): State<AppState>,
+    auth: auth::AuthSession,
+    Path((id, segment_file)): Path<(Uuid, String)>,
+    headers: axum::http::HeaderMap,
+) -> Result<impl IntoResponse> {
+    let segment = crate::playback::recording::Segment::parse(&segment_file)
+        .context_not_found("unknown segment")?;
+    let descriptor = recording_descriptor(&state, &auth.user, id).await?;
+    let url = crate::playback::recording::segment_url(id, &descriptor, segment)
+        .await
+        .map_err(|e| e.context_bad_request("failed to fetch the recording's playlist"))?
+        .context_not_found("segment not in the playlist")?;
+    let crate::stream::StreamDescriptor::Http {
+        request_headers, ..
+    } = descriptor
+    else {
+        return Err(anyhow::anyhow!("not an HTTP stream")
+            .context_bad_request("not an HTTP stream"));
+    };
+    let resp = crate::stream::StreamDescriptor::Http {
+        url: url.into(),
+        request_headers,
+        response_headers: Default::default(),
+    }
+    .into_source()
+    .serve(&state, &headers)
+    .await?;
+    Ok(resp.into_response())
+}
+
 #[cfg(test)]
 mod tests {
     use super::SegmentContainer::{Fmp4, Ts};
