@@ -23,7 +23,8 @@ use crate::{
     services::MediaResolveService,
     signals::{
         Event, MarkFavoriteInfo, MarkPlayedInfo, MarkUnplayedInfo, RatingInfo,
-        UnmarkFavoriteInfo, UserDeletedInfo, UserFlagChangedInfo, UserUpdatedInfo,
+        UnmarkFavoriteInfo, UserDataSavedInfo, UserDeletedInfo, UserFlagChangedInfo,
+        UserUpdatedInfo,
     },
 };
 use axum_anyhow::ApiResult as Result;
@@ -1151,6 +1152,30 @@ async fn handle_update_item_user_data(
                 rating: ms
                     .rating
                     .map(|r| r as f32),
+            }));
+    }
+    // Jellyfin tells clients about every user-data save but playback progress,
+    // so a resume position cleared on one client leaves the others' Continue
+    // Watching too.
+    if update
+        .played
+        .is_none()
+        && update
+            .is_favorite
+            .is_none()
+        && update
+            .rating
+            .is_none()
+        && update
+            .likes
+            .is_none()
+    {
+        state
+            .ctx
+            .signals
+            .emit(Event::UserDataSaved(UserDataSavedInfo {
+                user_id: user.id,
+                media_id: media.id,
             }));
     }
 
@@ -4998,6 +5023,41 @@ mod e2e_tests {
         assert_eq!(
             body["UserData"]["LastPlayedDate"], "2026-09-16T18:00:00Z",
             "the supplied LastPlayedDate must survive a fresh read from the database"
+        );
+    }
+
+    /// A save that only sets the resume position (a client's "remove from
+    /// Continue Watching") still tells the user's other clients, as Jellyfin
+    /// does for every user-data save but playback progress.
+    #[tokio::test]
+    async fn userdata_endpoint_position_only_save_notifies_clients() {
+        let (server, ctx, token) = authenticated_server().await;
+        let item = insert_test_source(&ctx.0).await;
+        let mut events = ctx
+            .0
+            .ws_tx
+            .subscribe();
+
+        server
+            .post(&format!("/useritems/{}/userdata", item.id))
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth_header_with_token(&token)).unwrap(),
+            )
+            .json(&json!({ "PlaybackPositionTicks": 0 }))
+            .await;
+
+        let event =
+            tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
+                .await
+                .expect("no event within 5 s")
+                .unwrap();
+        assert!(
+            matches!(
+                event,
+                crate::ws::WsEvent::UserDataChanged { item_id, .. } if item_id == item.id
+            ),
+            "{event:?}"
         );
     }
 

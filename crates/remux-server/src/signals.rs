@@ -130,6 +130,14 @@ pub struct UnmarkFavoriteInfo {
     pub media_id: Uuid,
 }
 
+/// A user-data save no other event covers, such as a resume position or
+/// play count set through `POST /UserItems/{id}/UserData`.
+#[derive(Debug, Clone, Default)]
+pub struct UserDataSavedInfo {
+    pub user_id: Uuid,
+    pub media_id: Uuid,
+}
+
 #[derive(Debug, Clone)]
 pub struct UserFlagChangedInfo {
     pub user_id: Uuid,
@@ -197,6 +205,7 @@ pub enum Event {
     MarkFavorite(MarkFavoriteInfo),
     UnmarkFavorite(UnmarkFavoriteInfo),
     UserFlagChanged(UserFlagChangedInfo),
+    UserDataSaved(UserDataSavedInfo),
     Rating(RatingInfo),
     UserUpdated(UserUpdatedInfo),
     UserDeleted(UserDeletedInfo),
@@ -219,6 +228,7 @@ pub enum EventType {
     MarkFavorite,
     UnmarkFavorite,
     UserFlagChanged,
+    UserDataSaved,
     Rating,
     UserUpdated,
     UserDeleted,
@@ -242,6 +252,7 @@ impl Event {
             Event::MarkFavorite(_) => EventType::MarkFavorite,
             Event::UnmarkFavorite(_) => EventType::UnmarkFavorite,
             Event::UserFlagChanged(_) => EventType::UserFlagChanged,
+            Event::UserDataSaved(_) => EventType::UserDataSaved,
             Event::Rating(_) => EventType::Rating,
             Event::UserUpdated(_) => EventType::UserUpdated,
             Event::UserDeleted(_) => EventType::UserDeleted,

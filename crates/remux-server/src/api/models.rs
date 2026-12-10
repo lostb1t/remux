@@ -337,6 +337,26 @@ pub fn db_state_to_dto(
     }
 }
 
+/// A row's `UserData`, from the user state and folder counts
+/// `Media::get_by_filter` filled in.
+pub fn user_data_dto(media: &db::Media) -> UserItemDataDto {
+    media
+        .user_state
+        .clone()
+        .map(|s| db_state_to_dto(s, media))
+        .unwrap_or_else(|| UserItemDataDto {
+            item_id: media
+                .id
+                .clone(),
+            key: media
+                .id
+                .to_string(),
+            unplayed_item_count: media.unplayed_item_count,
+            played_percentage: folder_played_percentage(media),
+            ..Default::default()
+        })
+}
+
 /// Stub sources for items without resolvable sources: two entries so
 /// multi-version clients (e.g. Infuse) expose a version picker.
 fn stub_sources(media: &db::Media) -> Vec<MediaSourceInfo> {
@@ -512,23 +532,7 @@ fn db_media_to_item_inner(
         season_id: (media.kind == db::MediaKind::Episode)
             .then(|| media.parent_id)
             .flatten(),
-        user_data: Some(
-            media
-                .user_state
-                .clone()
-                .map(|s| db_state_to_dto(s, &media))
-                .unwrap_or_else(|| UserItemDataDto {
-                    item_id: media
-                        .id
-                        .clone(),
-                    key: media
-                        .id
-                        .to_string(),
-                    unplayed_item_count: media.unplayed_item_count,
-                    played_percentage: folder_played_percentage(&media),
-                    ..Default::default()
-                }),
-        ),
+        user_data: Some(user_data_dto(&media)),
         media_type: match media.kind {
             db::MediaKind::Movie
             | db::MediaKind::Episode
