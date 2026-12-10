@@ -67,13 +67,17 @@ pub struct UserMediaTracker {
     /// Un-play an item the tracker no longer has as watched, when an earlier
     /// import found it there. Off unless the user turns it on.
     pub mirror_unwatched: bool,
+    /// Minutes to hold a finished watch before sending it, so a tracker some
+    /// other app also reports to is told only what it does not have. 0 sends
+    /// at once.
+    pub defer_minutes: i64,
     pub created_at: NaiveDateTime,
     pub updated_at: NaiveDateTime,
 }
 
 const COLS: &str = "id, addon_id, user_id, status, credentials, event_filters, \
      last_success_at, last_error_at, last_error, last_error_kind, activity_marker, \
-     imported_at, mirror_unwatched, created_at, updated_at";
+     imported_at, mirror_unwatched, defer_minutes, created_at, updated_at";
 
 impl UserMediaTracker {
     pub fn new(
@@ -97,6 +101,7 @@ impl UserMediaTracker {
             activity_marker: None,
             imported_at: None,
             mirror_unwatched: false,
+            defer_minutes: 0,
             created_at: now,
             updated_at: now,
         }
@@ -256,6 +261,32 @@ impl UserMediaTracker {
         .bind(Utc::now().naive_utc())
         .execute(db)
         .await?;
+        Ok(())
+    }
+
+    pub async fn set_defer_minutes(
+        db: &SqlitePool,
+        id: Uuid,
+        minutes: i64,
+    ) -> Result<()> {
+        sqlx::query(
+            "UPDATE user_media_trackers SET defer_minutes = ?2, updated_at = ?3 \
+             WHERE id = ?1",
+        )
+        .bind(id)
+        .bind(minutes)
+        .bind(Utc::now().naive_utc())
+        .execute(db)
+        .await?;
+        if minutes == 0 {
+            // Nothing is held any more, so nothing should be sent late.
+            sqlx::query(
+                "DELETE FROM user_media_tracker_deferred WHERE tracker_id = ?1",
+            )
+            .bind(id)
+            .execute(db)
+            .await?;
+        }
         Ok(())
     }
 
@@ -430,6 +461,111 @@ impl UserMediaTracker {
             .bind(id)
             .execute(db)
             .await?;
+        Ok(())
+    }
+}
+
+/// A finished watch held back until `due_at`, to be sent to one connection
+/// unless another app has reported it by then.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct DeferredWatch {
+    pub tracker_id: Uuid,
+    pub media_id: Uuid,
+    pub happened_at: NaiveDateTime,
+    pub due_at: NaiveDateTime,
+    pub attempts: i64,
+}
+
+impl DeferredWatch {
+    /// Holds a watch, replacing one already held for the same item.
+    pub async fn hold(
+        db: &SqlitePool,
+        tracker_id: Uuid,
+        media_id: Uuid,
+        happened_at: NaiveDateTime,
+        due_at: NaiveDateTime,
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT OR REPLACE INTO user_media_tracker_deferred \
+             (tracker_id, media_id, happened_at, due_at, attempts) \
+             VALUES (?1, ?2, ?3, ?4, 0)",
+        )
+        .bind(tracker_id)
+        .bind(media_id)
+        .bind(happened_at)
+        .bind(due_at)
+        .execute(db)
+        .await?;
+        Ok(())
+    }
+
+    /// When the earliest held watch falls due.
+    pub async fn next_due(db: &SqlitePool) -> Result<Option<NaiveDateTime>> {
+        Ok(sqlx::query_scalar::<_, Option<NaiveDateTime>>(
+            "SELECT MIN(due_at) FROM user_media_tracker_deferred",
+        )
+        .fetch_one(db)
+        .await?)
+    }
+
+    pub async fn due(db: &SqlitePool, now: NaiveDateTime) -> Result<Vec<Self>> {
+        Ok(sqlx::query_as::<_, Self>(
+            "SELECT tracker_id, media_id, happened_at, due_at, attempts \
+             FROM user_media_tracker_deferred WHERE due_at <= ?1 ORDER BY due_at ASC",
+        )
+        .bind(now)
+        .fetch_all(db)
+        .await?)
+    }
+
+    pub async fn retry_at(
+        db: &SqlitePool,
+        tracker_id: Uuid,
+        media_id: Uuid,
+        due_at: NaiveDateTime,
+    ) -> Result<()> {
+        sqlx::query(
+            "UPDATE user_media_tracker_deferred SET due_at = ?3, attempts = attempts + 1 \
+             WHERE tracker_id = ?1 AND media_id = ?2",
+        )
+        .bind(tracker_id)
+        .bind(media_id)
+        .bind(due_at)
+        .execute(db)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn release(
+        db: &SqlitePool,
+        tracker_id: Uuid,
+        media_id: Uuid,
+    ) -> Result<()> {
+        sqlx::query(
+            "DELETE FROM user_media_tracker_deferred \
+             WHERE tracker_id = ?1 AND media_id = ?2",
+        )
+        .bind(tracker_id)
+        .bind(media_id)
+        .execute(db)
+        .await?;
+        Ok(())
+    }
+
+    /// Drops what is held for an item one user has since un-marked.
+    pub async fn cancel_for_user(
+        db: &SqlitePool,
+        user_id: Uuid,
+        media_id: Uuid,
+    ) -> Result<()> {
+        sqlx::query(
+            "DELETE FROM user_media_tracker_deferred WHERE media_id = ?2 AND tracker_id IN \
+             (SELECT id FROM user_media_trackers WHERE user_id = ?1)",
+        )
+        .bind(user_id)
+        .bind(media_id)
+        .execute(db)
+        .await?;
         Ok(())
     }
 }

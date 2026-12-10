@@ -9,10 +9,10 @@ use remux_sdks::remux::{
     ConnectTrackerWithToken, CreateUser, CultureDto, DeleteUser, DisconnectTracker,
     FilterGroup, FilterMatchMode, FilterRule, GetCultures, GetUserAddons,
     GetUserTrackers, GetUsers, ListAddons, MediaTrackerEventKind, MediaTrackerStatus,
-    PollTrackerDeviceCode, SetTrackerEvents, SetUserAddons, StreamFilter, StreamRule,
-    SubtitleMode, TrackerAuthFlow, TrackerConnection, TrackerDeviceCode,
-    TrackerDevicePollStatus, UpdateUser, UpdateUserConfiguration, UpdateUserPolicy,
-    UserConfiguration, UserConfigurationRemux, UserDto,
+    PollTrackerDeviceCode, SetTrackerDefer, SetTrackerEvents, SetUserAddons,
+    StreamFilter, StreamRule, SubtitleMode, TrackerAuthFlow, TrackerConnection,
+    TrackerDeviceCode, TrackerDevicePollStatus, UpdateUser, UpdateUserConfiguration,
+    UpdateUserPolicy, UserConfiguration, UserConfigurationRemux, UserDto,
 };
 use uuid::Uuid;
 
@@ -1168,6 +1168,34 @@ fn UserTrackers(app_state: AppState, user_id: Uuid) -> Element {
                                                     spawn(async move {
                                                         match client
                                                             .execute(SetTrackerEvents { user_id, addon_id: id, event_filters })
+                                                            .await
+                                                        {
+                                                            Ok(c) => {
+                                                                if let Some(row) = trackers.write().iter_mut().find(|r| r.addon_id == c.addon_id) {
+                                                                    *row = c;
+                                                                }
+                                                            }
+                                                            Err(e) => err.set(Some(format!("Failed to save: {}", e.user_message()))),
+                                                        }
+                                                    });
+                                                },
+                                            }
+                                        }
+                                    }
+                                }
+                                if t.can_defer {
+                                    {
+                                        let client = events_client.clone();
+                                        rsx! {
+                                            ToggleRow {
+                                                label: "Hold finished watches 5 minutes, skip any another app reported",
+                                                checked: t.defer_minutes > 0,
+                                                on_change: move |v: bool| {
+                                                    let client = client.clone();
+                                                    let defer_minutes = if v { 5 } else { 0 };
+                                                    spawn(async move {
+                                                        match client
+                                                            .execute(SetTrackerDefer { user_id, addon_id: id, defer_minutes })
                                                             .await
                                                         {
                                                             Ok(c) => {

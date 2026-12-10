@@ -498,6 +498,58 @@ impl Endpoint for EpisodeHistoryEndpoint {
     }
 }
 
+/// One play from the user's history, of either kind. A movie play has
+/// `movie`; an episode play has `episode` and `show`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct HistoryEntry {
+    pub watched_at: Option<DateTime<Utc>>,
+    pub movie: Option<TraktMovie>,
+    pub episode: Option<TraktEpisode>,
+    pub show: Option<TraktShow>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct WindowParams {
+    start_at: DateTime<Utc>,
+    end_at: DateTime<Utc>,
+    limit: u32,
+}
+
+/// `GET /sync/history/{movies,episodes}` limited to plays between `start_at`
+/// and `end_at`. The window is what keeps this cheap, so one page is read.
+#[derive(Clone)]
+pub struct HistoryWindowEndpoint {
+    pub access_token: String,
+    /// Episodes when true, movies when false.
+    pub episodes: bool,
+    pub start_at: DateTime<Utc>,
+    pub end_at: DateTime<Utc>,
+}
+
+impl Endpoint for HistoryWindowEndpoint {
+    type Output = Vec<HistoryEntry>;
+
+    fn path(&self) -> String {
+        if self.episodes {
+            "sync/history/episodes".to_string()
+        } else {
+            "sync/history/movies".to_string()
+        }
+    }
+
+    fn query_params(&self) -> impl serde::Serialize + '_ {
+        WindowParams {
+            start_at: self.start_at,
+            end_at: self.end_at,
+            limit: 100,
+        }
+    }
+
+    fn headers(&self) -> HeaderMap {
+        bearer(&self.access_token)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PlaybackKind {

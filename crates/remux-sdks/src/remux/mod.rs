@@ -8263,6 +8263,14 @@ pub struct TrackerConnection {
     /// when an earlier import found it watched there. Off by default.
     #[serde(default)]
     pub mirror_unwatched: bool,
+    /// Whether the tracker can hold a finished watch back and skip it when
+    /// another app has already reported it.
+    #[serde(default)]
+    pub can_defer: bool,
+    /// Minutes a finished watch is held before it is sent, and skipped when
+    /// another app reported it meanwhile. 0 sends at once. Off by default.
+    #[serde(default)]
+    pub defer_minutes: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -8396,6 +8404,28 @@ impl Endpoint for SetTrackerEvents {
     }
     fn body(&self) -> Body {
         Body::Json(serde_json::json!({ "eventFilters": self.event_filters }))
+    }
+}
+
+/// Turns the deferred push of a connection on, with the minutes to hold a
+/// finished watch, or off with 0.
+#[derive(Debug, Clone)]
+pub struct SetTrackerDefer {
+    pub user_id: Uuid,
+    pub addon_id: Uuid,
+    pub defer_minutes: u32,
+}
+
+impl Endpoint for SetTrackerDefer {
+    type Output = TrackerConnection;
+    fn path(&self) -> String {
+        format!("/remux/users/{}/trackers/{}", self.user_id, self.addon_id)
+    }
+    fn method(&self) -> Method {
+        Method::PUT
+    }
+    fn body(&self) -> Body {
+        Body::Json(serde_json::json!({ "deferMinutes": self.defer_minutes }))
     }
 }
 
