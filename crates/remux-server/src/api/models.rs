@@ -459,6 +459,18 @@ fn db_media_to_item_inner(
                     .and_utc()
                     .timestamp()
             ))
+        } else if matches!(media.kind, db::MediaKind::Movie | db::MediaKind::Series) {
+            // A movie or series the provider has no poster for gets a
+            // generated title card (see `api/images.rs`). Without a tag,
+            // clients that draw a frame from the video show the "No streams
+            // available" clip as its poster. The tag follows the title this
+            // reader sees, so each language's card is cached apart.
+            Some(crate::services::image::ImageService::title_card_tag(
+                &media.title,
+                media
+                    .released_at
+                    .map(|d| d.year()),
+            ))
         } else {
             None
         }

@@ -607,6 +607,49 @@ impl ImageService {
         Ok((bytes, cache_key))
     }
 
+    /// The Primary tag of a movie or series with no poster, naming the title
+    /// card drawn for `title` and `year` (see `cached_title_card`). It
+    /// follows the title the reader sees, so clients cache each language's
+    /// card apart.
+    pub fn title_card_tag(title: &str, year: Option<i32>) -> String {
+        let year = year.map_or_else(String::new, |y| y.to_string());
+        let hash =
+            Uuid::new_v5(&Uuid::NAMESPACE_URL, format!("{title}|{year}").as_bytes());
+        format!(
+            "title-{}",
+            &hash
+                .simple()
+                .to_string()[..16]
+        )
+    }
+
+    /// Disk-cached title card for a movie or series the provider has no
+    /// poster for. Like `cached_synthetic_thumb`, it is never registered in
+    /// `media_images`, so a poster added by a later refresh is served on the
+    /// next request with nothing to invalidate. Returns the cache key
+    /// alongside the bytes for `process_image`'s `source_key`.
+    pub async fn cached_title_card(
+        data_dir: &std::path::Path,
+        id: Uuid,
+        title: &str,
+        year: Option<i32>,
+    ) -> anyhow::Result<(Vec<u8>, String)> {
+        let cache_key = Uuid::new_v5(
+            &Uuid::NAMESPACE_URL,
+            format!("title-card|{id}|{title}|{year:?}|v1").as_bytes(),
+        )
+        .to_string();
+        let path = Self::cache_dir(data_dir).join(format!("{cache_key}.jpg"));
+        if path.exists() {
+            return Ok((tokio::fs::read(&path).await?, cache_key));
+        }
+        let title = title.to_string();
+        let bytes =
+            tokio::task::spawn_blocking(move || title_card(&title, year)).await??;
+        Self::write_image_to_disk(&path, &bytes).await?;
+        Ok((bytes, cache_key))
+    }
+
     /// Composite a landscape Thumb from a Backdrop and, if available, a Logo —
     /// for items with no dedicated Thumb (TMDB has no matching English
     /// title-card backdrop for them). Runs entirely in memory: no disk write,
@@ -2087,6 +2130,84 @@ fn provider_wordmark(provider_name: Option<&str>) -> Option<RgbaImage> {
     image::load_from_memory(bytes)
         .ok()
         .map(|image| image.into_rgba8())
+}
+
+/// A title card's title size, and the smallest it shrinks to for a long one.
+const TITLE_CARD_TITLE_PX: f32 = 84.0;
+const TITLE_CARD_MIN_TITLE_PX: f32 = 44.0;
+const TITLE_CARD_YEAR_PX: f32 = 44.0;
+
+/// A portrait Duotone card with `title` in bold in the upper-left title box,
+/// and `year` on a smaller line under it.
+fn title_card(title: &str, year: Option<i32>) -> anyhow::Result<Vec<u8>> {
+    use ab_glyph::VariableFont;
+    let aspect = duotone_cover::Aspect::Portrait;
+    let mut canvas = duotone_cover::render(
+        &[],
+        duotone_cover::seed_color(&[], title),
+        title,
+        aspect,
+    );
+    let area = OverlayArea::duotone(aspect, None);
+    let font_bytes = collection_font_bytes(CollectionFontFamily::default());
+    let load = |weight: f32| -> anyhow::Result<FontRef<'static>> {
+        let mut font = FontRef::try_from_slice(font_bytes)
+            .map_err(|e| anyhow::anyhow!("font load: {e:?}"))?;
+        let _ = font.set_variation(b"wght", weight);
+        Ok(font)
+    };
+    let bold = load(700.0)?;
+    let bold_fallbacks = fallback_fonts(700.0);
+
+    // A long title shrinks until it fits the box in at most four lines.
+    let mut size = TITLE_CARD_TITLE_PX;
+    let lines = loop {
+        let scale = PxScale::from(size);
+        let lines = wrap_words(&bold, scale, title, area.text_max_w);
+        let fits = lines.len() <= 4
+            && lines
+                .iter()
+                .all(|line| measure_text_width(&bold, scale, line) <= area.text_max_w);
+        if fits || size <= TITLE_CARD_MIN_TITLE_PX {
+            break lines;
+        }
+        size -= 8.0;
+    };
+    let scale = PxScale::from(size);
+    let line_h = {
+        let scaled = bold.as_scaled(scale);
+        scaled.ascent() - scaled.descent()
+    };
+    let mut y = area
+        .text_top
+        .unwrap_or_default() as f32;
+    for line in &lines {
+        draw_text_with_fallback(
+            &mut canvas,
+            Rgba([255, 255, 255, 255]),
+            area.left,
+            y as i32,
+            scale,
+            &bold,
+            &bold_fallbacks,
+            line,
+        );
+        y += line_h * 1.18;
+    }
+    if let Some(year) = year {
+        let regular = load(400.0)?;
+        draw_text_with_fallback(
+            &mut canvas,
+            Rgba([220, 220, 220, 255]),
+            area.left,
+            (y + line_h * 0.1) as i32,
+            PxScale::from(TITLE_CARD_YEAR_PX),
+            &regular,
+            &fallback_fonts(400.0),
+            &year.to_string(),
+        );
+    }
+    encode_jpeg_rgba(canvas)
 }
 
 /// Break `text` into lines where each line fits within `max_w` pixels at `scale`.

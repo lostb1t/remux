@@ -5,6 +5,7 @@ use axum::{
     response::IntoResponse,
 };
 use axum_extra::extract::Query;
+use chrono::Datelike;
 use remux_macros::{delete, get, post, query};
 use serde::Deserialize;
 use tracing::warn;
@@ -385,6 +386,37 @@ async fn items_images_inner(
                 .await
                 .context_internal("thumb generation failed")?;
                 (bytes, "image/jpeg".to_string(), cache_key, false)
+            } else if kind == ImageKind::Primary
+                && matches!(media.kind, db::MediaKind::Movie | db::MediaKind::Series)
+            {
+                // No poster: a generated title card, never stored, so a poster
+                // added by a later refresh takes over (see `ImageTags` in
+                // api/models.rs for the tag).
+                let year = media
+                    .released_at
+                    .map(|d| d.year());
+                let title = title_card_title(
+                    &state
+                        .ctx
+                        .db,
+                    &media,
+                    year,
+                    q.tag
+                        .as_deref(),
+                )
+                .await;
+                let (bytes, cache_key) = ImageService::cached_title_card(
+                    &state
+                        .ctx
+                        .config
+                        .data_dir,
+                    media.id,
+                    &title,
+                    year,
+                )
+                .await
+                .context_internal("title card generation failed")?;
+                (bytes, "image/jpeg".to_string(), cache_key, false)
             } else if can_regenerate {
                 let b = ImageService::library_image(
                     &state
@@ -476,6 +508,47 @@ async fn items_images_inner(
         final_bytes,
     )
         .into_response())
+}
+
+/// The title a movie's or series' title card shows: the one of its stored and
+/// translated titles whose card `tag` names, else the stored title.
+async fn title_card_title(
+    db: &sqlx::SqlitePool,
+    media: &db::Media,
+    year: Option<i32>,
+    tag: Option<&str>,
+) -> String {
+    let Some(tag) = tag else {
+        return media
+            .title
+            .clone();
+    };
+    let translated = db::MediaTranslation::titles_without_primary(db, media.id)
+        .await
+        .unwrap_or_else(|e| {
+            warn!(id = %media.id, error = %e, "loading translated titles failed");
+            Vec::new()
+        });
+    std::iter::once(
+        media
+            .title
+            .clone(),
+    )
+    .chain(
+        translated
+            .into_iter()
+            .map(|(_, title)| {
+                title
+                    .trim()
+                    .to_string()
+            }),
+    )
+    .find(|title| ImageService::title_card_tag(title, year) == tag)
+    .unwrap_or_else(|| {
+        media
+            .title
+            .clone()
+    })
 }
 
 /// Opened on its own, an image (an SVG, say) runs no script and gets no origin.
@@ -2021,5 +2094,132 @@ mod tests {
                     .data_dir,
                 collection.id,
             ));
+    }
+
+    /// A movie the provider has no poster for gets a title card rather than
+    /// a 404, or clients that draw a frame from the video show the "No
+    /// streams available" clip as its poster. Nothing is stored for it, so a
+    /// poster found by a later refresh takes over.
+    #[tokio::test]
+    async fn a_movie_without_a_poster_gets_a_title_card() {
+        let (server, guard, auth, _dir) = image_server().await;
+        let ctx = &guard.0;
+        let movie = movie(&ctx.db).await;
+
+        let card = server
+            .get(&format!("/items/{}/images/primary", movie.id))
+            .await;
+        card.assert_status_ok();
+        assert_eq!(card.header("content-type"), "image/jpeg");
+        let image = image::load_from_memory(card.as_bytes()).unwrap();
+        assert_eq!((image.width(), image.height()), (600, 900));
+
+        let item: serde_json::Value = server
+            .get(&format!("/items/{}", movie.id))
+            .add_header(AUTHORIZATION, HeaderValue::from_str(&auth).unwrap())
+            .await
+            .json();
+        let tag = item["ImageTags"]["Primary"]
+            .as_str()
+            .expect("the item has a Primary tag");
+        server
+            .get(&format!("/items/{}/images/primary?tag={tag}", movie.id))
+            .await
+            .assert_status_ok();
+        assert!(
+            db::MediaImage::get_for_media(&ctx.db, &movie.id)
+                .await
+                .unwrap()
+                .primary
+                .is_empty(),
+            "the card is not stored as an image"
+        );
+    }
+
+    /// A reader's translated title gets its own tag, and that tag its own card.
+    #[tokio::test]
+    async fn a_translated_title_gets_its_own_title_card() {
+        let (server, guard, _auth, _dir) = image_server().await;
+        let ctx = &guard.0;
+        let movie = movie(&ctx.db).await;
+        let es: remux_sdks::remux::MetadataLanguage = "es"
+            .parse()
+            .unwrap();
+        db::MediaTranslation::set_manual(
+            &ctx.db,
+            movie.id,
+            &es,
+            Some("Noche de atraco"),
+            None,
+        )
+        .await
+        .unwrap();
+        let mut tags = Vec::new();
+        for language in [None, Some(&es)] {
+            let translations =
+                db::Translations::load(&ctx.db, language, [&movie]).await;
+            tags.push(
+                crate::api::db_media_to_item(movie.clone(), false, &translations)
+                    .image_tags
+                    .and_then(|tags| tags.primary)
+                    .expect("the item has a Primary tag"),
+            );
+        }
+        let card = |tag: String| {
+            let server = &server;
+            async move {
+                let res = server
+                    .get(&format!("/items/{}/images/primary?tag={tag}", movie.id))
+                    .await;
+                res.assert_status_ok();
+                res.as_bytes()
+                    .to_vec()
+            }
+        };
+        let (default_tag, spanish_tag) = (tags[0].clone(), tags[1].clone());
+        assert_ne!(default_tag, spanish_tag);
+        let default_card = card(default_tag).await;
+        assert_ne!(default_card, card(spanish_tag).await);
+        assert_eq!(
+            card("unknown".into()).await,
+            default_card,
+            "an unknown tag gets the stored title's card"
+        );
+    }
+
+    /// A movie with a poster keeps its poster's tag.
+    #[tokio::test]
+    async fn a_movie_with_a_poster_keeps_its_tag() {
+        let (server, guard, auth, _dir) = image_server().await;
+        let ctx = &guard.0;
+        let movie = movie(&ctx.db).await;
+        db::MediaImage::save(
+            &ctx.db,
+            movie.id,
+            db::ImageKind::Primary,
+            "/poster.png",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let poster = db::MediaImage::get_for_media(&ctx.db, &movie.id)
+            .await
+            .unwrap()
+            .primary
+            .remove(0);
+        let item: serde_json::Value = server
+            .get(&format!("/items/{}", movie.id))
+            .add_header(AUTHORIZATION, HeaderValue::from_str(&auth).unwrap())
+            .await
+            .json();
+        assert_eq!(
+            item["ImageTags"]["Primary"],
+            json!(
+                poster
+                    .id
+                    .to_string()
+            )
+        );
     }
 }
