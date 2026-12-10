@@ -542,6 +542,16 @@ pub(crate) fn merge_media(target: &mut db::Media, source: &db::Media, replace: b
     );
     merge_option(&mut target.status, &source.status, replace);
     merge_option(&mut target.end_date, &source.end_date, replace);
+    merge_option(
+        &mut target.provider_episode_count,
+        &source.provider_episode_count,
+        replace,
+    );
+    merge_option(
+        &mut target.provider_season_count,
+        &source.provider_season_count,
+        replace,
+    );
     merge_option(&mut target.idx, &source.idx, replace);
     merge_option(&mut target.parent_idx, &source.parent_idx, replace);
 
@@ -6750,6 +6760,84 @@ mod tests {
             );
             assert_eq!(tree.take_walked(), walked, "{mode:?}");
             assert_eq!(stored_children(&ctx, id).await, rows, "{mode:?}");
+        }
+    }
+
+    /// The counts a client reads for `id`.
+    async fn series_counts(
+        ctx: &AppContext,
+        id: uuid::Uuid,
+        user: uuid::Uuid,
+    ) -> (Option<i64>, Option<i64>, Option<i64>) {
+        let records = db::Media::get_by_filter(
+            &ctx.db,
+            &db::MediaFilter {
+                id: Some(vec![id]),
+                include_child_count: true,
+                include_recursive_item_count: true,
+                include_user_state: true,
+                user_id: Some(user),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .records;
+        let s = &records[0];
+        (s.child_count, s.recursive_item_count, s.unplayed_item_count)
+    }
+
+    #[tokio::test]
+    async fn a_partial_series_reports_the_provider_counts() {
+        let user = uuid::Uuid::new_v4();
+        // (mode, ChildCount, RecursiveItemCount, UnplayedItemCount)
+        for (mode, counts) in [
+            (Episodes::None, (Some(3), Some(10), Some(10))),
+            (Episodes::FirstSeason, (Some(3), Some(10), Some(10))),
+            // Stored in full: what is stored, not the provider's numbers.
+            (Episodes::All, (Some(2), Some(4), Some(4))),
+        ] {
+            let (_tree, ctx, _guard, mut series) =
+                deferred_children_fixture(mode).await;
+            series.provider_episode_count = Some(10);
+            series.provider_season_count = Some(3);
+            let id = import_series(&ctx, &series).await;
+            wait_until_stored_in_full_or_partial(&ctx, id, mode).await;
+            assert_eq!(series_counts(&ctx, id, user).await, counts, "{mode:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_partial_series_counts_the_stored_episodes_a_user_played() {
+        let user = uuid::Uuid::new_v4();
+        let (_tree, ctx, _guard, mut series) =
+            deferred_children_fixture(Episodes::FirstSeason).await;
+        series.provider_episode_count = Some(10);
+        series.provider_season_count = Some(3);
+        let id = import_series(&ctx, &series).await;
+        sqlx::query(
+            "INSERT INTO user_media_state (user_id, media_id, play_count) \
+             SELECT ?, id, 1 FROM media WHERE kind = 'episode' AND grandparent_id = ? LIMIT 1",
+        )
+        .bind(user)
+        .bind(id)
+        .execute(&ctx.db)
+        .await
+        .unwrap();
+        assert_eq!(
+            series_counts(&ctx, id, user).await,
+            (Some(3), Some(10), Some(9))
+        );
+    }
+
+    /// Waits for the background walk only where the mode leaves one.
+    async fn wait_until_stored_in_full_or_partial(
+        ctx: &AppContext,
+        id: uuid::Uuid,
+        mode: Episodes,
+    ) {
+        if mode == Episodes::All {
+            wait_until_stored_in_full(ctx, id).await;
         }
     }
 

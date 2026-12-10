@@ -1955,6 +1955,13 @@ pub struct Media {
     pub status: Option<MediaStatus>,
     /// Series end date (when the show concluded). Derived from `release_info` or episode dates.
     pub end_date: Option<NaiveDateTime>,
+    /// A series' episode and season counts as the metadata provider reports
+    /// them. They stand in for the stored ones while the series is only
+    /// partly stored (see [`Media::children_partial`]).
+    #[sqlx(default)]
+    pub provider_episode_count: Option<i64>,
+    #[sqlx(default)]
+    pub provider_season_count: Option<i64>,
     pub album_kind: Option<AlbumKind>,
     pub idx: Option<i64>,
     pub parent_idx: Option<i64>,
@@ -3001,9 +3008,9 @@ impl Media {
             collection_smart_filter, country, program_kind, collection_latest_auto_unplayed, collection_latest_sort_digital,
             collection_default_sort, collection_default_sort_order, collection_image_config,
             original_language, is_locked, locked_fields, album_kind, end_date,
-            user_id, public, channel_position
+            user_id, public, channel_position, provider_episode_count, provider_season_count
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, $51)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, $51, $52, $53)
         ON CONFLICT (id) DO UPDATE SET
             title = excluded.title,
             kind = excluded.kind,
@@ -3113,6 +3120,8 @@ impl Media {
         .bind(self.user_id)
         .bind(self.public)
         .bind(self.channel_position)
+        .bind(self.provider_episode_count)
+        .bind(self.provider_season_count)
         .execute(db)
         .await?;
 
@@ -3211,7 +3220,8 @@ impl Media {
                 external_ids, external_ratings, created_at, updated_at, certification, certification_age, parent_idx,
                 live_start, live_end, tvg_id, channel_number, channel_position, enabled, sort_order, custom_name, digital_released_at, status, grandparent_id, country, program_kind, collection_latest_auto_unplayed, collection_latest_sort_digital,
                 collection_default_sort, collection_default_sort_order,
-                original_language, is_locked, locked_fields, album_kind, end_date
+                original_language, is_locked, locked_fields, album_kind, end_date,
+                provider_episode_count, provider_season_count
             )",
         );
             for item in chunk {
@@ -3270,7 +3280,9 @@ impl Media {
                     .push_bind(&item.is_locked)
                     .push_bind(sqlx::types::Json(&item.locked_fields))
                     .push_bind(&item.album_kind)
-                    .push_bind(&item.end_date);
+                    .push_bind(&item.end_date)
+                    .push_bind(&item.provider_episode_count)
+                    .push_bind(&item.provider_season_count);
             });
 
             query_builder.push(" ON CONFLICT DO NOTHING");
@@ -3333,7 +3345,8 @@ impl Media {
                 external_ids, external_ratings, created_at, updated_at, certification, certification_age, parent_idx,
                 live_start, live_end, tvg_id, channel_number, channel_position, enabled, sort_order, custom_name, digital_released_at, status, refreshed_at, grandparent_id, country, program_kind, collection_latest_auto_unplayed, collection_latest_sort_digital,
                 collection_default_sort, collection_default_sort_order,
-                original_language, is_locked, locked_fields, album_kind, end_date
+                original_language, is_locked, locked_fields, album_kind, end_date,
+                provider_episode_count, provider_season_count
             )",
         );
 
@@ -3391,7 +3404,9 @@ impl Media {
                     .push_bind(&item.is_locked)
                     .push_bind(sqlx::types::Json(&item.locked_fields))
                     .push_bind(&item.album_kind)
-                    .push_bind(&item.end_date);
+                    .push_bind(&item.end_date)
+                    .push_bind(&item.provider_episode_count)
+                    .push_bind(&item.provider_season_count);
             });
 
             query_builder.push(
@@ -3440,7 +3455,9 @@ impl Media {
                 locked_fields = CASE WHEN media.id IS NOT NULL THEN media.locked_fields ELSE excluded.locked_fields END,
                 collection_image_config = COALESCE(media.collection_image_config, excluded.collection_image_config),
                 album_kind = COALESCE(excluded.album_kind, media.album_kind),
-                end_date = COALESCE(excluded.end_date, media.end_date)
+                end_date = COALESCE(excluded.end_date, media.end_date),
+                provider_episode_count = COALESCE(excluded.provider_episode_count, media.provider_episode_count),
+                provider_season_count = COALESCE(excluded.provider_season_count, media.provider_season_count)
             -- Skip the write when nothing would change, so a refresh that
             -- finds the same metadata leaves the row, its index entries and
             -- updated_at alone. The right side repeats the values set above.
@@ -3458,7 +3475,8 @@ impl Media {
                 media.certification_age, media.parent_id, media.parent_idx,
                 media.live_start, media.live_end, media.tvg_id, media.channel_number,
                 media.status, media.country, media.program_kind,
-                media.original_language, media.album_kind, media.end_date
+                media.original_language, media.album_kind, media.end_date,
+                media.provider_episode_count, media.provider_season_count
                ) IS NOT (
                 CASE WHEN media.custom_name IS NOT NULL THEN media.title ELSE excluded.title END,
                 COALESCE(excluded.idx, media.idx),
@@ -3492,7 +3510,9 @@ impl Media {
                 excluded.program_kind,
                 COALESCE(excluded.original_language, media.original_language),
                 COALESCE(excluded.album_kind, media.album_kind),
-                COALESCE(excluded.end_date, media.end_date)
+                COALESCE(excluded.end_date, media.end_date),
+                COALESCE(excluded.provider_episode_count, media.provider_episode_count),
+                COALESCE(excluded.provider_season_count, media.provider_season_count)
                )",
             );
 
@@ -7012,6 +7032,22 @@ impl Media {
                         }
                     }
                 }
+                for (id, (episodes, seasons)) in provider_counts(db, &series_ids).await
+                {
+                    if let Some(media) = records
+                        .iter_mut()
+                        .find(|m| m.id == id)
+                    {
+                        media.recursive_item_count = Some(episodes);
+                        if media
+                            .child_count
+                            .unwrap_or(0)
+                            < seasons
+                        {
+                            media.child_count = Some(seasons);
+                        }
+                    }
+                }
             }
 
             // For persons: count movies and series they appear in
@@ -7316,6 +7352,23 @@ impl Media {
                         Ok(map) => counts.extend(map),
                         Err(e) => warn!("failed to load unplayed counts: {e}"),
                     }
+                }
+                // A series stored only in part counts the provider's episodes,
+                // less the ones this user has played among those stored.
+                for (id, (episodes, _)) in provider_counts(db, &series_ids).await {
+                    let stored = counts
+                        .get(&id)
+                        .copied()
+                        .unwrap_or_default();
+                    let played = stored.total - stored.unplayed;
+                    let total = episodes.max(stored.total);
+                    counts.insert(
+                        id,
+                        EpisodeCounts {
+                            total,
+                            unplayed: (total - played).max(0),
+                        },
+                    );
                 }
                 for media in &mut records {
                     if !matches!(media.kind, MediaKind::Series | MediaKind::Season) {
@@ -10559,6 +10612,42 @@ impl EpisodeCounts {
     fn played_percentage(self) -> Option<f64> {
         (self.total > 0)
             .then(|| (self.total - self.unplayed) as f64 / self.total as f64 * 100.0)
+    }
+}
+
+/// The provider's `(episodes, seasons)` for the series among `ids` that are
+/// only partly stored (the [`Media::children_partial`] test) and have those
+/// counts. Their stored rows count too little, or none.
+async fn provider_counts(db: &SqlitePool, ids: &[Uuid]) -> HashMap<Uuid, (i64, i64)> {
+    let rows = fetch_all_chunked(db, ids, |chunk| {
+        let mut qb = sqlx::QueryBuilder::new(
+            "SELECT m.id, m.provider_episode_count, \
+                    COALESCE(m.provider_season_count, 0) \
+             FROM media m WHERE m.kind = 'series' AND m.seasons_walked_at IS NULL \
+                 AND m.provider_episode_count IS NOT NULL \
+                 AND (NOT EXISTS (SELECT 1 FROM media c WHERE c.parent_id = m.id) \
+                      OR EXISTS (SELECT 1 FROM media s WHERE s.parent_id = m.id \
+                                 AND s.kind = 'season' \
+                                 AND NOT EXISTS (SELECT 1 FROM media e WHERE e.parent_id = s.id))) \
+                 AND m.id IN (",
+        );
+        let mut sep = qb.separated(", ");
+        for id in chunk {
+            sep.push_bind(id);
+        }
+        qb.push(")");
+        qb
+    })
+    .await;
+    match rows {
+        Ok(rows) => rows
+            .into_iter()
+            .map(|row| (row.get(0), (row.get(1), row.get(2))))
+            .collect(),
+        Err(e) => {
+            warn!("failed to load provider counts: {e}");
+            HashMap::new()
+        }
     }
 }
 
