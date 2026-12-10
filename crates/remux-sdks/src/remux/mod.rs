@@ -800,6 +800,11 @@ pub struct ServerConfiguration {
     /// See [`CatalogSeriesEpisodes`].
     #[default(CatalogSeriesEpisodes::All)]
     pub catalog_series_episodes: CatalogSeriesEpisodes,
+    /// Serve catalog rows from placeholders: a catalog import keeps the list
+    /// of titles it does not hold yet instead of storing them, and a title is
+    /// stored when it is first opened (default: off).
+    #[default(false)]
+    pub catalog_placeholders: bool,
     #[default(Some(true))]
     pub p2p_enabled: Option<bool>,
     #[default(Some(0_i64))]
@@ -9989,6 +9994,18 @@ mod tests {
             assert_eq!(parsed, mode);
             assert_eq!(serde_json::to_string(&mode).unwrap(), format!("\"{text}\""));
         }
+    }
+
+    #[test]
+    fn catalog_placeholders_are_off_by_default() {
+        assert!(!ServerConfiguration::default().catalog_placeholders);
+        let on = ServerConfiguration {
+            catalog_placeholders: true,
+            ..Default::default()
+        };
+        let back: ServerConfiguration =
+            serde_json::from_str(&serde_json::to_string(&on).unwrap()).unwrap();
+        assert!(back.catalog_placeholders);
     }
 
     #[test]

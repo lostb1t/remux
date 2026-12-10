@@ -12,6 +12,7 @@ use uuid::Uuid;
 pub mod activity;
 pub mod api_key;
 pub mod auth;
+pub mod catalog_placeholders;
 pub mod image;
 pub mod iptv;
 pub mod media;

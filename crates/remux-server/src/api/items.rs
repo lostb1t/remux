@@ -1109,6 +1109,19 @@ pub async fn get_items(
 
             // Manual collections: use media_relations JOIN via the pre-fetched parent.
             if parent.collection_kind == Some(db::CollectionKind::Manual) {
+                if let Some(builder) = catalog_row_listing(
+                    &state,
+                    user,
+                    device,
+                    &q,
+                    &server_config,
+                    parent,
+                    None,
+                )
+                .await?
+                {
+                    return Ok(*builder);
+                }
                 let result = db::Media::get_by_jellyfin_filter(
                     &state
                         .ctx
@@ -1239,6 +1252,20 @@ pub async fn get_items(
             {
                 q.sort_by = Some(vec![api::ItemSortBy::SimilarityScore]);
                 q.sort_order = Some(vec![api::SortOrder::Ascending]);
+            }
+
+            if let Some(builder) = catalog_row_listing(
+                &state,
+                user,
+                device,
+                &q,
+                &server_config,
+                parent,
+                smart_filter,
+            )
+            .await?
+            {
+                return Ok(*builder);
             }
 
             let mut result = db::Media::get_by_jellyfin_filter(
@@ -1445,8 +1472,22 @@ fn person_filmography_query(q: &api::GetItemsQuery) -> Option<Uuid> {
     else {
         return None;
     };
-    let rest = api::GetItemsQuery {
-        person_ids: None,
+    if !only_listing_options(q, |rest| rest.person_ids = None) {
+        return None;
+    }
+    person_id
+        .parse()
+        .ok()
+}
+
+/// Whether `q` sets nothing but the kinds, paging, sort and display options
+/// (and what `clear` removes). This is an allow-list: a filter added later is
+/// never answered by mistake.
+fn only_listing_options(
+    q: &api::GetItemsQuery,
+    clear: impl FnOnce(&mut api::GetItemsQuery),
+) -> bool {
+    let mut rest = api::GetItemsQuery {
         include_item_types: None,
         exclude_item_types: None,
         user_id: None,
@@ -1463,6 +1504,7 @@ fn person_filmography_query(q: &api::GetItemsQuery) -> Option<Uuid> {
         enable_total_record_count: None,
         ..q.clone()
     };
+    clear(&mut rest);
     // What is set, leaving out empty lists (`Genres=`, serialized as "").
     let set = |q: &api::GetItemsQuery| match serde_json::to_value(q) {
         Ok(serde_json::Value::Object(map)) => Some(
@@ -1479,17 +1521,269 @@ fn person_filmography_query(q: &api::GetItemsQuery) -> Option<Uuid> {
         _ => None,
     };
     // `promoted` and `strict_item_filters` are internal and not serialized.
-    let plain = rest
-        .promoted
+    rest.promoted
         .is_none()
         && !rest.strict_item_filters
-        && set(&rest).is_some_and(|r| Some(r) == set(&api::GetItemsQuery::default()));
-    if !plain {
-        return None;
+        && set(&rest).is_some_and(|r| Some(r) == set(&api::GetItemsQuery::default()))
+}
+
+/// `catalog_row_page` as the finished listing. Returned boxed and built in
+/// its own frame, so `get_items` (already a very large future) keeps only a
+/// pointer instead of the whole listing future on its stack.
+fn catalog_row_listing<'a>(
+    state: &'a AppState,
+    user: &'a db::User,
+    device: &'a auth::Device,
+    q: &'a api::GetItemsQuery,
+    cfg: &'a api::ServerConfiguration,
+    parent: &'a db::Media,
+    smart_filter: Option<&'a sdks::remux::CollectionFilter>,
+) -> std::pin::Pin<
+    Box<
+        dyn std::future::Future<Output = Result<Option<Box<ItemsQueryResultBuilder>>>>
+            + Send
+            + 'a,
+    >,
+> {
+    Box::pin(async move {
+        let Some((records, total)) =
+            catalog_row_page(state, user, q, cfg, parent, smart_filter).await?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(Box::new(
+            ItemsQueryResultBuilder::with_items(user, device, records, total as i64)
+                .with_fields(
+                    q.fields
+                        .clone(),
+                ),
+        )))
+    })
+}
+
+/// How a catalog row is listed when its placeholders are on the page: the
+/// titles the library holds and the ones it doesn't, in catalog order, with
+/// the page cut from that one list.
+///
+/// `None` leaves the listing as it is: the option is off, the catalog has no
+/// placeholders, the request filters (anything but paging, sort and kinds),
+/// the order isn't the catalog's, or the user's policy restricts content
+/// (a placeholder has no rating, tags or rules to check).
+async fn catalog_row_page(
+    state: &AppState,
+    user: &db::User,
+    q: &api::GetItemsQuery,
+    cfg: &api::ServerConfiguration,
+    parent: &db::Media,
+    smart_filter: Option<&sdks::remux::CollectionFilter>,
+) -> Result<Option<(Vec<db::Media>, usize)>> {
+    if !cfg.catalog_placeholders {
+        return Ok(None);
     }
-    person_id
-        .parse()
-        .ok()
+    let sort = q
+        .sort_by
+        .as_deref()
+        .unwrap_or_default();
+    let descending = q
+        .sort_order
+        .as_deref()
+        .is_some_and(|o| o.contains(&api::SortOrder::Descending));
+    let list_id = match smart_filter {
+        None => (parent.collection_kind == Some(db::CollectionKind::Manual)
+            && matches!(
+                sort,
+                [] | [api::ItemSortBy::Default | api::ItemSortBy::CatalogOrder]
+            )
+            && !descending)
+            .then_some(parent.id),
+        Some(filter) => {
+            let rules: Vec<&sdks::remux::FilterRule> = filter
+                .groups
+                .iter()
+                .flat_map(|g| {
+                    g.rules
+                        .iter()
+                })
+                .collect();
+            match rules[..] {
+                [sdks::remux::FilterRule::Catalog { op, catalog_ids }]
+                    if matches!(
+                        op,
+                        sdks::remux::SetOp::Is | sdks::remux::SetOp::In
+                    ) && sort == [api::ItemSortBy::CatalogOrder]
+                        && !descending =>
+                {
+                    match catalog_ids[..] {
+                        [id] => Some(id),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        }
+    };
+    let Some(list_id) = list_id else {
+        return Ok(None);
+    };
+    if user
+        .policy
+        .as_ref()
+        .is_some_and(|p| {
+            p.max_parental_rating
+                .is_some()
+                || p.max_parental_sub_rating
+                    .is_some()
+                || !p
+                    .blocked_tags
+                    .is_empty()
+                || !p
+                    .allowed_tags
+                    .is_empty()
+                || !p
+                    .block_unrated_items
+                    .is_empty()
+                || p.filter_rules
+                    .is_some()
+        })
+    {
+        return Ok(None);
+    }
+    if !only_listing_options(q, |rest| rest.parent_id = None) {
+        return Ok(None);
+    }
+    let db = &state
+        .ctx
+        .db;
+    let wanted = |m: &db::Media| {
+        let t: api::MediaType = m
+            .kind
+            .clone()
+            .into();
+        q.include_item_types
+            .as_ref()
+            .is_none_or(|i| i.is_empty() || i.contains(&t))
+            && !q
+                .exclude_item_types
+                .as_ref()
+                .is_some_and(|e| e.contains(&t))
+    };
+    let mut placeholders = db::catalog_placeholders::list(db, list_id).await?;
+    placeholders.retain(|(_, m)| wanted(m));
+    if placeholders.is_empty() {
+        return Ok(None);
+    }
+
+    // The stored members in catalog order, as the row lists them today.
+    let mut all = q.clone();
+    all.start_index = None;
+    all.limit = Some(i32::MAX as _);
+    let stored = db::Media::get_by_jellyfin_filter(
+        db,
+        &all,
+        false,
+        Some(user),
+        Some(cfg),
+        smart_filter,
+        Some(parent),
+        None,
+    )
+    .await?
+    .records;
+    let weights: HashMap<Uuid, i64> = sqlx::query_as(
+        "SELECT right_media_id, weight FROM media_relations \
+         WHERE role = 'catalog' AND (left_media_id = ?1 \
+            OR left_media_id IN (SELECT catalog_id FROM catalog_placeholders WHERE mirror_id = ?1))",
+    )
+    .bind(list_id)
+    .fetch_all(db)
+    .await?
+    .into_iter()
+    .collect();
+    let start = q
+        .start_index
+        .unwrap_or(0) as usize;
+    let limit = q
+        .limit
+        .map(|l| l as usize);
+    let placeholder_ids: std::collections::HashSet<Uuid> = placeholders
+        .iter()
+        .map(|(_, m)| m.id)
+        .collect();
+    let (page, total) = merge_catalog_page(
+        stored
+            .into_iter()
+            .map(|m| {
+                (
+                    weights
+                        .get(&m.id)
+                        .copied()
+                        .unwrap_or(i64::MAX),
+                    m,
+                )
+            })
+            .collect(),
+        placeholders,
+        start,
+        limit,
+    );
+    // A placeholder opened since the import is stored under its own id: list
+    // that row, which carries the user's state.
+    let ids: Vec<Uuid> = page
+        .iter()
+        .map(|m| m.id)
+        .collect();
+    let mut held: HashMap<Uuid, db::Media> = db::Media::get_by_ids(db, &ids)
+        .await?
+        .into_iter()
+        .map(|m| (m.id, m))
+        .collect();
+    let mut unstored = Vec::new();
+    let page: Vec<db::Media> = page
+        .into_iter()
+        .map(|m| match held.remove(&m.id) {
+            Some(stored) => stored,
+            None => {
+                if placeholder_ids.contains(&m.id) {
+                    unstored.push(m.clone());
+                }
+                m
+            }
+        })
+        .collect();
+    // Only the listed placeholders can be opened from this page.
+    crate::addons::stash_remote_stubs(&state.ctx, &unstored);
+    Ok(Some((page, total)))
+}
+
+/// The page `start`/`limit` of `stored` and `placeholders` merged by position
+/// in the catalog (a stored member first on a tie), and the merged length.
+/// A placeholder whose id is also stored is left out.
+fn merge_catalog_page(
+    stored: Vec<(i64, db::Media)>,
+    placeholders: Vec<(i64, db::Media)>,
+    start: usize,
+    limit: Option<usize>,
+) -> (Vec<db::Media>, usize) {
+    let ids: std::collections::HashSet<Uuid> = stored
+        .iter()
+        .map(|(_, m)| m.id)
+        .collect();
+    let mut merged = stored;
+    merged.extend(
+        placeholders
+            .into_iter()
+            .filter(|(_, m)| !ids.contains(&m.id)),
+    );
+    // Stable: stored members come first among equal positions.
+    merged.sort_by_key(|(position, _)| *position);
+    let total = merged.len();
+    let page = merged
+        .into_iter()
+        .skip(start)
+        .take(limit.unwrap_or(usize::MAX))
+        .map(|(_, m)| m)
+        .collect();
+    (page, total)
 }
 
 /// The person's credited titles that aren't stored, of the kinds `q` asks
@@ -11425,6 +11719,293 @@ mod tests {
             );
         }
         assert_eq!(names, ["Spirited Away", "Pulp Fiction", "Forrest Gump"]);
+    }
+
+    /// A catalog imported with `catalog_placeholders` on, as a manual collection
+    /// of five movies: the third is stored, the others are not.
+    async fn placeholder_catalog(
+        ctx: &crate::AppContext,
+        on: bool,
+    ) -> (Uuid, Vec<Uuid>) {
+        let mut config = db::Settings::get_config_or_default(&ctx.db).await;
+        config.catalog_placeholders = on;
+        db::Settings::set_config(&ctx.db, &config)
+            .await
+            .unwrap();
+        let addon_id = Uuid::new_v4();
+        let collection_id = Uuid::new_v5(&addon_id, b"top");
+        let catalog = crate::addons::ResolvedCatalog {
+            provider_catalog_id: "top".into(),
+            catalog_id: format!("addon:{addon_id}:top"),
+            collection_id,
+            name: "Top".into(),
+            media_kind: Some(db::MediaKind::Movie),
+            collection_media_kind: Some(db::CollectionMediaKind::Movie),
+            enabled: true,
+            max_items: None,
+            tags: vec![],
+            collection: true,
+            window: None,
+        };
+        let movie = |n: usize| db::Media {
+            id: Uuid::new_v4(),
+            kind: db::MediaKind::Movie,
+            title: format!("Movie {n}"),
+            external_ids: db::ExternalIds {
+                imdb: NonEmptyString::try_new(format!("tt930000{n}")).ok(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut stored = movie(2);
+        stored
+            .save(&ctx.db)
+            .await
+            .unwrap();
+        let stream: Vec<db::Media> = (0..5)
+            .map(|n| {
+                if n == 2 {
+                    db::Media {
+                        id: Uuid::new_v4(),
+                        ..movie(2)
+                    }
+                } else {
+                    movie(n)
+                }
+            })
+            .collect();
+        let ids = stream
+            .iter()
+            .map(|m| m.id)
+            .collect();
+        crate::tasks::catalog_import_shared::import_catalog_items(
+            ctx,
+            &catalog,
+            &catalog.catalog_id,
+            100,
+            crate::addons::CatalogStream::complete(futures::stream::iter(stream)),
+            &crate::tasks::ProgressReporter::new(Default::default()),
+        )
+        .await
+        .unwrap();
+        (
+            crate::tasks::catalog_import_shared::catalog_collection_id(&collection_id),
+            ids,
+        )
+    }
+
+    fn names(body: &serde_json::Value) -> Vec<String> {
+        body["Items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| {
+                i["Name"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect()
+    }
+
+    /// With the option on, a catalog row lists its stored member and the
+    /// placeholders in catalog order, page 2 included, and the total counts both.
+    #[tokio::test]
+    async fn catalog_row_lists_placeholders_in_order_with_paging() {
+        let (server, guard, token) = authenticated_server().await;
+        let auth = HeaderValue::from_str(&auth_header_with_token(&token)).unwrap();
+        let (row, _) = placeholder_catalog(&guard.0, true).await;
+        let page = |start: u32, limit: u32| {
+            server
+                .get("/items")
+                .add_header(http::header::AUTHORIZATION, auth.clone())
+                .add_query_param("ParentId", row.to_string())
+                .add_query_param("StartIndex", start.to_string())
+                .add_query_param("Limit", limit.to_string())
+        };
+        let all: serde_json::Value = page(0, 100)
+            .await
+            .json();
+        assert_eq!(all["TotalRecordCount"], 5);
+        assert_eq!(
+            names(&all),
+            ["Movie 0", "Movie 1", "Movie 2", "Movie 3", "Movie 4"]
+        );
+        let second: serde_json::Value = page(2, 2)
+            .await
+            .json();
+        assert_eq!(names(&second), ["Movie 2", "Movie 3"]);
+        assert_eq!(second["TotalRecordCount"], 5);
+        let last: serde_json::Value = page(4, 2)
+            .await
+            .json();
+        assert_eq!(names(&last), ["Movie 4"]);
+        // Listing stores nothing: only the one stored movie is a row.
+        let stored: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM media WHERE kind = 'movie'")
+                .fetch_one(
+                    &guard
+                        .0
+                        .db,
+                )
+                .await
+                .unwrap();
+        assert_eq!(stored, 1);
+        // A filter other than paging and sort lists the stored members only.
+        let filtered: serde_json::Value = page(0, 100)
+            .add_query_param("Genres", "Drama")
+            .await
+            .json();
+        assert!(
+            !names(&filtered).contains(&"Movie 0".to_string()),
+            "a filtered row lists no placeholders"
+        );
+    }
+
+    /// With the option off the row lists only what is stored.
+    #[tokio::test]
+    async fn catalog_row_without_the_option_lists_stored_members() {
+        let (server, guard, token) = authenticated_server().await;
+        let auth = HeaderValue::from_str(&auth_header_with_token(&token)).unwrap();
+        let (row, _) = placeholder_catalog(&guard.0, false).await;
+        let body: serde_json::Value = server
+            .get("/items")
+            .add_header(http::header::AUTHORIZATION, auth)
+            .add_query_param("ParentId", row.to_string())
+            .await
+            .json();
+        assert_eq!(body["TotalRecordCount"], 5);
+        let placeholders: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM catalog_placeholders")
+                .fetch_one(
+                    &guard
+                        .0
+                        .db,
+                )
+                .await
+                .unwrap();
+        assert_eq!(placeholders, 0);
+    }
+
+    /// Opening a listed placeholder stores it, also once the hour it was held
+    /// for is up.
+    #[tokio::test]
+    async fn opening_a_placeholder_stores_it_even_after_the_stash_expired() {
+        let (server, guard, token) = authenticated_server().await;
+        let auth = HeaderValue::from_str(&auth_header_with_token(&token)).unwrap();
+        let ctx = &guard.0;
+        let (row, ids) = placeholder_catalog(ctx, true).await;
+        let list: serde_json::Value = server
+            .get("/items")
+            .add_header(http::header::AUTHORIZATION, auth.clone())
+            .add_query_param("ParentId", row.to_string())
+            .add_query_param("Limit", "2")
+            .await
+            .json();
+        let listed: Vec<String> = list["Items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| {
+                i["Id"]
+                    .as_str()
+                    .unwrap()
+                    .replace('-', "")
+            })
+            .collect();
+        assert_eq!(listed.len(), 2);
+        let stored = |n: usize| {
+            let imdb = format!("tt930000{n}");
+            async move {
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT COUNT(*) FROM media WHERE kind = 'movie' AND external_ids LIKE ?",
+                )
+                .bind(format!("%{imdb}%"))
+                .fetch_one(&ctx.db)
+                .await
+                .unwrap()
+            }
+        };
+        assert_eq!(stored(0).await, 0);
+        // What an item request does with an id it doesn't know.
+        let open = |id: Uuid| async move {
+            crate::services::MediaResolveService::resolve_item(id, ctx)
+                .await
+                .unwrap()
+        };
+        let listed_id: Uuid = listed[0]
+            .parse()
+            .unwrap();
+        assert_eq!(
+            open(listed_id)
+                .await
+                .unwrap()
+                .title,
+            "Movie 0"
+        );
+        assert_eq!(stored(0).await, 1);
+
+        // The hour is up: nothing is held, and the row was not listed again.
+        for id in &ids {
+            ctx.store
+                .delete(id.to_string());
+        }
+        assert_eq!(
+            open(ids[3])
+                .await
+                .unwrap()
+                .title,
+            "Movie 3"
+        );
+        assert_eq!(stored(3).await, 1);
+        // An id that is no placeholder still opens nothing.
+        assert!(
+            open(Uuid::new_v4())
+                .await
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn merged_catalog_page_follows_catalog_positions() {
+        use super::merge_catalog_page;
+        let m = |t: &str| db::Media {
+            id: Uuid::new_v4(),
+            title: t.into(),
+            ..Default::default()
+        };
+        let stored = vec![(1, m("b")), (4, m("e"))];
+        let held_back = vec![(0, m("a")), (2, m("c")), (3, m("d")), (5, m("f"))];
+        let titles = |(page, total): (Vec<db::Media>, usize)| {
+            (
+                page.into_iter()
+                    .map(|m| m.title)
+                    .collect::<Vec<_>>(),
+                total,
+            )
+        };
+        assert_eq!(
+            titles(merge_catalog_page(
+                stored.clone(),
+                held_back.clone(),
+                3,
+                Some(2)
+            )),
+            (vec!["d".to_string(), "e".to_string()], 6)
+        );
+        assert_eq!(
+            titles(merge_catalog_page(
+                stored.clone(),
+                held_back.clone(),
+                5,
+                Some(2)
+            )),
+            (vec!["f".to_string()], 6)
+        );
+        assert_eq!(
+            titles(merge_catalog_page(stored, held_back, 6, Some(2))),
+            (vec![], 6)
+        );
     }
 
     /// Dropping POST /items/{id} part-way (the client disconnects or times
