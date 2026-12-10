@@ -16,21 +16,8 @@ use axum_anyhow::ApiResult as Result;
 use tracing::warn;
 
 /// A private playlist is readable only by its owner and admins.
-pub(crate) fn require_playlist_read(
-    media: &db::Media,
-    session: &auth::AuthSession,
-) -> Result<()> {
-    if !media.public
-        && media.user_id
-            != Some(
-                session
-                    .user
-                    .id,
-            )
-        && !session
-            .user
-            .is_admin
-    {
+pub(crate) fn require_playlist_read(media: &db::Media, user: &db::User) -> Result<()> {
+    if !media.public && media.user_id != Some(user.id) && !user.is_admin {
         return Err(anyhow::anyhow!("Access denied").context_forbidden("Access denied"));
     }
     Ok(())
@@ -138,7 +125,8 @@ impl<'a> WatchlistPlaylist<'a> {
     pub(crate) async fn items(
         &self,
         state: &AppState,
-        session: &auth::AuthSession,
+        user: &db::User,
+        device: &auth::Device,
         mut q: api::GetItemsQuery,
         hide_sources: bool,
     ) -> Result<(Vec<api::BaseItemDto>, i64)> {
@@ -167,13 +155,8 @@ impl<'a> WatchlistPlaylist<'a> {
         q.include_item_types = Some(kinds);
         q.parent_id = None;
         q.recursive = true;
-        q.user_id = Some(
-            session
-                .user
-                .id,
-        );
-        if session
-            .device
+        q.user_id = Some(user.id);
+        if device
             .jellyfin_client()
             .is_default_sort(&q)
         {
@@ -199,7 +182,7 @@ impl<'a> WatchlistPlaylist<'a> {
             &q,
             q.enable_total_record_count
                 .unwrap_or(true),
-            Some(&session.user),
+            Some(user),
             Some(&server_config),
             self.0
                 .parse_smart_filter(),
@@ -207,7 +190,7 @@ impl<'a> WatchlistPlaylist<'a> {
             None,
         )
         .await?;
-        let translations = session
+        let translations = user
             .translations(
                 &state
                     .ctx
@@ -390,7 +373,13 @@ pub async fn get_playlist(
 
     if let Some(watchlist) = WatchlistPlaylist::of(&media) {
         let (items, _) = watchlist
-            .items(&state, &session, Default::default(), false)
+            .items(
+                &state,
+                &session.user,
+                &session.device,
+                Default::default(),
+                false,
+            )
             .await?;
         return Ok(Json(serde_json::json!({
             "OpenAccess": media.public,
@@ -489,6 +478,7 @@ pub struct PlaylistItemsQuery {
 pub async fn get_playlist_items(
     State(state): State<AppState>,
     session: auth::AuthSession,
+    auth::TargetUser(user): auth::TargetUser,
     Path(id): Path<Uuid>,
     Query(q): Query<PlaylistItemsQuery>,
 ) -> Result<impl IntoResponse> {
@@ -502,13 +492,14 @@ pub async fn get_playlist_items(
     .context_bad_request("DB error")?
     .filter(|m| m.kind == db::MediaKind::Playlist)
     .context_not_found("Playlist not found")?;
-    require_playlist_read(&media, &session)?;
+    require_playlist_read(&media, &user)?;
 
     if let Some(watchlist) = WatchlistPlaylist::of(&media) {
         let (items, total) = watchlist
             .items(
                 &state,
-                &session,
+                &user,
+                &session.device,
                 api::GetItemsQuery {
                     start_index: q.start_index,
                     limit: q.limit,
@@ -582,7 +573,7 @@ pub async fn get_playlist_items(
         None => &ordered[start..],
     };
 
-    let translations = session
+    let translations = user
         .translations(
             &state
                 .ctx
