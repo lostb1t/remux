@@ -4428,6 +4428,10 @@ pub struct GetSimilarItemsQuery {
     pub user_id: Option<Uuid>,
     pub limit: Option<u32>,
     pub start_index: Option<u32>,
+    #[serde(
+        default,
+        deserialize_with = "remux_sdks::remux::deserialize_separated_str"
+    )]
     pub fields: Option<Vec<api::ItemFields>>,
 }
 
@@ -11944,6 +11948,55 @@ mod tests {
             .expect_failure()
             .await
             .assert_status(http::StatusCode::BAD_REQUEST);
+    }
+
+    /// Similar reads `Fields` as a comma-separated list, as Jellyfin does, so a
+    /// client asking for its usual card fields gets each title's genres.
+    #[tokio::test]
+    async fn similar_reads_a_comma_separated_fields_list() {
+        let (server, guard, token) = authenticated_server().await;
+        let auth = auth_header_with_token(&token);
+        let db = &guard
+            .0
+            .db;
+        let seed =
+            insert_media(db, "Seed Movie", db::MediaKind::Movie, "tt9000011").await;
+        let other =
+            insert_media(db, "Other Movie", db::MediaKind::Movie, "tt9000012").await;
+        add_genre(db, seed.id, "Drama").await;
+        add_genre(db, other.id, "Drama").await;
+        for fields in [
+            "Genres",
+            "Genres,Overview",
+            "PrimaryImageAspectRatio,Overview,Genres",
+        ] {
+            let body: serde_json::Value = server
+                .get(&format!(
+                    "/items/{}/similar?Fields={fields}&Limit=20",
+                    seed.id
+                ))
+                .add_header(
+                    http::header::AUTHORIZATION,
+                    HeaderValue::from_str(&auth).unwrap(),
+                )
+                .await
+                .json();
+            let items = body["Items"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            let item = items
+                .iter()
+                .find(|i| i["Name"] == "Other Movie")
+                .unwrap_or_else(|| {
+                    panic!("Other Movie missing for Fields={fields}: {body}")
+                });
+            assert_eq!(
+                item["Genres"],
+                serde_json::json!(["Drama"]),
+                "Fields={fields}"
+            );
+        }
     }
 
     async fn set_policy_filter(db: &sqlx::SqlitePool, filter: CollectionFilter) {
