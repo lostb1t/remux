@@ -365,6 +365,19 @@ fn log_date(path: &Path) -> Option<NaiveDate> {
     NaiveDate::parse_from_str(date, "%Y-%m-%d").ok()
 }
 
+fn local_timestamp<Tz: TimeZone>(
+    datetime: DateTime<chrono::FixedOffset>,
+    timezone: &Tz,
+) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    datetime
+        .with_timezone(timezone)
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string()
+}
+
 fn legacy_timestamp_for_file_date<Tz: TimeZone>(
     utc_file_date: NaiveDate,
     local_time: NaiveTime,
@@ -430,8 +443,11 @@ fn parse_log_line(
         return None;
     }
 
-    let timestamp = if DateTime::parse_from_rfc3339(time_or_datetime).is_ok() {
-        time_or_datetime.to_string()
+    let timestamp = if let Ok(datetime) = DateTime::parse_from_rfc3339(time_or_datetime)
+    {
+        // The file is written in UTC; show it in the server's time zone (`TZ`),
+        // like the console log.
+        local_timestamp(datetime, &Local)
     } else {
         let time = NaiveTime::parse_from_str(time_or_datetime, "%H:%M:%S%.f").ok()?;
         match date {
@@ -526,6 +542,18 @@ mod tests {
                 "ERROR".into(),
                 "failed request: timed out".into()
             ))
+        );
+    }
+
+    #[test]
+    fn utc_file_timestamps_are_shown_in_the_server_time_zone() {
+        let utc = chrono::DateTime::parse_from_rfc3339("2026-12-10T09:15:30.123+00:00")
+            .unwrap();
+        let ist = chrono::FixedOffset::east_opt(5 * 3600 + 30 * 60).unwrap();
+        assert_eq!(super::local_timestamp(utc, &ist), "2026-12-10 14:45:30");
+        assert_eq!(
+            super::local_timestamp(utc, &chrono::Utc),
+            "2026-12-10 09:15:30"
         );
     }
 
