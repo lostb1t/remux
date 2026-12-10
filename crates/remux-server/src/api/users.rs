@@ -5862,6 +5862,58 @@ mod e2e_tests {
         );
     }
 
+    /// Marking an item unplayed clears its last played date with the rest of
+    /// its played state, as Jellyfin's `ResetPlayedState` does, both for the
+    /// item itself and for the episodes under it.
+    #[tokio::test]
+    async fn mark_unplayed_clears_last_played_date() {
+        use chrono::Utc;
+        let (_server, guard, _token) = authenticated_server().await;
+        let ctx = &guard.0;
+        let db = &ctx.db;
+        let user: db::User = sqlx::query_as("SELECT * FROM users LIMIT 1")
+            .fetch_one(db)
+            .await
+            .unwrap();
+        let episode = crate::integration_test::seed_episode(ctx).await;
+        let series = db::Media::get_by_id(
+            db,
+            &episode
+                .grandparent_id
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let now = Utc::now().naive_utc();
+        for media in [&series, &episode] {
+            let mut state = db::UserMediaState::get_or_new(db, &user, media)
+                .await
+                .unwrap();
+            state.play_count = 1;
+            state.played_at = Some(now);
+            state.last_played_at = Some(now);
+            state
+                .save(db)
+                .await
+                .unwrap();
+        }
+
+        series
+            .mark_unplayed(db, &user, true)
+            .await
+            .unwrap();
+
+        for media in [&series, &episode] {
+            let state = db::UserMediaState::get_by_user_and_media(db, &user, media)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(state.play_count, 0, "{}", media.title);
+            assert_eq!(state.last_played_at, None, "{}", media.title);
+        }
+    }
+
     #[tokio::test]
     async fn post_delete_unplayed_alias() {
         let (server, ctx, token) = authenticated_server().await;

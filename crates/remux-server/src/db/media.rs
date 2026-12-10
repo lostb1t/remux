@@ -8315,6 +8315,7 @@ impl Media {
         let mut state = super::UserMediaState::get_or_new(db, user, self).await?;
         state.play_count = 0;
         state.played_at = None;
+        state.last_played_at = None;
         state.playback_position = 0;
         state
             .save(db)
@@ -9119,7 +9120,7 @@ async fn bulk_mark_played(
 }
 
 /// Bulk-reset `user_media_state` rows for `media_ids` to unplayed state
-/// (play_count = 0, played_at = NULL, playback_position = 0).
+/// (play_count = 0, played_at = NULL, last_played_at = NULL, playback_position = 0).
 /// Only existing rows are updated; missing rows are already "unplayed" by definition.
 async fn bulk_mark_unplayed(db: &SqlitePool, user_id: Uuid, media_ids: &[Uuid]) {
     if media_ids.is_empty() {
@@ -9127,7 +9128,8 @@ async fn bulk_mark_unplayed(db: &SqlitePool, user_id: Uuid, media_ids: &[Uuid]) 
     }
     for chunk in media_ids.chunks(SQLITE_VAR_LIMIT) {
         let mut qb = sqlx::QueryBuilder::new(
-            "UPDATE user_media_state SET play_count = 0, played_at = NULL, playback_position = 0 \
+            "UPDATE user_media_state SET play_count = 0, played_at = NULL, last_played_at = NULL, \
+             playback_position = 0 \
              WHERE user_id = ",
         );
         qb.push_bind(user_id);
