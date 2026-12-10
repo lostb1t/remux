@@ -325,7 +325,7 @@ pub async fn shows_nextup(
     .await
     .unwrap_or_default();
 
-    let translations = session
+    let translations = user
         .translations(
             &state
                 .ctx

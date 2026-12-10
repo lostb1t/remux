@@ -1030,6 +1030,48 @@ pub async fn update_item_user_data_legacy(
     handle_update_item_user_data(state, user, id, update).await
 }
 
+/// A user's data on one item (`GET /UserItems/{id}/UserData`), as Jellyfin
+/// 10.9+ serves it; an admin or API key may name another user.
+#[get("/useritems/{id}/userdata")]
+pub async fn get_item_user_data(
+    State(state): State<AppState>,
+    _session: auth::AuthSession,
+    auth::TargetUser(user): auth::TargetUser,
+    Path(id): Path<Uuid>,
+) -> Result<impl IntoResponse> {
+    item_user_data(state, user, id).await
+}
+
+#[get("/users/{user_id}/items/{id}/userdata")]
+pub async fn get_item_user_data_legacy(
+    State(state): State<AppState>,
+    _session: auth::AuthSession,
+    auth::TargetUser(user): auth::TargetUser,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> Result<impl IntoResponse> {
+    item_user_data(state, user, id).await
+}
+
+async fn item_user_data(
+    state: AppState,
+    user: User,
+    id: Uuid,
+) -> Result<impl IntoResponse> {
+    let media =
+        MediaResolveService::resolve_playable_item(id, UserId(user.id), &state.ctx)
+            .await?
+            .context_not_found("not found")?;
+    let ms = db::UserMediaState::get_or_new(
+        &state
+            .ctx
+            .db,
+        &user,
+        &media,
+    )
+    .await?;
+    Ok(Json(api::db_state_to_dto(ms, &media)).into_response())
+}
+
 /// Shared by the modern and legacy `userdata` routes above.
 async fn handle_update_item_user_data(
     state: AppState,
@@ -4610,13 +4652,14 @@ mod e2e_tests {
             .await
             .assert_status(http::StatusCode::NO_CONTENT);
 
-        // Alice can neither read nor overwrite them.
+        // Alice can neither read nor overwrite them: 403, as Jellyfin answers a
+        // non-admin naming another user.
         server
             .get(&bobs)
             .add_header(http::header::AUTHORIZATION, header(alice))
             .expect_failure()
             .await
-            .assert_status(http::StatusCode::UNAUTHORIZED);
+            .assert_status(http::StatusCode::FORBIDDEN);
         prefs["SortBy"] = json!("DateCreated");
         server
             .post(&bobs)
@@ -4624,7 +4667,7 @@ mod e2e_tests {
             .json(&prefs)
             .expect_failure()
             .await
-            .assert_status(http::StatusCode::UNAUTHORIZED);
+            .assert_status(http::StatusCode::FORBIDDEN);
         let after = server
             .get(own)
             .add_header(http::header::AUTHORIZATION, header(bob))
@@ -6802,6 +6845,20 @@ mod e2e_tests {
         let single: serde_json::Value = single.json();
         assert_eq!(single["UserData"]["IsFavorite"], true);
         assert_eq!(single["UserData"]["PlaybackPositionTicks"], 1_000_000_000);
+
+        for path in [
+            format!("/useritems/{}/userdata?userId={kid}", movie.id),
+            format!("/users/{kid}/items/{}/userdata", movie.id),
+        ] {
+            let data = get(path.clone()).await;
+            data.assert_status_ok();
+            let data = data.json::<serde_json::Value>();
+            assert_eq!(data["IsFavorite"], true, "{path}");
+            assert_eq!(data["PlaybackPositionTicks"], 1_000_000_000, "{path}");
+        }
+        let own = get(format!("/useritems/{}/userdata", movie.id)).await;
+        own.assert_status_ok();
+        assert_eq!(own.json::<serde_json::Value>()["IsFavorite"], false);
 
         // Without a user named, the key still reads the admin's own lists.
         let own = get("/useritems/resume".to_string()).await;

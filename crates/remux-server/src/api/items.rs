@@ -3854,7 +3854,8 @@ fn parse_collection_type(s: &str) -> Option<db::CollectionMediaKind> {
 #[get("/genres")]
 pub async fn genres(
     State(state): State<AppState>,
-    session: auth::AuthSession,
+    _session: auth::AuthSession,
+    auth::TargetUser(user): auth::TargetUser,
     Query(q): Query<api::GetItemsQuery>,
 ) -> Result<impl IntoResponse> {
     let parent = if let Some(pid) = q.parent_id {
@@ -3923,14 +3924,8 @@ pub async fn genres(
         .as_deref()
         .map(|f| f.contains(&api::ItemFields::ItemCounts))
         .unwrap_or(false);
-    let favorite = favorite_user_state(
-        &q,
-        session
-            .user
-            .id,
-    );
-    let policy = session
-        .user
+    let favorite = favorite_user_state(&q, user.id);
+    let policy = user
         .policy
         .as_ref();
 
@@ -3966,11 +3961,7 @@ pub async fn genres(
                         .as_ref()
                 })
                 .cloned(),
-            user_id: Some(
-                session
-                    .user
-                    .id,
-            ),
+            user_id: Some(user.id),
             sort_by: q
                 .sort_by
                 .unwrap_or_default(),
@@ -3979,7 +3970,7 @@ pub async fn genres(
                 .unwrap_or_default(),
             user_state: favorite,
             title_contains: q.search_term,
-            metadata_language: session
+            metadata_language: user
                 .metadata_language(
                     &state
                         .ctx
@@ -3991,7 +3982,7 @@ pub async fn genres(
     )
     .await?;
 
-    let translations = session
+    let translations = user
         .translations(
             &state
                 .ctx
@@ -4038,7 +4029,8 @@ pub fn favorite_user_state(
 #[get("/musicgenres")]
 pub async fn music_genres(
     State(state): State<AppState>,
-    session: auth::AuthSession,
+    _session: auth::AuthSession,
+    auth::TargetUser(user): auth::TargetUser,
     Query(q): Query<api::GetItemsQuery>,
 ) -> Result<impl IntoResponse> {
     let genre_related_kinds = if q
@@ -4058,8 +4050,7 @@ pub async fn music_genres(
         .as_deref()
         .map(|f| f.contains(&api::ItemFields::ItemCounts))
         .unwrap_or(false);
-    let policy = session
-        .user
+    let policy = user
         .policy
         .as_ref();
 
@@ -4092,11 +4083,7 @@ pub async fn music_genres(
                         .as_ref()
                 })
                 .cloned(),
-            user_id: Some(
-                session
-                    .user
-                    .id,
-            ),
+            user_id: Some(user.id),
             sort_by: q
                 .sort_by
                 .unwrap_or_default(),
@@ -4109,7 +4096,7 @@ pub async fn music_genres(
     )
     .await?;
 
-    let translations = session
+    let translations = user
         .translations(
             &state
                 .ctx

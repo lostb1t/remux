@@ -829,14 +829,21 @@ impl FromRequestParts<AppState> for TargetUser {
             .ok()
             .and_then(|axum::extract::Path(p)| p.get("user_id").and_then(|s| s.parse::<Uuid>().ok()))
             .or_else(|| {
+                // Query names match in any case, as in ASP.NET, plus the
+                // `user_id` spelling every `#[query]` struct accepts.
                 parts.uri.query()
-                    .and_then(|q| serde_urlencoded::from_str::<std::collections::HashMap<String, String>>(q).ok())
-                    .and_then(|m| {
-                        m.get("userId")
-                            .or_else(|| m.get("UserId"))
-                            .and_then(|s| s.parse::<Uuid>().ok())
+                    .and_then(|q| serde_urlencoded::from_str::<Vec<(String, String)>>(q).ok())
+                    .and_then(|pairs| {
+                        pairs.into_iter().find_map(|(k, v)| {
+                            k.replace('_', "")
+                                .eq_ignore_ascii_case("userid")
+                                .then(|| v.parse::<Uuid>().ok())
+                                .flatten()
+                        })
                     })
             })
+            // Jellyfin treats an empty GUID as no user named.
+            .filter(|id| !id.is_nil())
             .unwrap_or(session.user.id);
 
         if user_id
