@@ -7054,6 +7054,61 @@ mod tests {
         }
     }
 
+    /// `SeriesStatus` narrows `/Items` to series with any of the given
+    /// statuses, as Jellyfin's does.
+    #[tokio::test]
+    async fn items_filter_by_series_status() {
+        let (server, guard, token) = authenticated_server().await;
+        let db = &guard
+            .0
+            .db;
+        for (title, imdb, status) in [
+            ("Running Show", "tt9100001", db::MediaStatus::Continuing),
+            ("Finished Show", "tt9100002", db::MediaStatus::Ended),
+            ("Coming Show", "tt9100003", db::MediaStatus::Unreleased),
+        ] {
+            let mut series = insert_media(db, title, db::MediaKind::Series, imdb).await;
+            series.status = Some(status);
+            series
+                .save(db)
+                .await
+                .unwrap();
+        }
+        let names = |status: &'static str| {
+            let request = server
+                .get(&format!(
+                    "/items?IncludeItemTypes=Series&Recursive=true&SortBy=SortName&SeriesStatus={status}"
+                ))
+                .add_header(
+                    http::header::AUTHORIZATION,
+                    HeaderValue::from_str(&auth_header_with_token(&token)).unwrap(),
+                );
+            async move {
+                let body: serde_json::Value = request
+                    .await
+                    .json();
+                body["Items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|item| {
+                        item["Name"]
+                            .as_str()
+                            .unwrap()
+                            .to_string()
+                    })
+                    .collect::<Vec<_>>()
+            }
+        };
+
+        assert_eq!(names("Ended").await, ["Finished Show"]);
+        assert_eq!(names("Continuing").await, ["Running Show"]);
+        assert_eq!(
+            names("Continuing,Ended").await,
+            ["Finished Show", "Running Show"]
+        );
+    }
+
     #[tokio::test]
     async fn local_trailers_of_an_unknown_item_are_not_found() {
         let (server, _guard, token) = authenticated_server().await;

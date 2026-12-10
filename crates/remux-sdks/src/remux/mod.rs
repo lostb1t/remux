@@ -1830,6 +1830,14 @@ pub struct GetItemsQuery {
         default
     )]
     pub tags: Option<Vec<String>>,
+    /// Jellyfin `SeriesStatus`: `Continuing`, `Ended` or `Unreleased`.
+    #[serde(
+        deserialize_with = "deserialize_separated_str",
+        serialize_with = "serialize_comma_opt",
+        skip_serializing_if = "Option::is_none",
+        default
+    )]
+    pub series_status: Option<Vec<Status>>,
     #[serde(
         deserialize_with = "deserialize_separated_str",
         serialize_with = "serialize_comma_opt",
