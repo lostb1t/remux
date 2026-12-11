@@ -1979,10 +1979,6 @@ mod e2e_tests {
         );
     }
 
-    /// Some clients never call `/sessions/playing` or
-    /// `/sessions/playing/progress`; their only report is the stop, carrying
-    /// the item id and position but no `PlaySessionId`. That report must still
-    /// create a resume point, as it does on Jellyfin.
     /// The release that played is judged by its own probed length, which can
     /// differ from the item's metadata runtime (another cut, or a runtime that
     /// counts something else).
@@ -2072,6 +2068,10 @@ mod e2e_tests {
         );
     }
 
+    /// Some clients never call `/sessions/playing` or
+    /// `/sessions/playing/progress`; their only report is the stop, carrying
+    /// the item id and position but no `PlaySessionId`. That report must still
+    /// create a resume point, as it does on Jellyfin.
     #[tokio::test]
     async fn stop_report_without_play_session_creates_resume_point() {
         let (server, ctx, token) = authenticated_server().await;
