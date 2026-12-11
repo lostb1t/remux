@@ -1572,13 +1572,43 @@ pub async fn videos_no_streams() -> impl IntoResponse {
 }
 
 /// `filename` with its extension replaced by `ext` (or appended when it has none).
+/// Only a dot inside the final path segment counts: `dir.name/episode`
+/// has no extension, and `/path/episode.m3u8` does.
 fn with_extension(filename: String, ext: &str) -> String {
-    match filename.rfind('.') {
-        Some(dot) if dot > 0 && !filename[..dot].contains(['/', '\\']) => {
+    let stem_start = filename
+        .rfind(['/', '\\'])
+        .map_or(0, |sep| sep + 1);
+    match filename[stem_start..].rfind('.') {
+        Some(rel) if rel > 0 => {
+            let dot = stem_start + rel;
             format!("{}.{}", &filename[..dot], ext)
         }
         _ => format!("{filename}.{ext}"),
     }
+}
+
+/// Internal header carrying the extension of the bytes a spooled
+/// download actually served. `items_file` reads and strips it to name
+/// the download: the extension cannot be derived from the *requested*
+/// codecs there, because permission resolution inside
+/// `videos_stream_inner` may change them (a transcoding request with
+/// video transcoding off becomes copy, which promotes MP4 to
+/// Matroska), and the resolved source may be a different version than
+/// the item row the filename came from.
+const DOWNLOAD_EXTENSION_HEADER: &str = "x-remux-download-extension";
+
+/// Whether an HLS download spools to the seekable cache file instead
+/// of piping FFmpeg to the client. Live sources never spool: the job
+/// is detached from any client, so a channel that never ends would
+/// fill the disk unattended; live downloads keep the piped behaviour
+/// they had before spooling existed.
+fn should_spool_download(
+    download: bool,
+    probes_as_hls: bool,
+    direct_play_only: bool,
+    is_live: bool,
+) -> bool {
+    download && probes_as_hls && !direct_play_only && !is_live
 }
 
 /// Outcome of a download spool job, shared with the readers tailing
@@ -1673,9 +1703,12 @@ fn ensure_download_spool(
 ) -> Result<SpoolReady> {
     let (tx, rx) = tokio::sync::watch::channel(None);
     {
+        // Poison-tolerant like `SpoolGuard::drop`: a panic elsewhere
+        // while holding this lock must not wedge every later download
+        // behind an unwrap.
         let mut spools = download_spools()
             .lock()
-            .unwrap();
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if std::fs::metadata(&final_path)
             .map(|m| m.len())
             .unwrap_or(0)
@@ -1708,11 +1741,17 @@ fn ensure_download_spool(
                 params
                     .duration_ticks
                     .map(|ticks| {
-                        ticks.saturating_sub(
-                            params
-                                .start_time_ticks
-                                .unwrap_or(0),
-                        ) as f64
+                        // Same clamp as the DURATION declaration: a
+                        // negative seek must not inflate the run time
+                        // the finished spool is validated against.
+                        ticks
+                            .max(0)
+                            .saturating_sub(
+                                params
+                                    .start_time_ticks
+                                    .unwrap_or(0)
+                                    .max(0),
+                            ) as f64
                             / 10_000_000.0
                     })
                     .filter(|secs| *secs > 0.0)
@@ -1799,6 +1838,9 @@ fn tail_download_stream(
         failure: Option<String>,
         reported_failure: bool,
         done: tokio::sync::watch::Receiver<SpoolOutcome>,
+        /// Reused across polls: allocating (and zeroing) 256 KiB on
+        /// every 100 ms idle poll of a slow spool is pure waste.
+        buf: Vec<u8>,
     }
     futures::stream::unfold(
         TailState {
@@ -1808,6 +1850,7 @@ fn tail_download_stream(
             failure: None,
             reported_failure: false,
             done,
+            buf: vec![0u8; 256 * 1024],
         },
         |mut st| async move {
             use tokio::io::AsyncReadExt;
@@ -1866,12 +1909,11 @@ fn tail_download_stream(
                         },
                     }
                 }
-                let mut buf = vec![0u8; 256 * 1024];
                 match st
                     .file
                     .as_mut()
                     .unwrap()
-                    .read(&mut buf)
+                    .read(&mut st.buf)
                     .await
                 {
                     Ok(0) => {
@@ -1897,7 +1939,7 @@ fn tail_download_stream(
                     }
                     Ok(n) => {
                         return Some((
-                            Ok(bytes::Bytes::copy_from_slice(&buf[..n])),
+                            Ok(bytes::Bytes::copy_from_slice(&st.buf[..n])),
                             st,
                         ));
                     }
@@ -1916,11 +1958,26 @@ async fn serve_completed_download(
     headers: &headers::HeaderMap,
     final_path: &std::path::Path,
 ) -> Result<axum::response::Response> {
-    let resp = crate::stream::StreamDescriptor::Local(final_path.to_path_buf())
+    let mut resp = crate::stream::StreamDescriptor::Local(final_path.to_path_buf())
         .into_source()
         .serve(state, headers)
-        .await?;
-    Ok(resp.into_response())
+        .await?
+        .into_response();
+    // Name the download for these bytes (see DOWNLOAD_EXTENSION_HEADER).
+    if let Some(ext) = final_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| !e.is_empty())
+    {
+        if let Ok(val) = http::HeaderValue::from_str(ext) {
+            resp.headers_mut()
+                .insert(
+                    http::HeaderName::from_static(DOWNLOAD_EXTENSION_HEADER),
+                    val,
+                );
+        }
+    }
+    Ok(resp)
 }
 
 /// Remove spool temp files a crashed process left behind. Runs once
@@ -2007,6 +2064,7 @@ async fn serve_spooled_download(
     Ok(Response::builder()
         .status(StatusCode::OK)
         .header("Content-Type", crate::stream::mime_from_path(&final_path))
+        .header(DOWNLOAD_EXTENSION_HEADER, ext)
         .header("Cache-Control", "no-cache, no-store")
         .body(Body::from_stream(stream))
         .unwrap())
@@ -2048,19 +2106,14 @@ pub async fn items_file(
     {
         q.audio_codec = Some("copy".to_string());
     }
-    // What an HLS download's bytes will be: the requested container,
-    // with the engine's copy-into-MP4-promoted-to-Matroska rule — the
-    // filename must name the bytes served, not the `.m3u8` source.
-    let hls_download_ext = crate::playback::engine::ProgressiveFormat::for_request(
-        q.container
-            .as_deref()
-            .unwrap_or("mkv"),
-        q.video_codec
-            .as_deref()
-            .is_some_and(|codec| codec.eq_ignore_ascii_case("copy")),
-    )
-    .extension()
-    .to_string();
+    // The filename starts from the item's own stream name; if the
+    // download was actually served remuxed, its extension is corrected
+    // from the served bytes below (`DOWNLOAD_EXTENSION_HEADER`), not
+    // guessed from the requested codecs or this row — permission
+    // resolution may have changed the codecs, and the resolved source
+    // may be another version. A download that stayed static (remuxing
+    // disabled) keeps the source name, `.m3u8` included, because that
+    // is what was served.
     let filename = db::Media::get_by_id(
         &state
             .ctx
@@ -2071,24 +2124,11 @@ pub async fn items_file(
     .ok()
     .flatten()
     .map(|m| {
-        let is_hls = m.probes_as_hls();
-        let filename = m
-            .stream_info
+        m.stream_info
             .and_then(|si| si.filename)
-            .unwrap_or_else(|| format!("{}.mkv", m.title));
-        // An HLS download is served remuxed (see `items_file` above),
-        // whatever the source filename calls it — `.m3u8` would name
-        // the playlist we are deliberately not serving.
-        if is_hls {
-            with_extension(filename, &hls_download_ext)
-        } else {
-            filename
-        }
+            .unwrap_or_else(|| format!("{}.mkv", m.title))
     })
     .unwrap_or_else(|| "download.mkv".to_string());
-    let safe = filename
-        .replace('"', "")
-        .replace('\\', "");
     let mut response = videos_stream_inner(
         headers,
         state,
@@ -2109,6 +2149,23 @@ pub async fn items_file(
     )
     .await?
     .into_response();
+    // A remuxed (spooled) download names its own extension; consume
+    // the internal header so it never reaches the client.
+    let served_ext = response
+        .headers_mut()
+        .remove(http::HeaderName::from_static(DOWNLOAD_EXTENSION_HEADER))
+        .and_then(|v| {
+            v.to_str()
+                .ok()
+                .map(str::to_string)
+        });
+    let filename = match served_ext.as_deref() {
+        Some(ext) if !ext.is_empty() => with_extension(filename, ext),
+        _ => filename,
+    };
+    let safe = filename
+        .replace('"', "")
+        .replace('\\', "");
     if let Ok(val) =
         http::HeaderValue::from_str(&format!("attachment; filename=\"{}\"", safe))
     {
@@ -2691,7 +2748,7 @@ async fn videos_stream_inner(
                 media
                     .runtime
                     .filter(|seconds| *seconds > 0)
-                    .map(|seconds| seconds * 10_000_000)
+                    .map(|seconds| seconds.saturating_mul(10_000_000))
             }),
         max_width: q
             .max_width
@@ -2771,7 +2828,12 @@ async fn videos_stream_inner(
     // Matroska muxer cannot write its header to a pipe for sources whose
     // AAC has no usable extradata, and a finished file serves with
     // Content-Length and Range so clients can resume.
-    if download && media.probes_as_hls() && !resolved_codecs.direct_play_only {
+    if should_spool_download(
+        download,
+        media.probes_as_hls(),
+        resolved_codecs.direct_play_only,
+        media.is_live(),
+    ) {
         return serve_spooled_download(&state, &headers, params, &format).await;
     }
 
@@ -4003,10 +4065,59 @@ mod tests {
                 .text()
                 .starts_with("#EXTM3U")
         );
+        // The static fallback serves the playlist itself, so it keeps
+        // the source filename — `.mkv` would name bytes that were not
+        // served (the remuxed name comes from the spooled response).
+        let disposition = response
+            .header("content-disposition")
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            disposition.contains("episode.m3u8"),
+            "static fallback should keep the source name: {disposition}"
+        );
 
         tokio::fs::remove_file(&fixture)
             .await
             .unwrap();
+    }
+
+    #[test]
+    fn with_extension_replaces_only_the_filename_extension() {
+        use super::with_extension;
+        assert_eq!(with_extension("episode.m3u8".into(), "mkv"), "episode.mkv");
+        assert_eq!(
+            with_extension("archive.tar.m3u8".into(), "mkv"),
+            "archive.tar.mkv"
+        );
+        assert_eq!(with_extension("noext".into(), "mkv"), "noext.mkv");
+        // A dot in a directory segment is not the filename's extension,
+        // and a path prefix must not stop a real extension replacing.
+        assert_eq!(
+            with_extension("/path/episode.m3u8".into(), "mkv"),
+            "/path/episode.mkv"
+        );
+        assert_eq!(
+            with_extension("dir.name/episode".into(), "mkv"),
+            "dir.name/episode.mkv"
+        );
+        assert_eq!(with_extension(".hidden".into(), "mkv"), ".hidden.mkv");
+        assert_eq!(
+            with_extension("dir\\episode.m3u8".into(), "webm"),
+            "dir\\episode.webm"
+        );
+    }
+
+    #[test]
+    fn spool_gate_excludes_live_and_permissionless_downloads() {
+        use super::should_spool_download;
+        assert!(should_spool_download(true, true, false, false));
+        assert!(!should_spool_download(false, true, false, false));
+        assert!(!should_spool_download(true, false, false, false));
+        assert!(!should_spool_download(true, true, true, false));
+        // Live: the detached spool job would never finish.
+        assert!(!should_spool_download(true, true, false, true));
     }
 
     #[tokio::test]
