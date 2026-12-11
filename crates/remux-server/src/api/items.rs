@@ -7074,10 +7074,10 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let names = |status: &'static str| {
+        let names = |filter: &'static str| {
             let request = server
                 .get(&format!(
-                    "/items?IncludeItemTypes=Series&Recursive=true&SortBy=SortName&SeriesStatus={status}"
+                    "/items?IncludeItemTypes=Series&Recursive=true&SortBy=SortName&{filter}"
                 ))
                 .add_header(
                     http::header::AUTHORIZATION,
@@ -7101,10 +7101,15 @@ mod tests {
             }
         };
 
-        assert_eq!(names("Ended").await, ["Finished Show"]);
-        assert_eq!(names("Continuing").await, ["Running Show"]);
+        assert_eq!(names("SeriesStatus=Ended").await, ["Finished Show"]);
+        assert_eq!(names("SeriesStatus=Continuing").await, ["Running Show"]);
         assert_eq!(
-            names("Continuing,Ended").await,
+            names("SeriesStatus=Continuing,Ended").await,
+            ["Finished Show", "Running Show"]
+        );
+        // The TypeScript SDK sends a list as repeated camel-case keys.
+        assert_eq!(
+            names("seriesStatus=Continuing&seriesStatus=Ended").await,
             ["Finished Show", "Running Show"]
         );
     }
