@@ -1880,6 +1880,12 @@ pub struct ProgressiveTranscodeParams {
     pub video_codec: CodecTarget,
     pub audio_codec: CodecTarget,
     pub start_time_ticks: Option<i64>,
+    /// Total duration of the source in Jellyfin ticks (100-ns units), when
+    /// known. Matroska/WebM written to a pipe cannot seek back to patch in
+    /// the Duration element at the end, so `build_progressive_args` declares
+    /// it upfront as `DURATION` metadata instead; `None` (live or unprobed)
+    /// leaves the output durationless, as before.
+    pub duration_ticks: Option<i64>,
     pub max_width: Option<u32>,
     pub max_height: Option<u32>,
     pub video_bitrate: Option<u32>,
@@ -1910,6 +1916,13 @@ pub struct ProgressiveTranscodeParams {
     /// Apply `loudnorm=I=-14:TP=-1:LRA=11` when transcoding audio. Has no effect
     /// when audio_codec is "copy". See EncodingOptions::normalize_audio_loudness.
     pub normalize_audio_loudness: bool,
+    /// Write the output to this seekable file instead of `pipe:1`. Used to
+    /// spool downloads: some sources' AAC has no usable extradata, which
+    /// the Matroska muxer cannot handle when it must write its header
+    /// immediately to a pipe, but handles fine on a seekable file.
+    pub output_path: Option<std::path::PathBuf>,
+    /// Abort an input read/write idle longer than this (microseconds).
+    pub rw_timeout_us: Option<u32>,
 }
 
 /// Build the ffmpeg CLI args for a progressive transcode piped to stdout.
@@ -1944,6 +1957,17 @@ impl ProgressiveFormat {
             Self::Mpegts => "mpegts",
             Self::Webm => "webm",
             Self::Matroska => "matroska",
+            Self::Mp4 => "mp4",
+        }
+    }
+
+    /// Filename extension for bytes in this format, for naming a download
+    /// by what is actually served.
+    pub(crate) fn extension(self) -> &'static str {
+        match self {
+            Self::Mpegts => "ts",
+            Self::Webm => "webm",
+            Self::Matroska => "mkv",
             Self::Mp4 => "mp4",
         }
     }
@@ -2047,6 +2071,10 @@ pub(crate) fn build_progressive_args(
             burn_subtitle_filter,
         ),
     );
+
+    if let Some(timeout) = params.rw_timeout_us {
+        args.extend(["-rw_timeout".into(), timeout.to_string()]);
+    }
 
     // Input seek (fast, before -i)
     if let Some(ticks) = params.start_time_ticks {
@@ -2286,50 +2314,121 @@ pub(crate) fn build_progressive_args(
             "frag_keyframe+empty_moov+default_base_moof".into(),
         ]);
     }
+    // A pipe cannot be sought back to, so the Matroska/WebM muxer never
+    // patches in its Duration element (nor writes Cues): players then see a
+    // duration-less stream and report a moving buffer window instead of the
+    // run time, which breaks scrubbing even for a downloaded copy of the
+    // same bytes. Declare the run time upfront as DURATION metadata, which
+    // the muxer writes into the header; an input seek rebases the output to
+    // zero, so declare what remains of it.
+    if matches!(format, "matroska" | "webm") {
+        let remaining_ticks = params
+            .duration_ticks
+            .unwrap_or(0)
+            - params
+                .start_time_ticks
+                .unwrap_or(0);
+        if remaining_ticks > 0 {
+            args.extend([
+                "-metadata".into(),
+                format!("DURATION={:.6}", remaining_ticks as f64 / 10_000_000.0),
+            ]);
+        }
+    }
 
-    args.extend(["-f".into(), format.into(), "pipe:1".into()]);
+    match &params.output_path {
+        Some(path) => args.extend([
+            "-y".into(),
+            "-f".into(),
+            format.into(),
+            path.to_string_lossy()
+                .into_owned(),
+        ]),
+        None => args.extend(["-f".into(), format.into(), "pipe:1".into()]),
+    }
 
     args
 }
 
-/// Start a progressive transcode that returns a readable byte stream.
-pub fn start_progressive_transcode(
-    params: ProgressiveTranscodeParams,
-) -> Result<
-    impl futures::Stream<Item = std::result::Result<bytes::Bytes, std::io::Error>>,
-> {
-    let args = build_progressive_args(&params);
+/// Cache key for a spooled progressive output: a hash of the exact FFmpeg
+/// arguments that produce the bytes, so the key can never drift from what
+/// `build_progressive_args` would run (preset, CRF, tonemapping, track
+/// selection — everything that changes the output changes the key).
+/// Two arguments are normalized out before hashing: the output
+/// destination (pipe or spool path — same bytes either way) and
+/// `-rw_timeout`, which only bounds idle waits. Bump the version when
+/// the meaning of the arguments changes in a way the args themselves do
+/// not capture, to invalidate spools written by older builds.
+pub(crate) fn progressive_output_key(params: &ProgressiveTranscodeParams) -> String {
+    const SPOOL_KEY_VERSION: u8 = 1;
+    let mut args = build_progressive_args(params);
+    if let Some(pos) = args
+        .iter()
+        .position(|arg| arg == "-rw_timeout")
+    {
+        let end = (pos + 2).min(args.len());
+        args.drain(pos..end);
+    }
+    // `-y` only accompanies a file output (`output_path`); like the
+    // destination itself it does not change the bytes.
+    args.retain(|arg| arg != "-y");
+    if let Some(last) = args.last_mut() {
+        *last = "<spool-output>".into();
+    }
+    use sha2::Digest;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update([SPOOL_KEY_VERSION]);
+    for arg in &args {
+        hasher.update(arg.as_bytes());
+        hasher.update([0]);
+    }
+    format!("{:x}", hasher.finalize())
+}
+
+/// Spawn one progressive FFmpeg from the shared args builder, draining
+/// its stderr at debug either way — spool jobs get no second stderr
+/// sink, so a spool failure surfaces only its exit status (its stderr
+/// lines are in the debug log, as streaming failures' are).
+/// `piped_stdout` streams to the client; otherwise stdout is discarded
+/// and the caller waits on the child (spooling to `params.output_path`),
+/// with `kill_on_drop` so an abandoned spool job cannot leave FFmpeg
+/// writing its temp file unattended.
+fn spawn_progressive_ffmpeg(
+    params: &ProgressiveTranscodeParams,
+    piped_stdout: bool,
+) -> Result<tokio::process::Child> {
+    let args = build_progressive_args(params);
     debug!(
-        "ffmpeg progressive args: {}",
+        "ffmpeg progressive{} args: {}",
+        if piped_stdout { "" } else { " spool" },
         crate::playback::probe::redact_urls_in(&args.join(" "))
     );
 
-    let env_overrides = params
-        .accelerator
-        .env_overrides();
     let mut cmd = tokio::process::Command::new(crate::tools::ffmpeg());
     cmd.hide_console();
+    if !piped_stdout {
+        cmd.kill_on_drop(true);
+    }
     cmd.args(&args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    for (k, v) in env_overrides {
+        .stdout(if piped_stdout {
+            std::process::Stdio::piped()
+        } else {
+            std::process::Stdio::null()
+        })
+        .stderr(std::process::Stdio::piped());
+    for (k, v) in params
+        .accelerator
+        .env_overrides()
+    {
         cmd.env(k, v);
     }
     let mut child = cmd
         .spawn()
-        .map_err(|e| anyhow!("Failed to spawn ffmpeg: {}", e))?;
-
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| anyhow!("Failed to capture ffmpeg stdout"))?;
-
+        .map_err(|e| anyhow!("Failed to spawn ffmpeg: {e}"))?;
     let stderr = child
         .stderr
         .take()
         .ok_or_else(|| anyhow!("Failed to capture ffmpeg stderr"))?;
-
-    // Log stderr line-by-line at DEBUG and reap child when done.
     tokio::spawn(async move {
         use tokio::io::AsyncBufReadExt;
         let mut lines = tokio::io::BufReader::new(stderr).lines();
@@ -2341,6 +2440,70 @@ pub fn start_progressive_transcode(
                 debug!("ffmpeg: {}", crate::playback::probe::redact_urls_in(&line));
             }
         }
+    });
+
+    Ok(child)
+}
+
+/// Spawn a progressive transcode spooling to a seekable file, instead
+/// of piping its stdout to the client. Downloads spool: a finished file
+/// can be served with `Content-Length` and Range afterwards, and the
+/// seekable output also sidesteps muxers that must write their header
+/// immediately to a pipe (Matroska fails those on AAC without usable
+/// extradata — see `output_path`). A generous idle read timeout keeps
+/// a stalled upstream from holding the job forever; the trade-off is
+/// that a source idle longer than that fails the spool (and with it
+/// the download) where a pipe would have waited. Spawning is separate
+/// from [`wait_progressive_spool`] so the caller can fail the request
+/// synchronously when FFmpeg cannot even start, instead of answering
+/// 200 and then streaming nothing.
+pub fn spawn_progressive_spool(
+    mut params: ProgressiveTranscodeParams,
+    dest: &std::path::Path,
+) -> Result<tokio::process::Child> {
+    params.output_path = Some(dest.to_path_buf());
+    if params
+        .rw_timeout_us
+        .is_none()
+    {
+        params.rw_timeout_us = Some(15_000_000);
+    }
+    spawn_progressive_ffmpeg(&params, false)
+}
+
+/// Wait for a spool spawned by [`spawn_progressive_spool`] to finish.
+/// On failure the partial output is removed, so a failed spool can
+/// never be mistaken for a complete download.
+pub async fn wait_progressive_spool(
+    mut child: tokio::process::Child,
+    dest: &std::path::Path,
+) -> Result<()> {
+    let status = child
+        .wait()
+        .await
+        .map_err(|e| anyhow!("Failed to wait for ffmpeg: {e}"))?;
+    if !status.success() {
+        let _ = tokio::fs::remove_file(dest).await;
+        anyhow::bail!("ffmpeg spool exited: {status}");
+    }
+    Ok(())
+}
+
+/// Start a progressive transcode that returns a readable byte stream.
+pub fn start_progressive_transcode(
+    params: ProgressiveTranscodeParams,
+) -> Result<
+    impl futures::Stream<Item = std::result::Result<bytes::Bytes, std::io::Error>>,
+> {
+    let mut child = spawn_progressive_ffmpeg(&params, true)?;
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow!("Failed to capture ffmpeg stdout"))?;
+
+    // Reap child when done. (Stderr is drained at debug by the spawn helper.)
+    tokio::spawn(async move {
         match child
             .wait()
             .await
@@ -3125,6 +3288,7 @@ mod tests {
             video_codec: "copy".into(),
             audio_codec: "aac".into(),
             start_time_ticks: None,
+            duration_ticks: None,
             max_width: None,
             max_height: None,
             video_bitrate: None,
@@ -3150,6 +3314,8 @@ mod tests {
             allow_av1_encoding: false,
             h264_crf: 23,
             normalize_audio_loudness: false,
+            output_path: None,
+            rw_timeout_us: None,
         }
     }
 
@@ -5181,6 +5347,106 @@ mod tests {
         // Copy into mp4 is promoted to matroska to avoid bsf issues
         assert_eq!(arg_after(&args, "-f"), Some("matroska"));
         assert!(args.last() == Some(&"pipe:1".to_string()));
+    }
+
+    #[test]
+    fn progressive_matroska_declares_duration_as_metadata() {
+        let runtime = 90i64
+            .to_ticks(TickUnit::Seconds)
+            .unwrap();
+        let args = build_progressive_args(&ProgressiveTranscodeParams {
+            container: "mkv".into(),
+            duration_ticks: Some(runtime),
+            ..default_progressive()
+        });
+        assert_eq!(arg_after(&args, "-f"), Some("matroska"));
+        assert_eq!(
+            arg_after(&args, "-metadata"),
+            Some("DURATION=90.000000"),
+            "a pipe mux cannot patch the Duration element in afterwards"
+        );
+
+        // An input seek rebases the output to zero, so only what remains of
+        // the run time is declared.
+        let start = 60i64
+            .to_ticks(TickUnit::Seconds)
+            .unwrap();
+        let args = build_progressive_args(&ProgressiveTranscodeParams {
+            container: "mkv".into(),
+            duration_ticks: Some(runtime),
+            start_time_ticks: Some(start),
+            ..default_progressive()
+        });
+        assert_eq!(arg_after(&args, "-metadata"), Some("DURATION=30.000000"));
+
+        // No known run time (live or unprobed) declares nothing.
+        let args = build_progressive_args(&ProgressiveTranscodeParams {
+            container: "mkv".into(),
+            ..default_progressive()
+        });
+        assert!(!args_contains(&args, "-metadata"));
+
+        // Fragmented MP4 derives its duration from the fragments; the
+        // metadata is a Matroska/WebM pipe workaround only.
+        let args = build_progressive_args(&ProgressiveTranscodeParams {
+            video_codec: "libx264".into(),
+            container: "mp4".into(),
+            duration_ticks: Some(runtime),
+            ..default_progressive()
+        });
+        assert_eq!(arg_after(&args, "-f"), Some("mp4"));
+        assert!(!args_contains(&args, "-metadata"));
+    }
+
+    #[test]
+    fn progressive_output_key_tracks_the_args_that_change_the_bytes() {
+        let base = ProgressiveTranscodeParams {
+            video_codec: "libx264".into(),
+            container: "mkv".into(),
+            ..default_progressive()
+        };
+        let key = progressive_output_key(&base);
+        assert_eq!(key, progressive_output_key(&base), "stable for same args");
+
+        // Everything that changes the encoded bytes is in the args, so
+        // it is in the key: a spool written at one quality must never
+        // be served for another.
+        let other_crf = ProgressiveTranscodeParams {
+            video_codec: "libx264".into(),
+            container: "mkv".into(),
+            h264_crf: 24,
+            ..default_progressive()
+        };
+        assert_ne!(key, progressive_output_key(&other_crf));
+
+        let other_preset = ProgressiveTranscodeParams {
+            video_codec: "libx264".into(),
+            container: "mkv".into(),
+            encoding_preset: Some(EncodingPreset::Veryfast),
+            ..default_progressive()
+        };
+        assert_ne!(key, progressive_output_key(&other_preset));
+
+        let other_input = ProgressiveTranscodeParams {
+            video_codec: "libx264".into(),
+            container: "mkv".into(),
+            input_url: "http://localhost/other.mkv".into(),
+            ..default_progressive()
+        };
+        assert_ne!(key, progressive_output_key(&other_input));
+
+        // The output destination and the idle timeout do not change the
+        // bytes, so they must not change the key either: a spool being
+        // written to a temp path is the same download as the finished
+        // file it will be renamed to.
+        let spooling = ProgressiveTranscodeParams {
+            video_codec: "libx264".into(),
+            container: "mkv".into(),
+            output_path: Some("/tmp/elsewhere.mkv".into()),
+            rw_timeout_us: Some(15_000_000),
+            ..default_progressive()
+        };
+        assert_eq!(key, progressive_output_key(&spooling));
     }
 
     #[test]
