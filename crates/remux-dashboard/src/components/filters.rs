@@ -651,6 +651,7 @@ fn raw_to_rule(field: &str, op: &str, value_str: &str) -> FilterRule {
             max_share: None,
             min_overlap: None,
             limit: None,
+            fill_with_genres: None,
         },
         "recent_seed" => FilterRule::RecentSeed {
             seed: parse_recent_seed_kind(value_str),
@@ -1277,6 +1278,21 @@ pub fn FilterRuleRow(
                     },
                     for (dv, dl) in FOR_YOU_DIMENSIONS {
                         option { value: dv, selected: value_val == dv, "{dl}" }
+                    }
+                }
+                if let FilterRule::ForYou { dimension: ForYouDimension::Mixed, fill_with_genres, .. } = &rule {
+                    select {
+                        class: "select-input",
+                        style: "flex:2 1 130px;min-width:130px",
+                        title: "When few titles share a person with what was watched, top the row up with titles in the same genres, after the person matches",
+                        value: if fill_with_genres.unwrap_or(false) { "true" } else { "false" },
+                        onchange: move |e| {
+                            if let Some(FilterRule::ForYou { fill_with_genres, .. }) = rules.write().get_mut(idx) {
+                                *fill_with_genres = (e.value() == "true").then_some(true);
+                            }
+                        },
+                        option { value: "false", selected: !fill_with_genres.unwrap_or(false), "Fill with genres: no" }
+                        option { value: "true", selected: fill_with_genres.unwrap_or(false), "Fill with genres: yes" }
                     }
                 }
             } else if let FilterRule::RecentSeed { index, name, .. } = &rule {
