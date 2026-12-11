@@ -1571,6 +1571,16 @@ pub async fn videos_no_streams() -> impl IntoResponse {
     no_streams_response()
 }
 
+/// `filename` with its extension replaced by `.mkv` (or appended when it has none).
+fn with_mkv_extension(filename: String) -> String {
+    match filename.rfind('.') {
+        Some(dot) if dot > 0 && !filename[..dot].contains(['/', '\\']) => {
+            format!("{}.mkv", &filename[..dot])
+        }
+        _ => format!("{filename}.mkv"),
+    }
+}
+
 /// Starts a direct playback for the given media UUID.
 ///
 /// # Range
@@ -1592,13 +1602,19 @@ pub async fn items_file(
     // stores under a media filename as unplayable text. Default to a copy-codec
     // Matroska remux instead; `videos_stream_inner` takes the progressive path
     // for HLS sources on a download and keeps serving file sources directly.
-    if q.container.is_none() {
+    if q.container
+        .is_none()
+    {
         q.container = Some("mkv".to_string());
     }
-    if q.video_codec.is_none() {
+    if q.video_codec
+        .is_none()
+    {
         q.video_codec = Some("copy".to_string());
     }
-    if q.audio_codec.is_none() {
+    if q.audio_codec
+        .is_none()
+    {
         q.audio_codec = Some("copy".to_string());
     }
     let filename = db::Media::get_by_id(
@@ -1611,9 +1627,19 @@ pub async fn items_file(
     .ok()
     .flatten()
     .map(|m| {
-        m.stream_info
+        let is_hls = m.probes_as_hls();
+        let filename = m
+            .stream_info
             .and_then(|si| si.filename)
-            .unwrap_or_else(|| format!("{}.mkv", m.title))
+            .unwrap_or_else(|| format!("{}.mkv", m.title));
+        // An HLS download is served as remuxed Matroska (see `items_file`
+        // above), whatever the source filename calls it — `.m3u8` would
+        // name the playlist we are deliberately not serving.
+        if is_hls {
+            with_mkv_extension(filename)
+        } else {
+            filename
+        }
     })
     .unwrap_or_else(|| "download.mkv".to_string());
     let safe = filename
@@ -1992,11 +2018,15 @@ async fn videos_stream_inner(
     // A download of an HLS source must not take this branch: it would serve the
     // playlist itself (see `items_file`), which the client saves as the media
     // file. Fall through to the progressive remux below, which produces a
-    // single Matroska file from the segments.
-    if (q.static_
+    // single Matroska file from the segments. The fall-through only applies
+    // where codec resolution sanctions FFmpeg: with remuxing disabled,
+    // `direct_play_only` keeps an HLS download on today's static behaviour
+    // instead of starting FFmpeg against the permission.
+    if (q
+        .static_
         .unwrap_or(false)
         || resolved_codecs.direct_play_only)
-        && !(download && media.probes_as_hls())
+        && !(download && media.probes_as_hls() && !resolved_codecs.direct_play_only)
     {
         record_served(ServedPlayback::Direct);
         // A live HLS playlist is only played statically when the client plays
@@ -3224,6 +3254,237 @@ mod tests {
         );
 
         tokio::fs::remove_file(fixture)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn hls_download_takes_progressive_path_and_file_download_stays_direct() {
+        use crate::{
+            api::{MediaSourceInfo, MediaStream, MediaStreamType},
+            db, stream,
+        };
+
+        // The progressive path spawns FFmpeg; skip where it (or ffprobe,
+        // which probing the fixture uses) is not installed.
+        let ffmpeg = crate::tools::ffmpeg();
+        if std::process::Command::new(&ffmpeg)
+            .arg("-version")
+            .output()
+            .is_err()
+            || std::process::Command::new(crate::tools::ffprobe())
+                .arg("-version")
+                .output()
+                .is_err()
+        {
+            return;
+        }
+
+        // One real MPEG-TS segment, generated rather than committed as a
+        // binary fixture: two seconds of lavfi testsrc, video only.
+        let dir = tempfile::tempdir().unwrap();
+        let seg_path = dir
+            .path()
+            .join("seg0.ts");
+        let status = std::process::Command::new(&ffmpeg)
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=duration=2:size=64x64:rate=5",
+                "-an",
+                "-c:v",
+                "mpeg4",
+                "-f",
+                "mpegts",
+            ])
+            .arg(&seg_path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let seg_bytes = std::fs::read(&seg_path).unwrap();
+
+        let upstream = httpmock::MockServer::start();
+        upstream.mock(|when, then| {
+            when.method(httpmock::Method::GET).path("/master.m3u8");
+            then.status(200)
+                .header("Content-Type", "application/vnd.apple.mpegurl")
+                .body("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=64x64,CODECS=\"mp4v.20\"\nmedia.m3u8\n");
+        });
+        upstream.mock(|when, then| {
+            when.method(httpmock::Method::GET).path("/media.m3u8");
+            then.status(200)
+                .header("Content-Type", "application/vnd.apple.mpegurl")
+                .body("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:2.000,\nseg0.ts\n#EXTINF:2.000,\nseg0.ts\n#EXT-X-ENDLIST\n");
+        });
+        upstream.mock(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path("/seg0.ts");
+            then.status(200)
+                .header("Content-Type", "video/mp2t")
+                .body(seg_bytes.clone());
+        });
+
+        let (server, guard, token) = authenticated_server().await;
+        let auth = auth_header_with_token(&token);
+        let now = chrono::Utc::now().naive_utc();
+
+        let mut hls_media = db::Media {
+            title: "HLS download fixture".to_string(),
+            kind: db::MediaKind::Stream,
+            stream_info: Some(stream::StreamInfo {
+                descriptor: stream::StreamDescriptor::http(
+                    upstream.url("/master.m3u8"),
+                ),
+                filename: Some("episode.m3u8".to_string()),
+                ..Default::default()
+            }),
+            probe_data: Some(MediaSourceInfo {
+                container: Some(VideoContainer::Other("hls".to_string())),
+                media_streams: vec![MediaStream {
+                    codec: Some("mpeg4".to_string()),
+                    type_: MediaStreamType::Video,
+                    index: 0,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            created_at: now,
+            updated_at: now,
+            ..Default::default()
+        };
+        hls_media
+            .save(
+                &guard
+                    .0
+                    .db,
+            )
+            .await
+            .unwrap();
+
+        // An HLS source downloads through the progressive path: one Matroska
+        // file, named for what is actually served rather than the source's
+        // `.m3u8` filename.
+        let response = server
+            .get(&format!("/items/{}/download", hls_media.id))
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth).unwrap(),
+            )
+            .await;
+        response.assert_status_ok();
+        assert_eq!(response.header("content-type"), "video/x-matroska");
+        let disposition = response
+            .header("content-disposition")
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            disposition.contains("episode.mkv"),
+            "unexpected content-disposition: {disposition}"
+        );
+        let body = response.as_bytes();
+        assert!(
+            body.len() > 10_000,
+            "remuxed download body too small: {} bytes",
+            body.len()
+        );
+        assert_eq!(&body[..4], &[0x1A, 0x45, 0xDF, 0xA3], "not Matroska/EBML");
+
+        // A file source still serves directly, Range included.
+        let fixture = std::env::temp_dir()
+            .join(format!("remux-download-{}.mkv", uuid::Uuid::new_v4()));
+        tokio::fs::write(&fixture, b"0123456789abcdef")
+            .await
+            .unwrap();
+        let mut file_media = db::Media {
+            title: "File download fixture".to_string(),
+            kind: db::MediaKind::Stream,
+            stream_info: Some(stream::StreamInfo {
+                descriptor: stream::StreamDescriptor::Local(fixture.clone()),
+                filename: Some("movie.mkv".to_string()),
+                ..Default::default()
+            }),
+            probe_data: Some(MediaSourceInfo {
+                container: Some(VideoContainer::Mkv),
+                media_streams: vec![
+                    MediaStream {
+                        codec: Some("h264".to_string()),
+                        type_: MediaStreamType::Video,
+                        index: 0,
+                        ..Default::default()
+                    },
+                    MediaStream {
+                        codec: Some("aac".to_string()),
+                        type_: MediaStreamType::Audio,
+                        index: 1,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }),
+            created_at: now,
+            updated_at: now,
+            ..Default::default()
+        };
+        file_media
+            .save(
+                &guard
+                    .0
+                    .db,
+            )
+            .await
+            .unwrap();
+
+        let response = server
+            .get(&format!("/items/{}/download", file_media.id))
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth).unwrap(),
+            )
+            .add_header(http::header::RANGE, HeaderValue::from_static("bytes=4-7"))
+            .await;
+        response.assert_status(StatusCode::PARTIAL_CONTENT);
+        assert_eq!(response.header("content-range"), "bytes 4-7/16");
+        assert_eq!(response.text(), "4567");
+
+        // With remuxing disabled, FFmpeg must not start for an HLS download:
+        // it keeps the static behaviour it had before (the playlist itself).
+        let mut encoding = crate::api::EncodingOptions::default();
+        encoding.enable_remuxing = Some(false);
+        encoding.enable_video_transcoding = Some(false);
+        encoding.enable_audio_transcoding = Some(false);
+        crate::db::Settings::set_encoding_config(
+            &guard
+                .0
+                .db,
+            &encoding,
+        )
+        .await
+        .unwrap();
+
+        let response = server
+            .get(&format!("/items/{}/download", hls_media.id))
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth).unwrap(),
+            )
+            .await;
+        response.assert_status_ok();
+        assert_eq!(
+            response.header("content-type"),
+            "application/vnd.apple.mpegurl"
+        );
+        assert!(
+            response
+                .text()
+                .starts_with("#EXTM3U")
+        );
+
+        tokio::fs::remove_file(&fixture)
             .await
             .unwrap();
     }
