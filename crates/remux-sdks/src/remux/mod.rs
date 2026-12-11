@@ -4785,6 +4785,11 @@ pub enum FilterRule {
         /// How many of the best matches to keep; 0 keeps them all.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<u32>,
+        /// For `title`: when fewer than `limit` titles share `min_overlap`
+        /// attributes, fill the row up to `limit` with titles sharing at
+        /// least one, ranked after every full match. Off by default.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fill_with_partial_matches: Option<bool>,
     },
 }
 
@@ -11478,11 +11483,27 @@ mod tests {
                 window_days: None,
                 min_overlap: None,
                 limit: None,
+                fill_with_partial_matches: None,
             }
         );
         assert_eq!(
             serde_json::to_value(&rule).unwrap(),
             serde_json::json!({"field": "recent_seed", "seed": "actor", "index": 2, "name": "More with {seed}"})
+        );
+        let fill: FilterRule = serde_json::from_str(
+            r#"{"field":"recent_seed","fill_with_partial_matches":true}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            fill,
+            FilterRule::RecentSeed {
+                fill_with_partial_matches: Some(true),
+                ..
+            }
+        ));
+        assert_eq!(
+            serde_json::to_value(&fill).unwrap(),
+            serde_json::json!({"field": "recent_seed", "seed": "title", "fill_with_partial_matches": true})
         );
         let bare: FilterRule =
             serde_json::from_str(r#"{"field":"recent_seed"}"#).unwrap();

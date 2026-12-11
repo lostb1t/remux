@@ -660,6 +660,7 @@ fn raw_to_rule(field: &str, op: &str, value_str: &str) -> FilterRule {
             window_days: None,
             min_overlap: None,
             limit: None,
+            fill_with_partial_matches: None,
         },
         _ => FilterRule::Genre {
             op: set_op,
@@ -1334,6 +1335,21 @@ pub fn FilterRuleRow(
                             *name = (!v.trim().is_empty()).then_some(v);
                         }
                     },
+                }
+                if let FilterRule::RecentSeed { seed: RecentSeedKind::Title, fill_with_partial_matches, .. } = &rule {
+                    select {
+                        class: "select-input",
+                        style: "flex:2 1 130px;min-width:130px",
+                        title: "When few titles share enough with the watched title, top the row up with titles sharing one attribute, after the full matches",
+                        value: if fill_with_partial_matches.unwrap_or(false) { "true" } else { "false" },
+                        onchange: move |e| {
+                            if let Some(FilterRule::RecentSeed { fill_with_partial_matches, .. }) = rules.write().get_mut(idx) {
+                                *fill_with_partial_matches = (e.value() == "true").then_some(true);
+                            }
+                        },
+                        option { value: "false", selected: !fill_with_partial_matches.unwrap_or(false), "Fill with partial matches: no" }
+                        option { value: "true", selected: fill_with_partial_matches.unwrap_or(false), "Fill with partial matches: yes" }
+                    }
                 }
             } else if let Some(field) = boolean_field {
                 select {
