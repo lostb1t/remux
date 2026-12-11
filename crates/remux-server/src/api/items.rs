@@ -12296,4 +12296,119 @@ mod tests {
         }
         assert_eq!(library_changed, 1);
     }
+
+    #[tokio::test]
+    async fn a_sort_jellyfin_web_users_pick_beats_the_collections_order() {
+        let (server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        let web = |token: &str| {
+            let mut header = String::from(
+                "MediaBrowser Client=\"Jellyfin Web\", Device=\"Firefox\", DeviceId=\"web-device\", Version=\"10.11.0\"",
+            );
+            if !token.is_empty() {
+                header.push_str(&format!(", Token=\"{token}\""));
+            }
+            HeaderValue::from_str(&header).unwrap()
+        };
+        let body: serde_json::Value = server
+            .post("/users/authenticatebyname")
+            .add_header(http::header::AUTHORIZATION, web(""))
+            .json(&serde_json::json!({ "Username": "test", "Pw": "test" }))
+            .await
+            .json();
+        let token = body["AccessToken"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // The collection lists the newest release first: Zulu, then Alpha.
+        // By name, date added or release date ascending, Alpha comes first.
+        let day = chrono::Duration::days(1);
+        let now = Utc::now().naive_utc();
+        let mut ids = Vec::new();
+        for (title, imdb, added, released) in [
+            ("Alpha", "tt9200001", now - day * 2, "2001-01-01"),
+            ("Zulu", "tt9200002", now - day, "2010-01-01"),
+        ] {
+            let mut movie = insert_media(db, title, db::MediaKind::Movie, imdb).await;
+            movie.created_at = added;
+            movie.released_at = Some(
+                chrono::NaiveDate::parse_from_str(released, "%Y-%m-%d")
+                    .unwrap()
+                    .and_hms_opt(0, 0, 0)
+                    .unwrap(),
+            );
+            movie
+                .save(db)
+                .await
+                .unwrap();
+            ids.push(movie.id);
+        }
+        let mut collection = db::Media {
+            title: "Sorted Set".to_string(),
+            kind: db::MediaKind::Collection,
+            collection_media_kind: Some(db::CollectionMediaKind::Movie),
+            collection_default_sort: Some(vec![
+                remux_sdks::remux::ItemSortBy::PremiereDate,
+            ]),
+            collection_default_sort_order: Some(vec![
+                remux_sdks::remux::SortOrder::Descending,
+            ]),
+            created_at: now,
+            updated_at: now,
+            ..Default::default()
+        };
+        collection
+            .save(db)
+            .await
+            .unwrap();
+        db::MediaRelation::add_collection_items(db, &collection.id, &ids)
+            .await
+            .unwrap();
+
+        let names = |sort: &'static str| {
+            let mut request = server
+                .get("/items")
+                .add_header(http::header::AUTHORIZATION, web(&token))
+                .add_query_param(
+                    "ParentId",
+                    collection
+                        .id
+                        .to_string(),
+                );
+            if !sort.is_empty() {
+                request = request
+                    .add_query_param("SortBy", sort)
+                    .add_query_param("SortOrder", "Ascending");
+            }
+            async move {
+                let body: serde_json::Value = request
+                    .await
+                    .json();
+                body["Items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|item| {
+                        item["Name"]
+                            .as_str()
+                            .unwrap()
+                            .to_string()
+                    })
+                    .collect::<Vec<_>>()
+            }
+        };
+
+        // web's built-in sorts keep the collection's order.
+        assert_eq!(names("").await, ["Zulu", "Alpha"]);
+        assert_eq!(names("SortName").await, ["Zulu", "Alpha"]);
+        assert_eq!(names("IsFolder,SortName").await, ["Zulu", "Alpha"]);
+        // A sort the user picked wins.
+        assert_eq!(names("DateCreated,SortName").await, ["Alpha", "Zulu"]);
+        assert_eq!(names("PremiereDate,SortName").await, ["Alpha", "Zulu"]);
+    }
 }
