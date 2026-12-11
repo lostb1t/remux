@@ -1587,6 +1587,20 @@ pub async fn items_file(
     Query(mut q): Query<api::VideoStreamQuery>,
 ) -> Result<impl IntoResponse> {
     q.static_ = Some(true);
+    // A download is saved by the client as a media file, so an HLS source must
+    // not be served statically: that hands back a playlist, which the client
+    // stores under a media filename as unplayable text. Default to a copy-codec
+    // Matroska remux instead; `videos_stream_inner` takes the progressive path
+    // for HLS sources on a download and keeps serving file sources directly.
+    if q.container.is_none() {
+        q.container = Some("mkv".to_string());
+    }
+    if q.video_codec.is_none() {
+        q.video_codec = Some("copy".to_string());
+    }
+    if q.audio_codec.is_none() {
+        q.audio_codec = Some("copy".to_string());
+    }
     let filename = db::Media::get_by_id(
         &state
             .ctx
@@ -1975,9 +1989,14 @@ async fn videos_stream_inner(
     // Direct play: serve bytes directly through the StreamSource trait.
     // This handles HTTP, local files, torrents, and opendal without going through
     // our own HTTP proxy — TorrentSource resolves and streams inline.
-    if q.static_
+    // A download of an HLS source must not take this branch: it would serve the
+    // playlist itself (see `items_file`), which the client saves as the media
+    // file. Fall through to the progressive remux below, which produces a
+    // single Matroska file from the segments.
+    if (q.static_
         .unwrap_or(false)
-        || resolved_codecs.direct_play_only
+        || resolved_codecs.direct_play_only)
+        && !(download && media.probes_as_hls())
     {
         record_served(ServedPlayback::Direct);
         // A live HLS playlist is only played statically when the client plays
