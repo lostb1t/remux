@@ -655,6 +655,7 @@ fn raw_to_rule(field: &str, op: &str, value_str: &str) -> FilterRule {
         "recent_seed" => FilterRule::RecentSeed {
             seed: parse_recent_seed_kind(value_str),
             index: None,
+            of_title: None,
             name: None,
             window_days: None,
             min_overlap: None,
@@ -1279,7 +1280,7 @@ pub fn FilterRuleRow(
                         option { value: dv, selected: value_val == dv, "{dl}" }
                     }
                 }
-            } else if let FilterRule::RecentSeed { index, name, .. } = &rule {
+            } else if let FilterRule::RecentSeed { index, of_title, name, .. } = &rule {
                 select {
                     class: "select-input",
                     style: "flex:2 1 130px;min-width:130px",
@@ -1298,13 +1299,29 @@ pub fn FilterRuleRow(
                     style: "flex:0 1 70px;min-width:60px",
                     r#type: "number",
                     min: "1",
-                    title: "Which seed, from 1",
+                    title: "Which seed, from 1 (with a play set: which of its people, in billing order)",
                     value: "{index.unwrap_or(1)}",
                     oninput: move |e| {
                         if let Some(FilterRule::RecentSeed { index, .. }) = rules.write().get_mut(idx) {
                             *index = e.value().parse().ok().filter(|n| *n > 1);
                         }
                     },
+                }
+                if value_val != "title" {
+                    input {
+                        class: "field-input",
+                        style: "flex:0 1 90px;min-width:80px",
+                        r#type: "number",
+                        min: "1",
+                        placeholder: "Of play",
+                        title: "Take the seed from this recent play, from 1 (empty: the whole recent taste)",
+                        value: "{of_title.map(|n| n.to_string()).unwrap_or_default()}",
+                        oninput: move |e| {
+                            if let Some(FilterRule::RecentSeed { of_title, .. }) = rules.write().get_mut(idx) {
+                                *of_title = e.value().parse().ok().filter(|n| *n >= 1);
+                            }
+                        },
+                    }
                 }
                 input {
                     class: "field-input",
