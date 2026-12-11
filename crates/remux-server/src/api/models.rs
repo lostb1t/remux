@@ -17,6 +17,17 @@ pub fn fields_include_people(fields: Option<&[ItemFields]>) -> bool {
     fields.is_some_and(|fields| fields.contains(&ItemFields::People))
 }
 
+/// `Some(true)` for a guide programme its guide marks with `mark` ("Live",
+/// "Repeat", "Premiere"), else `None`.
+fn program_mark(media: &db::Media, mark: &str) -> Option<bool> {
+    (media.kind == db::MediaKind::TvProgram
+        && media
+            .tags
+            .iter()
+            .any(|tag| tag.eq_ignore_ascii_case(mark)))
+    .then_some(true)
+}
+
 pub fn fields_include_tags(fields: Option<&[ItemFields]>) -> bool {
     fields.is_some_and(|fields| fields.contains(&ItemFields::Tags))
 }
@@ -647,11 +658,15 @@ fn db_media_to_item_inner(
                 d.and_utc()
                     .to_rfc3339()
             }),
+        // A channel is live; a guide programme as its guide marks it (the
+        // tags `iptv::save_marks` writes), sent only when true, as Jellyfin does.
         is_live: if media.kind == db::MediaKind::TvChannel {
             Some(true)
         } else {
-            None
+            program_mark(&media, "Live")
         },
+        is_repeat: program_mark(&media, "Repeat"),
+        is_premiere: program_mark(&media, "Premiere"),
         backdrop_image_tags: media_image_tag(&media, db::ImageKind::Backdrop)
             .map(|tag| vec![tag])
             .unwrap_or_default(),
@@ -1547,5 +1562,54 @@ mod channel_tag_tests {
         let mut movie = channel(Some("News"), &[]);
         movie.kind = db::MediaKind::Movie;
         assert!(tags(movie).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod programme_mark_tests {
+    use super::*;
+
+    fn programme(tags: &[&str]) -> BaseItemDto {
+        let media = db::Media {
+            kind: db::MediaKind::TvProgram,
+            title: "Home - Away".into(),
+            tags: tags
+                .iter()
+                .map(|t| t.to_string())
+                .collect(),
+            ..Default::default()
+        };
+        db_media_to_item(media, false, &db::Translations::none())
+    }
+
+    #[test]
+    fn a_programme_sends_its_guides_marks_as_jellyfin_does() {
+        let replay = programme(&["Repeat"]);
+        assert_eq!(
+            (replay.is_repeat, replay.is_live, replay.is_premiere),
+            (Some(true), None, None)
+        );
+        let live = programme(&["Live", "Premiere"]);
+        assert_eq!(
+            (live.is_repeat, live.is_live, live.is_premiere),
+            (None, Some(true), Some(true))
+        );
+        let unmarked = programme(&[]);
+        assert_eq!(
+            (unmarked.is_repeat, unmarked.is_live, unmarked.is_premiere),
+            (None, None, None)
+        );
+    }
+
+    #[test]
+    fn a_film_tagged_live_is_no_live_programme() {
+        let media = db::Media {
+            kind: db::MediaKind::Movie,
+            title: "Live".into(),
+            tags: vec!["Live".into()],
+            ..Default::default()
+        };
+        let item = db_media_to_item(media, false, &db::Translations::none());
+        assert_eq!(item.is_live, None);
     }
 }
