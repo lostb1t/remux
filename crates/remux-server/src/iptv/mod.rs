@@ -513,6 +513,50 @@ pub fn parse_program_kind(category: &str) -> Option<ProgramKind> {
 }
 
 #[cfg(test)]
+mod junk_picture_tests {
+    #[tokio::test]
+    async fn the_migration_drops_pictures_stored_as_brackets() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        let mut channel = crate::db::Media {
+            title: "Ch 1".into(),
+            kind: crate::db::MediaKind::TvChannel,
+            ..Default::default()
+        };
+        channel.set_image(crate::db::ImageKind::Primary, "[".into());
+        let mut other = crate::db::Media {
+            title: "Ch 2".into(),
+            kind: crate::db::MediaKind::TvChannel,
+            ..Default::default()
+        };
+        other.set_image(
+            crate::db::ImageKind::Primary,
+            "https://logos.example/2.png".into(),
+        );
+        crate::db::Media::upsert(db, &[channel, other])
+            .await
+            .unwrap();
+
+        sqlx::raw_sql(include_str!(
+            "../../migrations/202612110002_drop_bracket_pictures.sql"
+        ))
+        .execute(db)
+        .await
+        .unwrap();
+
+        let paths: Vec<String> = sqlx::query_scalar("SELECT path FROM media_images")
+            .fetch_all(db)
+            .await
+            .unwrap();
+        assert_eq!(paths, ["https://logos.example/2.png"]);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

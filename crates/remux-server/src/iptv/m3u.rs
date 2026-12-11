@@ -1,4 +1,4 @@
-use crate::db::ProgramKind;
+use crate::{common::HttpUrl, db::ProgramKind};
 use anyhow::Result;
 use futures::TryStreamExt;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -12,7 +12,7 @@ pub struct M3uChannel {
     /// tvg-name or the display name after the comma on #EXTINF
     pub name: String,
     /// tvg-logo URL
-    pub logo: Option<String>,
+    pub logo: Option<HttpUrl>,
     /// group-title attribute (first segment if semicolon-delimited)
     pub group: Option<String>,
     /// tvg-chno or ch-number attribute
@@ -85,7 +85,8 @@ fn parse_extinf(line: &str) -> M3uChannel {
         None => (after, ""),
     };
     let tvg_id = extract_attr(attrs_part, "tvg-id");
-    let logo = extract_attr(attrs_part, "tvg-logo");
+    let logo =
+        extract_attr(attrs_part, "tvg-logo").and_then(|s| HttpUrl::try_new(s).ok());
     // group-title may be semicolon-delimited; use the first segment as the primary group.
     let group_raw = extract_attr(attrs_part, "group-title");
     let group = group_raw

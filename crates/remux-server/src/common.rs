@@ -12,7 +12,24 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use crate::sdks;
+use nutype::nutype;
 use uuid::Uuid;
+
+/// An http(s) address with a host.
+#[nutype(
+    sanitize(trim),
+    validate(predicate = is_http_url),
+    derive(Clone, Debug, PartialEq, Eq, Hash, AsRef, Display, Serialize, Deserialize)
+)]
+pub struct HttpUrl(String);
+
+fn is_http_url(s: &str) -> bool {
+    url::Url::parse(s).is_ok_and(|u| {
+        matches!(u.scheme(), "http" | "https")
+            && u.host_str()
+                .is_some()
+    })
+}
 
 static SERVER_ID: OnceLock<String> = OnceLock::new();
 static TMDB_RATE_LIMIT: OnceLock<sdks::SharedRateLimit> = OnceLock::new();
@@ -425,5 +442,32 @@ mod progress_tests {
             "expected ~33.3%, got {}",
             read(&atomic)
         );
+    }
+}
+
+#[cfg(test)]
+mod http_url_tests {
+    use super::HttpUrl;
+
+    #[test]
+    fn takes_only_http_addresses_with_a_host() {
+        assert_eq!(
+            HttpUrl::try_new(" https://logos.example/1.png ")
+                .unwrap()
+                .into_inner(),
+            "https://logos.example/1.png"
+        );
+        assert!(HttpUrl::try_new("http://logos.example/1.png").is_ok());
+        for junk in [
+            "",
+            "[",
+            r#"[""]"#,
+            "http://",
+            "http://[",
+            "logo.png",
+            "ftp://logos.example/3.png",
+        ] {
+            assert!(HttpUrl::try_new(junk).is_err(), "{junk:?}");
+        }
     }
 }
