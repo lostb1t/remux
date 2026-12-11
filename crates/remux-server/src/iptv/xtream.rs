@@ -11,7 +11,27 @@ use tokio_util::io::{StreamReader, SyncIoBridge};
 use uuid::Uuid;
 
 use super::M3uChannel;
-use crate::{db, db::ProgramKind};
+use crate::{common::HttpUrl, db, db::ProgramKind};
+
+/// A picture from an Xtream panel (`stream_icon`, `cover`), kept only when it
+/// is an http(s) address. Some panels send `"["` or `[""]` instead, or wrap
+/// the address in a JSON array (`["https://…"]`); stored as is, those become a
+/// Primary image whose every request fails.
+fn panel_picture(raw: &str) -> Option<HttpUrl> {
+    let raw = raw.trim();
+    let address = if raw.starts_with('[') {
+        serde_json::from_str::<Vec<String>>(raw)
+            .ok()?
+            .into_iter()
+            .find(|s| {
+                !s.trim()
+                    .is_empty()
+            })?
+    } else {
+        raw.to_string()
+    };
+    HttpUrl::try_new(address).ok()
+}
 
 /// A single live stream entry from the Xtream Codes player API.
 #[derive(Debug, Deserialize)]
@@ -284,7 +304,7 @@ fn stream_to_channel(
         logo: s
             .stream_icon
             .as_deref()
-            .and_then(super::picture_address),
+            .and_then(panel_picture),
         group,
         channel_number: s.num,
         url: stream_url,
@@ -509,9 +529,9 @@ fn vod_to_media(
     if let Some(url) = v
         .stream_icon
         .as_deref()
-        .and_then(super::picture_address)
+        .and_then(panel_picture)
     {
-        media.set_image(db::ImageKind::Primary, url);
+        media.set_image(db::ImageKind::Primary, url.into_inner());
     }
     Some(media)
 }
@@ -844,9 +864,9 @@ fn series_to_media(
     if let Some(url) = s
         .cover
         .as_deref()
-        .and_then(super::picture_address)
+        .and_then(panel_picture)
     {
-        media.set_image(db::ImageKind::Primary, url);
+        media.set_image(db::ImageKind::Primary, url.into_inner());
     }
     Some(media)
 }
@@ -1159,14 +1179,39 @@ mod tests {
         };
         assert_eq!(logo("["), None);
         assert_eq!(logo(r#"[""]"#), None);
+        assert_eq!(logo("http://"), None);
         assert_eq!(
-            logo(r#"["https://logos.example/1.png"]"#),
+            logo(r#"["https://logos.example/1.png"]"#).map(|u| u.into_inner()),
             Some("https://logos.example/1.png".to_string())
         );
         assert_eq!(
-            logo("https://logos.example/2.png"),
+            logo("https://logos.example/2.png").map(|u| u.into_inner()),
             Some("https://logos.example/2.png".to_string())
         );
+    }
+
+    #[test]
+    fn a_panel_picture_is_unwrapped_from_its_brackets() {
+        let picture = |raw: &str| panel_picture(raw).map(|u| u.into_inner());
+        assert_eq!(
+            picture(" https://logos.example/1.png "),
+            Some("https://logos.example/1.png".into())
+        );
+        assert_eq!(
+            picture(r#"["", " https://logos.example/2.png "]"#),
+            Some("https://logos.example/2.png".into())
+        );
+        for junk in [
+            "[",
+            r#"[""]"#,
+            "[]",
+            "",
+            "null",
+            r#"["http://"]"#,
+            "logo.png",
+        ] {
+            assert_eq!(picture(junk), None, "{junk:?}");
+        }
     }
 
     #[test]
