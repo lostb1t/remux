@@ -2322,13 +2322,18 @@ pub(crate) fn build_progressive_args(
     // the muxer writes into the header; an input seek rebases the output to
     // zero, so declare what remains of it.
     if matches!(format, "matroska" | "webm") {
+        // Clamp both ends: a negative duration is no duration, and a
+        // negative seek must not *lengthen* the declared run time past
+        // the full duration (the client supplies the seek).
         let remaining_ticks = params
             .duration_ticks
             .unwrap_or(0)
+            .max(0)
             .saturating_sub(
                 params
                     .start_time_ticks
-                    .unwrap_or(0),
+                    .unwrap_or(0)
+                    .max(0),
             );
         if remaining_ticks > 0 {
             args.extend([
@@ -2356,37 +2361,58 @@ pub(crate) fn build_progressive_args(
 /// arguments that produce the bytes, so the key can never drift from what
 /// `build_progressive_args` would run (preset, CRF, tonemapping, track
 /// selection — everything that changes the output changes the key).
-/// Two arguments are normalized out before hashing: the output
-/// destination (pipe or spool path — same bytes either way) and
-/// `-rw_timeout`, which only bounds idle waits. Bump the version when
-/// the meaning of the arguments changes in a way the args themselves do
-/// not capture, to invalidate spools written by older builds.
+/// Two things are normalized out before hashing, in the exact positions
+/// `build_progressive_args` puts them: the trailing output spec (`-f …`
+/// to a pipe, or `-y -f …` to the spool path — same bytes either way)
+/// and the `-rw_timeout` pair before `-i`, which only bounds idle
+/// waits. Matching by position, not by value, keeps an input URL that
+/// merely *equals* `-rw_timeout` or `-y` from being mistaken for the
+/// option. Each argument is length-prefixed, so argument boundaries
+/// cannot blur (a NUL byte inside a value must not let one argument
+/// list hash as another). Bump the version when the meaning of the
+/// arguments changes in a way the args themselves do not capture, to
+/// invalidate spools written by older builds.
 pub(crate) fn progressive_output_key(params: &ProgressiveTranscodeParams) -> String {
-    // v2: spools are duration-validated before publishing (see
-    // `wait_progressive_spool`); v1 files may be truncated outputs a
-    // source's early EOF produced with a success exit, published
-    // unchecked, and must not be served as complete downloads.
-    const SPOOL_KEY_VERSION: u8 = 2;
+    // v3: length-prefixed hashing and positional normalization (see
+    // above). v2 spools were duration-validated, so this bump is
+    // belt-and-braces against the v2 delimiter ambiguity, not a
+    // correctness rescue.
+    const SPOOL_KEY_VERSION: u8 = 3;
     let mut args = build_progressive_args(params);
-    if let Some(pos) = args
+    if let Some(input_pos) = args
         .iter()
-        .position(|arg| arg == "-rw_timeout")
+        .position(|arg| arg == "-i")
     {
-        let end = (pos + 2).min(args.len());
-        args.drain(pos..end);
+        if let Some(pos) = args[..input_pos]
+            .iter()
+            .rposition(|arg| arg == "-rw_timeout")
+        {
+            let end = (pos + 2).min(input_pos);
+            args.drain(pos..end);
+        }
     }
-    // `-y` only accompanies a file output (`output_path`); like the
-    // destination itself it does not change the bytes.
-    args.retain(|arg| arg != "-y");
-    if let Some(last) = args.last_mut() {
-        *last = "<spool-output>".into();
-    }
+    // The output spec is the last three arguments (`-f <fmt> <dest>`),
+    // four for a file (`-y …`): replace that block, wherever it is,
+    // with a sentinel rather than dropping every `-y` in the list.
+    let output_start = if args.len() >= 4
+        && args[args.len() - 4] == "-y"
+        && args[args.len() - 3] == "-f"
+    {
+        args.len() - 4
+    } else if args.len() >= 3 && args[args.len() - 3] == "-f" {
+        args.len() - 3
+    } else {
+        args.len()
+            .saturating_sub(1)
+    };
+    args.truncate(output_start);
+    args.push("<spool-output>".into());
     use sha2::Digest;
     let mut hasher = sha2::Sha256::new();
     hasher.update([SPOOL_KEY_VERSION]);
     for arg in &args {
+        hasher.update((arg.len() as u64).to_be_bytes());
         hasher.update(arg.as_bytes());
-        hasher.update([0]);
     }
     format!("{:x}", hasher.finalize())
 }
@@ -2555,6 +2581,21 @@ pub async fn wait_progressive_spool(
     if !status.success() {
         let _ = tokio::fs::remove_file(dest).await;
         anyhow::bail!("ffmpeg spool exited: {status}");
+    }
+    // A success exit that wrote nothing (or whose output vanished) is
+    // not a download: publishing it would cache an empty file that
+    // every later request serves as complete — the completed-file
+    // check only accepts non-empty files, so each request would pay
+    // a fresh spool for another empty result.
+    match tokio::fs::metadata(dest).await {
+        Ok(metadata) if metadata.len() > 0 => {}
+        Ok(_) => {
+            let _ = tokio::fs::remove_file(dest).await;
+            anyhow::bail!("ffmpeg spool produced no output");
+        }
+        Err(e) => {
+            anyhow::bail!("ffmpeg spool produced no output: {e}");
+        }
     }
     if let Some(expected) = expected_secs.filter(|s| *s > 0.0) {
         match probe_format_duration_secs(dest).await {
@@ -5483,6 +5524,34 @@ mod tests {
         });
         assert_eq!(arg_after(&args, "-f"), Some("mp4"));
         assert!(!args_contains(&args, "-metadata"));
+
+        // Negative values are client-supplied seek/duration maths gone
+        // wrong, never a run time: a negative seek must not declare
+        // *more* than the full duration, and a negative duration
+        // declares nothing.
+        let args = build_progressive_args(&ProgressiveTranscodeParams {
+            container: "mkv".into(),
+            duration_ticks: Some(runtime),
+            start_time_ticks: Some(-600_000_000),
+            ..default_progressive()
+        });
+        assert_eq!(arg_after(&args, "-metadata"), Some("DURATION=90.000000"));
+
+        let args = build_progressive_args(&ProgressiveTranscodeParams {
+            container: "mkv".into(),
+            duration_ticks: Some(-50_000_000),
+            ..default_progressive()
+        });
+        assert!(!args_contains(&args, "-metadata"));
+
+        // A seek past the end leaves nothing to declare.
+        let args = build_progressive_args(&ProgressiveTranscodeParams {
+            container: "mkv".into(),
+            duration_ticks: Some(runtime),
+            start_time_ticks: Some(1_200_000_000),
+            ..default_progressive()
+        });
+        assert!(!args_contains(&args, "-metadata"));
     }
 
     #[test]
@@ -5534,6 +5603,63 @@ mod tests {
             ..default_progressive()
         };
         assert_eq!(key, progressive_output_key(&spooling));
+
+        // Normalization is positional: an input URL that happens to
+        // equal `-rw_timeout` is data, and must survive normalization
+        // (and still spool-key equal to itself with a real timeout).
+        let flag_like_url = ProgressiveTranscodeParams {
+            video_codec: "libx264".into(),
+            container: "mkv".into(),
+            input_url: "-rw_timeout".into(),
+            ..default_progressive()
+        };
+        let flag_like_url_key = progressive_output_key(&flag_like_url);
+        assert_ne!(key, flag_like_url_key);
+        let flag_like_url_spooling = ProgressiveTranscodeParams {
+            video_codec: "libx264".into(),
+            container: "mkv".into(),
+            input_url: "-rw_timeout".into(),
+            output_path: Some("/tmp/elsewhere.mkv".into()),
+            rw_timeout_us: Some(15_000_000),
+            ..default_progressive()
+        };
+        assert_eq!(
+            flag_like_url_key,
+            progressive_output_key(&flag_like_url_spooling)
+        );
+
+        // Length-prefixed hashing: a NUL inside a value is content,
+        // not an argument boundary.
+        let nul_url = ProgressiveTranscodeParams {
+            video_codec: "libx264".into(),
+            container: "mkv".into(),
+            input_url: "http://localhost/te\0st.mkv".into(),
+            ..default_progressive()
+        };
+        assert_ne!(key, progressive_output_key(&nul_url));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn spool_wait_rejects_a_successful_child_with_no_output() {
+        // `true` exits 0 and writes nothing: the spool must fail
+        // rather than publish an empty file as a complete download.
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir
+            .path()
+            .join("empty.mkv");
+        let child = tokio::process::Command::new("true")
+            .spawn()
+            .unwrap();
+        let err = wait_progressive_spool(child, &dest, None)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("no output"),
+            "unexpected spool error: {err:#}"
+        );
+        assert!(!dest.exists());
     }
 
     #[test]
