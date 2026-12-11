@@ -1690,6 +1690,34 @@ fn ensure_download_spool(
             ));
         }
         spools.insert(key.clone(), (temp_path.clone(), tx.clone()));
+        // The run time the finished spool must reach before it may be
+        // published as the complete download, net of an input seek
+        // (which rebases the output to zero, as the DURATION
+        // declaration does). MPEG-TS durations cannot be probed
+        // reliably, so they are not validated.
+        let expected_secs = {
+            let format = crate::playback::engine::ProgressiveFormat::for_request(
+                &params.container,
+                params
+                    .video_codec
+                    .is_copy(),
+            );
+            if format == crate::playback::engine::ProgressiveFormat::Mpegts {
+                None
+            } else {
+                params
+                    .duration_ticks
+                    .map(|ticks| {
+                        ticks.saturating_sub(
+                            params
+                                .start_time_ticks
+                                .unwrap_or(0),
+                        ) as f64
+                            / 10_000_000.0
+                    })
+                    .filter(|secs| *secs > 0.0)
+            }
+        };
         // Synchronous spawn under the lock (a process spawn, no await):
         // the entry above already makes this job the one spool for the
         // key, and a failure removes it again before propagating.
@@ -1711,10 +1739,13 @@ fn ensure_download_spool(
                 tx: tx.clone(),
                 reported: false,
             };
-            let outcome =
-                crate::playback::engine::wait_progressive_spool(child, &job_temp_path)
-                    .await
-                    .map_err(|e| format!("{e:#}"));
+            let outcome = crate::playback::engine::wait_progressive_spool(
+                child,
+                &job_temp_path,
+                expected_secs,
+            )
+            .await
+            .map_err(|e| format!("{e:#}"));
             // Publish before reporting: a reader that sees success
             // must find the finished file already in place, and a
             // reader that sees failure must not be handed it. (On
@@ -4162,6 +4193,142 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         assert!(!temp_path.exists(), "temp output left behind");
         assert!(!final_path.exists(), "failed spool published a file");
+        assert!(
+            !download_spools()
+                .lock()
+                .unwrap()
+                .contains_key(&key),
+            "registry entry left behind"
+        );
+    }
+
+    #[tokio::test]
+    async fn truncated_spool_is_rejected_and_leaves_no_file() {
+        use super::{SpoolReady, download_spools, ensure_download_spool};
+
+        // Like the progressive-path tests above, this spawns FFmpeg
+        // (and validates with ffprobe); skip where they are absent.
+        let ffmpeg = crate::tools::ffmpeg();
+        if std::process::Command::new(&ffmpeg)
+            .arg("-version")
+            .output()
+            .is_err()
+            || std::process::Command::new(crate::tools::ffprobe())
+                .arg("-version")
+                .output()
+                .is_err()
+        {
+            return;
+        }
+
+        // Two seconds of real media, the same lavfi fixture the
+        // download endpoint test generates.
+        let dir = tempfile::tempdir().unwrap();
+        let seg_path = dir
+            .path()
+            .join("seg0.ts");
+        let status = std::process::Command::new(&ffmpeg)
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=duration=2:size=64x64:rate=5",
+                "-an",
+                "-c:v",
+                "mpeg4",
+                "-f",
+                "mpegts",
+            ])
+            .arg(&seg_path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        // The spool's expected run time is a minute, but the input
+        // ends after two seconds. FFmpeg exits 0 having written a
+        // well-formed 2s file — the early-EOF shape a source with
+        // overstated HLS segment durations produces live — so only
+        // the duration validation can keep it from being published
+        // as the complete download.
+        let temp_path = dir
+            .path()
+            .join("short.mkv.part-test");
+        let final_path = dir
+            .path()
+            .join("short.mkv");
+        let params = crate::playback::engine::ProgressiveTranscodeParams {
+            input_url: seg_path
+                .to_string_lossy()
+                .into_owned(),
+            input_is_hls: false,
+            container: "mkv".into(),
+            video_codec: "copy".into(),
+            audio_codec: "copy".into(),
+            start_time_ticks: None,
+            duration_ticks: Some(600_000_000),
+            max_width: None,
+            max_height: None,
+            video_bitrate: None,
+            audio_bitrate: None,
+            audio_channels: None,
+            audio_track: None,
+            subtitle_track: None,
+            burn_subtitle: false,
+            subtitle_width: None,
+            subtitle_height: None,
+            encoding_preset: None,
+            source_video_codec: None,
+            source_audio_codec: None,
+            hevc_copy_tag: None,
+            accelerator: Box::new(crate::playback::hw_accel::NoAccel),
+            source_video_range_type: None,
+            enable_tonemapping: false,
+            enable_vpp_tonemapping: false,
+            tonemapping_algorithm: "hable".into(),
+            tonemapping_desat: 0.0,
+            tonemapping_peak: 0.0,
+            allow_hevc_encoding: false,
+            allow_av1_encoding: false,
+            h264_crf: 23,
+            normalize_audio_loudness: false,
+            output_path: None,
+            rw_timeout_us: None,
+        };
+        let key = format!("truncated-spool-test-{}", uuid::Uuid::new_v4());
+        let ready = ensure_download_spool(
+            key.clone(),
+            params,
+            temp_path.clone(),
+            final_path.clone(),
+        )
+        .unwrap();
+        let SpoolReady::Running(path, mut rx) = ready else {
+            panic!("expected a running spool");
+        };
+        assert_eq!(path, temp_path);
+        let outcome_ref = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            rx.wait_for(|o| o.is_some()),
+        )
+        .await
+        .expect("spool outcome timed out")
+        .expect("spool watch channel closed");
+        match (*outcome_ref)
+            .clone()
+            .unwrap()
+        {
+            Err(message) => assert!(
+                message.contains("truncated"),
+                "unexpected spool outcome: {message}"
+            ),
+            Ok(()) => panic!("a spool far short of its run time must fail"),
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!temp_path.exists(), "temp output left behind");
+        assert!(!final_path.exists(), "truncated spool published a file");
         assert!(
             !download_spools()
                 .lock()

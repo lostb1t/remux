@@ -2325,9 +2325,11 @@ pub(crate) fn build_progressive_args(
         let remaining_ticks = params
             .duration_ticks
             .unwrap_or(0)
-            - params
-                .start_time_ticks
-                .unwrap_or(0);
+            .saturating_sub(
+                params
+                    .start_time_ticks
+                    .unwrap_or(0),
+            );
         if remaining_ticks > 0 {
             args.extend([
                 "-metadata".into(),
@@ -2360,7 +2362,11 @@ pub(crate) fn build_progressive_args(
 /// the meaning of the arguments changes in a way the args themselves do
 /// not capture, to invalidate spools written by older builds.
 pub(crate) fn progressive_output_key(params: &ProgressiveTranscodeParams) -> String {
-    const SPOOL_KEY_VERSION: u8 = 1;
+    // v2: spools are duration-validated before publishing (see
+    // `wait_progressive_spool`); v1 files may be truncated outputs a
+    // source's early EOF produced with a success exit, published
+    // unchecked, and must not be served as complete downloads.
+    const SPOOL_KEY_VERSION: u8 = 2;
     let mut args = build_progressive_args(params);
     if let Some(pos) = args
         .iter()
@@ -2471,12 +2477,76 @@ pub fn spawn_progressive_spool(
     spawn_progressive_ffmpeg(&params, false)
 }
 
+/// Whether a spooled output that ended far short of the expected
+/// run time counts as truncated. The tolerance absorbs metadata run
+/// times rounded to whole minutes (hence the 30s floor: half a
+/// minute of rounding exceeds 5% on items under ~10 minutes, and a
+/// spool rejected for that reason would fail deterministically on
+/// every retry) and a muxer's last-packet rounding; a source whose
+/// media simply stops early (an HLS playlist whose segments end
+/// long before the declared duration, a stalled upstream the
+/// demuxer treated as EOF) falls well outside it.
+pub(crate) fn spool_output_is_truncated(actual_secs: f64, expected_secs: f64) -> bool {
+    if !actual_secs.is_finite()
+        || !expected_secs.is_finite()
+        || expected_secs <= 0.0
+        || actual_secs < 0.0
+    {
+        return false;
+    }
+    let tolerance = (expected_secs * 0.05).max(30.0);
+    actual_secs + tolerance < expected_secs
+}
+
+/// The container duration ffprobe reports for `path`, if it can be
+/// read. `None` covers a missing/unparseable duration (a fragmented
+/// MP4's `mvhd`, say) as well as ffprobe itself failing; callers
+/// treat that as "cannot judge", not as zero.
+async fn probe_format_duration_secs(path: &std::path::Path) -> Option<f64> {
+    let output = tokio::process::Command::new(crate::tools::ffprobe())
+        .hide_console()
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+        ])
+        .arg(path)
+        .output()
+        .await
+        .ok()?;
+    if !output
+        .status
+        .success()
+    {
+        return None;
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse()
+        .ok()
+}
+
 /// Wait for a spool spawned by [`spawn_progressive_spool`] to finish.
 /// On failure the partial output is removed, so a failed spool can
 /// never be mistaken for a complete download.
+///
+/// FFmpeg exits 0 on an input that simply ends early — an HLS
+/// demuxer whose playlist is over, an upstream stall it reads as
+/// EOF — having written a well-formed file of a fraction of the
+/// run time. When the caller knows the expected run time
+/// (`expected_secs`), the finished output's probed duration is
+/// checked against it and a far-short output fails the spool the
+/// same way a nonzero exit does, instead of being published as the
+/// complete download. An unprobeable duration cannot be judged
+/// and passes (with a warning), so a container ffprobe cannot
+/// measure does not lose its downloads.
 pub async fn wait_progressive_spool(
     mut child: tokio::process::Child,
     dest: &std::path::Path,
+    expected_secs: Option<f64>,
 ) -> Result<()> {
     let status = child
         .wait()
@@ -2485,6 +2555,23 @@ pub async fn wait_progressive_spool(
     if !status.success() {
         let _ = tokio::fs::remove_file(dest).await;
         anyhow::bail!("ffmpeg spool exited: {status}");
+    }
+    if let Some(expected) = expected_secs.filter(|s| *s > 0.0) {
+        match probe_format_duration_secs(dest).await {
+            Some(actual) if spool_output_is_truncated(actual, expected) => {
+                let _ = tokio::fs::remove_file(dest).await;
+                anyhow::bail!(
+                    "ffmpeg spool truncated: expected {expected:.1}s, got {actual:.1}s"
+                );
+            }
+            Some(_) => {}
+            None => {
+                warn!(
+                    "could not probe spooled download duration to validate it: {}",
+                    dest.display()
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -5447,6 +5534,37 @@ mod tests {
             ..default_progressive()
         };
         assert_eq!(key, progressive_output_key(&spooling));
+    }
+
+    #[test]
+    fn spool_output_truncation_tolerates_metadata_rounding_only() {
+        // A source that ends at a third of its declared run time: an
+        // HLS playlist declaring 15s segments whose files hold 5s
+        // each, seen live against a gateway episode (815s of media
+        // in a 2460s episode). FFmpeg exits 0 having written exactly
+        // that, so the exit status alone cannot catch it.
+        assert!(spool_output_is_truncated(815.02, 2460.0));
+        assert!(spool_output_is_truncated(50.0, 100.0));
+
+        // Metadata run times are rounded (whole minutes) and a
+        // muxer's duration is its last packet's end, so a few
+        // percent short is the same file, not a truncated one.
+        assert!(!spool_output_is_truncated(2433.0, 2460.0));
+        assert!(!spool_output_is_truncated(2400.0, 2460.0));
+        assert!(!spool_output_is_truncated(3.9, 4.0));
+        assert!(!spool_output_is_truncated(100.0, 100.0));
+
+        // On short items a whole-minute rounding is worth more
+        // than 5%, so the 30s floor absorbs it — but a minute
+        // missing from a six-minute item is still caught.
+        assert!(!spool_output_is_truncated(330.0, 360.0));
+        assert!(spool_output_is_truncated(300.0, 360.0));
+
+        // No expectation (live, unprobed) or no measurement never
+        // accuses: there is nothing to judge against.
+        assert!(!spool_output_is_truncated(10.0, 0.0));
+        assert!(!spool_output_is_truncated(f64::NAN, 100.0));
+        assert!(!spool_output_is_truncated(10.0, f64::INFINITY));
     }
 
     #[test]
