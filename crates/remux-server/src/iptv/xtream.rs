@@ -283,7 +283,8 @@ fn stream_to_channel(
         name,
         logo: s
             .stream_icon
-            .filter(|s| !s.is_empty()),
+            .as_deref()
+            .and_then(super::picture_address),
         group,
         channel_number: s.num,
         url: stream_url,
@@ -507,7 +508,8 @@ fn vod_to_media(
     };
     if let Some(url) = v
         .stream_icon
-        .filter(|s| !s.is_empty())
+        .as_deref()
+        .and_then(super::picture_address)
     {
         media.set_image(db::ImageKind::Primary, url);
     }
@@ -841,7 +843,8 @@ fn series_to_media(
     };
     if let Some(url) = s
         .cover
-        .filter(|s| !s.is_empty())
+        .as_deref()
+        .and_then(super::picture_address)
     {
         media.set_image(db::ImageKind::Primary, url);
     }
@@ -1143,6 +1146,27 @@ mod tests {
             &categories(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn a_channel_keeps_only_a_web_address_as_its_logo() {
+        let logo = |icon: &str| {
+            stream(&format!(
+                r#"{{"name": "Ch 1", "stream_id": 1, "stream_icon": {}}}"#,
+                serde_json::to_string(icon).unwrap()
+            ))
+            .logo
+        };
+        assert_eq!(logo("["), None);
+        assert_eq!(logo(r#"[""]"#), None);
+        assert_eq!(
+            logo(r#"["https://logos.example/1.png"]"#),
+            Some("https://logos.example/1.png".to_string())
+        );
+        assert_eq!(
+            logo("https://logos.example/2.png"),
+            Some("https://logos.example/2.png".to_string())
+        );
     }
 
     #[test]

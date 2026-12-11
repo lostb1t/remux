@@ -85,7 +85,9 @@ fn parse_extinf(line: &str) -> M3uChannel {
         None => (after, ""),
     };
     let tvg_id = extract_attr(attrs_part, "tvg-id");
-    let logo = extract_attr(attrs_part, "tvg-logo");
+    let logo = extract_attr(attrs_part, "tvg-logo")
+        .as_deref()
+        .and_then(super::picture_address);
     // group-title may be semicolon-delimited; use the first segment as the primary group.
     let group_raw = extract_attr(attrs_part, "group-title");
     let group = group_raw

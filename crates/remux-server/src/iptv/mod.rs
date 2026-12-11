@@ -22,6 +22,29 @@ use uuid::Uuid;
 
 use crate::{AppContext, db, db::ProgramKind};
 
+/// A channel, VOD or series picture from a playlist (`tvg-logo`) or an Xtream
+/// panel (`stream_icon`, `cover`), kept only when it is an http(s) address.
+/// Some panels send `"["` or `[""]` instead, or wrap the address in a JSON
+/// array (`["https://…"]`); stored as is, those become a Primary image whose
+/// every request fails.
+pub fn picture_address(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    let address = if raw.starts_with('[') {
+        serde_json::from_str::<Vec<String>>(raw)
+            .ok()?
+            .into_iter()
+            .map(|s| {
+                s.trim()
+                    .to_string()
+            })
+            .find(|s| !s.is_empty())?
+    } else {
+        raw.to_string()
+    };
+    let lower = address.to_ascii_lowercase();
+    (lower.starts_with("http://") || lower.starts_with("https://")).then_some(address)
+}
+
 /// Lowercase, drop accents, keep letters and digits, and collapse everything
 /// else into single spaces, so "CNN HD" and "cnn-hd" compare equal, and so do
 /// "Canal Película" and "CANAL PELICULA".
@@ -510,6 +533,78 @@ pub fn parse_program_kind(category: &str) -> Option<ProgramKind> {
                 .any(|t| lower.contains(t))
         })
         .map(|(_, kind)| kind.clone())
+}
+
+#[cfg(test)]
+mod picture_address_tests {
+    use super::picture_address;
+
+    #[test]
+    fn keeps_only_web_addresses() {
+        assert_eq!(
+            picture_address(" https://logos.example/1.png "),
+            Some("https://logos.example/1.png".into())
+        );
+        assert_eq!(
+            picture_address("http://logos.example/1.png"),
+            Some("http://logos.example/1.png".into())
+        );
+        assert_eq!(
+            picture_address(r#"["https://logos.example/2.png"]"#),
+            Some("https://logos.example/2.png".into())
+        );
+        for junk in [
+            "[",
+            r#"[""]"#,
+            "[]",
+            "",
+            "null",
+            "logo.png",
+            "ftp://logos.example/3.png",
+        ] {
+            assert_eq!(picture_address(junk), None, "{junk:?}");
+        }
+    }
+    #[tokio::test]
+    async fn the_migration_drops_pictures_stored_as_brackets() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        let mut channel = crate::db::Media {
+            title: "Ch 1".into(),
+            kind: crate::db::MediaKind::TvChannel,
+            ..Default::default()
+        };
+        channel.set_image(crate::db::ImageKind::Primary, "[".into());
+        let mut other = crate::db::Media {
+            title: "Ch 2".into(),
+            kind: crate::db::MediaKind::TvChannel,
+            ..Default::default()
+        };
+        other.set_image(
+            crate::db::ImageKind::Primary,
+            "https://logos.example/2.png".into(),
+        );
+        crate::db::Media::upsert(db, &[channel, other])
+            .await
+            .unwrap();
+
+        sqlx::raw_sql(include_str!(
+            "../../migrations/202612110002_drop_bracket_pictures.sql"
+        ))
+        .execute(db)
+        .await
+        .unwrap();
+
+        let paths: Vec<String> = sqlx::query_scalar("SELECT path FROM media_images")
+            .fetch_all(db)
+            .await
+            .unwrap();
+        assert_eq!(paths, ["https://logos.example/2.png"]);
+    }
 }
 
 #[cfg(test)]
