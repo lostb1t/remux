@@ -574,8 +574,13 @@ fn db_media_to_item_inner(
         is_movie: (media.kind == db::MediaKind::Movie
             || matches!(media.program_kind, Some(db::ProgramKind::Movie)))
         .then_some(true),
-        is_series: matches!(media.program_kind, Some(db::ProgramKind::Series))
-            .then_some(true),
+        // Jellyfin also counts a programme with an episode number as a series.
+        is_series: (matches!(media.program_kind, Some(db::ProgramKind::Series))
+            || (media.kind == db::MediaKind::TvProgram
+                && media
+                    .idx
+                    .is_some()))
+        .then_some(true),
         is_news: media
             .program_kind
             .as_ref()
@@ -1611,5 +1616,22 @@ mod programme_mark_tests {
         };
         let item = db_media_to_item(media, false, &db::Translations::none());
         assert_eq!(item.is_live, None);
+    }
+
+    #[test]
+    fn a_programme_with_an_episode_number_is_a_series() {
+        let media = db::Media {
+            kind: db::MediaKind::TvProgram,
+            title: "A Drama".into(),
+            parent_idx: Some(2),
+            idx: Some(5),
+            ..Default::default()
+        };
+        let item = db_media_to_item(media, false, &db::Translations::none());
+        assert_eq!(
+            (item.parent_index_number, item.index_number, item.is_series),
+            (Some(2), Some(5), Some(true))
+        );
+        assert_eq!(programme(&[]).is_series, None);
     }
 }

@@ -26,6 +26,10 @@ pub struct EpgProgram {
     pub new: bool,
     /// `<premiere>`: a premiere, empty or with words about it.
     pub premiere: bool,
+    /// Season from `<episode-num system="xmltv_ns">`, counted from 1.
+    pub season: Option<i64>,
+    /// Episode from `<episode-num system="xmltv_ns">`, counted from 1.
+    pub episode: Option<i64>,
 }
 
 impl EpgProgram {
@@ -89,6 +93,7 @@ pub fn parse_xmltv<R: std::io::BufRead, F: FnMut(XmltvItem)>(
     let mut in_title = false;
     let mut in_desc = false;
     let mut in_category = false;
+    let mut in_xmltv_ns = false;
     let mut buf = Vec::new();
     let mut total = 0usize;
     let mut with_kind = 0usize;
@@ -154,6 +159,19 @@ pub fn parse_xmltv<R: std::io::BufRead, F: FnMut(XmltvItem)>(
                         in_category = true;
                     }
                 }
+                b"episode-num" => {
+                    in_xmltv_ns = current.is_some()
+                        && e.attributes()
+                            .flatten()
+                            .any(|a| {
+                                a.key
+                                    .as_ref()
+                                    == b"system"
+                                    && a.value
+                                        .as_ref()
+                                        == b"xmltv_ns"
+                            });
+                }
                 name => {
                     if let Some(ref mut prog) = current {
                         prog.mark(name);
@@ -174,7 +192,11 @@ pub fn parse_xmltv<R: std::io::BufRead, F: FnMut(XmltvItem)>(
                         .unescape()
                         .unwrap_or_default()
                         .into_owned();
-                    if in_title {
+                    if in_xmltv_ns {
+                        let (season, episode) = parse_xmltv_ns(&text);
+                        prog.season = season;
+                        prog.episode = episode;
+                    } else if in_title {
                         prog.title = text;
                     } else if in_desc {
                         prog.description = Some(text);
@@ -206,6 +228,7 @@ pub fn parse_xmltv<R: std::io::BufRead, F: FnMut(XmltvItem)>(
                 b"title" => in_title = false,
                 b"desc" => in_desc = false,
                 b"category" => in_category = false,
+                b"episode-num" => in_xmltv_ns = false,
                 b"programme" => {
                     if let Some(prog) = current.take() {
                         if !prog
@@ -271,6 +294,33 @@ pub fn parse_xmltv<R: std::io::BufRead, F: FnMut(XmltvItem)>(
 
     debug!(total, with_program_kind = with_kind, "xmltv parse complete");
     Ok(())
+}
+
+/// Season and episode from an `xmltv_ns` episode number, `season.episode.part`
+/// counted from 0, each part optionally `n/total`: "1.4.0/1" is season 2,
+/// episode 5. Read as Jellyfin's XMLTV reader does; an empty or unreadable
+/// part is left out.
+fn parse_xmltv_ns(value: &str) -> (Option<i64>, Option<i64>) {
+    let value: String = value
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    let mut parts = value.split('.');
+    let mut number = || {
+        parts
+            .next()
+            .and_then(|part| {
+                part.split('/')
+                    .next()?
+                    .parse::<i64>()
+                    .ok()
+            })
+            .filter(|n| *n >= 0)
+            .map(|n| n + 1)
+    };
+    let season = number();
+    let episode = number();
+    (season, episode)
 }
 
 /// Parse XMLTV datetime format: `20240101120000 +0000` or `20240101120000`,
@@ -375,6 +425,32 @@ mod tests {
         );
         assert_eq!(programmes[0].program_kind, Some(ProgramKind::Sports));
         assert_eq!(programmes[2].title, "Pilot");
+    }
+
+    #[test]
+    fn reads_season_and_episode_from_xmltv_ns() {
+        let xml = r#"<?xml version="1.0"?><tv>
+<programme start="20261210180000 +0000" channel="drama.example"><title>A Drama</title><episode-num system="onscreen">S02E05</episode-num><episode-num system="xmltv_ns">1 . 4 . 0/1</episode-num></programme>
+<programme start="20261210190000 +0000" channel="drama.example"><title>A Daily Show</title><episode-num system="xmltv_ns">.26/100.</episode-num></programme>
+<programme start="20261210200000 +0000" channel="drama.example"><title>A Film</title><episode-num system="dd_progid">MV0001.0000</episode-num></programme>
+</tv>"#;
+        let mut programmes = Vec::new();
+        parse_xmltv(xml.as_bytes(), |item| {
+            if let XmltvItem::Programme(p) = item {
+                programmes.push(p);
+            }
+        })
+        .unwrap();
+
+        let numbers: Vec<_> = programmes
+            .iter()
+            .map(|p| (p.season, p.episode))
+            .collect();
+        assert_eq!(
+            numbers,
+            [(Some(2), Some(5)), (None, Some(27)), (None, None)]
+        );
+        assert_eq!(programmes[0].title, "A Drama");
     }
 
     fn dt(s: &str) -> NaiveDateTime {
