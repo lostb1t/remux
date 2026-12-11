@@ -1741,6 +1741,8 @@ pub struct MediaFilter {
     pub index_number: Option<i64>,
     pub parent_index_number: Option<i64>,
     pub has_trailer: Option<bool>,
+    /// GetItemsQuery.series_status: a series whose status is ANY of these
+    pub series_status: Option<Vec<MediaStatus>>,
     /// GetItemsQuery.tags — item must have ANY of these tags
     pub tags: Option<Vec<String>>,
     /// From user policy — item must have NONE of these tags
@@ -5816,6 +5818,17 @@ impl Media {
                     .push_bind(idx);
             }
 
+            if let Some(statuses) = &filter.series_status {
+                if !statuses.is_empty() {
+                    qb.push(" AND media.status IN (");
+                    let mut sep = qb.separated(", ");
+                    for status in statuses {
+                        sep.push_bind(status.to_string());
+                    }
+                    qb.push(")");
+                }
+            }
+
             if let Some(true) = &filter.has_trailer {
                 qb.push(" AND json_array_length(trailers) > 0");
             }
@@ -8127,6 +8140,20 @@ impl Media {
                 index_number: filter.index_number,
                 parent_index_number: filter.parent_index_number,
                 has_trailer: filter.has_trailer,
+                series_status: filter
+                    .series_status
+                    .as_ref()
+                    .map(|statuses| {
+                        statuses
+                            .iter()
+                            .map(|status| match status {
+                                api::Status::Continuing => MediaStatus::Continuing,
+                                api::Status::Ended => MediaStatus::Ended,
+                                api::Status::Unreleased => MediaStatus::Unreleased,
+                                api::Status::Released => MediaStatus::Released,
+                            })
+                            .collect()
+                    }),
                 tags: filter
                     .tags
                     .clone(),
