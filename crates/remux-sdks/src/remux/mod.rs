@@ -719,6 +719,22 @@ pub enum SortMediaSourcesMode {
     AddonOrder,
 }
 
+/// How much of a series a catalog import stores up front. What is left out is
+/// fetched when the series is first opened, and a scheduled refresh leaves it
+/// alone until then (unless someone has state on the series).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CatalogSeriesEpisodes {
+    /// Every season and episode.
+    #[default]
+    All,
+    /// The series and its first season. The other seasons are stored when the
+    /// series is opened, or when one of their episodes is asked for.
+    FirstSeason,
+    /// The series alone. Its seasons are stored when it is opened.
+    None,
+}
+
 #[dto]
 pub struct ServerConfiguration {
     #[default(Some(false))]
@@ -780,6 +796,10 @@ pub struct ServerConfiguration {
     /// [`ServerConfiguration::series_cast_limit`].
     #[default(Some(Self::DEFAULT_SERIES_CAST_LIMIT))]
     pub series_cast_limit: Option<i64>,
+    /// How much of a series a catalog import stores up front (default: `all`).
+    /// See [`CatalogSeriesEpisodes`].
+    #[default(CatalogSeriesEpisodes::All)]
+    pub catalog_series_episodes: CatalogSeriesEpisodes,
     #[default(Some(true))]
     pub p2p_enabled: Option<bool>,
     #[default(Some(0_i64))]
@@ -9959,6 +9979,24 @@ mod tests {
             normalize_next_up_date_cutoff("not-a-date").unwrap_err(),
             "nextUpDateCutoff must be RFC3339, YYYY-MM-DD, or YYYY-MM-DD HH:MM:SS"
         );
+    }
+
+    #[test]
+    fn catalog_series_episodes_defaults_to_all_and_reads_snake_case() {
+        assert_eq!(
+            ServerConfiguration::default().catalog_series_episodes,
+            CatalogSeriesEpisodes::All
+        );
+        for (text, mode) in [
+            ("all", CatalogSeriesEpisodes::All),
+            ("first_season", CatalogSeriesEpisodes::FirstSeason),
+            ("none", CatalogSeriesEpisodes::None),
+        ] {
+            let parsed: CatalogSeriesEpisodes =
+                serde_json::from_str(&format!("\"{text}\"")).unwrap();
+            assert_eq!(parsed, mode);
+            assert_eq!(serde_json::to_string(&mode).unwrap(), format!("\"{text}\""));
+        }
     }
 
     #[test]
