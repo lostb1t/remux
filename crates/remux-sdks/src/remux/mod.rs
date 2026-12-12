@@ -4723,6 +4723,11 @@ pub enum FilterRule {
     /// the client picks another sort. Every field has a default, so
     /// `{"field": "for_you", "dimension": "director"}` is a full rule.
     /// Without a requesting user nothing matches.
+    ///
+    /// With `fill_with_genres` (`mixed` mode only, off by default) a row
+    /// the person matches leave shorter than `limit` is topped up with
+    /// titles that share the user's strongest genres, rated and ranked the
+    /// same way. They always come after every person match.
     ForYou {
         #[serde(default)]
         dimension: ForYouDimension,
@@ -4748,6 +4753,11 @@ pub enum FilterRule {
         /// How many of the best matches to keep; 0 keeps them all.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<u32>,
+        /// In `mixed` mode, fill the row up to `limit` with genre matches
+        /// (no person in common) when the person matches fall short. Off by
+        /// default.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fill_with_genres: Option<bool>,
     },
     /// One recommendation row per seed: titles like one thing the requesting
     /// user played lately, ranked the way `ForYou` ranks them. `seed` picks
@@ -4783,6 +4793,11 @@ pub enum FilterRule {
         /// How many of the best matches to keep; 0 keeps them all.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<u32>,
+        /// For `title`: when fewer than `limit` titles share `min_overlap`
+        /// attributes, fill the row up to `limit` with titles sharing at
+        /// least one, ranked after every full match. Off by default.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fill_with_partial_matches: Option<bool>,
     },
 }
 
@@ -11400,6 +11415,7 @@ mod tests {
                 max_share: None,
                 min_overlap: None,
                 limit: None,
+                fill_with_genres: None,
             })
             .is_per_user()
         );
@@ -11420,6 +11436,7 @@ mod tests {
                 max_share: None,
                 min_overlap: None,
                 limit: None,
+                fill_with_genres: None,
             }
         );
         let rule: FilterRule = serde_json::from_str(
@@ -11474,11 +11491,27 @@ mod tests {
                 window_days: None,
                 min_overlap: None,
                 limit: None,
+                fill_with_partial_matches: None,
             }
         );
         assert_eq!(
             serde_json::to_value(&rule).unwrap(),
             serde_json::json!({"field": "recent_seed", "seed": "actor", "index": 2, "name": "More with {seed}"})
+        );
+        let fill: FilterRule = serde_json::from_str(
+            r#"{"field":"recent_seed","fill_with_partial_matches":true}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            fill,
+            FilterRule::RecentSeed {
+                fill_with_partial_matches: Some(true),
+                ..
+            }
+        ));
+        assert_eq!(
+            serde_json::to_value(&fill).unwrap(),
+            serde_json::json!({"field": "recent_seed", "seed": "title", "fill_with_partial_matches": true})
         );
         let bare: FilterRule =
             serde_json::from_str(r#"{"field":"recent_seed"}"#).unwrap();
