@@ -100,6 +100,8 @@ pub struct ItemsQueryResultBuilder {
     /// Titles in the reader's language for raw items that have no stored
     /// translation (remote stubs).
     titles: HashMap<Uuid, String>,
+    /// The items are the channels of a channel collection.
+    channel_collection: bool,
 }
 
 impl ItemsQueryResultBuilder {
@@ -119,6 +121,7 @@ impl ItemsQueryResultBuilder {
             mixed_collection_type: None,
             fields: None,
             titles: HashMap::new(),
+            channel_collection: false,
         }
     }
 
@@ -138,6 +141,7 @@ impl ItemsQueryResultBuilder {
             mixed_collection_type: None,
             fields: None,
             titles: HashMap::new(),
+            channel_collection: false,
         }
     }
 
@@ -168,6 +172,13 @@ impl ItemsQueryResultBuilder {
 
     pub fn with_fields(mut self, fields: Option<Vec<api::ItemFields>>) -> Self {
         self.fields = fields;
+        self
+    }
+
+    /// Lists live TV channels the way a channel collection shows them
+    /// (`api::channel_for_collection`).
+    fn with_channel_collection(mut self, channel_collection: bool) -> Self {
+        self.channel_collection = channel_collection;
         self
     }
 
@@ -229,6 +240,9 @@ impl ItemsQueryResultBuilder {
             }
         };
         for item in &mut items {
+            if self.channel_collection {
+                api::channel_for_collection(item);
+            }
             if item.collection_type == Some(api::CollectionType::Mixed) {
                 item.collection_type = self
                     .mixed_collection_type
@@ -1206,9 +1220,15 @@ pub async fn get_items(
                         // A library of episodes is listed whatever item types
                         // the client asks for: a client browsing it as a TV
                         // library asks for series, which would leave it empty.
-                        if parent.collection_media_kind
-                            == Some(db::CollectionMediaKind::Episode)
-                        {
+                        // A channel collection likewise lists its channels
+                        // for a client that asks for movies or series.
+                        if matches!(
+                            parent.collection_media_kind,
+                            Some(
+                                db::CollectionMediaKind::Episode
+                                    | db::CollectionMediaKind::TvChannel
+                            )
+                        ) {
                             collection_types
                         } else {
                             vec![]
@@ -1305,6 +1325,10 @@ pub async fn get_items(
             .with_fields(
                 q.fields
                     .clone(),
+            )
+            .with_channel_collection(
+                parent.collection_media_kind
+                    == Some(db::CollectionMediaKind::TvChannel),
             ));
         }
 
@@ -3870,6 +3894,7 @@ fn parse_collection_type(s: &str) -> Option<db::CollectionMediaKind> {
         "music" => Some(db::CollectionMediaKind::Music),
         "collections" => Some(db::CollectionMediaKind::Collection),
         "playlists" => Some(db::CollectionMediaKind::Playlist),
+        "livetv" => Some(db::CollectionMediaKind::TvChannel),
         _ => None,
     }
 }
