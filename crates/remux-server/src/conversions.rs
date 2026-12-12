@@ -649,6 +649,24 @@ pub fn stremio_subtitle_to_subtitle_info(sub: &stremio::Subtitle) -> SubtitleInf
     }
 }
 
+/// Whether a subtitle path/filename names an image format (PGS/VobSub
+/// bitstreams) rather than text. `.sub` is deliberately not listed:
+/// it is ambiguous (MicroDVD text vs VobSub), and the text side is
+/// handled (as far as parsing allows) by the text paths.
+pub(crate) fn path_looks_like_image_subtitle(path: &str) -> bool {
+    // Query/fragment suffixes on CDN URLs must not hide the extension.
+    let bare = path
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(path);
+    let ext = bare
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    bare.contains('.') && matches!(ext.as_str(), "sup" | "pgs" | "idx")
+}
+
 pub fn subtitle_to_media_stream(sub: &SubtitleInfo) -> api::MediaStream {
     let path_hint = match &sub.url {
         Some(StreamDescriptor::Http { url, .. }) => url.as_str(),
@@ -662,8 +680,18 @@ pub fn subtitle_to_media_stream(sub: &SubtitleInfo) -> api::MediaStream {
         Some(StreamDescriptor::Opendal { path, .. }) => path.as_str(),
         _ => "",
     };
-    let lc = path_hint.to_ascii_lowercase();
-    let codec = if lc.ends_with(".vtt") {
+    let lc = path_hint
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(path_hint)
+        .to_ascii_lowercase();
+    // Image hints must not fall through to the webvtt default: the
+    // codec label drives delivery decisions (image subs can only be
+    // burned in, never extracted to text or sliced into renditions),
+    // and a .sup labelled webvtt would be advertised as text it is not.
+    let codec = if path_looks_like_image_subtitle(path_hint) {
+        "pgssub"
+    } else if lc.ends_with(".vtt") {
         "webvtt"
     } else if lc.ends_with(".srt") {
         "subrip"
@@ -705,7 +733,7 @@ pub fn subtitle_to_media_stream(sub: &SubtitleInfo) -> api::MediaStream {
         is_forced: sub.is_forced,
         is_hearing_impaired: sub.is_hi,
         is_external: true,
-        is_text_subtitle_stream: true,
+        is_text_subtitle_stream: codec != "pgssub",
         supports_external_stream: true,
         delivery_method: Some(api::SubtitleDeliveryMethod::External),
         is_external_url: Some(false),
@@ -725,6 +753,18 @@ pub fn subtitle_to_media_stream(sub: &SubtitleInfo) -> api::MediaStream {
 //
 // Jellyfin-web fetches subtitles as either JSON TrackEvents (Stream.js)
 // or WebVTT (Stream.vtt).  We extract to SRT via ffmpeg and convert.
+
+/// One subtitle cue on the source timeline, milliseconds from the
+/// start of the media. Segmented WebVTT rendition segments are
+/// sliced from a track parsed into these once per playback session,
+/// so serving a segment is a scan plus a string build — no
+/// per-segment ffmpeg work (see `api/subtitles.rs`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubtitleCue {
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub text: String,
+}
 
 /// Convert SRT to WebVTT. Existing VTT is retained with its timestamps normalized.
 pub fn srt_to_vtt(input: &str) -> String {

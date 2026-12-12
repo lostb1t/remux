@@ -1,6 +1,6 @@
 use remux_sdks::remux::{
-    AudioCodec, DeviceProfile, DlnaProfileType, TranscodeReasons, TranscodingProfile,
-    TranscodingProtocol, VideoCodec, VideoContainer,
+    AudioCodec, DeviceProfile, DlnaProfileType, MediaSourceInfo, TranscodeReasons,
+    TranscodingProfile, TranscodingProtocol, VideoCodec, VideoContainer,
 };
 use std::{
     path::PathBuf,
@@ -189,6 +189,51 @@ pub(crate) fn client_wants_hevc_in_ts(profile: &DeviceProfile) -> bool {
     lists_hevc(true) && !lists_hevc(false)
 }
 
+/// Where a subtitle rendition's cues come from. Both variants are
+/// resolved to bytes by the rendition segment handler and parsed
+/// once per session (`SubtitleRendition::cues`); neither needs a
+/// running ffmpeg, which is what makes renditions independent of
+/// the A/V transcode's lifecycle (seek restarts included).
+#[derive(Clone)]
+pub enum SubtitleRenditionSource {
+    /// An embedded track in the session's input. `stream_index` is
+    /// its index in the probe, the extraction cache's key.
+    Embedded { stream_index: i64 },
+    /// An external track fetched through the stream layer: an
+    /// add-on sidecar route resolved at session creation, or a
+    /// probe-external/local sidecar descriptor.
+    External(crate::stream::StreamDescriptor),
+}
+
+/// One text subtitle track offered as an HLS subtitle rendition
+/// (`EXT-X-MEDIA:TYPE=SUBTITLES`) on a transcode session. Built at
+/// session creation from the probe and the device's sidecar routes;
+/// the list order is the rendition order in the master playlist and
+/// the ordinal used in rendition URLs.
+pub struct SubtitleRendition {
+    /// Client-facing stream index, matching the track the client
+    /// selected by index (for `DEFAULT` marking and selection updates).
+    pub stream_index: i32,
+    pub language: Option<String>,
+    pub title: String,
+    pub is_forced: bool,
+    pub source: SubtitleRenditionSource,
+    /// Cues parsed on first use and kept for the session's life:
+    /// a track is ~10³ cues, and segment serving is then a scan and
+    /// a string build with no per-segment I/O beyond the first.
+    pub cues: tokio::sync::OnceCell<Arc<Vec<crate::conversions::SubtitleCue>>>,
+    /// When the last cue load failed. Failures retry at most every
+    /// 30s per rendition, so a dead upstream turns segment requests
+    /// into one attempt per window instead of a serial retry queue
+    /// (extraction and external fetches are the expensive attempts).
+    pub cues_failed_at: tokio::sync::Mutex<Option<std::time::Instant>>,
+    /// Serialises cue loads for this rendition: concurrent segment
+    /// requests for the same track share one load attempt instead
+    /// of stampeding the upstream (extraction is already
+    /// single-flight downstream; external fetches are not).
+    pub cues_load_lock: tokio::sync::Mutex<()>,
+}
+
 pub struct TranscodeSession {
     pub id: String,
     /// The user whose request created this transcode.
@@ -222,6 +267,44 @@ pub struct TranscodeSession {
     pub input_is_hls: bool,
     pub subtitle_stream_index: Option<i32>,
     pub burn_subtitle: bool,
+    /// Text tracks offered as HLS subtitle renditions (see
+    /// `SubtitleRendition`). Empty unless renditions apply to this
+    /// session (see `api::hls::subtitle_renditions_for`); burned-in
+    /// and live sessions never carry any.
+    pub subtitle_renditions: Vec<Arc<SubtitleRendition>>,
+    /// Client index of the rendition marked `DEFAULT=YES` in the
+    /// master playlist. Like Jellyfin, only set when the delivery
+    /// method negotiated was `Hls`; manifest-triggered renditions
+    /// are all `DEFAULT=NO` and the player picks.
+    pub subtitle_rendition_default: Option<i32>,
+    /// Probe snapshot embedded renditions extract from, kept only
+    /// when renditions are present so their cues can be loaded
+    /// lazily without re-resolving the media mid-session.
+    pub subtitle_probe: Option<Arc<MediaSourceInfo>>,
+    /// Whether rendition snapshot building ran for this session,
+    /// even if it produced no renditions (no eligible tracks). The
+    /// reuse path rebuilds a session without renditions only when
+    /// this is false — otherwise a source that can never gain
+    /// renditions (extraction gated off, no external routes) would
+    /// be torn down and recreated on every master refetch.
+    pub subtitle_renditions_attempted: bool,
+    /// Probed `X-TIMESTAMP-MAP` offsets for subtitle rendition
+    /// segments, keyed by (run start seconds, video segment index):
+    /// the map value depends on where the current ffmpeg run's
+    /// timestamps actually start, which a seek restart changes.
+    /// Short critical sections only; never held across an await.
+    pub subtitle_offset_cache:
+        Arc<std::sync::Mutex<std::collections::HashMap<(i64, i64), i64>>>,
+    /// Serialises timestamp-map probes for this session so a burst
+    /// of rendition segment requests (one per track) shares one
+    /// ffprobe spawn per window instead of stampeding.
+    pub subtitle_probe_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Parsed ffmpeg playlist entries `(segment index, cumulative
+    /// start ms)` keyed by the playlist file's (len, mtime): the
+    /// file only grows append-only within a run, so a changed
+    /// stamp is also the invalidation signal.
+    pub subtitle_playlist_cache:
+        Arc<std::sync::Mutex<Option<(u64, u64, Vec<(i64, i64)>)>>>,
     pub segment_length: u32,
     pub transcode_reasons: TranscodeReasons,
     /// Kill channel and done notifier for the ffmpeg subprocess.
@@ -328,6 +411,15 @@ impl TranscodeSession {
             input_is_hls: false,
             subtitle_stream_index,
             burn_subtitle,
+            subtitle_renditions: Vec::new(),
+            subtitle_rendition_default: None,
+            subtitle_probe: None,
+            subtitle_renditions_attempted: false,
+            subtitle_offset_cache: Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
+            subtitle_probe_lock: Arc::new(tokio::sync::Mutex::new(())),
+            subtitle_playlist_cache: Arc::new(std::sync::Mutex::new(None)),
             segment_length,
             transcode_reasons,
             kill_tx: None,
