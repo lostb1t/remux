@@ -4863,6 +4863,29 @@ impl Media {
         Ok(out)
     }
 
+    /// Which of `ids` are stored media rows. Remote search results that
+    /// aren't stored are stubs, held only in memory.
+    pub async fn stored_ids(db: &SqlitePool, ids: &[Uuid]) -> Result<HashSet<Uuid>> {
+        let mut out = HashSet::new();
+        for chunk in ids.chunks(SQLITE_VAR_LIMIT) {
+            let mut qb = sqlx::QueryBuilder::new("SELECT id FROM media WHERE id IN (");
+            let mut sep = qb.separated(", ");
+            for id in chunk {
+                sep.push_bind(id);
+            }
+            qb.push(")");
+            let rows: Vec<(Uuid,)> = qb
+                .build_query_as()
+                .fetch_all(db)
+                .await?;
+            out.extend(
+                rows.into_iter()
+                    .map(|(id,)| id),
+            );
+        }
+        Ok(out)
+    }
+
     /// Drops empty containers from `records` in place — the `exclude_childless`
     /// branch of `get_by_filter_inner`, pulled into its own boxed async fn.
     ///

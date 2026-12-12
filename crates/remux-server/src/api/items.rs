@@ -701,20 +701,43 @@ pub async fn get_items(
                         )
                         .await
                         .with_titles(titles);
+                        // A result that isn't stored was never added, so it
+                        // has no date added. Its in-memory row is dated with
+                        // the request time, new on every search, which sorts it
+                        // ahead of every stored title by date added.
+                        let ids: Vec<Uuid> = results
+                            .iter()
+                            .map(|m| m.id)
+                            .collect();
+                        let stored = db::Media::stored_ids(
+                            &state
+                                .ctx
+                                .db,
+                            &ids,
+                        )
+                        .await
+                        .unwrap_or_else(|e| {
+                            warn!(error = %e, "get_items: stored search results lookup failed");
+                            ids.iter()
+                                .copied()
+                                .collect()
+                        });
                         let items: Vec<_> = results
                             .into_iter()
                             .map(|m| {
                                 let server_title = m
                                     .title
                                     .clone();
-                                (
-                                    api::db_media_to_item(
-                                        m,
-                                        hide_sources,
-                                        &translations,
-                                    ),
-                                    server_title,
-                                )
+                                let is_stored = stored.contains(&m.id);
+                                let mut item = api::db_media_to_item(
+                                    m,
+                                    hide_sources,
+                                    &translations,
+                                );
+                                if !is_stored {
+                                    item.date_created = None;
+                                }
+                                (item, server_title)
                             })
                             .filter(|(item, _)| {
                                 q.media_types
@@ -12470,5 +12493,138 @@ mod tests {
         // A sort the user picked wins.
         assert_eq!(names("DateCreated,SortName").await, ["Alpha", "Zulu"]);
         assert_eq!(names("PremiereDate,SortName").await, ["Alpha", "Zulu"]);
+    }
+}
+
+#[cfg(test)]
+mod remote_search_date_tests {
+    use crate::{
+        AppContext,
+        addons::{AddonCapabilities, AddonPresetRef, AddonRuntime, SearchAddon},
+        db,
+        integration_test::{auth_header_with_token, authenticated_server, seed_movie},
+    };
+    use async_trait::async_trait;
+    use http::HeaderValue;
+    use std::sync::Arc;
+
+    /// Answers every movie search with `hits`.
+    struct FixedSearch {
+        hits: Vec<db::Media>,
+    }
+
+    #[async_trait]
+    impl SearchAddon for FixedSearch {
+        async fn search_supports(&self, kind: &db::MediaKind) -> bool {
+            *kind == db::MediaKind::Movie
+        }
+        async fn search(
+            &self,
+            _kind: &db::MediaKind,
+            _query: &str,
+            _limit: usize,
+            _ctx: &AppContext,
+        ) -> anyhow::Result<Option<Vec<db::Media>>> {
+            Ok(Some(
+                self.hits
+                    .clone(),
+            ))
+        }
+    }
+
+    fn search_runtime(hits: Vec<db::Media>) -> AddonRuntime {
+        let now = chrono::Utc::now().naive_utc();
+        AddonRuntime {
+            row: crate::addons::Addon {
+                id: crate::common::get_uuid(),
+                name: "search".into(),
+                preset: AddonPresetRef {
+                    kind: "scripted".into(),
+                    config: serde_json::Value::Null.into(),
+                },
+                resources: vec![crate::sdks::stremio::ResourceType::Search],
+                types: None,
+                enabled: true,
+                priority: 0,
+                created_at: now,
+                updated_at: now,
+                system: false,
+                is_default: true,
+                http_redirect_stream: false,
+                subtitle_extraction: false,
+                probe_on_scan: false,
+                service_filter: vec![],
+            },
+            caps: AddonCapabilities {
+                search: Some(Arc::new(FixedSearch { hits })),
+                ..Default::default()
+            },
+        }
+    }
+
+    /// A remote result that isn't stored was never added, so it has no date
+    /// added. It used to carry the time of the request, new on every search,
+    /// which sorted it ahead of every stored title by date added. A stored
+    /// result keeps its own date.
+    #[tokio::test]
+    async fn remote_search_stubs_have_no_date_added() {
+        let (server, guard, token) = authenticated_server().await;
+        let ctx = &guard.0;
+        let auth = HeaderValue::from_str(&auth_header_with_token(&token)).unwrap();
+        let stored = seed_movie(ctx).await;
+        sqlx::query("UPDATE media SET created_at = '2020-01-02 03:04:05' WHERE id = ?")
+            .bind(stored.id)
+            .execute(&ctx.db)
+            .await
+            .unwrap();
+        let remote_copy = db::Media {
+            id: uuid::Uuid::new_v4(),
+            title: stored
+                .title
+                .clone(),
+            kind: db::MediaKind::Movie,
+            external_ids: stored
+                .external_ids
+                .clone(),
+            ..Default::default()
+        };
+        let stub = db::Media {
+            id: uuid::Uuid::new_v4(),
+            title: "Heat Wave".into(),
+            kind: db::MediaKind::Movie,
+            external_ids: db::ExternalIds {
+                imdb: db::NonEmptyString::try_new("tt0000002".to_string()).ok(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        ctx.addons
+            .replace_runtimes_for_test(vec![search_runtime(vec![remote_copy, stub])]);
+
+        let resp: serde_json::Value = server
+            .get("/items")
+            .add_header(http::header::AUTHORIZATION, auth)
+            .add_query_param("searchTerm", "heat")
+            .add_query_param("IncludeItemTypes", "Movie")
+            .add_query_param("Recursive", "true")
+            .add_query_param("Fields", "DateCreated")
+            .await
+            .json();
+        let items = resp["Items"]
+            .as_array()
+            .unwrap();
+        let date_of = |name: &str| {
+            items
+                .iter()
+                .find(|i| i["Name"] == name)
+                .unwrap_or_else(|| panic!("{name} not listed: {resp}"))["DateCreated"]
+                .clone()
+        };
+        assert_eq!(date_of("Heat"), "2020-01-02T03:04:05.000Z");
+        assert!(
+            date_of("Heat Wave").is_null(),
+            "a stub has no date added, got {}",
+            date_of("Heat Wave")
+        );
     }
 }
