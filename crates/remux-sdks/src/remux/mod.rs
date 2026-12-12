@@ -4758,7 +4758,10 @@ pub enum FilterRule {
     ///   directors and creators, writers and studios, each weighted by rarity.
     /// - `genre`, `actor`, `director`, `writer`, `studio`: the `index`th
     ///   strongest attribute of that dimension in the user's recent plays (as
-    ///   `ForYou` weighs them). A title matches when it has it.
+    ///   `ForYou` weighs them). A title matches when it has it. With
+    ///   `of_title`, the seed is instead the `index`th of that dimension on
+    ///   the `of_title`th most recent distinct play, in billing order (e.g.
+    ///   "More with {seed}" next to "Because you watched {seed}").
     ///
     /// Only plays of the kinds the collection lists count. `name`, when set,
     /// is the collection's name for the requesting user, with `{seed}`
@@ -4770,6 +4773,10 @@ pub enum FilterRule {
         /// Which seed, from 1.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         index: Option<u32>,
+        /// For an attribute seed: take it from this recent play (from 1, as
+        /// `title` counts them) rather than from the user's whole taste.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        of_title: Option<u32>,
         /// The collection's name for the requesting user; `{seed}` is
         /// replaced by the seed's name.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -11460,6 +11467,27 @@ mod tests {
     }
 
     #[test]
+    fn recent_seed_rule_round_trips_of_title() {
+        let json = serde_json::json!({
+            "field": "recent_seed",
+            "seed": "director",
+            "of_title": 3,
+            "name": "More from {seed}"
+        });
+        let rule: FilterRule = serde_json::from_value(json.clone()).unwrap();
+        assert!(matches!(
+            rule,
+            FilterRule::RecentSeed {
+                seed: RecentSeedKind::Director,
+                index: None,
+                of_title: Some(3),
+                ..
+            }
+        ));
+        assert_eq!(serde_json::to_value(&rule).unwrap(), json);
+    }
+
+    #[test]
     fn recent_seed_rule_round_trips_and_is_per_user() {
         let rule: FilterRule = serde_json::from_str(
             r#"{"field":"recent_seed","seed":"actor","index":2,"name":"More with {seed}"}"#,
@@ -11470,6 +11498,7 @@ mod tests {
             FilterRule::RecentSeed {
                 seed: RecentSeedKind::Actor,
                 index: Some(2),
+                of_title: None,
                 name: Some("More with {seed}".into()),
                 window_days: None,
                 min_overlap: None,
