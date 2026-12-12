@@ -1572,11 +1572,9 @@ async fn scan_addon(
                 continue;
             }
 
-            let entry_rel = entry
-                .path()
-                .to_string();
+            let entry_rel = entry.path();
             let path = if path_prefix.is_empty() {
-                entry_rel.clone()
+                entry_rel.to_string()
             } else {
                 format!(
                     "{}/{}",
@@ -1584,10 +1582,8 @@ async fn scan_addon(
                     entry_rel.trim_start_matches('/')
                 )
             };
-            let name = entry
-                .name()
-                .to_string();
-            let ext = std::path::Path::new(&name)
+            let name = entry.name();
+            let ext = std::path::Path::new(name)
                 .extension()
                 .and_then(|e| e.to_str())
                 .unwrap_or("")
@@ -1599,7 +1595,7 @@ async fn scan_addon(
                 pending_subs.push(PendingSub {
                     dir: parent_dir(&path),
                     path,
-                    name,
+                    name: name.to_string(),
                 });
                 continue;
             }
@@ -1650,15 +1646,12 @@ async fn scan_addon(
                 "-extra",
                 "-other",
             ];
-            let path_components: Vec<&str> = entry_rel
+            let dir_part = entry_rel
                 .trim_end_matches('/')
+                .rsplit_once('/')
+                .map_or("", |(dir, _)| dir);
+            if dir_part
                 .split('/')
-                .collect();
-            let dir_components = path_components
-                .len()
-                .saturating_sub(1);
-            if path_components[..dir_components]
-                .iter()
                 .any(|c| {
                     let normalized = c.trim_matches(|ch: char| {
                         ch == '.' || ch == '[' || ch == ']' || ch.is_whitespace()
@@ -1671,7 +1664,7 @@ async fn scan_addon(
                 debug!(path, "opendal: skipping file in special-feature subdir");
                 continue;
             }
-            let stem = std::path::Path::new(&name)
+            let stem = std::path::Path::new(name)
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or("");
@@ -1689,7 +1682,7 @@ async fn scan_addon(
                 continue;
             }
 
-            if is_other_kind(media_kind, &name) {
+            if is_other_kind(media_kind, name) {
                 debug!(path, kind = %media_kind, "opendal: video is not of this addon's kind, skipping");
                 continue;
             }
@@ -1698,7 +1691,7 @@ async fn scan_addon(
 
             let stored_path: String = if ext == "strm" {
                 match operator
-                    .read(&entry_rel)
+                    .read(entry_rel)
                     .await
                 {
                     Ok(buf) => {
@@ -1720,10 +1713,10 @@ async fn scan_addon(
                 path.clone()
             };
 
-            let stem = std::path::Path::new(&name)
+            let stem = std::path::Path::new(name)
                 .file_stem()
                 .and_then(|s| s.to_str())
-                .unwrap_or(&name)
+                .unwrap_or(name)
                 .to_string();
 
             let jellyfin_ids = db::ExternalIds::from_path(&path);
@@ -1776,8 +1769,15 @@ async fn scan_addon(
                                 .map(|y| y as i64);
                             (t.to_string(), year)
                         }
-                        None if path_components.len() >= 2 => {
-                            let series_dir = path_components[0];
+                        None if entry_rel
+                            .trim_end_matches('/')
+                            .contains('/') =>
+                        {
+                            let series_dir = entry_rel
+                                .trim_end_matches('/')
+                                .split('/')
+                                .next()
+                                .unwrap_or(entry_rel);
                             let dir_parsed = HUNCH.run(series_dir);
                             let title = dir_parsed
                                 .title()
@@ -1961,7 +1961,7 @@ async fn scan_addon(
             .bind(addon.id)
             .bind(media_kind.as_ref())
             .bind(&stored_path)
-            .bind(&name)
+            .bind(name)
             .bind(title.as_deref())
             .bind(imdb_id.as_deref())
             .bind(season)
