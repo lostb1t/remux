@@ -487,4 +487,32 @@ mod tests {
             Some("2026-12-01T12:11:02.000Z")
         );
     }
+
+    #[tokio::test]
+    async fn the_guide_refreshes_every_day_by_default() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let triggers = api::db::TaskTrigger::get_by_task_id(
+            &guard
+                .0
+                .db,
+            "RefreshIptv",
+        )
+        .await
+        .unwrap();
+
+        let infos: Vec<_> = triggers
+            .iter()
+            .map(db_trigger_to_jellyfin)
+            .collect();
+        assert_eq!(infos.len(), 1);
+        assert_eq!(
+            infos[0]
+                .r#type
+                .as_deref(),
+            Some("IntervalTrigger")
+        );
+        assert_eq!(infos[0].interval_ticks, Some(24 * TICKS_PER_HOUR));
+    }
 }
