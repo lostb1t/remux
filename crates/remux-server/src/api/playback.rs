@@ -1571,6 +1571,416 @@ pub async fn videos_no_streams() -> impl IntoResponse {
     no_streams_response()
 }
 
+/// `filename` with its extension replaced by `ext` (or appended when it has none).
+fn with_extension(filename: String, ext: &str) -> String {
+    match filename.rfind('.') {
+        Some(dot) if dot > 0 && !filename[..dot].contains(['/', '\\']) => {
+            format!("{}.{}", &filename[..dot], ext)
+        }
+        _ => format!("{filename}.{ext}"),
+    }
+}
+
+/// Outcome of a download spool job, shared with the readers tailing
+/// it: `None` while it runs, then the result. Carrying the outcome —
+/// not a bare done bool — is what lets a reader tell a finished file
+/// from a truncating failure (see `tail_download_stream`).
+type SpoolOutcome = Option<std::result::Result<(), String>>;
+
+/// In-flight download spools by cache key: the temp file being written and
+/// a flag flipped when the job finishes (renamed into place on success,
+/// removed on failure). Readers tail the temp file while it fills.
+static DOWNLOAD_SPOOLS: std::sync::OnceLock<
+    std::sync::Mutex<
+        std::collections::HashMap<
+            String,
+            (std::path::PathBuf, tokio::sync::watch::Sender<SpoolOutcome>),
+        >,
+    >,
+> = std::sync::OnceLock::new();
+
+fn download_spools() -> &'static std::sync::Mutex<
+    std::collections::HashMap<
+        String,
+        (std::path::PathBuf, tokio::sync::watch::Sender<SpoolOutcome>),
+    >,
+> {
+    DOWNLOAD_SPOOLS
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Removes a spool's registry entry when the job task ends, however it
+/// ends, and reports failure if the job died before reporting its own
+/// outcome (panic, cancellation): without it a dead job would leave a
+/// flag that never flips and tailing readers hanging forever.
+struct SpoolGuard {
+    key: String,
+    tx: tokio::sync::watch::Sender<SpoolOutcome>,
+    reported: bool,
+}
+
+impl SpoolGuard {
+    fn finish(&mut self, outcome: std::result::Result<(), String>) {
+        let _ = self
+            .tx
+            .send(Some(outcome));
+        self.reported = true;
+    }
+}
+
+impl Drop for SpoolGuard {
+    fn drop(&mut self) {
+        if !self.reported {
+            let _ = self
+                .tx
+                .send(Some(Err(
+                    "download spool ended without a result".to_string()
+                )));
+        }
+        // Cleanup must not panic: a poisoned lock here would abort the
+        // unwind and leave the entry behind.
+        download_spools()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.key);
+    }
+}
+
+/// What serving a download found for its cache key.
+enum SpoolReady {
+    /// A completed spool is already on disk: serve it directly.
+    Completed,
+    /// A spool job is writing this temp file; tail it until the
+    /// outcome flips.
+    Running(
+        std::path::PathBuf,
+        tokio::sync::watch::Receiver<SpoolOutcome>,
+    ),
+}
+
+/// Start (or join) the spool job for a download cache key, returning
+/// how to serve it. The completed-file re-check and the spawn happen
+/// under the registry lock, so two requests racing the finish of a
+/// job cannot both conclude there is nothing to serve and start
+/// duplicate spools; spawning FFmpeg synchronously also lets a spawn
+/// failure fail the request (5xx) instead of answering 200 and then
+/// streaming an empty body.
+fn ensure_download_spool(
+    key: String,
+    params: crate::playback::engine::ProgressiveTranscodeParams,
+    temp_path: std::path::PathBuf,
+    final_path: std::path::PathBuf,
+) -> Result<SpoolReady> {
+    let (tx, rx) = tokio::sync::watch::channel(None);
+    {
+        let mut spools = download_spools()
+            .lock()
+            .unwrap();
+        if std::fs::metadata(&final_path)
+            .map(|m| m.len())
+            .unwrap_or(0)
+            > 0
+        {
+            return Ok(SpoolReady::Completed);
+        }
+        if let Some((running_path, running_tx)) = spools.get(&key) {
+            return Ok(SpoolReady::Running(
+                running_path.clone(),
+                running_tx.subscribe(),
+            ));
+        }
+        spools.insert(key.clone(), (temp_path.clone(), tx.clone()));
+        // Synchronous spawn under the lock (a process spawn, no await):
+        // the entry above already makes this job the one spool for the
+        // key, and a failure removes it again before propagating.
+        let child = match crate::playback::engine::spawn_progressive_spool(
+            params, &temp_path,
+        ) {
+            Ok(child) => child,
+            Err(e) => {
+                spools.remove(&key);
+                return Err(e.into());
+            }
+        };
+        let job_temp_path = temp_path.clone();
+        let job_final_path = final_path.clone();
+        let job_key = key.clone();
+        tokio::spawn(async move {
+            let mut guard = SpoolGuard {
+                key: job_key,
+                tx: tx.clone(),
+                reported: false,
+            };
+            let outcome =
+                crate::playback::engine::wait_progressive_spool(child, &job_temp_path)
+                    .await
+                    .map_err(|e| format!("{e:#}"));
+            // Publish before reporting: a reader that sees success
+            // must find the finished file already in place, and a
+            // reader that sees failure must not be handed it. (On
+            // failure the wait has already removed the temp file.)
+            let outcome = match outcome {
+                Ok(()) => {
+                    match tokio::fs::rename(&job_temp_path, &job_final_path).await {
+                        Ok(()) => Ok(()),
+                        Err(e) => {
+                            warn!("download spool rename failed: {e}");
+                            let _ = tokio::fs::remove_file(&job_temp_path).await;
+                            Err(format!("download spool rename failed: {e}"))
+                        }
+                    }
+                }
+                Err(message) => {
+                    warn!("download spool failed: {message}");
+                    Err(message)
+                }
+            };
+            guard.finish(outcome);
+        });
+    }
+    Ok(SpoolReady::Running(temp_path, rx))
+}
+
+/// Stream a spool temp file from the start while the job writes it,
+/// ending at the job's outcome, or at the finished file if the rename
+/// beat the reader's open. A failed job ends the stream with an error
+/// instead of a clean EOF, so hyper aborts the chunked response and
+/// the client does not save the partial file as a complete download.
+///
+/// No Range is honoured here: while the file is still growing its
+/// length is unknown, so a range response could not be made
+/// spec-valid (a satisfiable `Content-Range` needs the total, suffix
+/// ranges need the end, and a start past the eventual EOF is a 416,
+/// not an empty 206). A download still spooling answers 200 from byte
+/// 0 without `Accept-Ranges`; resumable ranges come from the
+/// completed file through the local-file path, which resolves them
+/// properly.
+fn tail_download_stream(
+    path: std::path::PathBuf,
+    fallback: Option<std::path::PathBuf>,
+    done: tokio::sync::watch::Receiver<SpoolOutcome>,
+) -> impl futures::Stream<Item = std::result::Result<bytes::Bytes, std::io::Error>> + Send
+{
+    struct TailState {
+        path: std::path::PathBuf,
+        fallback: Option<std::path::PathBuf>,
+        file: Option<tokio::fs::File>,
+        failure: Option<String>,
+        reported_failure: bool,
+        done: tokio::sync::watch::Receiver<SpoolOutcome>,
+    }
+    futures::stream::unfold(
+        TailState {
+            path,
+            fallback,
+            file: None,
+            failure: None,
+            reported_failure: false,
+            done,
+        },
+        |mut st| async move {
+            use tokio::io::AsyncReadExt;
+            loop {
+                let outcome: SpoolOutcome = (*st
+                    .done
+                    .borrow())
+                .clone();
+                if let Some(Err(message)) = &outcome
+                    && st
+                        .failure
+                        .is_none()
+                {
+                    st.failure = Some(message.clone());
+                }
+                if st
+                    .file
+                    .is_none()
+                {
+                    match tokio::fs::File::open(&st.path).await {
+                        Ok(f) => st.file = Some(f),
+                        Err(_) if outcome.is_none() => {
+                            tokio::time::sleep(std::time::Duration::from_millis(100))
+                                .await;
+                            continue;
+                        }
+                        Err(_) => match st
+                            .fallback
+                            .take()
+                        {
+                            Some(final_path) => {
+                                st.path = final_path;
+                                continue;
+                            }
+                            None => {
+                                // The job is over and neither file is
+                                // there to read: report the failure
+                                // once instead of an empty clean EOF.
+                                if st
+                                    .failure
+                                    .is_some()
+                                    && !st.reported_failure
+                                {
+                                    st.reported_failure = true;
+                                    return Some((
+                                        Err(std::io::Error::other(
+                                            st.failure
+                                                .take()
+                                                .unwrap(),
+                                        )),
+                                        st,
+                                    ));
+                                }
+                                return None;
+                            }
+                        },
+                    }
+                }
+                let mut buf = vec![0u8; 256 * 1024];
+                match st
+                    .file
+                    .as_mut()
+                    .unwrap()
+                    .read(&mut buf)
+                    .await
+                {
+                    Ok(0) => {
+                        if outcome.is_some() {
+                            if st
+                                .failure
+                                .is_some()
+                                && !st.reported_failure
+                            {
+                                st.reported_failure = true;
+                                return Some((
+                                    Err(std::io::Error::other(
+                                        st.failure
+                                            .take()
+                                            .unwrap(),
+                                    )),
+                                    st,
+                                ));
+                            }
+                            return None;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    }
+                    Ok(n) => {
+                        return Some((
+                            Ok(bytes::Bytes::copy_from_slice(&buf[..n])),
+                            st,
+                        ));
+                    }
+                    Err(e) => return Some((Err(e), st)),
+                }
+            }
+        },
+    )
+}
+
+/// Serve a completed spool file directly: the local-file source
+/// resolves the request's Range (suffix ranges, clamping, 416) against
+/// the known size and answers with `Content-Length`.
+async fn serve_completed_download(
+    state: &AppState,
+    headers: &headers::HeaderMap,
+    final_path: &std::path::Path,
+) -> Result<axum::response::Response> {
+    let resp = crate::stream::StreamDescriptor::Local(final_path.to_path_buf())
+        .into_source()
+        .serve(state, headers)
+        .await?;
+    Ok(resp.into_response())
+}
+
+/// Remove spool temp files a crashed process left behind. Runs once
+/// per process, at the first download — before that download's spool
+/// starts, so it can never delete a temp file this process is
+/// writing. Completed downloads (`<key>.<ext>`, no `.part-` in the
+/// name) are kept indefinitely; bounding their growth needs an
+/// eviction policy, which is a follow-up rather than something to
+/// invent here, but it means the downloads directory grows with
+/// every distinct download.
+fn sweep_download_spools(dir: &std::path::Path) {
+    static SWEPT: std::sync::Once = std::sync::Once::new();
+    SWEPT.call_once(|| {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .contains(".part-")
+            {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    });
+}
+
+/// Directory holding spooled download files: a `downloads` subdir of
+/// the established transcode scratch dir (`resolve_transcode_dir` —
+/// `<data_dir>/transcode_sessions` when writable, else the temp-dir
+/// fallback), so the writability probe and fallback selection are
+/// reused instead of paralleled. The subdir is separate from the
+/// per-session output dirs, and session cleanup (`kill_transcode`)
+/// only removes an individual session's output dir, so the cache
+/// survives it. The inherited trade-off: when the temp fallback is
+/// in play the cache is ephemeral across restarts — the same
+/// semantics transcode sessions themselves accept.
+fn downloads_dir(state: &AppState) -> std::path::PathBuf {
+    crate::resolve_transcode_dir(
+        &state
+            .ctx
+            .config
+            .data_dir,
+    )
+    .join("downloads")
+}
+
+/// Serve an HLS download from its spooled cache file: directly with
+/// Range/Content-Length once complete, or by tailing the temp file
+/// while the spool job is still writing it.
+async fn serve_spooled_download(
+    state: &AppState,
+    headers: &headers::HeaderMap,
+    params: crate::playback::engine::ProgressiveTranscodeParams,
+    format: &crate::playback::engine::ProgressiveFormat,
+) -> Result<axum::response::Response> {
+    let ext = format.extension();
+    let dir = downloads_dir(state);
+    tokio::fs::create_dir_all(&dir).await?;
+    sweep_download_spools(&dir);
+    // The key is a hash of the FFmpeg arguments that produce the
+    // bytes (`progressive_output_key`), so two requests spool-serve
+    // from the same file exactly when they would transcode to the
+    // same output.
+    let key = crate::playback::engine::progressive_output_key(&params);
+    let final_path = dir.join(format!("{key}.{ext}"));
+    if std::fs::metadata(&final_path)
+        .map(|m| m.len())
+        .unwrap_or(0)
+        > 0
+    {
+        return serve_completed_download(state, headers, &final_path).await;
+    }
+    let temp_path = dir.join(format!("{key}.{ext}.part-{}", uuid::Uuid::new_v4()));
+    let (running_path, done_rx) =
+        match ensure_download_spool(key, params, temp_path, final_path.clone())? {
+            SpoolReady::Completed => {
+                return serve_completed_download(state, headers, &final_path).await;
+            }
+            SpoolReady::Running(path, rx) => (path, rx),
+        };
+    let stream = tail_download_stream(running_path, Some(final_path.clone()), done_rx);
+    Ok(Response::builder()
+        .status(StatusCode::OK)
+        .header("Content-Type", crate::stream::mime_from_path(&final_path))
+        .header("Cache-Control", "no-cache, no-store")
+        .body(Body::from_stream(stream))
+        .unwrap())
+}
+
 /// Starts a direct playback for the given media UUID.
 ///
 /// # Range
@@ -1587,6 +1997,39 @@ pub async fn items_file(
     Query(mut q): Query<api::VideoStreamQuery>,
 ) -> Result<impl IntoResponse> {
     q.static_ = Some(true);
+    // A download is saved by the client as a media file, so an HLS source must
+    // not be served statically: that hands back a playlist, which the client
+    // stores under a media filename as unplayable text. Default to a copy-codec
+    // Matroska remux instead; `videos_stream_inner` takes the progressive path
+    // for HLS sources on a download and keeps serving file sources directly.
+    if q.container
+        .is_none()
+    {
+        q.container = Some("mkv".to_string());
+    }
+    if q.video_codec
+        .is_none()
+    {
+        q.video_codec = Some("copy".to_string());
+    }
+    if q.audio_codec
+        .is_none()
+    {
+        q.audio_codec = Some("copy".to_string());
+    }
+    // What an HLS download's bytes will be: the requested container,
+    // with the engine's copy-into-MP4-promoted-to-Matroska rule — the
+    // filename must name the bytes served, not the `.m3u8` source.
+    let hls_download_ext = crate::playback::engine::ProgressiveFormat::for_request(
+        q.container
+            .as_deref()
+            .unwrap_or("mkv"),
+        q.video_codec
+            .as_deref()
+            .is_some_and(|codec| codec.eq_ignore_ascii_case("copy")),
+    )
+    .extension()
+    .to_string();
     let filename = db::Media::get_by_id(
         &state
             .ctx
@@ -1597,9 +2040,19 @@ pub async fn items_file(
     .ok()
     .flatten()
     .map(|m| {
-        m.stream_info
+        let is_hls = m.probes_as_hls();
+        let filename = m
+            .stream_info
             .and_then(|si| si.filename)
-            .unwrap_or_else(|| format!("{}.mkv", m.title))
+            .unwrap_or_else(|| format!("{}.mkv", m.title));
+        // An HLS download is served remuxed (see `items_file` above),
+        // whatever the source filename calls it — `.m3u8` would name
+        // the playlist we are deliberately not serving.
+        if is_hls {
+            with_extension(filename, &hls_download_ext)
+        } else {
+            filename
+        }
     })
     .unwrap_or_else(|| "download.mkv".to_string());
     let safe = filename
@@ -1975,9 +2428,18 @@ async fn videos_stream_inner(
     // Direct play: serve bytes directly through the StreamSource trait.
     // This handles HTTP, local files, torrents, and opendal without going through
     // our own HTTP proxy — TorrentSource resolves and streams inline.
-    if q.static_
+    // A download of an HLS source must not take this branch: it would serve the
+    // playlist itself (see `items_file`), which the client saves as the media
+    // file. Fall through to the progressive remux below, which produces a
+    // single Matroska file from the segments. The fall-through only applies
+    // where codec resolution sanctions FFmpeg: with remuxing disabled,
+    // `direct_play_only` keeps an HLS download on today's static behaviour
+    // instead of starting FFmpeg against the permission.
+    if (q
+        .static_
         .unwrap_or(false)
-        || resolved_codecs.direct_play_only
+        || resolved_codecs.direct_play_only)
+        && !(download && media.probes_as_hls() && !resolved_codecs.direct_play_only)
     {
         record_served(ServedPlayback::Direct);
         // A live HLS playlist is only played statically when the client plays
@@ -2187,6 +2649,19 @@ async fn videos_stream_inner(
         video_codec: video_codec.clone(),
         audio_codec: audio_codec.clone(),
         start_time_ticks: q.start_time_ticks,
+        // The probed run time of this source, else the item's; the
+        // progressive muxer declares it upfront (see `duration_ticks`).
+        duration_ticks: media
+            .probe_data
+            .as_ref()
+            .and_then(|p| p.run_time_ticks)
+            .filter(|ticks| *ticks > 0)
+            .or_else(|| {
+                media
+                    .runtime
+                    .filter(|seconds| *seconds > 0)
+                    .map(|seconds| seconds * 10_000_000)
+            }),
         max_width: q
             .max_width
             .map(|v| v as u32),
@@ -2256,7 +2731,18 @@ async fn videos_stream_inner(
         normalize_audio_loudness: encoding_opts
             .normalize_audio_loudness
             .unwrap_or(false),
+        output_path: None,
+        rw_timeout_us: None,
     };
+
+    // Downloads of HLS sources spool to a seekable cache file (see
+    // `serve_spooled_download`) instead of piping FFmpeg stdout: the
+    // Matroska muxer cannot write its header to a pipe for sources whose
+    // AAC has no usable extradata, and a finished file serves with
+    // Content-Length and Range so clients can resume.
+    if download && media.probes_as_hls() && !resolved_codecs.direct_play_only {
+        return serve_spooled_download(&state, &headers, params, &format).await;
+    }
 
     let stream = crate::playback::engine::start_progressive_transcode(params)?;
     let body = Body::from_stream(stream);
@@ -3207,6 +3693,482 @@ mod tests {
         tokio::fs::remove_file(fixture)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn hls_download_takes_progressive_path_and_file_download_stays_direct() {
+        use crate::{
+            api::{MediaSourceInfo, MediaStream, MediaStreamType},
+            db, stream,
+        };
+
+        // The progressive path spawns FFmpeg; skip where it (or ffprobe,
+        // which probing the fixture uses) is not installed.
+        let ffmpeg = crate::tools::ffmpeg();
+        if std::process::Command::new(&ffmpeg)
+            .arg("-version")
+            .output()
+            .is_err()
+            || std::process::Command::new(crate::tools::ffprobe())
+                .arg("-version")
+                .output()
+                .is_err()
+        {
+            return;
+        }
+
+        // One real MPEG-TS segment, generated rather than committed as a
+        // binary fixture: two seconds of lavfi testsrc, video only.
+        let dir = tempfile::tempdir().unwrap();
+        let seg_path = dir
+            .path()
+            .join("seg0.ts");
+        let status = std::process::Command::new(&ffmpeg)
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=duration=2:size=64x64:rate=5",
+                "-an",
+                "-c:v",
+                "mpeg4",
+                "-f",
+                "mpegts",
+            ])
+            .arg(&seg_path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let seg_bytes = std::fs::read(&seg_path).unwrap();
+
+        let upstream = httpmock::MockServer::start();
+        upstream.mock(|when, then| {
+            when.method(httpmock::Method::GET).path("/master.m3u8");
+            then.status(200)
+                .header("Content-Type", "application/vnd.apple.mpegurl")
+                .body("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=64x64,CODECS=\"mp4v.20\"\nmedia.m3u8\n");
+        });
+        upstream.mock(|when, then| {
+            when.method(httpmock::Method::GET).path("/media.m3u8");
+            then.status(200)
+                .header("Content-Type", "application/vnd.apple.mpegurl")
+                .body("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:2.000,\nseg0.ts\n#EXTINF:2.000,\nseg0.ts\n#EXT-X-ENDLIST\n");
+        });
+        upstream.mock(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path("/seg0.ts");
+            then.status(200)
+                .header("Content-Type", "video/mp2t")
+                .body(seg_bytes.clone());
+        });
+
+        let (server, guard, token) = authenticated_server().await;
+        let auth = auth_header_with_token(&token);
+        let now = chrono::Utc::now().naive_utc();
+
+        let mut hls_media = db::Media {
+            title: "HLS download fixture".to_string(),
+            kind: db::MediaKind::Stream,
+            stream_info: Some(stream::StreamInfo {
+                descriptor: stream::StreamDescriptor::http(
+                    upstream.url("/master.m3u8"),
+                ),
+                filename: Some("episode.m3u8".to_string()),
+                ..Default::default()
+            }),
+            probe_data: Some(MediaSourceInfo {
+                container: Some(VideoContainer::Other("hls".to_string())),
+                // Two 2s segments below; the progressive muxer declares
+                // this run time upfront because a pipe cannot patch the
+                // Matroska Duration element in afterwards.
+                run_time_ticks: Some(40_000_000),
+                media_streams: vec![MediaStream {
+                    codec: Some("mpeg4".to_string()),
+                    type_: MediaStreamType::Video,
+                    index: 0,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            created_at: now,
+            updated_at: now,
+            ..Default::default()
+        };
+        hls_media
+            .save(
+                &guard
+                    .0
+                    .db,
+            )
+            .await
+            .unwrap();
+
+        // An HLS source downloads through the progressive path: one Matroska
+        // file, named for what is actually served rather than the source's
+        // `.m3u8` filename.
+        let response = server
+            .get(&format!("/items/{}/download", hls_media.id))
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth).unwrap(),
+            )
+            .await;
+        response.assert_status_ok();
+        assert_eq!(response.header("content-type"), "video/x-matroska");
+        let disposition = response
+            .header("content-disposition")
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            disposition.contains("episode.mkv"),
+            "unexpected content-disposition: {disposition}"
+        );
+        let body = response.as_bytes();
+        assert!(
+            body.len() > 10_000,
+            "remuxed download body too small: {} bytes",
+            body.len()
+        );
+        assert_eq!(&body[..4], &[0x1A, 0x45, 0xDF, 0xA3], "not Matroska/EBML");
+        let first_body = body.to_vec();
+
+        // A second request resumes from the completed spool file with Range.
+        let response = server
+            .get(&format!("/items/{}/download", hls_media.id))
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth).unwrap(),
+            )
+            .add_header(http::header::RANGE, HeaderValue::from_static("bytes=4-7"))
+            .await;
+        response.assert_status(StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            response.header("content-range"),
+            format!("bytes 4-7/{}", first_body.len())
+        );
+        assert_eq!(response.as_bytes(), &first_body[4..8]);
+
+        // The saved file reports the source's run time, so players show
+        // a finite duration and seek bar rather than a live buffer
+        // window. (A seekable file would carry a patched-in Duration
+        // either way; this pins the observable contract — the
+        // DURATION-metadata declaration itself is pinned by the
+        // args-level tests in engine.rs.)
+        let downloaded = dir
+            .path()
+            .join("download.mkv");
+        std::fs::write(&downloaded, body).unwrap();
+        let probe = std::process::Command::new(crate::tools::ffprobe())
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+            ])
+            .arg(&downloaded)
+            .output()
+            .unwrap();
+        let reported: f64 = String::from_utf8_lossy(&probe.stdout)
+            .trim()
+            .parse()
+            .unwrap_or(f64::NAN);
+        assert!(
+            (reported - 4.0).abs() < 0.5,
+            "downloaded Matroska should report the declared 4s duration, got {reported}"
+        );
+
+        // A file source still serves directly, Range included.
+        let fixture = std::env::temp_dir()
+            .join(format!("remux-download-{}.mkv", uuid::Uuid::new_v4()));
+        tokio::fs::write(&fixture, b"0123456789abcdef")
+            .await
+            .unwrap();
+        let mut file_media = db::Media {
+            title: "File download fixture".to_string(),
+            kind: db::MediaKind::Stream,
+            stream_info: Some(stream::StreamInfo {
+                descriptor: stream::StreamDescriptor::Local(fixture.clone()),
+                filename: Some("movie.mkv".to_string()),
+                ..Default::default()
+            }),
+            probe_data: Some(MediaSourceInfo {
+                container: Some(VideoContainer::Mkv),
+                media_streams: vec![
+                    MediaStream {
+                        codec: Some("h264".to_string()),
+                        type_: MediaStreamType::Video,
+                        index: 0,
+                        ..Default::default()
+                    },
+                    MediaStream {
+                        codec: Some("aac".to_string()),
+                        type_: MediaStreamType::Audio,
+                        index: 1,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }),
+            created_at: now,
+            updated_at: now,
+            ..Default::default()
+        };
+        file_media
+            .save(
+                &guard
+                    .0
+                    .db,
+            )
+            .await
+            .unwrap();
+
+        let response = server
+            .get(&format!("/items/{}/download", file_media.id))
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth).unwrap(),
+            )
+            .add_header(http::header::RANGE, HeaderValue::from_static("bytes=4-7"))
+            .await;
+        response.assert_status(StatusCode::PARTIAL_CONTENT);
+        assert_eq!(response.header("content-range"), "bytes 4-7/16");
+        assert_eq!(response.text(), "4567");
+
+        // With remuxing disabled, FFmpeg must not start for an HLS download:
+        // it keeps the static behaviour it had before (the playlist itself).
+        let mut encoding = crate::api::EncodingOptions::default();
+        encoding.enable_remuxing = Some(false);
+        encoding.enable_video_transcoding = Some(false);
+        encoding.enable_audio_transcoding = Some(false);
+        crate::db::Settings::set_encoding_config(
+            &guard
+                .0
+                .db,
+            &encoding,
+        )
+        .await
+        .unwrap();
+
+        let response = server
+            .get(&format!("/items/{}/download", hls_media.id))
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth).unwrap(),
+            )
+            .await;
+        response.assert_status_ok();
+        assert_eq!(
+            response.header("content-type"),
+            "application/vnd.apple.mpegurl"
+        );
+        assert!(
+            response
+                .text()
+                .starts_with("#EXTM3U")
+        );
+
+        tokio::fs::remove_file(&fixture)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn spool_tail_reports_failure_instead_of_clean_eof() {
+        use super::{SpoolOutcome, tail_download_stream};
+        use futures::StreamExt;
+
+        // A reader tailing a failed spool gets the bytes written so
+        // far and then an error, so hyper aborts the response instead
+        // of ending it cleanly and letting the client save a truncated
+        // file as the complete download.
+        let dir = tempfile::tempdir().unwrap();
+        let temp = dir
+            .path()
+            .join("k.mkv.part-test");
+        std::fs::write(&temp, b"hello").unwrap();
+        let (_tx, rx) = tokio::sync::watch::channel::<SpoolOutcome>(Some(Err(
+            "ffmpeg spool exited: exit status: 1".to_string(),
+        )));
+        let items: Vec<_> = tail_download_stream(temp, None, rx)
+            .collect()
+            .await;
+        assert_eq!(items.len(), 2, "bytes, then the failure");
+        assert_eq!(
+            &items[0]
+                .as_ref()
+                .unwrap()[..],
+            b"hello"
+        );
+        let error = items[1]
+            .as_ref()
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("ffmpeg spool exited"),
+            "unexpected tail error: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn spool_tail_ends_cleanly_on_success() {
+        use super::{SpoolOutcome, tail_download_stream};
+        use futures::StreamExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let temp = dir
+            .path()
+            .join("k.mkv.part-test");
+        std::fs::write(&temp, b"hello").unwrap();
+        let (_tx, rx) = tokio::sync::watch::channel::<SpoolOutcome>(Some(Ok(())));
+        let items: Vec<_> = tail_download_stream(temp, None, rx)
+            .collect()
+            .await;
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            &items[0]
+                .as_ref()
+                .unwrap()[..],
+            b"hello"
+        );
+    }
+
+    #[tokio::test]
+    async fn spool_tail_falls_back_to_the_completed_file() {
+        use super::{SpoolOutcome, tail_download_stream};
+        use futures::StreamExt;
+
+        // The rename beat the reader's open: the temp path is gone,
+        // so the reader continues from the finished file instead of
+        // ending empty.
+        let dir = tempfile::tempdir().unwrap();
+        let temp = dir
+            .path()
+            .join("k.mkv.part-test");
+        let finished = dir
+            .path()
+            .join("k.mkv");
+        std::fs::write(&finished, b"final-bytes").unwrap();
+        let (_tx, rx) = tokio::sync::watch::channel::<SpoolOutcome>(Some(Ok(())));
+        let items: Vec<_> = tail_download_stream(temp, Some(finished), rx)
+            .collect()
+            .await;
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            &items[0]
+                .as_ref()
+                .unwrap()[..],
+            b"final-bytes"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_spool_leaves_no_temp_or_final_file() {
+        use super::{SpoolReady, download_spools, ensure_download_spool};
+
+        // Like the progressive-path tests above, this spawns FFmpeg.
+        let ffmpeg = crate::tools::ffmpeg();
+        if std::process::Command::new(&ffmpeg)
+            .arg("-version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        // An upstream that 404s its playlist: FFmpeg cannot open the
+        // input and exits nonzero, deterministically and fast.
+        let upstream = httpmock::MockServer::start();
+
+        let dir = tempfile::tempdir().unwrap();
+        let temp_path = dir
+            .path()
+            .join("dead.mkv.part-test");
+        let final_path = dir
+            .path()
+            .join("dead.mkv");
+        let params = crate::playback::engine::ProgressiveTranscodeParams {
+            input_url: upstream.url("/master.m3u8"),
+            input_is_hls: true,
+            container: "mkv".into(),
+            video_codec: "copy".into(),
+            audio_codec: "aac".into(),
+            start_time_ticks: None,
+            duration_ticks: None,
+            max_width: None,
+            max_height: None,
+            video_bitrate: None,
+            audio_bitrate: None,
+            audio_channels: None,
+            audio_track: None,
+            subtitle_track: None,
+            burn_subtitle: false,
+            subtitle_width: None,
+            subtitle_height: None,
+            encoding_preset: None,
+            source_video_codec: None,
+            source_audio_codec: None,
+            hevc_copy_tag: None,
+            accelerator: Box::new(crate::playback::hw_accel::NoAccel),
+            source_video_range_type: None,
+            enable_tonemapping: false,
+            enable_vpp_tonemapping: false,
+            tonemapping_algorithm: "hable".into(),
+            tonemapping_desat: 0.0,
+            tonemapping_peak: 0.0,
+            allow_hevc_encoding: false,
+            allow_av1_encoding: false,
+            h264_crf: 23,
+            normalize_audio_loudness: false,
+            output_path: None,
+            rw_timeout_us: None,
+        };
+        let key = format!("failed-spool-test-{}", uuid::Uuid::new_v4());
+        let ready = ensure_download_spool(
+            key.clone(),
+            params,
+            temp_path.clone(),
+            final_path.clone(),
+        )
+        .unwrap();
+        let SpoolReady::Running(path, mut rx) = ready else {
+            panic!("expected a running spool");
+        };
+        assert_eq!(path, temp_path);
+        let outcome_ref = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            rx.wait_for(|o| o.is_some()),
+        )
+        .await
+        .expect("spool outcome timed out")
+        .expect("spool watch channel closed");
+        let outcome = (*outcome_ref).clone();
+        match outcome.unwrap() {
+            Err(message) => assert!(
+                message.contains("ffmpeg spool exited"),
+                "unexpected spool outcome: {message}"
+            ),
+            Ok(()) => panic!("a spool against a 404 upstream must fail"),
+        }
+        // The job's guard removes its registry entry as the task
+        // ends; give it a moment, then nothing may be left behind:
+        // no temp output, no poisoned final file a later request
+        // would serve as complete, no registry entry pinning the key.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!temp_path.exists(), "temp output left behind");
+        assert!(!final_path.exists(), "failed spool published a file");
+        assert!(
+            !download_spools()
+                .lock()
+                .unwrap()
+                .contains_key(&key),
+            "registry entry left behind"
+        );
     }
 
     #[tokio::test]
