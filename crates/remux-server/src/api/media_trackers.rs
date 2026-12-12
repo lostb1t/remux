@@ -36,7 +36,17 @@ pub struct UpdateTrackerRequest {
     pub event_filters: Option<Vec<MediaTrackerEventKind>>,
     #[serde(default)]
     pub mirror_unwatched: Option<bool>,
+    /// Minutes to hold a finished watch; 0 turns the deferred push off.
+    #[serde(default)]
+    pub defer_minutes: Option<u32>,
+    /// With a deferred push, leave out finishes that look like an app syncing
+    /// an offline watch.
+    #[serde(default)]
+    pub skip_syncs: Option<bool>,
 }
+
+/// A day is longer than any watch needs to wait for another app to report.
+const MAX_DEFER_MINUTES: u32 = 24 * 60;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -78,6 +88,9 @@ fn connection_dto(
         ),
         supported_events: caps.supported_events,
         mirror_unwatched: tracker.is_some_and(|t| t.mirror_unwatched),
+        can_defer: caps.deferred_push,
+        defer_minutes: tracker.map_or(0, |t| t.defer_minutes as u32),
+        skip_syncs: tracker.is_some_and(|t| t.skip_syncs),
     }
 }
 
@@ -398,6 +411,45 @@ pub async fn update_tracker(
         )
         .await?;
         tracker.mirror_unwatched = on;
+    }
+    if let Some(minutes) = req
+        .defer_minutes
+        .filter(|m| i64::from(*m) != tracker.defer_minutes)
+    {
+        if minutes > MAX_DEFER_MINUTES
+            || (minutes > 0
+                && !addon
+                    .capabilities()
+                    .deferred_push)
+        {
+            let detail = format!(
+                "a deferred push needs a tracker that supports it and at most {MAX_DEFER_MINUTES} minutes"
+            );
+            return Err(anyhow::anyhow!(detail.clone()).context_bad_request(&detail));
+        }
+        UserMediaTracker::set_defer_minutes(
+            &state
+                .ctx
+                .db,
+            tracker.id,
+            i64::from(minutes),
+        )
+        .await?;
+        tracker.defer_minutes = i64::from(minutes);
+    }
+    if let Some(on) = req
+        .skip_syncs
+        .filter(|on| *on != tracker.skip_syncs)
+    {
+        UserMediaTracker::set_skip_syncs(
+            &state
+                .ctx
+                .db,
+            tracker.id,
+            on,
+        )
+        .await?;
+        tracker.skip_syncs = on;
     }
     Ok(Json(connection_dto(
         addon_id,
@@ -1099,5 +1151,58 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn the_deferred_push_is_off_until_turned_on_and_only_where_supported() {
+        let (server, guard, token) = authenticated_server().await;
+        let ctx = &guard.0;
+        let trakt_api = MockServer::start();
+        let addon_id = trakt(ctx, &trakt_api).await;
+        let uid = user_id(ctx).await;
+        let (h, v) = auth(&token);
+        let row = UserMediaTracker::new(
+            uid,
+            addon_id,
+            Default::default(),
+            vec![MediaTrackerEventKind::MarkPlayed],
+        );
+        row.upsert(&ctx.db)
+            .await
+            .unwrap();
+        let url = format!("/remux/users/{uid}/trackers/{addon_id}");
+
+        let list: Vec<TrackerConnection> = server
+            .get(&format!("/remux/users/{uid}/trackers"))
+            .add_header(h.clone(), v.clone())
+            .await
+            .json();
+        assert!(list[0].can_defer);
+        assert_eq!(list[0].defer_minutes, 0);
+
+        let dto: TrackerConnection = server
+            .put(&url)
+            .add_header(h.clone(), v.clone())
+            .json(&json!({ "deferMinutes": 5 }))
+            .await
+            .json();
+        assert_eq!(dto.defer_minutes, 5);
+        assert_eq!(dto.event_filters, vec![MediaTrackerEventKind::MarkPlayed]);
+
+        server
+            .put(&url)
+            .add_header(h.clone(), v.clone())
+            .json(&json!({ "deferMinutes": 100000 }))
+            .expect_failure()
+            .await
+            .assert_status_bad_request();
+
+        let dto: TrackerConnection = server
+            .put(&url)
+            .add_header(h, v)
+            .json(&json!({ "deferMinutes": 0 }))
+            .await
+            .json();
+        assert_eq!(dto.defer_minutes, 0);
     }
 }

@@ -275,6 +275,9 @@ pub struct MediaTrackerCapabilities {
     /// take one without the other.
     pub ratings: SyncDirection,
     pub watchlist: SyncDirection,
+    /// Can hold a finished watch back and check what the provider already has
+    /// before sending it: `already_reported` and `push_watch`.
+    pub deferred_push: bool,
 }
 
 impl Default for MediaTrackerCapabilities {
@@ -292,6 +295,7 @@ impl Default for MediaTrackerCapabilities {
             favorites: SyncDirection::None,
             ratings: SyncDirection::None,
             watchlist: SyncDirection::None,
+            deferred_push: false,
         }
     }
 }
@@ -385,6 +389,43 @@ pub trait MediaTrackerAddon: AddonKind + Send + Sync {
         creds: &MediaTrackerCredentials,
         ctx: &MediaTrackerCtx,
     ) -> MediaTrackerResult<()>;
+
+    /// Whether the provider already has a play of the item from `since` on,
+    /// from any app. Backs the per-connection deferred push, so it should read
+    /// only that item's window. Needs `deferred_push`.
+    async fn already_reported(
+        &self,
+        _target: &MediaTrackerTarget,
+        _since: chrono::DateTime<chrono::Utc>,
+        _creds: &MediaTrackerCredentials,
+        _ctx: &MediaTrackerCtx,
+    ) -> MediaTrackerResult<bool> {
+        Err(MediaTrackerError::unsupported("deferred push"))
+    }
+
+    /// Whether the provider already has a paused playback of the item from
+    /// `since` on, from any app. Needs `deferred_push`.
+    async fn already_paused(
+        &self,
+        _target: &MediaTrackerTarget,
+        _since: chrono::DateTime<chrono::Utc>,
+        _creds: &MediaTrackerCredentials,
+        _ctx: &MediaTrackerCtx,
+    ) -> MediaTrackerResult<bool> {
+        Err(MediaTrackerError::unsupported("deferred push"))
+    }
+
+    /// Adds one finished watch at the time it happened, not the time it is
+    /// sent. Needs `deferred_push`.
+    async fn push_watch(
+        &self,
+        _target: &MediaTrackerTarget,
+        _watched_at: chrono::DateTime<chrono::Utc>,
+        _creds: &MediaTrackerCredentials,
+        _ctx: &MediaTrackerCtx,
+    ) -> MediaTrackerResult<()> {
+        Err(MediaTrackerError::unsupported("deferred push"))
+    }
 
     async fn import_history(
         &self,

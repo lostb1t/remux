@@ -347,6 +347,85 @@ fn history_items(target: &MediaTrackerTarget) -> MediaTrackerResult<serde_json::
     }
 }
 
+/// Whether a play or paused playback read from Trakt is of `target`.
+fn is_item(
+    target: &MediaTrackerTarget,
+    movie: Option<&trakt::TraktMovie>,
+    episode: Option<&trakt::TraktEpisode>,
+    show: Option<&trakt::TraktShow>,
+) -> bool {
+    if target.kind == db::MediaKind::Episode {
+        let Some(ep) = episode else {
+            return false;
+        };
+        show.zip(show_episode(target))
+            .is_some_and(|(show, (series, season, number))| {
+                ids_match(&series.ids, &show.ids)
+                    && season == ep.season
+                    && number == ep.number
+            })
+            || ids_match(&target.ids, &ep.ids)
+    } else {
+        movie.is_some_and(|m| ids_match(&target.ids, &m.ids))
+    }
+}
+
+/// Whether the two share an id Trakt knows items by.
+fn ids_match(local: &db::ExternalIds, remote: &trakt::TraktItemIds) -> bool {
+    local
+        .imdb
+        .as_ref()
+        .zip(
+            remote
+                .imdb
+                .as_ref(),
+        )
+        .is_some_and(|(a, b)| a.to_string() == *b)
+        || local
+            .tmdb
+            .zip(remote.tmdb)
+            .is_some_and(|(a, b)| a == b)
+        || local
+            .tvdb
+            .zip(remote.tvdb)
+            .is_some_and(|(a, b)| a == b)
+}
+
+/// `/sync/history` bodies name the play's time on each movie or episode.
+fn with_watched_at(
+    mut items: serde_json::Value,
+    at: chrono::DateTime<chrono::Utc>,
+) -> serde_json::Value {
+    let at = serde_json::json!(at.to_rfc3339());
+    let stamp = |list: Option<&mut serde_json::Value>| {
+        for item in list
+            .and_then(|l| l.as_array_mut())
+            .into_iter()
+            .flatten()
+        {
+            item["watched_at"] = at.clone();
+        }
+    };
+    stamp(items.get_mut("movies"));
+    stamp(items.get_mut("episodes"));
+    for show in items
+        .get_mut("shows")
+        .and_then(|l| l.as_array_mut())
+        .into_iter()
+        .flatten()
+    {
+        for season in show
+            .get_mut("seasons")
+            .and_then(|l| l.as_array_mut())
+            .into_iter()
+            .flatten()
+        {
+            stamp(season.get_mut("episodes"));
+        }
+    }
+    items
+}
+
 /// How far into the item a position is, 0-100. Unknown without a runtime.
 fn progress_percent(position_ticks: i64, target: &MediaTrackerTarget) -> f64 {
     match target
@@ -530,6 +609,7 @@ impl MediaTrackerAddon for TraktAddon {
             auth_flow: AuthFlow::OAuthDeviceCode,
             history_import: true,
             progress_import: true,
+            deferred_push: true,
             watch_state_sync: SyncDirection::Both,
             supported_events: PUSHED_EVENTS.to_vec(),
             default_event_filter: PUSHED_EVENTS.to_vec(),
@@ -732,6 +812,89 @@ impl MediaTrackerAddon for TraktAddon {
                     .to_string(),
             )),
         }
+    }
+
+    /// Reads the plays in the window, of the item's kind only, and looks for
+    /// the item in them.
+    async fn already_reported(
+        &self,
+        target: &MediaTrackerTarget,
+        since: chrono::DateTime<chrono::Utc>,
+        creds: &MediaTrackerCredentials,
+        _ctx: &MediaTrackerCtx,
+    ) -> MediaTrackerResult<bool> {
+        let episodes = target.kind == db::MediaKind::Episode;
+        let plays = self
+            .client
+            .execute(trakt::HistoryWindowEndpoint {
+                access_token: TraktCredentials::parse(creds)?.access_token,
+                episodes,
+                start_at: since,
+                end_at: chrono::Utc::now(),
+            })
+            .await
+            .map_err(map_err)?;
+        Ok(plays
+            .iter()
+            .any(|p| {
+                is_item(
+                    target,
+                    p.movie
+                        .as_ref(),
+                    p.episode
+                        .as_ref(),
+                    p.show
+                        .as_ref(),
+                )
+            }))
+    }
+
+    async fn already_paused(
+        &self,
+        target: &MediaTrackerTarget,
+        since: chrono::DateTime<chrono::Utc>,
+        creds: &MediaTrackerCredentials,
+        _ctx: &MediaTrackerCtx,
+    ) -> MediaTrackerResult<bool> {
+        let episodes = target.kind == db::MediaKind::Episode;
+        let paused = self
+            .client
+            .execute(trakt::PlaybackWindowEndpoint {
+                access_token: TraktCredentials::parse(creds)?.access_token,
+                episodes,
+                start_at: since,
+                end_at: chrono::Utc::now(),
+            })
+            .await
+            .map_err(map_err)?;
+        Ok(paused
+            .iter()
+            .any(|p| {
+                is_item(
+                    target,
+                    p.movie
+                        .as_ref(),
+                    p.episode
+                        .as_ref(),
+                    p.show
+                        .as_ref(),
+                )
+            }))
+    }
+
+    async fn push_watch(
+        &self,
+        target: &MediaTrackerTarget,
+        watched_at: chrono::DateTime<chrono::Utc>,
+        creds: &MediaTrackerCredentials,
+        _ctx: &MediaTrackerCtx,
+    ) -> MediaTrackerResult<()> {
+        self.history(
+            TraktCredentials::parse(creds)?.access_token,
+            false,
+            with_watched_at(history_items(target)?, watched_at),
+        )
+        .await
     }
 
     /// Only the play and pause times of movies and episodes: the parts of
@@ -1778,6 +1941,123 @@ mod tests {
 
         add.assert();
         remove.assert();
+    }
+
+    #[tokio::test]
+    async fn a_play_by_another_app_in_the_window_is_found() {
+        let server = MockServer::start();
+        let since = chrono::Utc::now() - chrono::Duration::hours(2);
+        let movies = server.mock(|when, then| {
+            when.method(GET)
+                .path("/sync/history/movies")
+                .query_param_exists("start_at")
+                .query_param_exists("end_at");
+            then.status(200)
+                .json_body(json!([
+                    { "watched_at": "2024-03-01T10:00:00.000Z",
+                      "movie": { "title": "Other", "ids": { "tmdb": 1 } } },
+                    { "watched_at": "2024-03-01T11:00:00.000Z",
+                      "movie": { "title": "Heat", "ids": { "tmdb": 949 } } },
+                ]));
+        });
+        let episodes = server.mock(|when, then| {
+            when.method(GET)
+                .path("/sync/history/episodes");
+            then.status(200)
+                .json_body(json!([
+                    { "watched_at": "2024-03-01T11:00:00.000Z",
+                      "episode": { "season": 1, "number": 2, "ids": {} },
+                      "show": { "title": "Breaking Bad", "ids": { "tvdb": 81189 } } },
+                ]));
+        });
+        let trakt = addon(&server);
+        let creds = creds(far_future());
+
+        assert!(
+            trakt
+                .already_reported(&movie(None), since, &creds, &ctx())
+                .await
+                .unwrap()
+        );
+        assert!(
+            !trakt
+                .already_reported(&episode(), since, &creds, &ctx())
+                .await
+                .unwrap(),
+            "another episode of the show is not this one"
+        );
+        movies.assert();
+        episodes.assert();
+    }
+
+    #[tokio::test]
+    async fn a_playback_paused_by_another_app_in_the_window_is_found() {
+        let server = MockServer::start();
+        let since = chrono::Utc::now() - chrono::Duration::hours(2);
+        let movies = server.mock(|when, then| {
+            when.method(GET)
+                .path("/sync/playback/movies")
+                .query_param_exists("start_at")
+                .query_param_exists("end_at");
+            then.status(200)
+                .json_body(json!([{
+                    "progress": 40.0,
+                    "paused_at": "2024-03-01T11:00:00.000Z",
+                    "type": "movie",
+                    "movie": { "title": "Heat", "ids": { "tmdb": 949 } }
+                }]));
+        });
+        let episodes = server.mock(|when, then| {
+            when.method(GET)
+                .path("/sync/playback/episodes");
+            then.status(200)
+                .json_body(json!([]));
+        });
+        let trakt = addon(&server);
+        let creds = creds(far_future());
+
+        assert!(
+            trakt
+                .already_paused(&movie(None), since, &creds, &ctx())
+                .await
+                .unwrap()
+        );
+        assert!(
+            !trakt
+                .already_paused(&episode(), since, &creds, &ctx())
+                .await
+                .unwrap()
+        );
+        movies.assert();
+        episodes.assert();
+    }
+
+    #[tokio::test]
+    async fn a_held_watch_is_added_with_the_time_it_was_watched() {
+        let server = MockServer::start();
+        let add = server.mock(|when, then| {
+            when.method(POST)
+                .path("/sync/history")
+                .json_body(json!({ "shows": [{
+                    "ids": { "tvdb": 81189 },
+                    "seasons": [{ "number": 1, "episodes": [{
+                        "number": 3,
+                        "watched_at": "2024-03-01T11:00:00+00:00"
+                    }] }]
+                }] }));
+            then.status(201)
+                .json_body(json!({}));
+        });
+        let at = chrono::DateTime::parse_from_rfc3339("2024-03-01T11:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+
+        addon(&server)
+            .push_watch(&episode(), at, &creds(far_future()), &ctx())
+            .await
+            .unwrap();
+
+        add.assert();
     }
 
     #[tokio::test]

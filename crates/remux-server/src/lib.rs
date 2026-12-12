@@ -381,6 +381,7 @@ pub async fn init_app(
     );
     ctx.signals
         .register(services::media_tracker::MediaTrackerSubscriber { ctx: ctx.clone() });
+    services::media_tracker::spawn_deferred_worker(ctx.clone());
     ctx.signals
         .register(api::webhooks::WebhookSubscriber { ctx: ctx.clone() });
     ctx.signals
