@@ -9,6 +9,7 @@ pub(crate) mod stream_service;
 pub mod stremio;
 pub(crate) mod version_id;
 
+pub(crate) use resolve::ChildrenWanted;
 pub use resolve::MediaResolveService;
 pub(crate) use stream_service::{
     Continuation, DefaultStreamPrefs, ProbeResult, StreamService, StreamServiceConfig,
