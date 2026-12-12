@@ -1018,6 +1018,14 @@ pub struct EncodingOptions {
     /// the client never sees them.
     #[default(Some(EmbeddedSubtitleHandling::Burn))]
     pub subtitle_mode: Option<EmbeddedSubtitleHandling>,
+    /// Serve text subtitles as HLS subtitle renditions
+    /// (`EXT-X-MEDIA:TYPE=SUBTITLES` with segmented WebVTT) on transcoded
+    /// HLS sessions, so players that render subtitles themselves (AirPlay /
+    /// Cast receivers, browser players) can show them without a subtitle
+    /// burn-in re-encode. Live sessions and sessions burning a subtitle
+    /// never carry renditions. Defaults to true.
+    #[default(Some(true))]
+    pub enable_hls_subtitle_renditions: Option<bool>,
 }
 
 // --- Embedded subtitle handling ---

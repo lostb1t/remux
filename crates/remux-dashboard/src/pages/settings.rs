@@ -489,6 +489,7 @@ pub fn PlaybackSettingsCard(app_state: AppState) -> Element {
     let mut enable_audio_transcoding = use_signal(|| true);
     let mut enable_remuxing = use_signal(|| true);
     let mut subtitle_mode = use_signal(|| "Burn".to_string());
+    let mut enable_hls_subtitle_renditions = use_signal(|| true);
     let mut deduplicate_subtitle_tracks = use_signal(|| true);
     let mut max_external_subtitles_per_language = use_signal(|| 1_i64);
     let mut base_cfg: Signal<Option<ServerConfiguration>> = use_signal(|| None);
@@ -615,6 +616,10 @@ pub fn PlaybackSettingsCard(app_state: AppState) -> Element {
                             .unwrap_or(EmbeddedSubtitleHandling::Burn)
                             .to_string(),
                     );
+                    enable_hls_subtitle_renditions.set(
+                        opts.enable_hls_subtitle_renditions
+                            .unwrap_or(true),
+                    );
                 }
                 Err(e) => error.set(Some(format!("Failed to load settings: {e}"))),
             }
@@ -668,6 +673,9 @@ pub fn PlaybackSettingsCard(app_state: AppState) -> Element {
                 .peek()
                 .parse::<EmbeddedSubtitleHandling>()
                 .ok(),
+            enable_hls_subtitle_renditions: Some(
+                *enable_hls_subtitle_renditions.peek(),
+            ),
         };
         let min_pct = *min_resume_pct.peek();
         let max_pct = *max_resume_pct.peek();
@@ -746,6 +754,15 @@ pub fn PlaybackSettingsCard(app_state: AppState) -> Element {
                                 onchange: move |e| subtitle_mode.set(e.value()),
                                 option { value: "Burn", "Burn into video (default)" }
                                 option { value: "Strip", "Strip (remove, no transcoding)" }
+                            }
+                        }
+
+                        div { class: "field",
+                            ToggleRow {
+                                label: "HLS Subtitle Renditions",
+                                description: "Offer text subtitles as HLS subtitle renditions (segmented WebVTT) on transcoded HLS streams, so AirPlay/Cast and browser receivers can render them without a burn-in re-encode. Live streams and burned-in sessions never carry renditions.",
+                                checked: *enable_hls_subtitle_renditions.read(),
+                                on_change: move |v| enable_hls_subtitle_renditions.set(v),
                             }
                         }
 
