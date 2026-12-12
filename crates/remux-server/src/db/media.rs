@@ -11209,6 +11209,9 @@ struct ForYouParams {
     min_overlap: u32,
     /// `usize::MAX` keeps every match.
     limit: usize,
+    /// Mixed mode tops a short row up with genre matches, after every
+    /// person match.
+    fill_with_genres: bool,
 }
 
 impl ForYouParams {
@@ -11222,6 +11225,7 @@ impl ForYouParams {
             max_share,
             min_overlap,
             limit,
+            fill_with_genres,
         } = rule
         else {
             return None;
@@ -11254,6 +11258,8 @@ impl ForYouParams {
                 0 => usize::MAX,
                 n => n as usize,
             },
+            fill_with_genres: fill_with_genres.unwrap_or(false)
+                && *dimension == D::Mixed,
         })
     }
 }
@@ -11985,6 +11991,9 @@ async fn for_you_pool(
 
     // Movies are recommended from movie plays, series from series plays.
     let mut hits = vec![];
+    // Per kind, the genre part of the taste, for `fill_with_genres`.
+    type GenreTaste = (String, Vec<(D, Uuid, f64)>);
+    let mut genre_tastes: Vec<GenreTaste> = vec![];
     for kind in [MediaKind::Movie, MediaKind::Series] {
         if kinds.is_some_and(|k| !k.is_empty() && !k.contains(&kind)) {
             continue;
@@ -12032,6 +12041,16 @@ async fn for_you_pool(
                     .map(|(id, _)| id),
             );
         }
+        if p.fill_with_genres {
+            let genres: Vec<_> = weights
+                .iter()
+                .filter(|(d, ..)| *d == D::Genre)
+                .copied()
+                .collect();
+            if !genres.is_empty() {
+                genre_tastes.push((kind_str.clone(), genres));
+            }
+        }
         if weights.is_empty()
             || (!people_links.is_empty() && people.is_empty())
             || (mixed
@@ -12068,10 +12087,57 @@ async fn for_you_pool(
     }
     sort_for_you_hits(&mut hits);
     hits.truncate(p.limit);
-    Ok(hits
-        .into_iter()
+    let mut ids: Vec<Uuid> = hits
+        .iter()
         .map(|h| h.id)
-        .collect())
+        .collect();
+    // A short row is topped up with titles that share the strongest genres
+    // (the same weights, rating and exclusions, no person needed). They come
+    // after every person match, so the top of the row doesn't change, and
+    // they are only ranked here, when a list is asked for, never to decide
+    // whether to show the collection. Genres on more than `max_share` of the
+    // titles were dropped from the taste already.
+    if ids.len() < p.limit && !genre_tastes.is_empty() {
+        let taken: HashSet<Uuid> = ids
+            .iter()
+            .copied()
+            .collect();
+        let mut fill = vec![];
+        for (kind, weights) in &genre_tastes {
+            // Up to `limit` so that dropping the person matches (they can
+            // share a genre too) still leaves `limit - ids.len()`.
+            let mut ranked = rank_by_attributes(
+                db,
+                kind,
+                weights,
+                1,
+                &[],
+                false,
+                user_id,
+                restrictions,
+                p.limit,
+            )
+            .await?;
+            ranked.retain(|h| !taken.contains(&h.id));
+            if let Some(best) = ranked
+                .first()
+                .map(|h| h.score)
+                .filter(|b| *b > 0.0)
+            {
+                for h in &mut ranked {
+                    h.score /= best;
+                }
+            }
+            fill.extend(ranked);
+        }
+        sort_for_you_hits(&mut fill);
+        fill.truncate(p.limit - ids.len());
+        ids.extend(
+            fill.into_iter()
+                .map(|h| h.id),
+        );
+    }
+    Ok(ids)
 }
 
 /// The requesting user's policy and the query's rating and tag limits, for
@@ -17389,6 +17455,7 @@ mod tests {
             max_share: None,
             min_overlap: None,
             limit: None,
+            fill_with_genres: None,
         }
     }
 
@@ -17410,6 +17477,7 @@ mod tests {
             max_share: Some(1.0),
             min_overlap: Some(1),
             limit: None,
+            fill_with_genres: None,
         }
     }
 
@@ -17674,6 +17742,7 @@ mod tests {
             max_share: Some(1.0),
             min_overlap: None,
             limit: None,
+            fill_with_genres: None,
         };
         let mut titles = titles_matching(db, vec![mixed], Some(uid), |f| {
             f.kind = Some(vec![MediaKind::Movie]);
@@ -17687,6 +17756,179 @@ mod tests {
             titles[2..],
             ["Actor Match", "Director Match", "Writer Match"]
         );
+    }
+
+    /// A mixed `ForYou` rule for the small test library, with
+    /// `fill_with_genres` and `limit` set.
+    fn for_you_mixed_fill(
+        fill_with_genres: Option<bool>,
+        limit: Option<u32>,
+    ) -> remux_sdks::remux::FilterRule {
+        let remux_sdks::remux::FilterRule::ForYou { dimension, .. } =
+            for_you_loose(remux_sdks::remux::ForYouDimension::Mixed)
+        else {
+            unreachable!()
+        };
+        remux_sdks::remux::FilterRule::ForYou {
+            dimension,
+            seeds: None,
+            window_days: None,
+            top_attributes: None,
+            max_share: Some(1.0),
+            min_overlap: Some(1),
+            limit,
+            fill_with_genres,
+        }
+    }
+
+    /// Movies that share only the genre of the user's play, which no person
+    /// match needs: three well rated ones, and a played one, besides the library's own
+    /// "Genre Only".
+    async fn for_you_genre_only_movies(
+        db: &sqlx::SqlitePool,
+        ids: &HashMap<&'static str, uuid::Uuid>,
+        uid: uuid::Uuid,
+    ) {
+        let mut links = vec![];
+        for (i, (title, rating)) in [
+            ("Fill A", 10.0),
+            ("Fill B", 9.0),
+            ("Fill C", 8.0),
+            ("Fill Played", 10.0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut m = media_row(MediaKind::Movie, title, &format!("tt77742{i:02}"));
+            m.rating_audience = Some(rating);
+            m.save(db)
+                .await
+                .unwrap();
+            links.push(MediaRelation {
+                left_media_id: m.id,
+                right_media_id: ids["Noir"],
+                ..Default::default()
+            });
+            if title == "Fill Played" {
+                insert_user_state(db, uid, m.id, 1, false).await;
+            }
+        }
+        MediaRelation::upsert(db, &links)
+            .await
+            .unwrap();
+    }
+
+    /// Movies of a mixed row, in rank order.
+    async fn mixed_row(
+        db: &sqlx::SqlitePool,
+        uid: uuid::Uuid,
+        rule: remux_sdks::remux::FilterRule,
+    ) -> Vec<String> {
+        titles_matching(db, vec![rule], Some(uid), |f| {
+            f.kind = Some(vec![MediaKind::Movie]);
+            f.sort_by = vec![api::ItemSortBy::SimilarityScore];
+        })
+        .await
+    }
+
+    /// The fill is off unless asked for: a mixed row lists the person
+    /// matches only, however many genre matches there are.
+    #[tokio::test]
+    async fn for_you_fill_is_off_by_default() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        let (uid, ids) = for_you_library(db).await;
+        for_you_genre_only_movies(db, &ids, uid).await;
+        for rule in [
+            for_you_mixed_fill(None, None),
+            for_you_mixed_fill(Some(false), None),
+        ] {
+            let mut row = mixed_row(db, uid, rule).await;
+            row.sort();
+            assert_eq!(
+                row,
+                [
+                    "Actor Match",
+                    "Director Match",
+                    "Genre Match",
+                    "Writer Match"
+                ]
+            );
+        }
+    }
+
+    /// With the fill on, genre matches follow the person matches, even a
+    /// better rated one after a worse rated person match, best first, and
+    /// without what was played.
+    #[tokio::test]
+    async fn for_you_fill_ranks_below_person_matches() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        let (uid, ids) = for_you_library(db).await;
+        for_you_genre_only_movies(db, &ids, uid).await;
+        let off = mixed_row(db, uid, for_you_mixed_fill(None, None)).await;
+        let on = mixed_row(db, uid, for_you_mixed_fill(Some(true), None)).await;
+        assert_eq!(on.len(), off.len() + 4, "{on:?}");
+        // The person matches keep their place and order at the top.
+        assert_eq!(on[..off.len()], off[..]);
+        assert_eq!(
+            on[off.len()..],
+            ["Fill A", "Fill B", "Fill C", "Genre Only"]
+        );
+    }
+
+    /// The fill only tops a row up to `limit`: a row the person matches
+    /// already fill is unchanged, a longer one stops at the limit, and a
+    /// `limit` of 0 keeps every match.
+    #[tokio::test]
+    async fn for_you_fill_stops_at_the_row_limit() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        let (uid, ids) = for_you_library(db).await;
+        for_you_genre_only_movies(db, &ids, uid).await;
+        let off = mixed_row(db, uid, for_you_mixed_fill(None, None)).await;
+        assert_eq!(off.len(), 4);
+        for (limit, len) in [(Some(2), 2), (Some(4), 4), (Some(6), 6), (Some(0), 8)] {
+            let row = mixed_row(db, uid, for_you_mixed_fill(Some(true), limit)).await;
+            assert_eq!(row.len(), len, "limit {limit:?}: {row:?}");
+            let kept = row
+                .len()
+                .min(off.len());
+            assert_eq!(row[..kept], off[..kept], "limit {limit:?}");
+        }
+    }
+
+    /// The fill is a mixed-mode option: other dimensions ignore it.
+    #[test]
+    fn for_you_fill_is_mixed_only() {
+        use remux_sdks::remux::ForYouDimension as D;
+        let params = |dimension, fill| {
+            let mut rule = for_you_mixed_fill(fill, None);
+            if let remux_sdks::remux::FilterRule::ForYou { dimension: d, .. } =
+                &mut rule
+            {
+                *d = dimension;
+            }
+            ForYouParams::from_rule(&rule)
+                .unwrap()
+                .fill_with_genres
+        };
+        assert!(!params(D::Mixed, None));
+        assert!(params(D::Mixed, Some(true)));
+        assert!(!params(D::Genre, Some(true)));
+        assert!(!params(D::Actor, Some(true)));
     }
 
     /// Without a requesting user a `ForYou` rule matches nothing, and a user
@@ -17754,6 +17996,7 @@ mod tests {
             max_share: Some(1.0),
             min_overlap: None,
             limit,
+            fill_with_genres: None,
         };
         let ranked =
             |f: &mut MediaFilter| f.sort_by = vec![api::ItemSortBy::SimilarityScore];
@@ -17882,6 +18125,7 @@ mod tests {
                     max_share: None,
                     min_overlap: None,
                     limit: None,
+                    fill_with_genres: None,
                 }],
                 ..Default::default()
             }],
@@ -18528,6 +18772,7 @@ mod tests {
                     max_share: None,
                     min_overlap: Some(1),
                     limit: None,
+                    fill_with_genres: None,
                 },
             ),
         ] {
