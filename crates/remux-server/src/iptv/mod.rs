@@ -487,6 +487,8 @@ fn programme_media(channel_id: Uuid, prog: xmltv::EpgProgram) -> db::Media {
         live_start: prog.start,
         live_end: prog.end,
         program_kind: prog.program_kind,
+        parent_idx: prog.season,
+        idx: prog.episode,
         tags: marks,
         ..Default::default()
     };
@@ -993,6 +995,58 @@ mod tests {
                 .collect();
             assert_eq!(got, want);
         }
+    }
+
+    #[tokio::test]
+    async fn a_guide_episode_number_is_kept_on_the_programme() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let channel = Uuid::new_v4();
+        db::Media::upsert(
+            &ctx.db,
+            &[db::Media {
+                id: channel,
+                title: "Drama 1".into(),
+                kind: db::MediaKind::TvChannel,
+                tvg_id: Some("drama1.example".into()),
+                ..Default::default()
+            }],
+        )
+        .await
+        .unwrap();
+        let provider = httpmock::MockServer::start();
+        provider.mock(|when, then| {
+            when.path("/guide.xml");
+            then.status(200)
+                .body(
+                    r#"<?xml version="1.0"?><tv>
+<channel id="drama1.example"><display-name>Drama 1</display-name></channel>
+<programme start="20990101200000 +0000" stop="20990101210000 +0000" channel="drama1.example"><title>A Drama</title><episode-num system="xmltv_ns">1.4.</episode-num></programme>
+</tv>"#,
+                );
+        });
+        stream_import_epg(
+            &reqwest::Client::new(),
+            &provider.url("/guide.xml"),
+            &[(
+                channel,
+                Some("drama1.example".to_string()),
+                "Drama 1".to_string(),
+            )],
+            ctx,
+        )
+        .await
+        .unwrap();
+
+        let numbers: Vec<(Option<i64>, Option<i64>)> = sqlx::query_as(
+            "SELECT parent_idx, idx FROM media WHERE kind = 'tv_program'",
+        )
+        .fetch_all(&ctx.db)
+        .await
+        .unwrap();
+        assert_eq!(numbers, [(Some(2), Some(5))]);
     }
 
     #[tokio::test]
