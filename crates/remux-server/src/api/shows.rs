@@ -39,6 +39,12 @@ pub async fn shows_seasons(
     ResolvedItem(item): ResolvedItem,
     Query(mut q): Query<api::GetItemsQuery>,
 ) -> Result<impl IntoResponse> {
+    crate::services::MediaResolveService::walk_deferred_children(
+        item.id,
+        crate::services::ChildrenWanted::First,
+        &state.ctx,
+    )
+    .await;
     q.parent_id = Some(item.id);
     q.include_item_types = Some(vec![api::MediaType::Season]);
     if q.sort_by
@@ -73,6 +79,32 @@ pub async fn shows_episodes(
     ResolvedItem(item): ResolvedItem,
     Query(mut q): Query<api::GetItemsQuery>,
 ) -> Result<impl IntoResponse> {
+    let wanted = match (
+        q.season_id,
+        q.parent_index_number
+            .or(q.season),
+    ) {
+        (Some(season_id), _) => {
+            match db::Media::season_idx(
+                &state
+                    .ctx
+                    .db,
+                item.id,
+                season_id,
+            )
+            .await
+            {
+                Some(n) => crate::services::ChildrenWanted::Season(n),
+                None => crate::services::ChildrenWanted::All,
+            }
+        }
+        (None, Some(n)) => crate::services::ChildrenWanted::Season(n as i64),
+        (None, None) => crate::services::ChildrenWanted::All,
+    };
+    crate::services::MediaResolveService::walk_deferred_children(
+        item.id, wanted, &state.ctx,
+    )
+    .await;
     // Jellyfin returns every episode unless the client sets a limit; drop the
     // default that `GetItemsQuery` applies to omitted limits.
     if q.limit == Some(api::DEFAULT_ITEMS_LIMIT) {

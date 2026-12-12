@@ -7539,6 +7539,85 @@ impl Media {
         .unwrap_or(true)
     }
 
+    /// Whether `series_id` is a series stored without all of its episodes, as
+    /// `catalog_series_episodes` leaves a new catalog title: no season rows, or
+    /// a season row without episodes, and no full season walk yet. Opening it
+    /// stores the rest.
+    pub async fn children_partial(db: &SqlitePool, series_id: Uuid) -> bool {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT m.kind = 'series' AND m.seasons_walked_at IS NULL \
+                 AND (NOT EXISTS (SELECT 1 FROM media c WHERE c.parent_id = m.id) \
+                      OR EXISTS (SELECT 1 FROM media s WHERE s.parent_id = m.id \
+                                 AND s.kind = 'season' \
+                                 AND NOT EXISTS (SELECT 1 FROM media e WHERE e.parent_id = s.id))) \
+             FROM media m WHERE m.id = ?",
+        )
+        .bind(series_id)
+        .fetch_optional(db)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(false)
+    }
+
+    /// The stored seasons of `series_id` by number, each with whether any of
+    /// its episodes is stored.
+    pub async fn season_episode_state(
+        db: &SqlitePool,
+        series_id: Uuid,
+    ) -> Vec<(i64, bool)> {
+        sqlx::query_as::<_, (i64, bool)>(
+            "SELECT s.idx, EXISTS (SELECT 1 FROM media e WHERE e.parent_id = s.id) \
+             FROM media s WHERE s.parent_id = ? AND s.kind = 'season' \
+                 AND s.idx IS NOT NULL ORDER BY s.idx",
+        )
+        .bind(series_id)
+        .fetch_all(db)
+        .await
+        .unwrap_or_default()
+    }
+
+    /// The season number of the stored season `season_id` of `series_id`.
+    pub async fn season_idx(
+        db: &SqlitePool,
+        series_id: Uuid,
+        season_id: Uuid,
+    ) -> Option<i64> {
+        sqlx::query_scalar::<_, Option<i64>>(
+            "SELECT idx FROM media WHERE id = ? AND parent_id = ? AND kind = 'season'",
+        )
+        .bind(season_id)
+        .bind(series_id)
+        .fetch_optional(db)
+        .await
+        .ok()
+        .flatten()
+        .flatten()
+    }
+
+    /// Whether any episode is stored under the season `season_id`.
+    pub async fn season_has_episodes(db: &SqlitePool, season_id: Uuid) -> bool {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM media WHERE parent_id = ?)",
+        )
+        .bind(season_id)
+        .fetch_one(db)
+        .await
+        .unwrap_or(false)
+    }
+
+    /// Whether any user has watch state (played, favorite, progress) on the
+    /// item itself.
+    pub async fn has_user_state(db: &SqlitePool, media_id: Uuid) -> bool {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM user_media_state WHERE media_id = ?)",
+        )
+        .bind(media_id)
+        .fetch_one(db)
+        .await
+        .unwrap_or(false)
+    }
+
     /// Records that a refresh just walked every season of `series_id`.
     pub async fn mark_seasons_walked(db: &SqlitePool, series_id: Uuid) -> Result<()> {
         let _permit = DB_WRITE_SEMAPHORE
