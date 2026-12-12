@@ -18,6 +18,44 @@ pub struct EpgProgram {
     pub program_kind: Option<ProgramKind>,
     /// Thumbnail URL from `<icon src="..."/>` inside `<programme>`
     pub poster: Option<String>,
+    /// `<live/>`: broadcast as it happens.
+    pub live: bool,
+    /// `<previously-shown/>`: aired before (a repeat, unless `new` says otherwise).
+    pub previously_shown: bool,
+    /// `<new/>`: a first showing, whatever `previously_shown` says.
+    pub new: bool,
+    /// `<premiere>`: a premiere, empty or with words about it.
+    pub premiere: bool,
+}
+
+impl EpgProgram {
+    /// Records a programme's flag element (`<live/>`, `<previously-shown/>`,
+    /// `<new/>`, `<premiere>`), empty or not; any other name is ignored.
+    fn mark(&mut self, name: &[u8]) {
+        match name {
+            b"live" => self.live = true,
+            b"previously-shown" => self.previously_shown = true,
+            b"new" => self.new = true,
+            b"premiere" => self.premiere = true,
+            _ => {}
+        }
+    }
+
+    /// The flags as Jellyfin names a guide programme's (its `GuideManager`
+    /// tags): "Live", "Repeat" for previously shown and not new, "Premiere".
+    pub fn marks(&self) -> Vec<String> {
+        let mut marks = Vec::new();
+        if self.live {
+            marks.push("Live".to_string());
+        }
+        if self.previously_shown && !self.new {
+            marks.push("Repeat".to_string());
+        }
+        if self.premiere {
+            marks.push("Premiere".to_string());
+        }
+        marks
+    }
 }
 
 /// A `<channel>` entry from XMLTV: its id and every `<display-name>`.
@@ -116,7 +154,11 @@ pub fn parse_xmltv<R: std::io::BufRead, F: FnMut(XmltvItem)>(
                         in_category = true;
                     }
                 }
-                _ => {}
+                name => {
+                    if let Some(ref mut prog) = current {
+                        prog.mark(name);
+                    }
+                }
             },
             Ok(Event::Text(ref e)) => {
                 if in_display_name && let Some(ref mut ch) = channel {
@@ -187,6 +229,12 @@ pub fn parse_xmltv<R: std::io::BufRead, F: FnMut(XmltvItem)>(
                 _ => {}
             },
             Ok(Event::Empty(ref e)) => {
+                if let Some(ref mut prog) = current {
+                    prog.mark(
+                        e.name()
+                            .as_ref(),
+                    );
+                }
                 if e.name()
                     .as_ref()
                     == b"icon"
@@ -294,6 +342,39 @@ mod tests {
             }]
         );
         assert_eq!(programmes, vec!["News"]);
+    }
+
+    #[test]
+    fn reads_live_repeat_and_premiere_marks_as_jellyfin_names_them() {
+        let xml = r#"<?xml version="1.0"?><tv>
+<programme start="20261209200000 +0000" channel="sport1.example"><title>Home - Away</title><live/><category>Sports</category></programme>
+<programme start="20261210140000 +0000" channel="sport1.example"><title>Home - Away</title><previously-shown start="20261209200000"/></programme>
+<programme start="20261210150000 +0000" channel="news.example"><title>Pilot</title><previously-shown></previously-shown><new/><premiere>Season premiere</premiere></programme>
+<programme start="20261210160000 +0000" channel="news.example"><title>Evening News</title><desc>Live from the studio</desc></programme>
+</tv>"#;
+        let mut programmes = Vec::new();
+        parse_xmltv(xml.as_bytes(), |item| {
+            if let XmltvItem::Programme(p) = item {
+                programmes.push(p);
+            }
+        })
+        .unwrap();
+
+        let marks: Vec<Vec<String>> = programmes
+            .iter()
+            .map(EpgProgram::marks)
+            .collect();
+        assert_eq!(
+            marks,
+            vec![
+                vec!["Live".to_string()],
+                vec!["Repeat".to_string()],
+                vec!["Premiere".to_string()],
+                vec![],
+            ]
+        );
+        assert_eq!(programmes[0].program_kind, Some(ProgramKind::Sports));
+        assert_eq!(programmes[2].title, "Pilot");
     }
 
     fn dt(s: &str) -> NaiveDateTime {

@@ -341,6 +341,7 @@ pub async fn stream_import_epg(
 
         if batch.len() >= 500 {
             db::Media::upsert(&ctx.db, &batch).await?;
+            save_marks(&ctx.db, &batch).await?;
             batch.clear();
         }
     }
@@ -354,6 +355,7 @@ pub async fn stream_import_epg(
     batch.extend(held);
     for chunk in batch.chunks(500) {
         db::Media::upsert(&ctx.db, chunk).await?;
+        save_marks(&ctx.db, chunk).await?;
     }
     drop(batch);
 
@@ -406,8 +408,63 @@ pub async fn stream_import_epg(
     Ok(total)
 }
 
+/// The tags a guide programme's flags become (`EpgProgram::marks`).
+const MARKS: [&str; 3] = ["Live", "Repeat", "Premiere"];
+
+/// Write the guide's live, repeat and premiere marks of `rows` as their tags,
+/// as Jellyfin keeps them, so the API can send them (`IsLive`, `IsRepeat`,
+/// `IsPremiere`); a mark a programme no longer carries goes. The bulk upsert
+/// writes no tags.
+async fn save_marks(db: &sqlx::SqlitePool, rows: &[db::Media]) -> Result<()> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let mut tx = db
+        .begin()
+        .await?;
+    let mut qb = sqlx::QueryBuilder::new("DELETE FROM media_tags WHERE tag IN (");
+    let mut sep = qb.separated(", ");
+    for mark in MARKS {
+        sep.push_bind(mark);
+    }
+    qb.push(") AND media_id IN (");
+    let mut sep = qb.separated(", ");
+    for row in rows {
+        sep.push_bind(row.id);
+    }
+    qb.push(")");
+    qb.build()
+        .execute(&mut *tx)
+        .await?;
+    let marked: Vec<(Uuid, &String)> = rows
+        .iter()
+        .flat_map(|row| {
+            row.tags
+                .iter()
+                .filter(|tag| MARKS.contains(&tag.as_str()))
+                .map(move |tag| (row.id, tag))
+        })
+        .collect();
+    if !marked.is_empty() {
+        let mut qb = sqlx::QueryBuilder::new(
+            "INSERT OR IGNORE INTO media_tags (media_id, tag) ",
+        );
+        qb.push_values(marked, |mut b, (id, tag)| {
+            b.push_bind(id)
+                .push_bind(tag.clone());
+        });
+        qb.build()
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit()
+        .await?;
+    Ok(())
+}
+
 /// Build the `tv_program` row for one guide programme on one channel.
 fn programme_media(channel_id: Uuid, prog: xmltv::EpgProgram) -> db::Media {
+    let marks = prog.marks();
     let prog_id = Uuid::new_v5(
         &channel_id,
         format!(
@@ -430,6 +487,7 @@ fn programme_media(channel_id: Uuid, prog: xmltv::EpgProgram) -> db::Media {
         live_start: prog.start,
         live_end: prog.end,
         program_kind: prog.program_kind,
+        tags: marks,
         ..Default::default()
     };
     if let Some(poster_url) = prog.poster {
@@ -564,6 +622,17 @@ mod tests {
         format!(
             r#"<?xml version="1.0"?><tv><programme start="20990101120000 +0000" stop="20990101130000 +0000" channel="ch1"><title>{title}</title></programme></tv>"#
         )
+    }
+
+    /// Each programme's guide marks as (title, tag), by title.
+    async fn marks(ctx: &AppContext) -> Vec<(String, String)> {
+        sqlx::query_as(
+            "SELECT m.title, t.tag FROM media_tags t JOIN media m ON m.id = t.media_id \
+             WHERE m.kind = 'tv_program' ORDER BY m.title",
+        )
+        .fetch_all(&ctx.db)
+        .await
+        .unwrap()
     }
 
     async fn programmes(ctx: &AppContext, channel: Uuid) -> Vec<String> {
@@ -859,6 +928,71 @@ mod tests {
 
         assert_eq!(count, 1);
         assert_eq!(programmes(ctx, named).await, vec!["Noticias"]);
+    }
+
+    #[tokio::test]
+    async fn the_guides_live_and_repeat_marks_are_kept_as_tags() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let channel = Uuid::new_v4();
+        db::Media::upsert(
+            &ctx.db,
+            &[db::Media {
+                id: channel,
+                title: "Sport 1".into(),
+                kind: db::MediaKind::TvChannel,
+                tvg_id: Some("sport1.example".into()),
+                ..Default::default()
+            }],
+        )
+        .await
+        .unwrap();
+        let guide = |second: &str| {
+            format!(
+                r#"<?xml version="1.0"?><tv>
+<channel id="sport1.example"><display-name>Sport 1</display-name></channel>
+<programme start="20990101120000 +0000" stop="20990101140000 +0000" channel="sport1.example"><title>Home - Away</title><previously-shown/></programme>
+<programme start="20990101200000 +0000" stop="20990101220000 +0000" channel="sport1.example"><title>North - South</title>{second}</programme>
+</tv>"#
+            )
+        };
+        let channels = vec![(
+            channel,
+            Some("sport1.example".to_string()),
+            "Sport 1".to_string(),
+        )];
+        for (second, want) in [
+            (
+                "<live/>",
+                vec![("Home - Away", "Repeat"), ("North - South", "Live")],
+            ),
+            // The next refresh: a mark the guide dropped goes.
+            ("", vec![("Home - Away", "Repeat")]),
+        ] {
+            let provider = httpmock::MockServer::start();
+            let body = guide(second);
+            provider.mock(|when, then| {
+                when.path("/guide.xml");
+                then.status(200)
+                    .body(body);
+            });
+            stream_import_epg(
+                &reqwest::Client::new(),
+                &provider.url("/guide.xml"),
+                &channels,
+                ctx,
+            )
+            .await
+            .unwrap();
+            let got = marks(ctx).await;
+            let want: Vec<(String, String)> = want
+                .into_iter()
+                .map(|(a, b)| (a.to_string(), b.to_string()))
+                .collect();
+            assert_eq!(got, want);
+        }
     }
 
     #[tokio::test]
