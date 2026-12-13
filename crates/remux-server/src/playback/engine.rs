@@ -2497,6 +2497,41 @@ fn hevc_hls_codec_string(
 }
 
 /// Generate a master HLS playlist that references the variant playlist.
+/// The picture size the variant really has, for the master playlist's
+/// RESOLUTION: the source's when the video is copied or no size limit
+/// applies, else the source scaled down to fit the session's
+/// `max_width`/`max_height` as the scale filters do (shape kept, never
+/// enlarged, even numbers). A player that checks RESOLUTION against what it
+/// can decode (Tizen's AVPlay) refuses a 1080p transcode of a 4K source
+/// advertised as 3840x2160 before it fetches a segment.
+fn output_resolution(session: &TranscodeSession) -> Option<(i64, i64)> {
+    let (w, h) = (session.source_video_width?, session.source_video_height?);
+    if session
+        .video_codec
+        .is_copy()
+        || w <= 0
+        || h <= 0
+    {
+        return Some((w, h));
+    }
+    let scale = [
+        session
+            .max_width
+            .map(|m| f64::from(m) / w as f64),
+        session
+            .max_height
+            .map(|m| f64::from(m) / h as f64),
+    ]
+    .into_iter()
+    .flatten()
+    .fold(1.0_f64, f64::min);
+    if scale >= 1.0 {
+        return Some((w, h));
+    }
+    let even = |v: i64| ((((v as f64) * scale) / 2.0).round() as i64 * 2).max(2);
+    Some((even(w), even(h)))
+}
+
 pub fn generate_master_playlist(session: &TranscodeSession) -> String {
     use remux_sdks::remux::VideoRangeType;
 
@@ -2620,11 +2655,10 @@ pub fn generate_master_playlist(session: &TranscodeSession) -> String {
         ",VIDEO-RANGE=SDR"
     };
 
-    let resolution_attr =
-        match (session.source_video_width, session.source_video_height) {
-            (Some(w), Some(h)) => format!(",RESOLUTION={}x{}", w, h),
-            _ => String::new(),
-        };
+    let resolution_attr = match output_resolution(session) {
+        Some((w, h)) => format!(",RESOLUTION={}x{}", w, h),
+        None => String::new(),
+    };
 
     let frame_rate_attr = match session.source_frame_rate {
         Some(fps) if fps > 0.0 => format!(",FRAME-RATE={:.3}", fps),
@@ -3586,6 +3620,8 @@ mod tests {
             source_video_height: None,
             source_frame_rate: None,
             video_bitrate: None,
+            max_width: None,
+            max_height: None,
             hardware_acceleration_type: None,
         }
     }
@@ -3744,6 +3780,43 @@ mod tests {
     }
 
     #[test]
+    fn master_playlist_advertises_the_transcode_size_not_the_source() {
+        let mut session = hevc_session("h264", None);
+        session.source_video_width = Some(3840);
+        session.source_video_height = Some(2160);
+        session.max_width = Some(1920);
+        session.max_height = Some(1080);
+        let playlist = generate_master_playlist(&session);
+        assert!(
+            playlist.contains(",RESOLUTION=1920x1080"),
+            "playlist: {playlist}"
+        );
+
+        // A wider film fits the width; a copy keeps the source's size; no
+        // limit keeps it too.
+        session.source_video_height = Some(1600);
+        let playlist = generate_master_playlist(&session);
+        assert!(
+            playlist.contains(",RESOLUTION=1920x800"),
+            "playlist: {playlist}"
+        );
+        session.video_codec = "copy".into();
+        let playlist = generate_master_playlist(&session);
+        assert!(
+            playlist.contains(",RESOLUTION=3840x1600"),
+            "playlist: {playlist}"
+        );
+        session.video_codec = "h264".into();
+        session.max_width = None;
+        session.max_height = None;
+        let playlist = generate_master_playlist(&session);
+        assert!(
+            playlist.contains(",RESOLUTION=3840x1600"),
+            "playlist: {playlist}"
+        );
+    }
+
+    #[test]
     fn master_playlist_for_a_track_advertises_audio_only() {
         let mut session = hevc_session("copy", None);
         session.source_video_codec = None;
@@ -3820,6 +3893,8 @@ mod tests {
             source_video_height: None,
             source_frame_rate: None,
             video_bitrate: None,
+            max_width: None,
+            max_height: None,
             hardware_acceleration_type: None,
         };
 
