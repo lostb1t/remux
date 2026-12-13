@@ -1617,7 +1617,7 @@ pub async fn users_items_latest(
     State(state): State<AppState>,
     session: auth::AuthSession,
     target: auth::TargetUser,
-    Query(q): Query<api::GetItemsQuery>,
+    Query(q): Query<api::ItemsLatestQuery>,
 ) -> Result<impl IntoResponse> {
     items_flat(State(state), session, target, Query(q)).await
 }
@@ -2029,19 +2029,40 @@ async fn resume_items(
     state: AppState,
     user: &db::User,
     device: &auth::Device,
-    mut q: api::GetItemsQuery,
+    resume_q: api::ResumeItemsQuery,
 ) -> Result<Json<serde_json::Value>> {
-    q.filters = Some(vec![api::ItemFilter::IsResumable]);
+    let mut q = api::GetItemsQuery {
+        user_id: resume_q.user_id,
+        start_index: resume_q.start_index,
+        limit: resume_q.limit,
+        search_term: resume_q.search_term,
+        parent_id: resume_q.parent_id,
+        series_id: resume_q.series_id,
+        fields: resume_q.fields,
+        media_types: resume_q.media_types,
+        enable_user_data: resume_q.enable_user_data,
+        image_type_limit: resume_q.image_type_limit,
+        enable_image_types: resume_q.enable_image_types,
+        exclude_item_types: resume_q.exclude_item_types,
+        include_item_types: resume_q.include_item_types,
+        enable_total_record_count: resume_q.enable_total_record_count,
+        enable_images: resume_q.enable_images,
+        recursive: resume_q
+            .recursive
+            .unwrap_or(false),
+        is_favorite: resume_q.is_favorite,
+        ids: resume_q.ids,
+        filters: Some(vec![api::ItemFilter::IsResumable]),
+        sort_by: Some(vec![api::ItemSortBy::DatePlayed]),
+        sort_order: Some(vec![api::SortOrder::Descending]),
+        ..Default::default()
+    };
     let limit = *q
         .limit
         .get_or_insert(50);
     let start = q
         .start_index
         .unwrap_or(0);
-    q.sort_by
-        .get_or_insert(vec![api::ItemSortBy::DatePlayed]);
-    q.sort_order
-        .get_or_insert(vec![api::SortOrder::Descending]);
     let config = db::Settings::get_config_or_default(
         &state
             .ctx
@@ -2174,7 +2195,7 @@ pub async fn users_items_resume(
     State(state): State<AppState>,
     session: auth::AuthSession,
     auth::TargetUser(user): auth::TargetUser,
-    Query(q): Query<api::GetItemsQuery>,
+    Query(q): Query<api::ResumeItemsQuery>,
 ) -> Result<impl IntoResponse> {
     resume_items(state, &user, &session.device, q).await
 }
@@ -2218,7 +2239,7 @@ pub async fn useritems_resume(
     State(state): State<AppState>,
     session: auth::AuthSession,
     auth::TargetUser(user): auth::TargetUser,
-    Query(q): Query<api::GetItemsQuery>,
+    Query(q): Query<api::ResumeItemsQuery>,
 ) -> Result<impl IntoResponse> {
     resume_items(state, &user, &session.device, q).await
 }
@@ -2900,6 +2921,58 @@ mod e2e_tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn resume_defaults_limit_to_50_not_250() {
+        let (server, guard, token) = authenticated_server().await;
+        let auth = HeaderValue::from_str(&auth_header_with_token(&token)).unwrap();
+        let db = &guard
+            .0
+            .db;
+        let user: db::User = sqlx::query_as("SELECT * FROM users LIMIT 1")
+            .fetch_one(db)
+            .await
+            .unwrap();
+
+        for idx in 0..60 {
+            let mut movie = db::Media {
+                title: format!("Resume Movie {idx}"),
+                kind: db::MediaKind::Movie,
+                external_ids: db::ExternalIds {
+                    imdb: db::NonEmptyString::try_new(format!("tt7800{idx:03}")).ok(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            movie
+                .save(db)
+                .await
+                .unwrap();
+            let mut st = db::UserMediaState::get_or_new(db, &user, &movie)
+                .await
+                .unwrap();
+            st.playback_position = 10_000_000;
+            st.save(db)
+                .await
+                .unwrap();
+        }
+
+        let resp = server
+            .get("/users/me/items/resume")
+            .add_header(http::header::AUTHORIZATION, auth)
+            .await;
+        resp.assert_status_ok();
+        let body: serde_json::Value = resp.json();
+        assert_eq!(
+            body["Items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            50,
+            "/users/me/items/resume must default to 50 items"
+        );
+        assert_eq!(body["TotalRecordCount"], 60);
     }
 
     #[tokio::test]
