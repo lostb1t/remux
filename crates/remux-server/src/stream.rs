@@ -828,11 +828,378 @@ impl TorrentSource {
     }
 }
 
+const MAX_STALLED_RETRIES: u32 = 3;
+const MAX_TOTAL_RECONNECTS: u32 = 12;
+const INITIAL_RECONNECT_BACKOFF: std::time::Duration =
+    std::time::Duration::from_millis(250);
+const DEFAULT_STALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ContentRange {
+    start: u64,
+    end: u64,
+    total: Option<u64>,
+}
+
+impl ContentRange {
+    fn len(&self) -> u64 {
+        self.end
+            .saturating_sub(self.start)
+            .saturating_add(1)
+    }
+}
+
+fn parse_content_range(header: &str) -> Option<ContentRange> {
+    let rest = header
+        .trim()
+        .strip_prefix("bytes ")?;
+    let (range_part, total_part) = rest.split_once('/')?;
+    let (start_str, end_str) = range_part
+        .trim()
+        .split_once('-')?;
+    let start = start_str
+        .trim()
+        .parse::<u64>()
+        .ok()?;
+    let end = end_str
+        .trim()
+        .parse::<u64>()
+        .ok()?;
+    if end < start {
+        return None;
+    }
+    let total_str = total_part.trim();
+    let total = if total_str == "*" {
+        None
+    } else {
+        let total = total_str
+            .parse::<u64>()
+            .ok()?;
+        if end >= total {
+            return None;
+        }
+        Some(total)
+    };
+    Some(ContentRange { start, end, total })
+}
+
+fn extract_if_range_validator(headers: &HeaderMap) -> Option<String> {
+    if let Some(etag) = headers
+        .get(http::header::ETAG)
+        .and_then(|v| {
+            v.to_str()
+                .ok()
+        })
+        .map(str::trim)
+        .filter(|v| !v.is_empty() && !v.starts_with("W/") && !v.starts_with("w/"))
+    {
+        return Some(etag.to_string());
+    }
+    headers
+        .get(http::header::LAST_MODIFIED)
+        .and_then(|v| {
+            v.to_str()
+                .ok()
+        })
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+}
+
+struct ResumeConfig {
+    url: String,
+    request_headers: std::collections::HashMap<String, String>,
+    base_offset: u64,
+    expected_len: Option<u64>,
+    expected_total: Option<u64>,
+    if_range_validator: Option<String>,
+    open_ended_range: bool,
+    initial_backoff: std::time::Duration,
+    stall_timeout: std::time::Duration,
+}
+
+enum ReconnectRejection {
+    Transient(io::Error),
+    Fatal(io::Error),
+}
+
+fn validate_reconnect_response(
+    resp: &reqwest::Response,
+    next_offset: u64,
+    expected_total: Option<u64>,
+) -> std::result::Result<ContentRange, ReconnectRejection> {
+    if is_aiostreams_error_clip(resp.url()) {
+        return Err(ReconnectRejection::Fatal(io::Error::other(
+            "upstream reconnect redirected to an AIOStreams error clip",
+        )));
+    }
+    let status = resp.status();
+    if status.is_server_error() || status == http::StatusCode::TOO_MANY_REQUESTS {
+        return Err(ReconnectRejection::Transient(io::Error::other(format!(
+            "upstream reconnect returned transient {status}"
+        ))));
+    }
+    if status != http::StatusCode::PARTIAL_CONTENT {
+        return Err(ReconnectRejection::Fatal(io::Error::other(format!(
+            "upstream reconnect returned {status} instead of 206 Partial Content"
+        ))));
+    }
+    let cr = resp
+        .headers()
+        .get(http::header::CONTENT_RANGE)
+        .and_then(|v| {
+            v.to_str()
+                .ok()
+        })
+        .and_then(parse_content_range)
+        .ok_or_else(|| {
+            ReconnectRejection::Fatal(io::Error::other(
+                "upstream reconnect 206 missing valid Content-Range",
+            ))
+        })?;
+    if cr.start != next_offset {
+        return Err(ReconnectRejection::Fatal(io::Error::other(format!(
+            "upstream reconnect Content-Range start {} != expected {}",
+            cr.start, next_offset
+        ))));
+    }
+    if let Some(expected) = expected_total
+        && cr.total != Some(expected)
+    {
+        return Err(ReconnectRejection::Fatal(io::Error::other(format!(
+            "upstream reconnect Content-Range total {:?} != expected {}",
+            cr.total, expected
+        ))));
+    }
+    Ok(cr)
+}
+
+fn resumable_upstream_stream(
+    initial_stream: std::pin::Pin<
+        Box<dyn futures_util::Stream<Item = io::Result<bytes::Bytes>> + Send>,
+    >,
+    mut config: ResumeConfig,
+) -> impl futures_util::Stream<Item = io::Result<bytes::Bytes>> + Send + 'static {
+    async_stream::stream! {
+        let mut active_stream = initial_stream;
+        let mut bytes_sent: u64 = 0;
+        let mut stalled_retries: u32 = 0;
+        let mut total_reconnects: u32 = 0;
+
+        loop {
+            if config
+                .expected_len
+                .is_some_and(|exp| bytes_sent >= exp)
+            {
+                break;
+            }
+
+            let next_item = match tokio::time::timeout(
+                config.stall_timeout,
+                active_stream.next(),
+            )
+            .await
+            {
+                Ok(item) => item,
+                Err(_) => Some(Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "upstream stream stalled",
+                ))),
+            };
+
+            let failure_err: Option<io::Error> = match next_item {
+                Some(Ok(mut chunk)) => {
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    if let Some(exp) = config.expected_len {
+                        let remaining = exp.saturating_sub(bytes_sent);
+                        if remaining == 0 {
+                            break;
+                        }
+                        if (chunk.len() as u64) > remaining {
+                            chunk = chunk.slice(..remaining as usize);
+                        }
+                    }
+                    bytes_sent += chunk.len() as u64;
+                    stalled_retries = 0;
+                    yield Ok(chunk);
+                    continue;
+                }
+                Some(Err(err)) => Some(err),
+                None => {
+                    if let Some(exp) = config.expected_len
+                        && bytes_sent < exp
+                    {
+                        Some(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            format!(
+                                "upstream stream truncated at {bytes_sent} of {exp} bytes"
+                            ),
+                        ))
+                    } else {
+                        break;
+                    }
+                }
+            };
+
+            let mut last_err =
+                failure_err.expect("only reached on error or premature EOF");
+
+            let mut reconnected = false;
+            while stalled_retries < MAX_STALLED_RETRIES
+                && total_reconnects < MAX_TOTAL_RECONNECTS
+            {
+                stalled_retries += 1;
+                total_reconnects += 1;
+
+                if !config
+                    .initial_backoff
+                    .is_zero()
+                {
+                    let shift = stalled_retries
+                        .saturating_sub(1)
+                        .min(10);
+                    let delay = config
+                        .initial_backoff
+                        .saturating_mul(1u32 << shift);
+                    tokio::time::sleep(delay).await;
+                }
+
+                let Some(next_offset) = config
+                    .base_offset
+                    .checked_add(bytes_sent)
+                else {
+                    last_err = io::Error::other("resume byte offset overflow");
+                    break;
+                };
+                let range_header = match config.expected_len {
+                    Some(exp) if !config.open_ended_range => {
+                        match config
+                            .base_offset
+                            .checked_add(exp)
+                            .and_then(|v| v.checked_sub(1))
+                        {
+                            Some(end) if end >= next_offset => {
+                                format!("bytes={next_offset}-{end}")
+                            }
+                            _ => format!("bytes={next_offset}-"),
+                        }
+                    }
+                    _ => format!("bytes={next_offset}-"),
+                };
+
+                let mut req = STREAM_PROXY_CLIENT
+                    .clone()
+                    .get(&config.url);
+                for (k, v) in &config.request_headers {
+                    if k.eq_ignore_ascii_case("range")
+                        || k.eq_ignore_ascii_case("if-range")
+                    {
+                        continue;
+                    }
+                    req = req.header(k.as_str(), v.as_str());
+                }
+                req = req.header(http::header::RANGE, range_header);
+                if let Some(validator) = &config.if_range_validator {
+                    req = req.header(http::header::IF_RANGE, validator.as_str());
+                }
+
+                let resp = match req
+                    .send()
+                    .await
+                {
+                    Ok(resp) => resp,
+                    Err(err) => {
+                        tracing::warn!(
+                            next_offset,
+                            stalled_retries,
+                            total_reconnects,
+                            error = %err,
+                            "upstream reconnect request failed"
+                        );
+                        last_err = io::Error::other(err);
+                        continue;
+                    }
+                };
+
+                match validate_reconnect_response(
+                    &resp,
+                    next_offset,
+                    config.expected_total,
+                ) {
+                    Ok(cr) => {
+                        if config
+                            .expected_total
+                            .is_none()
+                        {
+                            config.expected_total = cr.total;
+                        }
+                        tracing::debug!(
+                            next_offset,
+                            total_reconnects,
+                            "reconnected upstream stream mid-transfer"
+                        );
+                        active_stream = Box::pin(
+                            resp.bytes_stream()
+                                .map_err(io::Error::other),
+                        );
+                        reconnected = true;
+                        break;
+                    }
+                    Err(ReconnectRejection::Transient(err)) => {
+                        tracing::warn!(
+                            next_offset,
+                            stalled_retries,
+                            total_reconnects,
+                            error = %err,
+                            "transient upstream reconnect failure; retrying"
+                        );
+                        last_err = err;
+                        continue;
+                    }
+                    Err(ReconnectRejection::Fatal(err)) => {
+                        tracing::warn!(
+                            next_offset,
+                            total_reconnects,
+                            error = %err,
+                            "aborting upstream reconnect due to integrity check failure"
+                        );
+                        last_err = err;
+                        break;
+                    }
+                }
+            }
+
+            if !reconnected {
+                yield Err(last_err);
+                break;
+            }
+        }
+    }
+}
+
 impl HttpSource {
     async fn serve_inner(
         &self,
         headers: &HeaderMap,
         bound_finite_ranges: bool,
+    ) -> Result<Response> {
+        self.serve_inner_with_options(
+            headers,
+            bound_finite_ranges,
+            INITIAL_RECONNECT_BACKOFF,
+            DEFAULT_STALL_TIMEOUT,
+        )
+        .await
+    }
+
+    async fn serve_inner_with_options(
+        &self,
+        headers: &HeaderMap,
+        bound_finite_ranges: bool,
+        initial_backoff: std::time::Duration,
+        stall_timeout: std::time::Duration,
     ) -> Result<Response> {
         let requested_range = bound_finite_ranges
             .then(|| {
@@ -888,19 +1255,15 @@ impl HttpSource {
         let upstream_headers = upstream
             .headers()
             .clone();
-        let total_length = upstream_headers
+        let content_range = upstream_headers
             .get(http::header::CONTENT_RANGE)
             .and_then(|value| {
                 value
                     .to_str()
                     .ok()
             })
-            .and_then(|value| value.rsplit_once('/'))
-            .and_then(|(_, total)| {
-                total
-                    .parse::<u64>()
-                    .ok()
-            });
+            .and_then(parse_content_range);
+        let total_length = content_range.and_then(|cr| cr.total);
         let bounded_range = requested_range
             .filter(|(_, end)| {
                 end.is_some() && upstream_status == http::StatusCode::PARTIAL_CONTENT
@@ -1006,7 +1369,61 @@ impl HttpSource {
             );
             return Ok(resp);
         }
-        let body = if let Some((_, _, length)) = bounded_range {
+        let upstream_accepts_ranges = !upstream_headers
+            .get(http::header::ACCEPT_RANGES)
+            .and_then(|v| {
+                v.to_str()
+                    .ok()
+            })
+            .is_some_and(|v| {
+                v.trim()
+                    .eq_ignore_ascii_case("none")
+            });
+        let base_offset = match upstream_status {
+            http::StatusCode::OK if upstream_accepts_ranges => Some(0),
+            http::StatusCode::PARTIAL_CONTENT => match (bounded_range, content_range) {
+                (Some((req_start, _, _)), Some(cr)) if cr.start == req_start => {
+                    Some(cr.start)
+                }
+                (Some(_), _) => None,
+                (None, Some(cr)) => Some(cr.start),
+                (None, None) => None,
+            },
+            _ => None,
+        };
+        let expected_total = total_length.or_else(|| {
+            (upstream_status == http::StatusCode::OK)
+                .then_some(upstream_length)
+                .flatten()
+        });
+        let if_range_validator = extract_if_range_validator(&upstream_headers);
+        let resume_config = base_offset
+            .filter(|_| if_range_validator.is_some() || expected_total.is_some())
+            .map(|base_offset| ResumeConfig {
+                url: self
+                    .url
+                    .clone(),
+                request_headers: self
+                    .request_headers
+                    .clone(),
+                base_offset,
+                expected_len: bounded_range
+                    .map(|(_, _, l)| l)
+                    .or(upstream_length)
+                    .or_else(|| content_range.map(|cr| cr.len())),
+                expected_total,
+                if_range_validator,
+                open_ended_range: bound_finite_ranges,
+                initial_backoff,
+                stall_timeout,
+            });
+
+        let body = if let Some(resume_config) = resume_config {
+            Body::from_stream(resumable_upstream_stream(
+                Box::pin(stream),
+                resume_config,
+            ))
+        } else if let Some((_, _, length)) = bounded_range {
             Body::from_stream(ReaderStream::new(StreamReader::new(stream).take(length)))
         } else {
             Body::from_stream(stream)
@@ -1043,6 +1460,18 @@ impl HttpSource {
                 http::header::CONTENT_RANGE,
                 http::HeaderValue::from_str(&format!("bytes {start}-{end}/{total}"))
                     .expect("range is a valid header"),
+            );
+        } else if upstream_status == http::StatusCode::PARTIAL_CONTENT
+            && !out.contains_key(http::header::CONTENT_LENGTH)
+            && let Some(cr) = content_range
+        {
+            out.insert(
+                http::header::CONTENT_LENGTH,
+                http::HeaderValue::from_str(
+                    &cr.len()
+                        .to_string(),
+                )
+                .expect("range length is a valid header"),
             );
         }
         if !out.contains_key(http::header::CONTENT_TYPE) {
@@ -1262,8 +1691,9 @@ pub fn mime_from_path(path: &std::path::Path) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::{
-        HttpSource, RangeRequest, STREAM_PROXY_CLIENT, StreamDescriptor, StreamInfo,
-        TrackerUrl, is_tracker_url, mime_from_path, resolve_range,
+        ContentRange, DEFAULT_STALL_TIMEOUT, HttpSource, RangeRequest,
+        STREAM_PROXY_CLIENT, StreamDescriptor, StreamInfo, TrackerUrl, is_tracker_url,
+        mime_from_path, parse_content_range, resolve_range,
     };
     use axum::response::Response;
     use std::path::Path;
@@ -2021,5 +2451,449 @@ mod tests {
             assert!(!si.is_other_file(None));
         }
         assert!(!indexed.is_other_file(Some(smaller)));
+    }
+
+    #[test]
+    fn parse_content_range_validates_bounds() {
+        assert_eq!(
+            parse_content_range("bytes 10-19/100"),
+            Some(ContentRange {
+                start: 10,
+                end: 19,
+                total: Some(100),
+            })
+        );
+        assert_eq!(
+            parse_content_range("bytes 10-19/*"),
+            Some(ContentRange {
+                start: 10,
+                end: 19,
+                total: None,
+            })
+        );
+        assert_eq!(parse_content_range("bytes 20-19/100"), None);
+        assert_eq!(parse_content_range("bytes 10-100/100"), None);
+        assert_eq!(parse_content_range("bytes */100"), None);
+        assert_eq!(parse_content_range("items 0-9/100"), None);
+    }
+
+    async fn read_http_request_headers(socket: &mut tokio::net::TcpStream) -> String {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::with_capacity(1024);
+        let mut tmp = [0u8; 512];
+        loop {
+            let n = socket
+                .read(&mut tmp)
+                .await
+                .unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if buf
+                .windows(4)
+                .any(|w| w == b"\r\n\r\n")
+            {
+                break;
+            }
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    #[tokio::test]
+    async fn http_source_resumes_mid_stream_after_upstream_drop() {
+        use tokio::io::AsyncWriteExt;
+        let payload: Vec<u8> = (0..16_384usize)
+            .map(|i| (i.wrapping_mul(31) ^ (i >> 5)) as u8)
+            .collect();
+        let expected = payload.clone();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let addr = listener
+            .local_addr()
+            .unwrap();
+
+        let server_task = tokio::spawn(async move {
+            // Request 1: send headers + first 5 KiB, then drop socket abruptly.
+            let (mut s1, _) = listener
+                .accept()
+                .await
+                .unwrap();
+            let _req1 = read_http_request_headers(&mut s1).await;
+            s1.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 16384\r\nAccept-Ranges: bytes\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            s1.write_all(&payload[..5120])
+                .await
+                .unwrap();
+            s1.flush()
+                .await
+                .unwrap();
+            drop(s1);
+
+            // Request 2: must carry Range and If-Range; send remaining bytes as 206.
+            let (mut s2, _) = listener
+                .accept()
+                .await
+                .unwrap();
+            let req2 = read_http_request_headers(&mut s2)
+                .await
+                .to_ascii_lowercase();
+            assert!(
+                req2.contains("range: bytes=5120-16383")
+                    || req2.contains("range: bytes=5120-"),
+                "missing Range header in reconnect request: {req2}"
+            );
+            assert!(
+                req2.contains("if-range: \"v1\""),
+                "missing If-Range header in reconnect request: {req2}"
+            );
+            s2.write_all(
+                b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 5120-16383/16384\r\nContent-Length: 11264\r\nAccept-Ranges: bytes\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            s2.write_all(&payload[5120..])
+                .await
+                .unwrap();
+            s2.flush()
+                .await
+                .unwrap();
+        });
+
+        let source = HttpSource {
+            url: format!("http://{addr}/movie.mkv"),
+            request_headers: Default::default(),
+            response_headers: Default::default(),
+        };
+        let response = source
+            .serve_inner_with_options(
+                &http::HeaderMap::new(),
+                false,
+                std::time::Duration::ZERO,
+                DEFAULT_STALL_TIMEOUT,
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), http::StatusCode::OK);
+        assert_eq!(response.headers()[http::header::CONTENT_LENGTH], "16384");
+
+        let body = axum::body::to_bytes(response.into_body(), 32_768)
+            .await
+            .unwrap();
+        server_task
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), expected.as_slice());
+    }
+
+    #[tokio::test]
+    async fn http_source_aborts_reconnect_if_upstream_returns_200_or_mismatched_total()
+    {
+        use tokio::io::AsyncWriteExt;
+        let payload = vec![b'a'; 16_384];
+
+        // Case 1: reconnect returns 200 OK (e.g., If-Range mismatch).
+        {
+            let payload = payload.clone();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .unwrap();
+            let addr = listener
+                .local_addr()
+                .unwrap();
+
+            let server_task = tokio::spawn(async move {
+                let (mut s1, _) = listener
+                    .accept()
+                    .await
+                    .unwrap();
+                let _ = read_http_request_headers(&mut s1).await;
+                s1.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 16384\r\nAccept-Ranges: bytes\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+                s1.write_all(&payload[..5120])
+                    .await
+                    .unwrap();
+                drop(s1);
+
+                let (mut s2, _) = listener
+                    .accept()
+                    .await
+                    .unwrap();
+                let _ = read_http_request_headers(&mut s2).await;
+                s2.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 16384\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+                let _ = s2
+                    .write_all(&payload)
+                    .await;
+            });
+
+            let source = HttpSource {
+                url: format!("http://{addr}/changed.mkv"),
+                request_headers: Default::default(),
+                response_headers: Default::default(),
+            };
+            let response = source
+                .serve_inner_with_options(
+                    &http::HeaderMap::new(),
+                    false,
+                    std::time::Duration::ZERO,
+                    DEFAULT_STALL_TIMEOUT,
+                )
+                .await
+                .unwrap();
+            let err = axum::body::to_bytes(response.into_body(), 32_768).await;
+            assert!(
+                err.is_err(),
+                "must abort instead of splicing a 200 OK response"
+            );
+            server_task
+                .await
+                .unwrap();
+        }
+
+        // Case 2: reconnect returns 206 with mismatched total length.
+        {
+            let payload = payload.clone();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .unwrap();
+            let addr = listener
+                .local_addr()
+                .unwrap();
+
+            let server_task = tokio::spawn(async move {
+                let (mut s1, _) = listener
+                    .accept()
+                    .await
+                    .unwrap();
+                let _ = read_http_request_headers(&mut s1).await;
+                s1.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 16384\r\nAccept-Ranges: bytes\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+                s1.write_all(&payload[..5120])
+                    .await
+                    .unwrap();
+                drop(s1);
+
+                let (mut s2, _) = listener
+                    .accept()
+                    .await
+                    .unwrap();
+                let _ = read_http_request_headers(&mut s2).await;
+                s2.write_all(
+                    b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 5120-16383/16385\r\nContent-Length: 11264\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+                let _ = s2
+                    .write_all(&payload[5120..])
+                    .await;
+            });
+
+            let source = HttpSource {
+                url: format!("http://{addr}/mismatched.mkv"),
+                request_headers: Default::default(),
+                response_headers: Default::default(),
+            };
+            let response = source
+                .serve_inner_with_options(
+                    &http::HeaderMap::new(),
+                    false,
+                    std::time::Duration::ZERO,
+                    DEFAULT_STALL_TIMEOUT,
+                )
+                .await
+                .unwrap();
+            let err = axum::body::to_bytes(response.into_body(), 32_768).await;
+            assert!(
+                err.is_err(),
+                "must abort when reconnect Content-Range total disagrees"
+            );
+            server_task
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn http_source_derives_content_length_from_content_range_on_206() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let addr = listener
+            .local_addr()
+            .unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let (mut socket, _) = listener
+                .accept()
+                .await
+                .unwrap();
+            let _ = read_http_request_headers(&mut socket).await;
+            // Deliberately omit Content-Length on 206 Partial Content.
+            socket
+                .write_all(
+                    b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 10-19/100\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n0123456789",
+                )
+                .await
+                .unwrap();
+        });
+
+        let source = HttpSource {
+            url: format!("http://{addr}/clip.mkv"),
+            request_headers: Default::default(),
+            response_headers: Default::default(),
+        };
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            http::header::RANGE,
+            http::HeaderValue::from_static("bytes=10-19"),
+        );
+        let response = source
+            .serve_inner(&headers, false)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), http::StatusCode::PARTIAL_CONTENT);
+        assert_eq!(response.headers()[http::header::CONTENT_LENGTH], "10");
+        assert_eq!(
+            response.headers()[http::header::CONTENT_RANGE],
+            "bytes 10-19/100"
+        );
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        server_task
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), b"0123456789");
+    }
+
+    #[tokio::test]
+    async fn http_source_retries_on_transient_503_and_stall_timeout() {
+        use tokio::io::AsyncWriteExt;
+        let payload: Vec<u8> = (0..16_384usize)
+            .map(|i| (i.wrapping_mul(17) ^ (i >> 3)) as u8)
+            .collect();
+        let expected = payload.clone();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let addr = listener
+            .local_addr()
+            .unwrap();
+
+        let server_task = tokio::spawn(async move {
+            // Connection 1: send first 4 KiB, then hold socket open silently (stall).
+            let (mut s1, _) = listener
+                .accept()
+                .await
+                .unwrap();
+            let _ = read_http_request_headers(&mut s1).await;
+            s1.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 16384\r\nAccept-Ranges: bytes\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            s1.write_all(&payload[..4096])
+                .await
+                .unwrap();
+            s1.flush()
+                .await
+                .unwrap();
+            let _stalled_socket = s1;
+
+            // Connection 2 (after stall timeout): return transient 503.
+            let (mut s2, _) = listener
+                .accept()
+                .await
+                .unwrap();
+            let req2 = read_http_request_headers(&mut s2)
+                .await
+                .to_ascii_lowercase();
+            assert!(
+                req2.contains("range: bytes=4096-16383"),
+                "expected Range header on stall reconnect: {req2}"
+            );
+            assert!(
+                req2.contains("if-range: \"v1\""),
+                "expected If-Range header on stall reconnect: {req2}"
+            );
+            s2.write_all(
+                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy",
+            )
+            .await
+            .unwrap();
+            s2.flush()
+                .await
+                .unwrap();
+            drop(s2);
+
+            // Connection 3 (retry after 503): return remaining bytes as 206.
+            let (mut s3, _) = listener
+                .accept()
+                .await
+                .unwrap();
+            let req3 = read_http_request_headers(&mut s3)
+                .await
+                .to_ascii_lowercase();
+            assert!(
+                req3.contains("range: bytes=4096-16383"),
+                "expected Range header on retry after 503: {req3}"
+            );
+            assert!(
+                req3.contains("if-range: \"v1\""),
+                "expected If-Range header on retry after 503: {req3}"
+            );
+            s3.write_all(
+                b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4096-16383/16384\r\nContent-Length: 12288\r\nAccept-Ranges: bytes\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            s3.write_all(&payload[4096..])
+                .await
+                .unwrap();
+            s3.flush()
+                .await
+                .unwrap();
+        });
+
+        let source = HttpSource {
+            url: format!("http://{addr}/stalled.mkv"),
+            request_headers: Default::default(),
+            response_headers: Default::default(),
+        };
+        let response = source
+            .serve_inner_with_options(
+                &http::HeaderMap::new(),
+                false,
+                std::time::Duration::ZERO,
+                std::time::Duration::from_millis(80),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), http::StatusCode::OK);
+
+        let body = axum::body::to_bytes(response.into_body(), 32_768)
+            .await
+            .unwrap();
+        server_task
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), expected.as_slice());
     }
 }
