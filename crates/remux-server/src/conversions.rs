@@ -680,11 +680,26 @@ pub fn subtitle_to_media_stream(sub: &SubtitleInfo) -> api::MediaStream {
             .lang
             .clone(),
         display_title: Some({
-            let lang = sub
+            let mut parts: Vec<String> = Vec::new();
+            let lang_label = sub
                 .lang
-                .clone()
-                .unwrap_or_else(|| "und".into());
-            format!("{} - {} - External", lang, codec.to_uppercase())
+                .as_deref()
+                .filter(|s| {
+                    !s.trim()
+                        .is_empty()
+                })
+                .map(api::language_label)
+                .unwrap_or_else(|| "Undefined".to_string());
+            parts.push(lang_label);
+            if sub.is_hi {
+                parts.push("Hearing Impaired".to_string());
+            }
+            if sub.is_forced {
+                parts.push("Forced".to_string());
+            }
+            parts.push(codec.to_uppercase());
+            parts.push("External".to_string());
+            parts.join(" - ")
         }),
         is_default: false,
         is_forced: sub.is_forced,
@@ -1473,5 +1488,34 @@ mod tests {
         };
         let info = api::MediaSourceInfo::from(probe_size_wins);
         assert_eq!(info.size, Some(1_500_123_456));
+    }
+
+    #[test]
+    fn external_forced_subtitle_display_title_includes_language_and_flags() {
+        let sub = SubtitleInfo {
+            id: "sub-1".to_string(),
+            url: Some(StreamDescriptor::Local("movie.en.forced.srt".into())),
+            lang: Some("eng".to_string()),
+            is_forced: true,
+            is_hi: false,
+            filename: None,
+            from_trusted: None,
+            ai_translated: None,
+        };
+        let stream = subtitle_to_media_stream(&sub);
+        assert_eq!(
+            stream
+                .display_title
+                .as_deref(),
+            Some("English - Forced - SUBRIP - External")
+        );
+
+        let sub_both = SubtitleInfo { is_hi: true, ..sub };
+        assert_eq!(
+            subtitle_to_media_stream(&sub_both)
+                .display_title
+                .as_deref(),
+            Some("English - Hearing Impaired - Forced - SUBRIP - External")
+        );
     }
 }
