@@ -370,6 +370,7 @@ pub async fn init_app(
         web_paths,
         remux_web_installed,
         addons,
+        service_health: services::service_health::ServiceHealthTracker::new(),
         signals,
         started_at: Utc::now(),
     };
@@ -500,6 +501,7 @@ pub struct AppContext {
     /// Whether Remux Web is served at `/remux` with an `index.html` to open.
     pub remux_web_installed: bool,
     pub addons: addons::AddonService,
+    pub service_health: services::service_health::ServiceHealthTracker,
     pub signals: signals::Signals,
     /// When this server process started.
     pub started_at: chrono::DateTime<chrono::Utc>,

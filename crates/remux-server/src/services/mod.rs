@@ -4,6 +4,7 @@ pub mod image;
 pub mod media_tracker;
 pub mod playback_activity;
 pub mod resolve;
+pub mod service_health;
 pub mod stream_provider;
 pub(crate) mod stream_service;
 pub mod stremio;

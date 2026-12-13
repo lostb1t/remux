@@ -8776,6 +8776,13 @@ pub enum StreamRule {
     Cached {
         value: bool,
     },
+    /// Upstream debrid/streaming service id reported by the addon (e.g.
+    /// `"realdebrid"`, `"torbox"`). Streams with no reported service id pass
+    /// through so non-debrid sources are not silently dropped.
+    Service {
+        op: SetOp,
+        values: Vec<String>,
+    },
 }
 
 /// Filter stored on a StreamGroup; analogous to CollectionFilter but evaluated
@@ -10290,6 +10297,13 @@ mod tests {
             (
                 StreamRule::Cached { value: true },
                 serde_json::json!({"field": "cached", "value": true}),
+            ),
+            (
+                StreamRule::Service {
+                    op: SetOp::In,
+                    values: vec!["realdebrid".to_string(), "torbox".to_string()],
+                },
+                serde_json::json!({"field": "service", "op": "in", "values": ["realdebrid", "torbox"]}),
             ),
         ];
         for (rule, json) in rules {

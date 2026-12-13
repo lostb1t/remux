@@ -259,6 +259,7 @@ async fn streams_metadata(
                     StreamRule::Cached { value } => {
                         if *value { "Cached" } else { "Uncached" }.to_string()
                     }
+                    StreamRule::Service { values, .. } => values.join("/"),
                 })
                 .filter(|s| !s.is_empty())
                 .collect();

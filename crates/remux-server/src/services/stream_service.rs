@@ -368,6 +368,17 @@ impl StreamService {
         extraction
     }
 
+    /// Reorders `candidates` within `self.ranked` / `rank_candidates`, demoting
+    /// services currently marked unhealthy by `service_health`.
+    fn demote_unhealthy(&self, candidates: &mut [db::Media]) {
+        crate::services::service_health::demote_unhealthy_streams(
+            candidates,
+            &self
+                .ctx
+                .service_health,
+        );
+    }
+
     pub fn new(cfg: StreamServiceConfig) -> Self {
         Self {
             ctx: cfg.ctx,
@@ -828,6 +839,7 @@ impl StreamService {
             )
             .await;
         }
+        self.demote_unhealthy(&mut streams);
         streams
     }
 
@@ -1075,6 +1087,18 @@ impl StreamService {
             }
             None => Default::default(),
         };
+        // Keep admin-ordered group representatives in place when group sorting
+        // is off, unless sorting individual streams or groups are enabled.
+        if !candidates
+            .iter()
+            .any(|s| {
+                s.group_id
+                    .is_some()
+            })
+            || self.sort_groups
+        {
+            self.demote_unhealthy(&mut candidates);
+        }
         (candidates, extraction)
     }
 
@@ -1146,6 +1170,11 @@ impl StreamService {
             &self
                 .ctx
                 .store,
+            Some(
+                &self
+                    .ctx
+                    .service_health,
+            ),
         )
         .await
         .map_err(|error| anyhow::anyhow!("{error:?}"))?;
@@ -1307,6 +1336,11 @@ impl StreamService {
                 &self
                     .ctx
                     .store,
+                Some(
+                    &self
+                        .ctx
+                        .service_health,
+                ),
             )
             .await;
             let mut external_subtitles = match subtitle_fetches.remove(&stream.id) {

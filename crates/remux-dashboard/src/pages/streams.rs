@@ -32,6 +32,7 @@ pub(crate) fn StreamRuleRow(
         StreamRule::SubtitleLanguage { .. } => "subtitle_language",
         StreamRule::Bitrate { .. } => "bitrate",
         StreamRule::Cached { .. } => "cached",
+        StreamRule::Service { .. } => "service",
     };
     let is_size = field_val == "size";
     let is_numeric = is_size || field_val == "bitrate";
@@ -42,7 +43,8 @@ pub(crate) fn StreamRuleRow(
         | StreamRule::Codec { op, .. }
         | StreamRule::AudioLanguage { op, .. }
         | StreamRule::SubtitleLanguage { op, .. }
-        | StreamRule::Addon { op, .. } => matches!(op, SetOp::NotIn),
+        | StreamRule::Addon { op, .. }
+        | StreamRule::Service { op, .. } => matches!(op, SetOp::NotIn),
         StreamRule::Size { .. }
         | StreamRule::Bitrate { .. }
         | StreamRule::Cached { .. } => false,
@@ -74,6 +76,7 @@ pub(crate) fn StreamRuleRow(
                             }
                             "bitrate" => StreamRule::Bitrate { op: NumericOp::Gt, value: 0 },
                             "cached" => StreamRule::Cached { value: true },
+                            "service" => StreamRule::Service { op: SetOp::In, values: vec![] },
                             "size"   => StreamRule::Size { op: NumericOp::Gt, value: 0 },
                             _        => StreamRule::Resolution { op: SetOp::In, values: vec![] },
                         };
@@ -88,6 +91,7 @@ pub(crate) fn StreamRuleRow(
                 option { value: "subtitle_language", selected: field_val == "subtitle_language", "Subtitle Language" }
                 option { value: "cached",     selected: is_cached,                "Cached" }
                 option { value: "addon", selected: field_val == "addon", "Addon" }
+                option { value: "service", selected: field_val == "service", "Service" }
             }
             // Operator selector
             select {
@@ -122,6 +126,7 @@ pub(crate) fn StreamRuleRow(
                                 StreamRule::AudioLanguage { values, .. } => StreamRule::AudioLanguage { op: new_op, values },
                                 StreamRule::SubtitleLanguage { values, .. } => StreamRule::SubtitleLanguage { op: new_op, values },
                                 StreamRule::Addon { values, .. } => StreamRule::Addon { op: new_op, values },
+                                StreamRule::Service { values, .. } => StreamRule::Service { op: new_op, values },
                                 other @ (StreamRule::Size { .. }
                                 | StreamRule::Bitrate { .. }
                                 | StreamRule::Cached { .. }) => other,
@@ -327,6 +332,33 @@ pub(crate) fn StreamRuleRow(
                                     }
                                     "{addon_name}"
                                 }
+                            }
+                        }
+                    }
+                } else if field_val == "service" {
+                    {
+                        let svc_str = match &rule {
+                            StreamRule::Service { values, .. } => values.join(", "),
+                            _ => String::new(),
+                        };
+                        rsx! {
+                            input {
+                                r#type: "text",
+                                class: "select-input",
+                                style: "width:100%",
+                                placeholder: "e.g. realdebrid, torbox",
+                                value: "{svc_str}",
+                                oninput: move |e| {
+                                    let parsed: Vec<String> = e
+                                        .value()
+                                        .split(',')
+                                        .map(|s| s.trim().to_string())
+                                        .filter(|s| !s.is_empty())
+                                        .collect();
+                                    if let Some(StreamRule::Service { values, .. }) = rules.write().get_mut(idx) {
+                                        *values = parsed;
+                                    }
+                                },
                             }
                         }
                     }
@@ -734,6 +766,9 @@ pub fn StreamGroupsCard(app_state: AppState) -> Element {
                                                                     .collect::<Vec<_>>()
                                                                     .join("/");
                                                                 (lbl, matches!(op, SetOp::NotIn), "background:rgba(59,130,246,.12);color:rgb(37,99,235);padding:1px 6px;border-radius:4px")
+                                                            }
+                                                            StreamRule::Service { op, values } => {
+                                                                (values.join("/"), matches!(op, SetOp::NotIn), "background:rgba(59,130,246,.12);color:rgb(37,99,235);padding:1px 6px;border-radius:4px")
                                                             }
                                                         };
                                                         let prefix = if is_excl { "NOT " } else { "" };

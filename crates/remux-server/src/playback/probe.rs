@@ -4,12 +4,16 @@ use crate::{
     conversions::apply_filename_guess,
     db,
     device_profile::{AudioCodec, SubtitleCodec, VideoCodec},
+    services::service_health::{ServiceHealthTracker, stream_service_key},
 };
 use anyhow::{Result, anyhow};
 use isolang::Language;
 use remux_sdks::remux::{MediaSegmentType, MediaSegments, Segment};
 use serde::Deserialize;
-use std::{collections::HashMap, str::FromStr};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    str::FromStr,
+};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
@@ -1445,6 +1449,7 @@ pub(crate) enum ProbeOutcome {
 }
 
 /// Resolve probe data for a single source: cache hit → skip → live probe with fallback.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn probe_stream(
     stream: &db::Media,
     url_opt: Option<String>,
@@ -1457,6 +1462,7 @@ pub(crate) async fn probe_stream(
     port: u16,
     db: &sqlx::SqlitePool,
     store: &remux_utils::Store,
+    service_health: Option<&ServiceHealthTracker>,
 ) -> axum_anyhow::ApiResult<(api::MediaSourceInfo, db::Media, ProbeOutcome)> {
     if skip_probe {
         let mut info = api::MediaSourceInfo::from(stream.clone());
@@ -1507,7 +1513,7 @@ pub(crate) async fn probe_stream(
             debug!(id = %stream.id, "probe cache stale, filename-guess only or of another file, re-probing");
         }
     }
-    let result = probe_with_fallback(
+    let result = probe_with_fallback_health(
         stream.clone(),
         url_opt,
         timeout_secs,
@@ -1517,6 +1523,7 @@ pub(crate) async fn probe_stream(
         restrict_resolution,
         port,
         db,
+        service_health,
         move |url, headers| {
             probe_media_with(
                 &url,
@@ -1576,7 +1583,7 @@ fn select_candidates(
         .stream_info
         .as_ref()
         .and_then(|si| si.resolution_tag());
-    probe_pool
+    let mut filtered: Vec<db::Media> = probe_pool
         .iter()
         .filter(|c| {
             if c.id == primary.id {
@@ -1600,22 +1607,112 @@ fn select_candidates(
             }
             true
         })
-        // In group-cascade mode (restrict_resolution=false) try all candidates;
-        // otherwise honour the configured retry cap.
-        .take(if restrict_resolution {
-            max_retries
+        .cloned()
+        .collect();
+
+    // In group-cascade mode (restrict_resolution=false) keep all candidates;
+    // otherwise honour max_retries while preserving cross-service diversity so a
+    // single down service (e.g. 5 RD links before 1 TorBox link) cannot exhaust
+    // every retry slot without trying the backup service.
+    if restrict_resolution && filtered.len() > max_retries {
+        if max_retries == 0 {
+            filtered.clear();
         } else {
-            usize::MAX
-        })
+            let primary_key = stream_service_key(primary);
+            let mut chosen = vec![false; filtered.len()];
+            let mut seen_keys: HashSet<String> = HashSet::new();
+            let mut count = 0usize;
+
+            for (idx, c) in filtered
+                .iter()
+                .enumerate()
+            {
+                if count >= max_retries {
+                    break;
+                }
+                if let Some(key) = stream_service_key(c)
+                    && Some(&key) != primary_key.as_ref()
+                    && seen_keys.insert(key)
+                {
+                    chosen[idx] = true;
+                    count += 1;
+                }
+            }
+            for picked in &mut chosen {
+                if count >= max_retries {
+                    break;
+                }
+                if !*picked {
+                    *picked = true;
+                    count += 1;
+                }
+            }
+            let mut idx = 0usize;
+            filtered.retain(|_| {
+                let keep = chosen[idx];
+                idx += 1;
+                keep
+            });
+        }
+    }
+
+    filtered
+        .into_iter()
         .filter_map(|c| {
             let url = c
                 .stream_info
                 .as_ref()?
                 .descriptor
                 .server_input(c.id, port);
-            Some((c.clone(), url))
+            Some((c, url))
         })
         .collect()
+}
+
+fn is_service_outage_error(err: &anyhow::Error) -> bool {
+    let msg = format!("{err:#}").to_ascii_lowercase();
+    [
+        "timed out",
+        "timeout",
+        "connection refused",
+        "connection reset",
+        "failed to resolve",
+        "error trying to connect",
+        "500 ",
+        "502 ",
+        "503 ",
+        "504 ",
+        "429 ",
+        "http error 5",
+        "server returned 5",
+        "server returned 429",
+        "error clip",
+    ]
+    .iter()
+    .any(|needle| msg.contains(needle))
+}
+
+fn reprioritize_queue_for_failed_services(
+    queue: &mut VecDeque<(db::Media, Option<String>)>,
+    failed_services: &HashSet<String>,
+    service_health: Option<&ServiceHealthTracker>,
+) {
+    if queue.len() < 2 {
+        return;
+    }
+    let items: Vec<_> = queue
+        .drain(..)
+        .collect();
+    let (healthy, deprioritized): (Vec<_>, Vec<_>) = items
+        .into_iter()
+        .partition(|(stream, _)| {
+            stream_service_key(stream).is_none_or(|key| {
+                !failed_services.contains(&key)
+                    && !service_health.is_some_and(|h| h.is_unhealthy(&key))
+            })
+        });
+    queue.extend(healthy);
+    queue.extend(deprioritized);
 }
 
 /// Whether ffprobe refused the stream because it is an HLS master playlist
@@ -1682,6 +1779,46 @@ where
         + Send
         + 'static,
 {
+    probe_with_fallback_health(
+        primary,
+        primary_url,
+        timeout_secs,
+        auto_next_stream,
+        max_retries,
+        probe_pool,
+        restrict_resolution,
+        port,
+        db,
+        None,
+        probe_fn,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn probe_with_fallback_health<F>(
+    primary: db::Media,
+    primary_url: Option<String>,
+    timeout_secs: u64,
+    auto_next_stream: bool,
+    max_retries: usize,
+    probe_pool: &[db::Media],
+    restrict_resolution: bool,
+    port: u16,
+    db: &sqlx::SqlitePool,
+    service_health: Option<&ServiceHealthTracker>,
+    probe_fn: F,
+) -> axum_anyhow::ApiResult<(api::MediaSourceInfo, db::Media)>
+where
+    F: Fn(
+            String,
+            Option<String>,
+        )
+            -> anyhow::Result<(api::MediaSourceInfo, remux_sdks::remux::MediaSegments)>
+        + Clone
+        + Send
+        + 'static,
+{
     let candidates = select_candidates(
         &primary,
         probe_pool,
@@ -1691,7 +1828,7 @@ where
         port,
     );
 
-    let all_to_try: Vec<_> = std::iter::once((primary.clone(), primary_url))
+    let mut queue: VecDeque<_> = std::iter::once((primary.clone(), primary_url))
         .chain(
             candidates
                 .into_iter()
@@ -1700,12 +1837,14 @@ where
         .collect();
     let total_available = probe_pool.len();
     let mut attempts = 0usize;
+    let mut failed_services: HashSet<String> = HashSet::new();
     // Why the requested stream itself failed, kept as the cause of the
     // final error (see `is_rejected_master_playlist`).
     let mut primary_error: Option<anyhow::Error> = None;
 
-    for (stream, url_opt) in all_to_try {
+    while let Some((stream, url_opt)) = queue.pop_front() {
         let is_retry = stream.id != primary.id;
+        let service_key = stream_service_key(&stream);
         let url = match url_opt {
             Some(u) => u,
             None => {
@@ -1810,10 +1949,28 @@ where
                         "probe succeeded on fallback stream"
                     );
                 }
+                if let Some(ref key) = service_key
+                    && let Some(tracker) = service_health
+                {
+                    tracker.record_success(key);
+                }
                 return Ok((probed, stream));
             }
             Ok(Ok(Err(e))) => {
                 warn!(url = %redact_url(&url), error = %e, "probe failed");
+                if let Some(ref key) = service_key {
+                    if is_service_outage_error(&e)
+                        && let Some(tracker) = service_health
+                    {
+                        tracker.record_failure(key);
+                    }
+                    failed_services.insert(key.clone());
+                    reprioritize_queue_for_failed_services(
+                        &mut queue,
+                        &failed_services,
+                        service_health,
+                    );
+                }
                 if !is_retry {
                     primary_error = Some(e);
                 }
@@ -1823,6 +1980,17 @@ where
             }
             Err(_) => {
                 warn!(url = %redact_url(&url), timeout = timeout_secs, "probe timed out");
+                if let Some(ref key) = service_key {
+                    if let Some(tracker) = service_health {
+                        tracker.record_failure(key);
+                    }
+                    failed_services.insert(key.clone());
+                    reprioritize_queue_for_failed_services(
+                        &mut queue,
+                        &failed_services,
+                        service_health,
+                    );
+                }
             }
         }
     }
@@ -2883,6 +3051,90 @@ mod probe_tests {
         assert!(
             err.contains("tried 4 of 4 streams"),
             "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cross_service_failover_jumps_to_healthy_service_on_second_attempt() {
+        let db = test_db().await;
+        let tracker = ServiceHealthTracker::new();
+        let make_stream = |url: &str, service: &str| {
+            let mut m = http_media_with_filename(url, "Movie.2026.1080p.BluRay.mkv");
+            m.kind = db::MediaKind::Stream;
+            if let Some(si) = m
+                .stream_info
+                .as_mut()
+            {
+                si.service_id = Some(service.to_string());
+            }
+            m
+        };
+        let rd0 = make_stream("http://rd0.example.com/a.mkv", "realdebrid");
+        let rd1 = make_stream("http://rd1.example.com/b.mkv", "realdebrid");
+        let rd2 = make_stream("http://rd2.example.com/c.mkv", "realdebrid");
+        let rd3 = make_stream("http://rd3.example.com/d.mkv", "realdebrid");
+        let rd4 = make_stream("http://rd4.example.com/e.mkv", "realdebrid");
+        let tb = make_stream("http://tb.example.com/f.mkv", "torbox");
+
+        let pool = vec![
+            rd0.clone(),
+            rd1.clone(),
+            rd2.clone(),
+            rd3.clone(),
+            rd4.clone(),
+            tb.clone(),
+        ];
+        let probed_urls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let urls_ref = probed_urls.clone();
+        let ok_probe = api::MediaSourceInfo {
+            run_time_ticks: Some(72_000_000_000),
+            media_streams: vec![api::MediaStream {
+                type_: api::MediaStreamType::Video,
+                codec: Some("h264".to_string()),
+                index: 0,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let (_, effective) = probe_with_fallback_health(
+            rd0.clone(),
+            Some("http://rd0.example.com/a.mkv".to_string()),
+            10,
+            true,
+            3,
+            &pool,
+            true,
+            3000,
+            &db,
+            Some(&tracker),
+            move |url, _| {
+                urls_ref
+                    .lock()
+                    .unwrap()
+                    .push(url.clone());
+                if url.contains("rd") {
+                    Err(anyhow!("503 Service Unavailable"))
+                } else {
+                    Ok((ok_probe.clone(), Default::default()))
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(effective.id, tb.id);
+        let tried = probed_urls
+            .lock()
+            .unwrap()
+            .clone();
+        assert_eq!(
+            tried,
+            vec![
+                "http://rd0.example.com/a.mkv".to_string(),
+                "http://tb.example.com/f.mkv".to_string(),
+            ],
+            "second attempt must jump straight to TorBox rather than burning retries on RD"
         );
     }
 

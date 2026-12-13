@@ -653,6 +653,23 @@ impl StreamGroup {
                     None => MatchOutcome::PassThrough,
                     Some(cached) => bool_to_outcome(cached == *value),
                 },
+                StreamRule::Service { op, values } => match info
+                    .service_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    None => MatchOutcome::PassThrough,
+                    Some(sid) => {
+                        let hit = values
+                            .iter()
+                            .any(|v| {
+                                v.trim()
+                                    .eq_ignore_ascii_case(sid)
+                            });
+                        bool_to_outcome(matches!(op, SetOp::In | SetOp::Is) == hit)
+                    }
+                },
             }
         };
 
@@ -1088,6 +1105,14 @@ fn auto_name(filter: &StreamFilter) -> String {
                 StreamRule::Cached { value } => {
                     vec![if *value { "Cached" } else { "Uncached" }.to_string()]
                 }
+                StreamRule::Service { values, .. } => values
+                    .iter()
+                    .map(|v| {
+                        v.trim()
+                            .to_string()
+                    })
+                    .filter(|v| !v.is_empty())
+                    .collect(),
             };
             if labels.is_empty() {
                 None
@@ -2415,5 +2440,40 @@ mod tests {
             ..nameless_info()
         };
         assert_eq!(mixed.match_outcome(&uncached, None), MatchOutcome::NoMatch);
+    }
+
+    #[test]
+    fn service_rule_matches_case_insensitively_and_passes_through_when_unknown() {
+        let group = group_with(
+            vec![StreamRule::Service {
+                op: SetOp::In,
+                values: vec!["RealDebrid".to_string(), "TorBox".to_string()],
+            }],
+            FilterMatchMode::All,
+        );
+        let rd = StreamInfo {
+            service_id: Some("realdebrid".to_string()),
+            ..nameless_info()
+        };
+        let ad = StreamInfo {
+            service_id: Some("alldebrid".to_string()),
+            ..nameless_info()
+        };
+        assert_eq!(group.match_outcome(&rd, None), MatchOutcome::Match);
+        assert_eq!(group.match_outcome(&ad, None), MatchOutcome::NoMatch);
+        assert_eq!(
+            group.match_outcome(&nameless_info(), None),
+            MatchOutcome::PassThrough
+        );
+
+        let exclude = group_with(
+            vec![StreamRule::Service {
+                op: SetOp::NotIn,
+                values: vec!["realdebrid".to_string()],
+            }],
+            FilterMatchMode::All,
+        );
+        assert_eq!(exclude.match_outcome(&rd, None), MatchOutcome::NoMatch);
+        assert_eq!(exclude.match_outcome(&ad, None), MatchOutcome::Match);
     }
 }
