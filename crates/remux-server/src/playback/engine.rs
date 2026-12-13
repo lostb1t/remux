@@ -6,7 +6,7 @@ use std::{
     process::Stdio,
     sync::{
         Arc,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering},
     },
 };
 use tokio::sync::RwLock;
@@ -1979,6 +1979,165 @@ impl ProgressiveFormat {
     }
 }
 
+/// Lock-free live progress tracker for a progressive FFmpeg transcode/remux.
+#[derive(Debug)]
+pub struct ProgressiveProgress {
+    pub runtime_ticks: i64,
+    pub start_time_ticks: i64,
+    pub container: String,
+    pub bitrate: Option<i64>,
+    pub width: Option<i32>,
+    pub height: Option<i32>,
+    pub audio_channels: Option<i32>,
+    pub hardware_acceleration_type: Option<String>,
+    out_time_us: AtomicI64,
+    saw_out_time_us: AtomicBool,
+    fps_bits: AtomicU64,
+}
+
+impl ProgressiveProgress {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        runtime_ticks: i64,
+        start_time_ticks: i64,
+        container: impl Into<String>,
+        bitrate: Option<i64>,
+        width: Option<i32>,
+        height: Option<i32>,
+        audio_channels: Option<i32>,
+        hardware_acceleration_type: Option<String>,
+    ) -> Self {
+        Self {
+            runtime_ticks,
+            start_time_ticks,
+            container: container.into(),
+            bitrate,
+            width,
+            height,
+            audio_channels,
+            hardware_acceleration_type,
+            out_time_us: AtomicI64::new(-1),
+            saw_out_time_us: AtomicBool::new(false),
+            fps_bits: AtomicU64::new(0),
+        }
+    }
+
+    /// Parse a single `key=value` line emitted by FFmpeg `-progress pipe:2`.
+    pub fn update_from_progress_line(&self, line: &str) {
+        let Some((key, value)) = line
+            .trim()
+            .split_once('=')
+        else {
+            return;
+        };
+        let key = key.trim();
+        let value = value.trim();
+        match key {
+            "out_time_us" => {
+                if let Ok(us) = value.parse::<i64>()
+                    && us >= 0
+                {
+                    self.saw_out_time_us
+                        .store(true, Ordering::Relaxed);
+                    self.out_time_us
+                        .store(us, Ordering::Relaxed);
+                }
+            }
+            "out_time_ms" => {
+                // FFmpeg's progress writer emits microseconds in `out_time_ms`;
+                // use it as a live fallback whenever `out_time_us` has not been seen.
+                if !self
+                    .saw_out_time_us
+                    .load(Ordering::Relaxed)
+                    && let Ok(us) = value.parse::<i64>()
+                    && us >= 0
+                {
+                    self.out_time_us
+                        .store(us, Ordering::Relaxed);
+                }
+            }
+            "fps" => {
+                if let Ok(fps) = value.parse::<f64>()
+                    && fps.is_finite()
+                    && fps > 0.0
+                {
+                    self.fps_bits
+                        .store(fps.to_bits(), Ordering::Relaxed);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Mark the transcode as cleanly completed (called only when FFmpeg exits with status 0).
+    pub fn mark_completed(&self) {
+        if self.runtime_ticks > 0 {
+            let remaining_ticks = self
+                .runtime_ticks
+                .saturating_sub(self.start_time_ticks)
+                .max(0);
+            let end_us = remaining_ticks.saturating_add(9) / 10;
+            self.out_time_us
+                .store(end_us, Ordering::Relaxed);
+        }
+    }
+
+    pub fn completion_percentage(&self) -> Option<f64> {
+        if self.runtime_ticks <= 0 {
+            return None;
+        }
+        let out_time_us = self
+            .out_time_us
+            .load(Ordering::Relaxed);
+        if out_time_us < 0 {
+            return None;
+        }
+        // 1 Jellyfin tick = 100 ns = 0.1 us, so 1 us = 10 ticks.
+        let transcoded_ticks = self
+            .start_time_ticks
+            .saturating_add(out_time_us.saturating_mul(10));
+        Some(
+            (transcoded_ticks as f64 / self.runtime_ticks as f64 * 100.0)
+                .clamp(0.0, 100.0),
+        )
+    }
+
+    pub fn framerate(&self) -> Option<f32> {
+        let bits = self
+            .fps_bits
+            .load(Ordering::Relaxed);
+        if bits == 0 {
+            None
+        } else {
+            Some(f64::from_bits(bits) as f32)
+        }
+    }
+}
+
+fn is_ffmpeg_progress_line(line: &str) -> bool {
+    let Some((key, _)) = line
+        .trim()
+        .split_once('=')
+    else {
+        return false;
+    };
+    let key = key.trim();
+    matches!(
+        key,
+        "frame"
+            | "fps"
+            | "bitrate"
+            | "total_size"
+            | "out_time_us"
+            | "out_time_ms"
+            | "out_time"
+            | "dup_frames"
+            | "drop_frames"
+            | "speed"
+            | "progress"
+    ) || key.starts_with("stream_")
+}
+
 pub(crate) fn build_progressive_args(
     params: &ProgressiveTranscodeParams,
 ) -> Vec<String> {
@@ -2029,6 +2188,8 @@ pub(crate) fn build_progressive_args(
     let mut args: Vec<String> = vec![
         "-v".into(),
         "error".into(),
+        "-progress".into(),
+        "pipe:2".into(),
         "-analyzeduration".into(),
         "5000000".into(),
         "-probesize".into(),
@@ -2312,6 +2473,7 @@ pub(crate) fn build_progressive_args(
 /// Start a progressive transcode that returns a readable byte stream.
 pub fn start_progressive_transcode(
     params: ProgressiveTranscodeParams,
+    progress: Option<Arc<ProgressiveProgress>>,
 ) -> Result<
     impl futures::Stream<Item = std::result::Result<bytes::Bytes, std::io::Error>>,
 > {
@@ -2354,7 +2516,10 @@ pub fn start_progressive_transcode(
             .next_line()
             .await
         {
-            if !line.is_empty() {
+            if let Some(ref prog) = progress {
+                prog.update_from_progress_line(&line);
+            }
+            if !line.is_empty() && !is_ffmpeg_progress_line(&line) {
                 debug!("ffmpeg: {}", crate::playback::probe::redact_urls_in(&line));
             }
         }
@@ -2372,7 +2537,12 @@ pub fn start_progressive_transcode(
                     error!("progressive ffmpeg exited: {}", status)
                 }
             }
-            Ok(status) => debug!("progressive ffmpeg exited: {}", status),
+            Ok(status) => {
+                if let Some(ref prog) = progress {
+                    prog.mark_completed();
+                }
+                debug!("progressive ffmpeg exited: {}", status);
+            }
             Err(e) => error!("progressive ffmpeg wait error: {}", e),
         }
     });
@@ -5210,6 +5380,90 @@ mod tests {
         });
         assert_eq!(arg_after(&args, "-f"), Some("mp4"));
         assert!(args_contains(&args, "-movflags"));
+    }
+
+    #[test]
+    fn progressive_mp4_includes_progress_flag() {
+        let args = build_progressive_args(&ProgressiveTranscodeParams {
+            video_codec: "libx264".into(),
+            container: "mp4".into(),
+            ..default_progressive()
+        });
+        assert_eq!(arg_after(&args, "-progress"), Some("pipe:2"));
+    }
+
+    #[test]
+    fn progressive_progress_parses_ffmpeg_out_time_and_fps() {
+        let runtime_ticks = 600_i64 * 10_000_000;
+        let start_time_ticks = 60_i64 * 10_000_000;
+        let progress = ProgressiveProgress::new(
+            runtime_ticks,
+            start_time_ticks,
+            "mp4",
+            Some(4_192_000),
+            Some(1920),
+            Some(1080),
+            Some(2),
+            None,
+        );
+
+        assert_eq!(progress.completion_percentage(), None);
+        assert_eq!(progress.framerate(), None);
+
+        // N/A and negative values are ignored.
+        progress.update_from_progress_line("out_time_us=N/A");
+        progress.update_from_progress_line("out_time_us=-500");
+        progress.update_from_progress_line("fps=0.00");
+        assert_eq!(progress.completion_percentage(), None);
+        assert_eq!(progress.framerate(), None);
+
+        // 240s transcoded from 60s offset => 300s / 600s = 50%.
+        progress.update_from_progress_line("out_time_us=240000000");
+        progress.update_from_progress_line("fps=48.50");
+        assert_eq!(progress.completion_percentage(), Some(50.0));
+        assert_eq!(progress.framerate(), Some(48.5));
+
+        // Values past runtime clamp to 100.0.
+        progress.update_from_progress_line("out_time_us=900000000");
+        assert_eq!(progress.completion_percentage(), Some(100.0));
+
+        // progress=end alone must NOT force 100% (FFmpeg emits it on EPIPE/error);
+        // only mark_completed() (invoked on exit 0) marks completion.
+        let ended = ProgressiveProgress::new(
+            runtime_ticks,
+            0,
+            "mp4",
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        ended.update_from_progress_line("out_time_us=120000000");
+        ended.update_from_progress_line("progress=end");
+        assert_eq!(ended.completion_percentage(), Some(20.0));
+        ended.mark_completed();
+        assert_eq!(ended.completion_percentage(), Some(100.0));
+
+        // out_time_ms fallback updates across multiple blocks until out_time_us is seen.
+        let ms_fallback = ProgressiveProgress::new(
+            runtime_ticks,
+            0,
+            "mp4",
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        ms_fallback.update_from_progress_line("out_time_ms=60000000");
+        assert_eq!(ms_fallback.completion_percentage(), Some(10.0));
+        ms_fallback.update_from_progress_line("out_time_ms=180000000");
+        assert_eq!(ms_fallback.completion_percentage(), Some(30.0));
+        // Once out_time_us is observed, stale out_time_ms lines no longer overwrite it.
+        ms_fallback.update_from_progress_line("out_time_us=300000000");
+        ms_fallback.update_from_progress_line("out_time_ms=180000000");
+        assert_eq!(ms_fallback.completion_percentage(), Some(50.0));
     }
 
     #[test]

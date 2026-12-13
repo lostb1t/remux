@@ -912,6 +912,7 @@ async fn create_hls_session(
                     .source_audio_codec
                     .as_deref(),
             ),
+            progress: None,
         }
     };
     state
