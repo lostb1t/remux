@@ -2281,9 +2281,18 @@ pub(crate) fn build_progressive_args(
     // Format-specific flags
     args.extend(["-strict".into(), "unofficial".into()]);
     if format == "mp4" {
+        // Bound the GOP to ~2s (at 24fps) and flush packets immediately so
+        // fragmented MP4 clients (e.g. Media3/ExoPlayer) receive their first
+        // keyframe-aligned `moof` well before muxer startup watchdogs expire,
+        // without splitting fragments mid-GOP.
+        if !video_encoder.is_copy() {
+            args.extend(["-g".into(), "48".into()]);
+        }
         args.extend([
             "-movflags".into(),
             "frag_keyframe+empty_moov+default_base_moof".into(),
+            "-flush_packets".into(),
+            "1".into(),
         ]);
     }
 
@@ -5201,6 +5210,30 @@ mod tests {
             ..default_progressive()
         });
         assert_eq!(arg_after(&args, "-f"), Some("mpegts"));
+    }
+
+    #[test]
+    fn progressive_mp4_transcode_flushes_packets_and_bounds_gop() {
+        let args = build_progressive_args(&ProgressiveTranscodeParams {
+            video_codec: "libx264".into(),
+            container: "mp4".into(),
+            ..default_progressive()
+        });
+        assert_eq!(arg_after(&args, "-g"), Some("48"));
+        assert_eq!(
+            arg_after(&args, "-movflags"),
+            Some("frag_keyframe+empty_moov+default_base_moof")
+        );
+        assert_eq!(arg_after(&args, "-flush_packets"), Some("1"));
+
+        // Stream-copy MP4 promotes to Matroska and must not emit -g or -flush_packets.
+        let copy_args = build_progressive_args(&ProgressiveTranscodeParams {
+            video_codec: "copy".into(),
+            container: "mp4".into(),
+            ..default_progressive()
+        });
+        assert_eq!(arg_after(&copy_args, "-g"), None);
+        assert_eq!(arg_after(&copy_args, "-flush_packets"), None);
     }
 
     #[test]
