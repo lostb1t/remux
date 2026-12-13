@@ -1065,7 +1065,34 @@ pub(crate) async fn build_session_list(
             // VideoCodec as audio-only output — so a re-encoded video must be
             // named, or it would show as a remux.
             .or_else(|| match ps.and_then(|ps| ps.served()) {
-                Some(ServedPlayback::Ffmpeg { video, audio }) => {
+                Some(ServedPlayback::Ffmpeg {
+                    video,
+                    audio,
+                    progress,
+                }) => {
+                    let video_stream = probe_data.and_then(|p| {
+                        p.media_streams
+                            .iter()
+                            .find(|s| s.type_ == api::MediaStreamType::Video)
+                    });
+                    let probe_width = video_stream.and_then(|v| {
+                        v.width
+                            .map(|x| x as i32)
+                    });
+                    let probe_height = video_stream.and_then(|v| {
+                        v.height
+                            .map(|x| x as i32)
+                    });
+                    let probe_audio_channels = probe_data.and_then(|p| {
+                        p.media_streams
+                            .iter()
+                            .find(|s| s.type_ == api::MediaStreamType::Audio)
+                            .and_then(|a| {
+                                a.channels
+                                    .map(|x| x as i32)
+                            })
+                    });
+                    let prog = progress.as_deref();
                     Some(api::TranscodingInfo {
                         video_codec: video
                             .codec
@@ -1073,8 +1100,39 @@ pub(crate) async fn build_session_list(
                         audio_codec: audio
                             .codec
                             .clone(),
+                        container: prog.map(|p| {
+                            p.container
+                                .clone()
+                        }),
                         is_video_direct: video.copied,
                         is_audio_direct: audio.copied,
+                        bitrate: prog.and_then(|p| p.bitrate),
+                        framerate: prog.and_then(|p| p.framerate()),
+                        completion_percentage: prog
+                            .and_then(|p| p.completion_percentage()),
+                        width: prog
+                            .and_then(|p| p.width)
+                            .or_else(|| {
+                                video
+                                    .copied
+                                    .then_some(probe_width)
+                                    .flatten()
+                            }),
+                        height: prog
+                            .and_then(|p| p.height)
+                            .or_else(|| {
+                                video
+                                    .copied
+                                    .then_some(probe_height)
+                                    .flatten()
+                            }),
+                        audio_channels: prog
+                            .and_then(|p| p.audio_channels)
+                            .or(probe_audio_channels),
+                        hardware_acceleration_type: prog.and_then(|p| {
+                            p.hardware_acceleration_type
+                                .clone()
+                        }),
                         ..Default::default()
                     })
                 }

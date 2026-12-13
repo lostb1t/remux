@@ -450,10 +450,16 @@ impl From<db::Media> for api::MediaSourceInfo {
             .probe_data
             .as_ref()
             .and_then(|p| p.bitrate);
-        let probe_size = source
+        let size = source
             .probe_data
             .as_ref()
-            .and_then(|p| p.size);
+            .and_then(|p| p.size)
+            .or_else(|| {
+                source
+                    .stream_info
+                    .as_ref()
+                    .and_then(|si| si.size)
+            });
         let media_attachments = source
             .probe_data
             .as_ref()
@@ -553,7 +559,7 @@ impl From<db::Media> for api::MediaSourceInfo {
             required_http_headers: Some(HashMap::new()),
             run_time_ticks,
             bitrate: probe_bitrate,
-            size: probe_size,
+            size,
             media_streams,
             media_attachments,
             // `default_audio_stream_index` / `default_subtitle_stream_index` are
@@ -1419,5 +1425,53 @@ mod tests {
             2
         );
         assert_eq!(output["TrackEvents"][1]["Text"], "World");
+    }
+
+    #[test]
+    fn media_source_info_from_media_falls_back_to_stream_info_size() {
+        let with_probe_no_size = db::Media {
+            id: uuid::Uuid::new_v4(),
+            kind: db::MediaKind::Stream,
+            stream_info: Some(crate::stream::StreamInfo {
+                size: Some(4_200_000_000),
+                ..Default::default()
+            }),
+            probe_data: Some(api::MediaSourceInfo {
+                size: None,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let info = api::MediaSourceInfo::from(with_probe_no_size);
+        assert_eq!(info.size, Some(4_200_000_000));
+
+        let without_probe = db::Media {
+            id: uuid::Uuid::new_v4(),
+            kind: db::MediaKind::Stream,
+            stream_info: Some(crate::stream::StreamInfo {
+                size: Some(1_500_000_000),
+                ..Default::default()
+            }),
+            probe_data: None,
+            ..Default::default()
+        };
+        let info = api::MediaSourceInfo::from(without_probe);
+        assert_eq!(info.size, Some(1_500_000_000));
+
+        let probe_size_wins = db::Media {
+            id: uuid::Uuid::new_v4(),
+            kind: db::MediaKind::Stream,
+            stream_info: Some(crate::stream::StreamInfo {
+                size: Some(1_500_000_000),
+                ..Default::default()
+            }),
+            probe_data: Some(api::MediaSourceInfo {
+                size: Some(1_500_123_456),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let info = api::MediaSourceInfo::from(probe_size_wins);
+        assert_eq!(info.size, Some(1_500_123_456));
     }
 }

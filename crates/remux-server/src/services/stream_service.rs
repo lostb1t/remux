@@ -1408,6 +1408,15 @@ impl StreamService {
                 None => format!("/remux/{}", effective_stream.id),
             });
             source.is_remote = false;
+            if source
+                .size
+                .is_none()
+            {
+                source.size = effective_stream
+                    .stream_info
+                    .as_ref()
+                    .and_then(|si| si.size);
+            }
             // Re-apply binge-group headers — ffmpeg probing produces a fresh
             // MediaSourceInfo and would otherwise drop provider hints. Must
             // preserve whatever probe_source tag probe_stream() already set
