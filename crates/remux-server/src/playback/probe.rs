@@ -1447,48 +1447,6 @@ pub(crate) enum ProbeOutcome {
     Placeholder,
 }
 
-/// How long a master playlist is trusted for its subtitle renditions before
-/// it is read again (a live channel's playlist can gain or lose renditions).
-const HLS_RENDITIONS_TTL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
-
-fn hls_renditions_key(id: Uuid) -> String {
-    format!("hls-subtitle-renditions:{id}")
-}
-
-static HLS_PLAYLIST_CLIENT: std::sync::LazyLock<reqwest::Client> =
-    std::sync::LazyLock::new(|| {
-        reqwest::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(3))
-            .timeout(std::time::Duration::from_secs(5))
-            .build()
-            .expect("failed to build HLS playlist client")
-    });
-
-/// Read an HLS playlist as text, with the source's request headers.
-pub(crate) async fn fetch_hls_playlist(
-    url: &str,
-    request_headers: &HashMap<String, String>,
-) -> Result<String> {
-    let mut request = HLS_PLAYLIST_CLIENT.get(url);
-    for (name, value) in request_headers {
-        request = request.header(name.as_str(), value.as_str());
-    }
-    let response = request
-        .send()
-        .await
-        .map_err(|e| anyhow!("playlist request failed: {e}"))?;
-    if !response
-        .status()
-        .is_success()
-    {
-        return Err(anyhow!("playlist status {}", response.status()));
-    }
-    response
-        .text()
-        .await
-        .map_err(|e| anyhow!("reading playlist: {e}"))
-}
-
 /// The subtitle renditions of an HLS master playlist, as extra
 /// `MediaStream`s numbered after `source`'s own streams.
 ///
@@ -1496,8 +1454,13 @@ pub(crate) async fn fetch_hls_playlist(
 /// separate playlist, not a stream of the variant), so the master is read
 /// here. Best effort by design: an unreadable playlist, or one without
 /// renditions, leaves `source` exactly as ffprobe left it, and playback is
-/// never failed over subtitles. The result is remembered for
-/// [`HLS_RENDITIONS_TTL`] so a channel is not re-read on every request.
+/// never failed over subtitles.
+///
+/// The read goes through `hls_upstream::master_playlist`, which caches the
+/// parsed renditions (never a bare "already checked" marker) for ten minutes
+/// and single-flights misses. A cached hit therefore still yields the
+/// renditions a later probe needs, instead of dropping the streams a previous
+/// probe had stored.
 async fn hls_subtitle_streams(
     source: &api::MediaSourceInfo,
     stream: &db::Media,
@@ -1528,32 +1491,25 @@ async fn hls_subtitle_streams(
     else {
         return vec![];
     };
-    let key = hls_renditions_key(stream.id);
-    if store
-        .get::<()>(key.clone())
-        .is_some()
-    {
+    let Some(upstream) =
+        crate::playback::hls_upstream::HlsUpstream::new(url, request_headers.clone())
+    else {
         return vec![];
-    }
-    let renditions = match fetch_hls_playlist(url, request_headers).await {
-        Ok(playlist) => crate::playback::hls_master::subtitle_renditions(&playlist),
-        Err(error) => {
-            debug!(
-                id = %stream.id,
-                error = %redact_urls_in(&error.to_string()),
-                "could not read the HLS master for subtitle renditions"
-            );
-            return vec![];
-        }
     };
-    store.save(key, (), HLS_RENDITIONS_TTL);
+    let Some(master) =
+        crate::playback::hls_upstream::master_playlist(store, stream.id, &upstream)
+            .await
+    else {
+        return vec![];
+    };
     let mut index = source
         .media_streams
         .iter()
         .map(|s| s.index)
         .max()
         .map_or(0, |index| index + 1);
-    renditions
+    master
+        .renditions
         .iter()
         .map(|rendition| {
             let mapped =
@@ -1689,7 +1645,42 @@ pub(crate) async fn probe_stream(
     match result {
         Ok((info, effective, true)) => Ok((info, effective, ProbeOutcome::Placeholder)),
         Ok((mut info, effective, false)) => {
-            let hls_streams = hls_subtitle_streams(&info, &effective, store).await;
+            let mut hls_streams = hls_subtitle_streams(&info, &effective, store).await;
+            if hls_streams.is_empty() {
+                // A master that could not be read (or lost its renditions)
+                // must not drop what an earlier probe stored: carry the old
+                // rendition streams forward, renumbered after this probe.
+                let previous: Vec<api::MediaStream> = effective
+                    .probe_data
+                    .as_ref()
+                    .into_iter()
+                    .flat_map(|probe| {
+                        probe
+                            .media_streams
+                            .iter()
+                    })
+                    .filter(|s| {
+                        s.delivery_method == Some(api::SubtitleDeliveryMethod::Hls)
+                    })
+                    .cloned()
+                    .collect();
+                if !previous.is_empty() {
+                    let mut index = info
+                        .media_streams
+                        .iter()
+                        .map(|s| s.index)
+                        .max()
+                        .map_or(0, |index| index + 1);
+                    hls_streams = previous
+                        .into_iter()
+                        .map(|mut s| {
+                            s.index = index;
+                            index += 1;
+                            s
+                        })
+                        .collect();
+                }
+            }
             if !hls_streams.is_empty() {
                 info.media_streams
                     .extend(hls_streams);

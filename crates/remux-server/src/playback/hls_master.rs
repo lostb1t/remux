@@ -10,7 +10,11 @@
 //! IPTV token, for instance), so nothing in this module is logged: callers
 //! that rewrite a URI must keep its query intact (see [`resolve_uri`]).
 
-use crate::{api, device_profile::SubtitleCodec};
+use crate::{api, device_profile::SubtitleCodec, playback::hls_upstream::same_origin};
+
+/// A master cannot usefully offer more renditions than a player can list; the
+/// cap also bounds what a hostile playlist can make us allocate.
+const MAX_RENDITIONS: usize = 64;
 
 /// One `#EXT-X-MEDIA:TYPE=SUBTITLES` entry of a master playlist.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,12 +54,17 @@ impl SubtitleRendition {
 pub(crate) fn subtitle_renditions(playlist: &str) -> Vec<SubtitleRendition> {
     playlist
         .lines()
-        .filter_map(|line| {
-            line.trim()
-                .strip_prefix("#EXT-X-MEDIA:")
-        })
+        .filter_map(|line| clean_line(line).strip_prefix("#EXT-X-MEDIA:"))
         .filter_map(parse_media_tag)
+        .take(MAX_RENDITIONS)
         .collect()
+}
+
+/// A playlist line without a leading BOM or surrounding whitespace. A BOM on
+/// the first line must not turn `#EXTM3U` into a segment URI.
+fn clean_line(line: &str) -> &str {
+    line.trim_start_matches('\u{feff}')
+        .trim()
 }
 
 fn parse_media_tag(tag: &str) -> Option<SubtitleRendition> {
@@ -64,7 +73,7 @@ fn parse_media_tag(tag: &str) -> Option<SubtitleRendition> {
         attributes
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case(key))
-            .map(|(_, value)| value.as_str())
+            .map(|(_, value)| *value)
     };
     // CLOSED-CAPTIONS have no URI (they ride in the video), and AUDIO/VIDEO
     // renditions are not subtitles: only SUBTITLES is read.
@@ -93,7 +102,8 @@ fn parse_media_tag(tag: &str) -> Option<SubtitleRendition> {
 
 /// An HLS attribute list: `KEY=value,KEY="quoted, value"`. This is the
 /// attribute grammar of `#EXTINF`, `#EXT-X-MEDIA` and `#EXT-X-STREAM-INF`.
-pub(crate) fn parse_attributes(input: &str) -> Vec<(String, String)> {
+/// Values borrow `input`; a rendition is copied out of them only once.
+fn parse_attributes(input: &str) -> Vec<(&str, &str)> {
     let mut attributes = Vec::new();
     let mut rest = input.trim();
     while !rest.is_empty() {
@@ -104,34 +114,22 @@ pub(crate) fn parse_attributes(input: &str) -> Vec<(String, String)> {
         let Some(eq) = rest.find('=') else {
             break;
         };
-        let key = rest[..eq]
-            .trim()
-            .to_string();
+        let key = rest[..eq].trim();
         let after = &rest[eq + 1..];
         if let Some(quoted) = after.strip_prefix('"') {
             let Some(end) = quoted.find('"') else {
                 // An unclosed quote: take the rest as the value, as the M3U
                 // channel parser does, rather than dropping the attribute.
-                attributes.push((
-                    key,
-                    quoted
-                        .trim()
-                        .to_string(),
-                ));
+                attributes.push((key, quoted.trim()));
                 break;
             };
-            attributes.push((key, quoted[..end].to_string()));
+            attributes.push((key, &quoted[..end]));
             rest = &quoted[end + 1..];
         } else {
             let end = after
                 .find(',')
                 .unwrap_or(after.len());
-            attributes.push((
-                key,
-                after[..end]
-                    .trim()
-                    .to_string(),
-            ));
+            attributes.push((key, after[..end].trim()));
             rest = &after[end..];
         }
         rest = rest.trim_start_matches([',', ' ', '\t']);
@@ -143,15 +141,20 @@ pub(crate) fn parse_attributes(input: &str) -> Vec<(String, String)> {
 ///
 /// A relative reference without a query has no query of its own, so plain
 /// URL resolution would drop the base's query string — and with it the
-/// source token (`subs.m3u8?token=…` + `seg1.vtt`). The token is kept in that
-/// case; a reference that carries its own query keeps it.
+/// source token (`subs.m3u8?token=…` + `seg1.vtt`). The token is inherited
+/// only when the reference stays on the base's origin: an absolute or
+/// protocol-relative reference to another host must never receive it (that
+/// host did not get the credentials either, see `HlsUpstream`). A reference
+/// that carries its own query keeps it.
 pub(crate) fn resolve_uri(base: &url::Url, uri: &str) -> Option<url::Url> {
     let mut resolved = base
         .join(uri)
         .ok()?;
-    if resolved
-        .query()
-        .is_none()
+    let reference_is_relative = !uri.starts_with("//") && url::Url::parse(uri).is_err();
+    if (reference_is_relative || same_origin(base, &resolved))
+        && resolved
+            .query()
+            .is_none()
         && base
             .query()
             .is_some()
@@ -195,11 +198,6 @@ pub(crate) fn rendition_media_stream(
         is_default: rendition.is_default,
         is_external: true,
         is_forced: rendition.is_forced,
-        is_avc: Some(false),
-        time_base: Some("1/1000".to_string()),
-        video_range: Some(api::VideoRange::Other),
-        video_range_type: Some(api::VideoRangeType::Other),
-        audio_spatial_format: Some("None".to_string()),
         localized_undefined: Some("Undefined".to_string()),
         localized_default: Some("Default".to_string()),
         localized_forced: Some("Forced".to_string()),
@@ -208,7 +206,6 @@ pub(crate) fn rendition_media_stream(
         display_title,
         language: language.map(str::to_string),
         title: rendition.title(),
-        supports_external_stream: true,
         // Jellyfin's SubtitleDeliveryMethod.Hls: the client fetches the
         // rendition from the HLS manifest, not a sidecar URL.
         delivery_method: Some(api::SubtitleDeliveryMethod::Hls),
@@ -227,15 +224,22 @@ pub(crate) struct AdvertisedRendition {
 }
 
 /// `master` plus one `#EXT-X-MEDIA:TYPE=SUBTITLES` line per rendition, all in
-/// one group `subs` that every variant is joined to (as Jellyfin's
+/// one group that every variant is joined to (as Jellyfin's
 /// `DynamicHlsHelper` does). Rendition URIs are built by `rendition_uri` from
 /// the stream index, so the caller decides where its own routes live.
+///
+/// `selected_index` is the subtitle the session actually plays (the client's
+/// choice, or the one PlaybackInfo resolved): only it is `DEFAULT=YES`, and a
+/// default is always `AUTOSELECT=YES` (RFC 8216 forbids the combination
+/// `DEFAULT=YES,AUTOSELECT=NO`). Nothing else is autoselectable, so a track
+/// the user turned off is never enabled behind their back.
 ///
 /// Returns `master` unchanged when there is no variant to attach the group
 /// to.
 pub(crate) fn add_subtitle_renditions(
     master: &str,
     renditions: &[AdvertisedRendition],
+    selected_index: Option<i64>,
     rendition_uri: impl Fn(i64) -> String,
 ) -> String {
     if renditions.is_empty()
@@ -245,12 +249,21 @@ pub(crate) fn add_subtitle_renditions(
     {
         return master.to_string();
     }
+    // A variant may already name a subtitle group; join it instead of
+    // declaring a second one the variant would not reference.
+    let group = master
+        .lines()
+        .filter_map(|line| line.strip_prefix("#EXT-X-STREAM-INF:"))
+        .filter_map(|attributes| {
+            parse_attributes(attributes)
+                .into_iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case("SUBTITLES"))
+                .map(|(_, value)| sanitize_attribute_value(value))
+        })
+        .find(|group| !group.is_empty())
+        .unwrap_or_else(|| "subs".to_string());
     let mut seen_names = std::collections::HashSet::new();
     let mut media_lines = String::new();
-    // HLS allows one DEFAULT=YES per group. The upstream renditions may come
-    // from several groups, each with its own default; merged into our single
-    // group, only the first stays the default.
-    let mut default_written = false;
     for (ordinal, advertised) in renditions
         .iter()
         .enumerate()
@@ -282,21 +295,21 @@ pub(crate) fn add_subtitle_renditions(
             .filter(|language| !language.is_empty())
             .map(|language| format!(",LANGUAGE=\"{language}\""))
             .unwrap_or_default();
-        let is_default = rendition.is_default && !default_written;
-        default_written |= is_default;
+        let is_default = selected_index == Some(advertised.index);
         media_lines.push_str(&format!(
-            "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"{name}\",DEFAULT={},AUTOSELECT={},FORCED={}{language},URI=\"{}\"\n",
+            "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"{group}\",NAME=\"{name}\",DEFAULT={},AUTOSELECT={},FORCED={}{language},URI=\"{}\"\n",
             yes_no(is_default),
-            yes_no(rendition.autoselect),
+            yes_no(is_default),
             yes_no(rendition.is_forced),
             sanitize_attribute_value(&rendition_uri(advertised.index)),
         ));
     }
+    let join_group = format!(",SUBTITLES=\"{group}\"");
     let mut out = String::with_capacity(master.len() + media_lines.len());
     for line in master.lines() {
         if line.starts_with("#EXT-X-STREAM-INF:") && !line.contains("SUBTITLES=") {
             out.push_str(line);
-            out.push_str(",SUBTITLES=\"subs\"");
+            out.push_str(&join_group);
             out.push('\n');
         } else {
             out.push_str(line);
@@ -335,7 +348,7 @@ pub(crate) fn rewrite_subtitle_playlist(
     let mut position = 0u64;
     let mut out = String::with_capacity(playlist.len());
     for line in playlist.lines() {
-        let trimmed = line.trim();
+        let trimmed = clean_line(line);
         if let Some(value) = trimmed.strip_prefix("#EXT-X-MEDIA-SEQUENCE:") {
             media_sequence = value
                 .trim()
@@ -350,6 +363,85 @@ pub(crate) fn rewrite_subtitle_playlist(
         } else {
             out.push_str(line);
             out.push('\n');
+        }
+    }
+    out
+}
+
+/// Whether a subtitle media playlist can be forwarded segment by segment.
+///
+/// Encrypted (`EXT-X-KEY` with a method other than `NONE`) and fMP4
+/// (`EXT-X-MAP`) renditions are refused rather than proxied wrongly: the
+/// segments would be opaque bytes or need an init segment the client never
+/// receives, and a silently broken subtitle is worse than none.
+pub(crate) fn subtitle_playlist_is_proxyable(playlist: &str) -> bool {
+    playlist
+        .lines()
+        .all(|line| {
+            let line = clean_line(line);
+            if line.starts_with("#EXT-X-MAP:") {
+                return false;
+            }
+            match line.strip_prefix("#EXT-X-KEY:") {
+                Some(attributes) => parse_attributes(attributes)
+                    .into_iter()
+                    .find(|(key, _)| key.eq_ignore_ascii_case("METHOD"))
+                    .is_none_or(|(_, method)| method.eq_ignore_ascii_case("NONE")),
+                None => true,
+            }
+        })
+}
+
+/// A WebVTT segment with its `X-TIMESTAMP-MAP` corrected for the HLS
+/// container Remux serves.
+///
+/// The map anchors the segment's local `00:00:00.000` in the video's PTS
+/// timeline, which is what a player uses to align cues with the video.
+///
+/// - MPEG-TS output copies source timestamps (`-copyts`,
+///   `-avoid_negative_ts disabled`), so the upstream map already describes
+///   the timeline the player receives: it is kept as is (and a missing one is
+///   left missing rather than given a made-up anchor).
+/// - fMP4 output is rebased to zero (`-start_at_zero`), so the upstream
+///   anchor no longer matches what the player sees: the map is rewritten to
+///   `MPEGTS:0` (Jellyfin's fMP4 constant, see its SubtitleController and PR
+///   #17299), keeping `LOCAL`, and injected when the segment has none.
+pub(crate) fn rewrite_timestamp_map(
+    vtt: &str,
+    container: super::session::SegmentContainer,
+) -> String {
+    let is_fmp4 = container == super::session::SegmentContainer::Fmp4;
+    let has_map = vtt
+        .lines()
+        .any(|line| clean_line(line).starts_with("X-TIMESTAMP-MAP="));
+    let mut out = String::with_capacity(vtt.len() + 64);
+    for (position, line) in vtt
+        .lines()
+        .enumerate()
+    {
+        let trimmed = clean_line(line);
+        if let Some(attributes) = trimmed.strip_prefix("X-TIMESTAMP-MAP=") {
+            if is_fmp4 {
+                let local = parse_attributes(attributes)
+                    .into_iter()
+                    .find(|(key, _)| key.eq_ignore_ascii_case("LOCAL"))
+                    .map(|(_, value)| value)
+                    .unwrap_or("00:00:00.000");
+                out.push_str(&format!("X-TIMESTAMP-MAP=MPEGTS:0,LOCAL:{local}\n"));
+            } else {
+                out.push_str(line);
+                out.push('\n');
+            }
+        } else {
+            out.push_str(line);
+            out.push('\n');
+            if position == 0
+                && trimmed.eq_ignore_ascii_case("WEBVTT")
+                && is_fmp4
+                && !has_map
+            {
+                out.push_str("X-TIMESTAMP-MAP=MPEGTS:0,LOCAL:00:00:00.000\n");
+            }
         }
     }
     out
@@ -371,7 +463,7 @@ pub(crate) fn subtitle_segments(playlist: &str) -> Vec<SubtitleSegment> {
     let mut position = 0u64;
     let mut segments = Vec::new();
     for line in playlist.lines() {
-        let line = line.trim();
+        let line = clean_line(line);
         if let Some(value) = line.strip_prefix("#EXT-X-MEDIA-SEQUENCE:") {
             media_sequence = value
                 .trim()
@@ -484,12 +576,25 @@ mod tests {
         assert_eq!(
             attributes,
             vec![
-                ("TYPE".to_string(), "SUBTITLES".to_string()),
-                ("NAME".to_string(), "English, SDH".to_string()),
-                ("DEFAULT".to_string(), "YES".to_string()),
-                ("URI".to_string(), "a,b.m3u8".to_string()),
+                ("TYPE", "SUBTITLES"),
+                ("NAME", "English, SDH"),
+                ("DEFAULT", "YES"),
+                ("URI", "a,b.m3u8"),
             ]
         );
+    }
+
+    #[test]
+    fn an_unclosed_quote_takes_the_rest_as_the_value() {
+        assert_eq!(
+            parse_attributes("TYPE=SUBTITLES,NAME=\"English"),
+            vec![("TYPE", "SUBTITLES"), ("NAME", "English")]
+        );
+    }
+
+    #[test]
+    fn quotes_and_controls_are_removed_from_manifest_values() {
+        assert_eq!(sanitize_attribute_value(" Eng\"lish\n "), "Eng lish");
     }
 
     #[test]
@@ -512,6 +617,31 @@ mod tests {
         let resolved =
             resolve_uri(&base, "https://cdn.example/x.vtt?token=other").unwrap();
         assert_eq!(resolved.as_str(), "https://cdn.example/x.vtt?token=other");
+    }
+
+    #[test]
+    fn a_cross_origin_uri_never_inherits_the_base_query_token() {
+        let base =
+            url::Url::parse("http://captiond:9192/hls/12147/subs.m3u8?token=s3cret")
+                .unwrap();
+        // Absolute, no query of its own: the token must not follow it.
+        let resolved = resolve_uri(&base, "https://cdn.example/x.vtt").unwrap();
+        assert_eq!(resolved.as_str(), "https://cdn.example/x.vtt");
+        // Protocol-relative: same.
+        let resolved = resolve_uri(&base, "//cdn.example/x.vtt").unwrap();
+        assert_eq!(resolved.as_str(), "http://cdn.example/x.vtt");
+        // A protocol-relative reference to the same origin may inherit it.
+        let resolved = resolve_uri(&base, "//captiond:9192/other.vtt").unwrap();
+        assert_eq!(
+            resolved.as_str(),
+            "http://captiond:9192/other.vtt?token=s3cret"
+        );
+        // An absolute same-origin URI without a query may inherit it too.
+        let resolved = resolve_uri(&base, "http://captiond:9192/other.vtt").unwrap();
+        assert_eq!(
+            resolved.as_str(),
+            "http://captiond:9192/other.vtt?token=s3cret"
+        );
     }
 
     #[test]
@@ -591,6 +721,7 @@ mod tests {
                 index: 3,
                 rendition,
             }],
+            Some(3),
             |index| format!("subs/{index}/subtitles.m3u8?PlaySessionId=s1"),
         );
         assert!(
@@ -628,6 +759,7 @@ mod tests {
                 index: 0,
                 rendition,
             }],
+            None,
             |_| "subs/0/subtitles.m3u8".to_string(),
         );
         assert_eq!(out, master);
@@ -657,6 +789,7 @@ mod tests {
                     rendition,
                 },
             ],
+            None,
             |index| format!("subs/{index}.m3u8"),
         );
         assert!(out.contains("NAME=\"English\""), "{out}");
@@ -664,8 +797,10 @@ mod tests {
     }
 
     #[test]
-    fn only_one_rendition_stays_default_in_the_merged_group() {
+    fn only_the_selected_rendition_is_default_and_autoselectable() {
         let master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nv.m3u8\n";
+        // The upstream marks both default and autoselectable; the session
+        // plays only the second.
         let rendition = |name: &str| SubtitleRendition {
             group_id: None,
             name: Some(name.to_string()),
@@ -687,6 +822,7 @@ mod tests {
                     rendition: rendition("Two"),
                 },
             ],
+            Some(2),
             |index| format!("subs/{index}.m3u8"),
         );
         assert_eq!(
@@ -695,8 +831,61 @@ mod tests {
             1,
             "{out}"
         );
-        assert!(out.contains("NAME=\"One\",DEFAULT=YES"), "{out}");
-        assert!(out.contains("NAME=\"Two\",DEFAULT=NO"), "{out}");
+        assert!(
+            out.contains("NAME=\"One\",DEFAULT=NO,AUTOSELECT=NO"),
+            "{out}"
+        );
+        assert!(
+            out.contains("NAME=\"Two\",DEFAULT=YES,AUTOSELECT=YES"),
+            "{out}"
+        );
+    }
+
+    /// With subtitles off, the upstream's DEFAULT/AUTOSELECT must not turn one
+    /// back on.
+    #[test]
+    fn nothing_is_default_when_no_subtitle_is_selected() {
+        let master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nv.m3u8\n";
+        let rendition = subtitle_renditions(MASTER)
+            .pop()
+            .unwrap();
+        let out = add_subtitle_renditions(
+            master,
+            &[AdvertisedRendition {
+                index: 3,
+                rendition,
+            }],
+            None,
+            |index| format!("subs/{index}.m3u8"),
+        );
+        assert!(out.contains("DEFAULT=NO,AUTOSELECT=NO"), "{out}");
+    }
+
+    /// A variant that already names a subtitle group is joined, not given a
+    /// second group it does not reference.
+    #[test]
+    fn an_existing_subtitle_group_is_reused() {
+        let master =
+            "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1,SUBTITLES=\"provider\"\nv.m3u8\n";
+        let rendition = subtitle_renditions(MASTER)
+            .pop()
+            .unwrap();
+        let out = add_subtitle_renditions(
+            master,
+            &[AdvertisedRendition {
+                index: 3,
+                rendition,
+            }],
+            None,
+            |index| format!("subs/{index}.m3u8"),
+        );
+        assert!(out.contains("GROUP-ID=\"provider\""), "{out}");
+        assert_eq!(
+            out.matches("SUBTITLES=")
+                .count(),
+            1,
+            "the variant keeps its one join: {out}"
+        );
     }
 
     #[test]
@@ -725,6 +914,60 @@ mod tests {
              segment/13.vtt?PlaySessionId=s1\n\
              #EXT-X-ENDLIST\n"
         );
+    }
+
+    #[test]
+    fn a_bom_does_not_turn_a_tag_into_a_segment() {
+        let playlist =
+            "\u{feff}#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:1\n#EXTINF:4.000,\nseg1.vtt\n";
+        let segments = subtitle_segments(playlist);
+        assert_eq!(
+            segments,
+            vec![SubtitleSegment {
+                sequence: 1,
+                uri: "seg1.vtt".to_string()
+            }]
+        );
+    }
+
+    #[test]
+    fn a_timestamp_map_follows_the_served_container() {
+        use crate::playback::session::SegmentContainer::{Fmp4, Ts};
+        let with_map = "WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:2652658020,LOCAL:00:00:00.000\n\n\
+            00:00:00.934 --> 00:00:02.636\nhello\n";
+        // TS keeps source timestamps, so the upstream anchor is the one the
+        // player needs.
+        assert_eq!(rewrite_timestamp_map(with_map, Ts), with_map);
+        // fMP4 is rebased to zero.
+        assert_eq!(
+            rewrite_timestamp_map(with_map, Fmp4),
+            "WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:0,LOCAL:00:00:00.000\n\n\
+             00:00:00.934 --> 00:00:02.636\nhello\n"
+        );
+        // No map at all: fMP4 gets an anchor, TS is left alone.
+        let without_map = "WEBVTT\n\n00:00:00.934 --> 00:00:02.636\nhello\n";
+        assert_eq!(rewrite_timestamp_map(without_map, Ts), without_map);
+        assert_eq!(
+            rewrite_timestamp_map(without_map, Fmp4),
+            "WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:0,LOCAL:00:00:00.000\n\n\
+             00:00:00.934 --> 00:00:02.636\nhello\n"
+        );
+    }
+
+    #[test]
+    fn encrypted_and_fmp4_renditions_are_not_proxyable() {
+        assert!(subtitle_playlist_is_proxyable(
+            "#EXTM3U\n#EXT-X-KEY:METHOD=NONE\n#EXTINF:4.0,\na.vtt\n"
+        ));
+        assert!(subtitle_playlist_is_proxyable(
+            "#EXTM3U\n#EXTINF:4.0,\na.vtt\n#EXT-X-ENDLIST\n"
+        ));
+        assert!(!subtitle_playlist_is_proxyable(
+            "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"\n#EXTINF:4.0,\na.vtt\n"
+        ));
+        assert!(!subtitle_playlist_is_proxyable(
+            "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:4.0,\na.vtt\n"
+        ));
     }
 
     #[test]

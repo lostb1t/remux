@@ -6040,6 +6040,25 @@ mod tests {
                 .contains("s3cret"),
             "the source token must not reach the client: {body}"
         );
+        // Nor is it stored with the probe data: the rendition URI stays in
+        // the in-memory master cache.
+        let stored = crate::db::Media::get_by_id(
+            &guard
+                .0
+                .db,
+            &media.id,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let stored = serde_json::to_string(
+            stored
+                .probe_data
+                .as_ref()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(!stored.contains("s3cret"), "token stored: {stored}");
     }
 
     /// The same profile still direct plays a source it lists.
