@@ -826,6 +826,12 @@ pub(crate) fn apply_subtitle_delivery(
         if stream.type_ != api::MediaStreamType::Subtitle {
             continue;
         }
+        // An HLS subtitle rendition is fetched from the master playlist by the
+        // player (Jellyfin's SubtitleDeliveryMethod.Hls), not through the
+        // sidecar extraction route: keep the method the manifest advertises.
+        if stream.delivery_method == Some(api::SubtitleDeliveryMethod::Hls) {
+            continue;
+        }
         let codec = stream
             .codec
             .as_deref()

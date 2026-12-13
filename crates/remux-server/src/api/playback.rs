@@ -5968,6 +5968,80 @@ mod tests {
         );
     }
 
+    /// A master playlist's `EXT-X-MEDIA` subtitle renditions are not streams
+    /// ffprobe reports, so the probe reads them from the playlist and
+    /// PlaybackInfo advertises each as a Jellyfin HLS subtitle stream.
+    #[tokio::test]
+    async fn hls_master_subtitle_renditions_are_advertised() {
+        let (server, guard, token) = authenticated_server().await;
+        // A loopback host stands in for the IPTV relay: internal, so the
+        // client cannot open the master itself.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let addr = listener
+            .local_addr()
+            .unwrap();
+        tokio::spawn(async move {
+            let app = axum::Router::new().fallback(|| async {
+                "#EXTM3U\n\
+                 #EXT-X-VERSION:3\n\
+                 #EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"English\",DEFAULT=YES,AUTOSELECT=YES,FORCED=NO,LANGUAGE=\"en\",URI=\"http://captiond:9192/hls/12147/subs.m3u8?token=s3cret\"\n\
+                 #EXT-X-STREAM-INF:BANDWIDTH=5000000,SUBTITLES=\"subs\"\n\
+                 http://captiond:9192/hls/12147/video.m3u8?token=s3cret\n"
+            });
+            axum::serve(listener, app)
+                .await
+                .unwrap();
+        });
+        let mut media = crate::integration_test::insert_test_source_with_container(
+            &guard.0,
+            crate::db::MediaKind::TvChannel,
+            VideoContainer::Other("hls".to_string()),
+        )
+        .await;
+        media.stream_info = Some(crate::stream::StreamInfo {
+            descriptor: crate::stream::StreamDescriptor::http(format!(
+                "http://{addr}/channel/master.m3u8?token=s3cret"
+            )),
+            ..Default::default()
+        });
+        media
+            .save(
+                &guard
+                    .0
+                    .db,
+            )
+            .await
+            .unwrap();
+
+        let body = playback_info(&server, &token, media.id, web_client_profile()).await;
+        let streams = body["MediaSources"][0]["MediaStreams"]
+            .as_array()
+            .unwrap();
+        let subtitle = streams
+            .iter()
+            .find(|stream| stream["Type"] == "Subtitle")
+            .unwrap_or_else(|| panic!("no subtitle stream in {streams:?}"));
+        assert_eq!(subtitle["DeliveryMethod"], "Hls", "{subtitle}");
+        assert_eq!(subtitle["Codec"], "vtt", "{subtitle}");
+        assert_eq!(subtitle["Language"], "en", "{subtitle}");
+        assert_eq!(subtitle["IsDefault"], true, "{subtitle}");
+        assert_eq!(subtitle["IsForced"], false, "{subtitle}");
+        assert_eq!(subtitle["Title"], "English", "{subtitle}");
+        // The token-bearing rendition URI is server-side only.
+        assert!(
+            subtitle["DeliveryUrl"].is_null(),
+            "the upstream URI must not be advertised: {subtitle}"
+        );
+        assert!(
+            !body
+                .to_string()
+                .contains("s3cret"),
+            "the source token must not reach the client: {body}"
+        );
+    }
+
     /// The same profile still direct plays a source it lists.
     #[tokio::test]
     async fn mp4_h264_aac_source_still_direct_plays_in_a_browser() {

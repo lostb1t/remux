@@ -90,7 +90,7 @@ fn nonzero<T: Default + PartialOrd>(v: T) -> Option<T> {
     if v > T::default() { Some(v) } else { None }
 }
 
-fn normalize_lang(code: &str) -> &str {
+pub(crate) fn normalize_lang(code: &str) -> &str {
     match code {
         "alb" => "sqi",
         "arm" => "hye",
@@ -1447,6 +1447,123 @@ pub(crate) enum ProbeOutcome {
     Placeholder,
 }
 
+/// How long a master playlist is trusted for its subtitle renditions before
+/// it is read again (a live channel's playlist can gain or lose renditions).
+const HLS_RENDITIONS_TTL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+fn hls_renditions_key(id: Uuid) -> String {
+    format!("hls-subtitle-renditions:{id}")
+}
+
+static HLS_PLAYLIST_CLIENT: std::sync::LazyLock<reqwest::Client> =
+    std::sync::LazyLock::new(|| {
+        reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(3))
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .expect("failed to build HLS playlist client")
+    });
+
+/// Read an HLS playlist as text, with the source's request headers.
+pub(crate) async fn fetch_hls_playlist(
+    url: &str,
+    request_headers: &HashMap<String, String>,
+) -> Result<String> {
+    let mut request = HLS_PLAYLIST_CLIENT.get(url);
+    for (name, value) in request_headers {
+        request = request.header(name.as_str(), value.as_str());
+    }
+    let response = request
+        .send()
+        .await
+        .map_err(|e| anyhow!("playlist request failed: {e}"))?;
+    if !response
+        .status()
+        .is_success()
+    {
+        return Err(anyhow!("playlist status {}", response.status()));
+    }
+    response
+        .text()
+        .await
+        .map_err(|e| anyhow!("reading playlist: {e}"))
+}
+
+/// The subtitle renditions of an HLS master playlist, as extra
+/// `MediaStream`s numbered after `source`'s own streams.
+///
+/// ffprobe never reports `#EXT-X-MEDIA:TYPE=SUBTITLES` entries (they are a
+/// separate playlist, not a stream of the variant), so the master is read
+/// here. Best effort by design: an unreadable playlist, or one without
+/// renditions, leaves `source` exactly as ffprobe left it, and playback is
+/// never failed over subtitles. The result is remembered for
+/// [`HLS_RENDITIONS_TTL`] so a channel is not re-read on every request.
+async fn hls_subtitle_streams(
+    source: &api::MediaSourceInfo,
+    stream: &db::Media,
+    store: &remux_utils::Store,
+) -> Vec<api::MediaStream> {
+    if !source
+        .container
+        .as_ref()
+        .is_some_and(|container| container.is_hls_input())
+    {
+        return vec![];
+    }
+    if source
+        .media_streams
+        .iter()
+        .any(|s| s.delivery_method == Some(api::SubtitleDeliveryMethod::Hls))
+    {
+        return vec![];
+    }
+    let Some(crate::stream::StreamDescriptor::Http {
+        url,
+        request_headers,
+        ..
+    }) = stream
+        .stream_info
+        .as_ref()
+        .map(|si| &si.descriptor)
+    else {
+        return vec![];
+    };
+    let key = hls_renditions_key(stream.id);
+    if store
+        .get::<()>(key.clone())
+        .is_some()
+    {
+        return vec![];
+    }
+    let renditions = match fetch_hls_playlist(url, request_headers).await {
+        Ok(playlist) => crate::playback::hls_master::subtitle_renditions(&playlist),
+        Err(error) => {
+            debug!(
+                id = %stream.id,
+                error = %redact_urls_in(&error.to_string()),
+                "could not read the HLS master for subtitle renditions"
+            );
+            return vec![];
+        }
+    };
+    store.save(key, (), HLS_RENDITIONS_TTL);
+    let mut index = source
+        .media_streams
+        .iter()
+        .map(|s| s.index)
+        .max()
+        .map_or(0, |index| index + 1);
+    renditions
+        .iter()
+        .map(|rendition| {
+            let mapped =
+                crate::playback::hls_master::rendition_media_stream(index, rendition);
+            index += 1;
+            mapped
+        })
+        .collect()
+}
+
 /// Resolve probe data for a single source: cache hit → skip → live probe with fallback.
 pub(crate) async fn probe_stream(
     stream: &db::Media,
@@ -1504,6 +1621,28 @@ pub(crate) async fn probe_stream(
                 debug!(id = %stream.id, "probe cache hit, url alive");
                 let mut info = api::MediaSourceInfo::from(stream.clone());
                 apply_video_bitrate_fallback(&mut info.media_streams, info.bitrate);
+                // A master read before this cache was written has no subtitle
+                // renditions: add them once and store them with the rest of
+                // the probe data. The response copy also carries the public
+                // provider info, which must not be written back.
+                let hls_streams = hls_subtitle_streams(&info, stream, store).await;
+                if !hls_streams.is_empty() {
+                    if let Some(mut persisted) = stream
+                        .probe_data
+                        .clone()
+                    {
+                        persisted
+                            .media_streams
+                            .extend(hls_streams.clone());
+                        if let Err(e) =
+                            db::Media::save_probe_data(db, &stream.id, &persisted).await
+                        {
+                            warn!(id = %stream.id, error = %e, "failed to save HLS subtitle renditions");
+                        }
+                    }
+                    info.media_streams
+                        .extend(hls_streams);
+                }
                 return Ok((info, stream.clone(), ProbeOutcome::Cached));
             }
             debug!(id = %stream.id, "probe cache hit but url dead, falling through to fallback");
@@ -1549,7 +1688,19 @@ pub(crate) async fn probe_stream(
     }
     match result {
         Ok((info, effective, true)) => Ok((info, effective, ProbeOutcome::Placeholder)),
-        Ok((info, effective, false)) => Ok((info, effective, ProbeOutcome::Probed)),
+        Ok((mut info, effective, false)) => {
+            let hls_streams = hls_subtitle_streams(&info, &effective, store).await;
+            if !hls_streams.is_empty() {
+                info.media_streams
+                    .extend(hls_streams);
+                if let Err(e) =
+                    db::Media::save_probe_data(db, &effective.id, &info).await
+                {
+                    warn!(id = %effective.id, error = %e, "failed to save HLS subtitle renditions");
+                }
+            }
+            Ok((info, effective, ProbeOutcome::Probed))
+        }
         Err(error) if can_fallback_to_stale => {
             warn!(
                 id = %stream.id,

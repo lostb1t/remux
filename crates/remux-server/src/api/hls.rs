@@ -1038,16 +1038,260 @@ pub async fn master_hls_video(
                 .into_response());
         }
     };
-    let session_read = session
-        .read()
-        .await;
-    let master_playlist =
-        crate::playback::engine::generate_master_playlist(&session_read);
+    let (media_source_id, play_session_id, mut master_playlist) = {
+        let session_read = session
+            .read()
+            .await;
+        (
+            session_read.media_source_id,
+            session_read
+                .id
+                .clone(),
+            crate::playback::engine::generate_master_playlist(&session_read),
+        )
+    };
+    // A source that is itself an HLS master can carry subtitle renditions
+    // ffprobe never reports. They are re-read from the source here (the
+    // probe stored only their metadata, never their token-bearing URIs) and
+    // advertised through our own routes, which forward the rendition.
+    if let Ok(Some(source)) = db::Media::get_by_id(
+        &state
+            .ctx
+            .db,
+        &media_source_id,
+    )
+    .await
+    {
+        let renditions = source_subtitle_renditions(&source).await;
+        master_playlist = crate::playback::hls_master::add_subtitle_renditions(
+            &master_playlist,
+            &renditions,
+            |index| {
+                format!("subs/{index}/subtitles.m3u8?PlaySessionId={play_session_id}")
+            },
+        );
+    }
     Ok(Response::builder()
         .status(StatusCode::OK)
         .header("Content-Type", "application/vnd.apple.mpegurl")
         .header("Cache-Control", "no-cache, no-store")
         .body(Body::from(master_playlist))
+        .unwrap())
+}
+
+/// The `MediaStream.Index` values of the HLS subtitle renditions advertised
+/// for `source`, ascending: the order `probe::hls_subtitle_streams` appended
+/// them in, which is also the order of the master's `EXT-X-MEDIA` entries.
+fn hls_subtitle_indexes(source: &db::Media) -> Vec<i64> {
+    let mut indexes: Vec<i64> = source
+        .probe_data
+        .iter()
+        .flat_map(|probe| {
+            probe
+                .media_streams
+                .iter()
+        })
+        .filter(|s| {
+            s.type_ == api::MediaStreamType::Subtitle
+                && s.delivery_method == Some(api::SubtitleDeliveryMethod::Hls)
+        })
+        .map(|s| s.index)
+        .collect();
+    indexes.sort_unstable();
+    indexes
+}
+
+/// The HTTP URL of `source`'s stream and the request headers it needs.
+fn source_http(
+    source: &db::Media,
+) -> Option<(&str, &std::collections::HashMap<String, String>)> {
+    match source
+        .stream_info
+        .as_ref()
+        .map(|si| &si.descriptor)
+    {
+        Some(crate::stream::StreamDescriptor::Http {
+            url,
+            request_headers,
+            ..
+        }) => Some((url, request_headers)),
+        _ => None,
+    }
+}
+
+/// The subtitle renditions of `source`'s HLS master, paired in order with the
+/// `MediaStream.Index` PlaybackInfo advertised for each (see
+/// `probe::hls_subtitle_streams`), so a rendition request can be traced back
+/// to its playlist entry.
+///
+/// Empty when the source has no advertised HLS subtitle streams, is not an
+/// HTTP source, or its master cannot be read: the caller then serves what it
+/// served before.
+async fn source_subtitle_renditions(
+    source: &db::Media,
+) -> Vec<crate::playback::hls_master::AdvertisedRendition> {
+    use crate::playback::hls_master;
+    let indexes = hls_subtitle_indexes(source);
+    if indexes.is_empty() {
+        return vec![];
+    }
+    let Some((url, request_headers)) = source_http(source) else {
+        return vec![];
+    };
+    let master =
+        match crate::playback::probe::fetch_hls_playlist(url, request_headers).await {
+            Ok(master) => master,
+            Err(error) => {
+                debug!(
+                    id = %source.id,
+                    error = %crate::playback::probe::redact_urls_in(&error.to_string()),
+                    "could not read the HLS master for subtitle renditions"
+                );
+                return vec![];
+            }
+        };
+    hls_master::subtitle_renditions(&master)
+        .into_iter()
+        .zip(indexes)
+        .map(|(rendition, index)| hls_master::AdvertisedRendition { index, rendition })
+        .collect()
+}
+
+/// The upstream subtitle media playlist of the rendition PlaybackInfo
+/// numbered `index` for the transcode session `play_session_id`, with the
+/// request headers the source needs. Its URI (and any segment URI) keeps the
+/// source's query string, token included; see `hls_master::resolve_uri`.
+async fn subtitle_rendition_url(
+    state: &AppState,
+    index: i64,
+    play_session_id: Option<&str>,
+) -> Result<(url::Url, std::collections::HashMap<String, String>)> {
+    use crate::playback::hls_master;
+    let play_session_id =
+        play_session_id.context_not_found("PlaySessionId is required")?;
+    let session = state
+        .ctx
+        .sessions
+        .get_transcode(play_session_id)
+        .context_not_found("transcode session not found")?;
+    let media_source_id = session
+        .read()
+        .await
+        .media_source_id;
+    let source = db::Media::get_by_id(
+        &state
+            .ctx
+            .db,
+        &media_source_id,
+    )
+    .await?
+    .context_not_found("media source not found")?;
+    let ordinal = hls_subtitle_indexes(&source)
+        .iter()
+        .position(|candidate| *candidate == index)
+        .context_not_found("subtitle rendition not found")?;
+    let Some((url, request_headers)) = source_http(&source) else {
+        return Err(anyhow::anyhow!("subtitle rendition not found")
+            .context_not_found("subtitle rendition not found"));
+    };
+    let master_url =
+        url::Url::parse(url).map_err(|_| anyhow::anyhow!("invalid stream URL"))?;
+    let master = crate::playback::probe::fetch_hls_playlist(url, request_headers)
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!("subtitle rendition unavailable")
+                .context_not_found("subtitle rendition unavailable")
+        })?;
+    let rendition = hls_master::subtitle_renditions(&master)
+        .into_iter()
+        .nth(ordinal)
+        .context_not_found("subtitle rendition not found")?;
+    let rendition_url = hls_master::resolve_uri(&master_url, &rendition.uri)
+        .context_not_found("subtitle rendition URI is invalid")?;
+    Ok((rendition_url, request_headers.clone()))
+}
+
+/// The subtitle rendition playlist, rewritten so its segments point back at
+/// this server (see `subtitle_rendition_segment`).
+#[get("/videos/{id}/subs/{index}/subtitles.m3u8")]
+pub async fn subtitle_rendition_playlist(
+    State(state): State<AppState>,
+    Path((_id, index)): Path<(Uuid, i64)>,
+    Query(q): Query<api::HlsVideoQuery>,
+) -> Result<impl IntoResponse> {
+    let play_session_id = q
+        .play_session_id
+        .as_deref()
+        .context_not_found("PlaySessionId is required")?;
+    let (url, headers) =
+        subtitle_rendition_url(&state, index, Some(play_session_id)).await?;
+    let playlist = crate::playback::probe::fetch_hls_playlist(url.as_str(), &headers)
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!("subtitle rendition unavailable")
+                .context_not_found("subtitle rendition unavailable")
+        })?;
+    let playlist =
+        crate::playback::hls_master::rewrite_subtitle_playlist(&playlist, |sequence| {
+            format!("segment/{sequence}.vtt?PlaySessionId={play_session_id}")
+        });
+    Ok(Response::builder()
+        .status(StatusCode::OK)
+        .header("Content-Type", "application/vnd.apple.mpegurl")
+        .header("Cache-Control", "no-cache, no-store")
+        .body(Body::from(playlist))
+        .unwrap())
+}
+
+/// One segment of a subtitle rendition: fetched from the upstream media
+/// playlist by media sequence (stable while a live playlist slides) and
+/// passed through as WebVTT.
+#[get("/videos/{id}/subs/{index}/segment/{segment}")]
+pub async fn subtitle_rendition_segment(
+    State(state): State<AppState>,
+    Path((_id, index, segment)): Path<(Uuid, i64, String)>,
+    Query(q): Query<api::HlsVideoQuery>,
+) -> Result<impl IntoResponse> {
+    let play_session_id = q
+        .play_session_id
+        .as_deref()
+        .context_not_found("PlaySessionId is required")?;
+    let sequence: u64 = segment
+        .split('.')
+        .next()
+        .and_then(|value| {
+            value
+                .parse()
+                .ok()
+        })
+        .context_not_found("segment not found")?;
+    let (url, headers) =
+        subtitle_rendition_url(&state, index, Some(play_session_id)).await?;
+    let playlist = crate::playback::probe::fetch_hls_playlist(url.as_str(), &headers)
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!("subtitle rendition unavailable")
+                .context_not_found("subtitle rendition unavailable")
+        })?;
+    let segments = crate::playback::hls_master::subtitle_segments(&playlist);
+    let segment = segments
+        .iter()
+        .find(|segment| segment.sequence == sequence)
+        .context_not_found("segment not found")?;
+    let segment_url = crate::playback::hls_master::resolve_uri(&url, &segment.uri)
+        .context_not_found("segment URI is invalid")?;
+    let body =
+        crate::playback::probe::fetch_hls_playlist(segment_url.as_str(), &headers)
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!("segment unavailable")
+                    .context_not_found("segment unavailable")
+            })?;
+    Ok(Response::builder()
+        .status(StatusCode::OK)
+        .header("Content-Type", "text/vtt; charset=utf-8")
+        .header("Cache-Control", "no-cache")
+        .body(Body::from(body))
         .unwrap())
 }
 
@@ -4044,6 +4288,173 @@ mod tests {
         assert_eq!(stored, (Some(1920), Some(1080)));
         ctx.sessions
             .stop_transcode("hls-size")
+            .await;
+    }
+
+    /// An HLS source can carry subtitle renditions ffprobe never reports. The
+    /// master we serve must still advertise them, through our own routes, and
+    /// the token-bearing upstream URI must not reach the client. Our rendition
+    /// and segment routes forward the upstream playlists, keeping the token
+    /// when a relative segment URI has to inherit it from its playlist.
+    #[tokio::test]
+    async fn master_advertises_the_sources_hls_subtitle_renditions() {
+        use axum::{extract::Query, response::IntoResponse};
+        use http::{StatusCode, header::HeaderValue};
+
+        use crate::integration_test::{auth_header_with_token, authenticated_server};
+        use remux_sdks::remux::{MediaStream, MediaStreamType};
+
+        let (server, guard, token) = authenticated_server().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let addr = listener
+            .local_addr()
+            .unwrap();
+        let master = format!(
+            "#EXTM3U\n\
+             #EXT-X-VERSION:3\n\
+             #EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"English\",DEFAULT=YES,AUTOSELECT=YES,FORCED=NO,LANGUAGE=\"en\",URI=\"http://{addr}/hls/12147/subs.m3u8?token=s3cret\"\n\
+             #EXT-X-STREAM-INF:BANDWIDTH=5000000,SUBTITLES=\"subs\"\n\
+             http://{addr}/hls/12147/video.m3u8?token=s3cret\n"
+        );
+        tokio::spawn(async move {
+            let app =
+                axum::Router::new()
+                    .route(
+                        "/channel/master.m3u8",
+                        axum::routing::get(move || {
+                            let master = master.clone();
+                            async move { master }
+                        }),
+                    )
+                    .route(
+                        "/hls/12147/subs.m3u8",
+                        axum::routing::get(|| async {
+                            // A relative segment URI: the token lives on the
+                            // playlist URL and must be inherited when resolving.
+                            "#EXTM3U\n\
+                         #EXT-X-VERSION:3\n\
+                         #EXT-X-TARGETDURATION:4\n\
+                         #EXT-X-MEDIA-SEQUENCE:5\n\
+                         #EXTINF:4.000,\n\
+                         seg5.vtt\n\
+                         #EXT-X-ENDLIST\n"
+                        }),
+                    )
+                    .route(
+                        "/hls/12147/seg5.vtt",
+                        axum::routing::get(
+                            |Query(q): Query<
+                                std::collections::HashMap<String, String>,
+                            >| async move {
+                                if q.get("token")
+                                    .map(String::as_str)
+                                    == Some("s3cret")
+                                {
+                                    "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nhello\n"
+                                        .into_response()
+                                } else {
+                                    (StatusCode::NOT_FOUND, "no token").into_response()
+                                }
+                            },
+                        ),
+                    );
+            axum::serve(listener, app)
+                .await
+                .unwrap();
+        });
+        let mut media = crate::integration_test::insert_test_source_with_container(
+            &guard.0,
+            crate::db::MediaKind::TvChannel,
+            remux_sdks::remux::VideoContainer::Other("hls".to_string()),
+        )
+        .await;
+        media.stream_info = Some(crate::stream::StreamInfo {
+            descriptor: crate::stream::StreamDescriptor::http(format!(
+                "http://{addr}/channel/master.m3u8?token=s3cret"
+            )),
+            ..Default::default()
+        });
+        media
+            .probe_data
+            .as_mut()
+            .unwrap()
+            .media_streams
+            .push(MediaStream {
+                type_: MediaStreamType::Subtitle,
+                index: 2,
+                codec: Some("vtt".to_string()),
+                language: Some("en".to_string()),
+                is_external: true,
+                delivery_method: Some(remux_sdks::remux::SubtitleDeliveryMethod::Hls),
+                ..Default::default()
+            });
+        media
+            .save(
+                &guard
+                    .0
+                    .db,
+            )
+            .await
+            .unwrap();
+
+        let response = server
+            .get(&format!(
+                "/videos/{}/master.m3u8?PlaySessionId=hls-subtitle-rendition",
+                media.id
+            ))
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth_header_with_token(&token)).unwrap(),
+            )
+            .await;
+        response.assert_status_ok();
+        let playlist = response.text();
+        assert!(
+            playlist.contains(
+                "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"English\",DEFAULT=YES,AUTOSELECT=YES,FORCED=NO,LANGUAGE=\"en\",URI=\"subs/2/subtitles.m3u8?PlaySessionId=hls-subtitle-rendition\""
+            ),
+            "{playlist}"
+        );
+        assert!(playlist.contains(",SUBTITLES=\"subs\""), "{playlist}");
+        assert!(!playlist.contains("s3cret"), "{playlist}");
+
+        // The rendition playlist the client fetches next: its segments point
+        // back at us by media sequence.
+        let response = server
+            .get(&format!(
+                "/videos/{}/subs/2/subtitles.m3u8?PlaySessionId=hls-subtitle-rendition",
+                media.id
+            ))
+            .await;
+        response.assert_status_ok();
+        let rendition = response.text();
+        assert!(
+            rendition.contains("segment/5.vtt?PlaySessionId=hls-subtitle-rendition"),
+            "{rendition}"
+        );
+
+        // And the segment itself, forwarded with the token the relative URI
+        // inherited from the upstream playlist.
+        let response = server
+            .get(&format!(
+                "/videos/{}/subs/2/segment/5.vtt?PlaySessionId=hls-subtitle-rendition",
+                media.id
+            ))
+            .await;
+        response.assert_status_ok();
+        assert_eq!(response.header("content-type"), "text/vtt; charset=utf-8");
+        assert!(
+            response
+                .text()
+                .contains("hello")
+        );
+
+        guard
+            .0
+            .sessions
+            .stop_transcode("hls-subtitle-rendition")
             .await;
     }
 
