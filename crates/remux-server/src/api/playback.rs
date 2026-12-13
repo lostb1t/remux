@@ -2095,6 +2095,9 @@ async fn videos_stream_inner(
     let source_video_range_type = source_video_stream
         .as_ref()
         .and_then(|s| s.video_range_type);
+    let source_frame_rate = source_video_stream
+        .as_ref()
+        .and_then(|s| s.real_frame_rate);
     let source_audio_codec = source_audio.and_then(|s| {
         s.codec
             .clone()
@@ -2224,6 +2227,7 @@ async fn videos_stream_inner(
         encoding_preset: encoding_opts.encoding_preset,
         source_video_codec,
         source_audio_codec,
+        source_frame_rate,
         hevc_copy_tag: q
             .video_codec_tag
             .clone(),
