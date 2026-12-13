@@ -1895,6 +1895,9 @@ pub struct ProgressiveTranscodeParams {
     pub encoding_preset: Option<EncodingPreset>,
     pub source_video_codec: Option<String>,
     pub source_audio_codec: Option<String>,
+    /// Frame rate of the source video, used to size the GOP of encoders that
+    /// ignore forced keyframes; see `hls_keyframe_args`.
+    pub source_frame_rate: Option<f32>,
     /// See `TranscodeParams::hevc_copy_tag`.
     pub hevc_copy_tag: Option<String>,
     pub accelerator: Box<dyn Accelerator>,
@@ -2281,9 +2284,23 @@ pub(crate) fn build_progressive_args(
     // Format-specific flags
     args.extend(["-strict".into(), "unofficial".into()]);
     if format == "mp4" {
+        // Force a keyframe every 2 s (and size GOP from the source frame rate
+        // on encoders that ignore forced keyframes) and flush packets
+        // immediately so fragmented MP4 clients (e.g. Media3/ExoPlayer)
+        // receive their first keyframe-aligned `moof` well before muxer
+        // startup watchdogs expire.
+        if !video_encoder.is_copy() {
+            args.extend(hls_keyframe_args(
+                video_encoder.ffmpeg_name(),
+                2,
+                params.source_frame_rate,
+            ));
+        }
         args.extend([
             "-movflags".into(),
             "frag_keyframe+empty_moov+default_base_moof".into(),
+            "-flush_packets".into(),
+            "1".into(),
         ]);
     }
 
@@ -3138,6 +3155,7 @@ mod tests {
             encoding_preset: None,
             source_video_codec: None,
             source_audio_codec: None,
+            source_frame_rate: None,
             hevc_copy_tag: None,
             accelerator: Box::new(NoAccel),
             source_video_range_type: None,
@@ -5201,6 +5219,100 @@ mod tests {
             ..default_progressive()
         });
         assert_eq!(arg_after(&args, "-f"), Some("mpegts"));
+    }
+
+    #[test]
+    fn progressive_mp4_transcode_uses_time_based_keyframes_and_flushes_packets() {
+        let args = build_progressive_args(&ProgressiveTranscodeParams {
+            video_codec: "libx264".into(),
+            container: "mp4".into(),
+            source_frame_rate: Some(60.0),
+            ..default_progressive()
+        });
+        assert_eq!(
+            arg_after(&args, "-force_key_frames:0"),
+            Some("expr:gte(t,n_forced*2)")
+        );
+        assert_eq!(arg_after(&args, "-sc_threshold:v:0"), Some("0"));
+        assert_eq!(arg_after(&args, "-g"), None);
+        assert_eq!(arg_after(&args, "-g:v:0"), None);
+        assert_eq!(
+            arg_after(&args, "-movflags"),
+            Some("frag_keyframe+empty_moov+default_base_moof")
+        );
+        assert_eq!(arg_after(&args, "-flush_packets"), Some("1"));
+
+        // Encoders that ignore forced keyframes size their GOP from source_frame_rate.
+        let qsv_24 = build_progressive_args(&ProgressiveTranscodeParams {
+            video_codec: "libx264".into(),
+            container: "mp4".into(),
+            accelerator: Box::new(qsv()),
+            source_frame_rate: Some(23.976),
+            ..default_progressive()
+        });
+        assert_eq!(arg_after(&qsv_24, "-g:v:0"), Some("48"));
+        assert_eq!(arg_after(&qsv_24, "-keyint_min:v:0"), Some("48"));
+        assert_eq!(arg_after(&qsv_24, "-force_key_frames:0"), None);
+        assert_eq!(arg_after(&qsv_24, "-flush_packets"), Some("1"));
+
+        let qsv_60 = build_progressive_args(&ProgressiveTranscodeParams {
+            video_codec: "libx264".into(),
+            container: "mp4".into(),
+            accelerator: Box::new(qsv()),
+            source_frame_rate: Some(60.0),
+            ..default_progressive()
+        });
+        assert_eq!(arg_after(&qsv_60, "-g:v:0"), Some("120"));
+        assert_eq!(arg_after(&qsv_60, "-keyint_min:v:0"), Some("120"));
+        assert_eq!(arg_after(&qsv_60, "-force_key_frames:0"), None);
+        assert_eq!(arg_after(&qsv_60, "-flush_packets"), Some("1"));
+
+        let qsv_no_fps = build_progressive_args(&ProgressiveTranscodeParams {
+            video_codec: "libx264".into(),
+            container: "mp4".into(),
+            accelerator: Box::new(qsv()),
+            source_frame_rate: None,
+            ..default_progressive()
+        });
+        assert_eq!(arg_after(&qsv_no_fps, "-g:v:0"), None);
+        assert_eq!(arg_after(&qsv_no_fps, "-keyint_min:v:0"), None);
+        assert_eq!(arg_after(&qsv_no_fps, "-force_key_frames:0"), None);
+        assert_eq!(
+            arg_after(&qsv_no_fps, "-movflags"),
+            Some("frag_keyframe+empty_moov+default_base_moof")
+        );
+        assert_eq!(arg_after(&qsv_no_fps, "-flush_packets"), Some("1"));
+
+        // Stream-copy MP4 promotes to Matroska and must not emit keyframe or fMP4 flags.
+        let copy_args = build_progressive_args(&ProgressiveTranscodeParams {
+            video_codec: "copy".into(),
+            container: "mp4".into(),
+            source_frame_rate: Some(60.0),
+            ..default_progressive()
+        });
+        assert_eq!(arg_after(&copy_args, "-f"), Some("matroska"));
+        assert_eq!(arg_after(&copy_args, "-force_key_frames:0"), None);
+        assert_eq!(arg_after(&copy_args, "-sc_threshold:v:0"), None);
+        assert_eq!(arg_after(&copy_args, "-g"), None);
+        assert_eq!(arg_after(&copy_args, "-g:v:0"), None);
+        assert_eq!(arg_after(&copy_args, "-keyint_min:v:0"), None);
+        assert_eq!(arg_after(&copy_args, "-movflags"), None);
+        assert_eq!(arg_after(&copy_args, "-flush_packets"), None);
+
+        // Non-MP4 progressive transcodes must not emit MP4 keyframe or fMP4 flags.
+        let mkv_args = build_progressive_args(&ProgressiveTranscodeParams {
+            video_codec: "libx264".into(),
+            container: "mkv".into(),
+            source_frame_rate: Some(60.0),
+            ..default_progressive()
+        });
+        assert_eq!(arg_after(&mkv_args, "-force_key_frames:0"), None);
+        assert_eq!(arg_after(&mkv_args, "-sc_threshold:v:0"), None);
+        assert_eq!(arg_after(&mkv_args, "-g"), None);
+        assert_eq!(arg_after(&mkv_args, "-g:v:0"), None);
+        assert_eq!(arg_after(&mkv_args, "-keyint_min:v:0"), None);
+        assert_eq!(arg_after(&mkv_args, "-movflags"), None);
+        assert_eq!(arg_after(&mkv_args, "-flush_packets"), None);
     }
 
     #[test]
