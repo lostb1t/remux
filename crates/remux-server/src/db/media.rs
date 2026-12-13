@@ -1938,6 +1938,11 @@ pub struct Media {
     // meta
     pub description: Option<NonEmptyString>,
     pub released_at: Option<NaiveDateTime>,
+    /// Transient in-memory fallback release year (e.g. from Stremio `releaseInfo`
+    /// when `released` is absent), not persisted to SQLite.
+    /// Used for search/stub `ProductionYear` and title+year dedup without synthesizing a fake `PremiereDate`.
+    #[sqlx(skip)]
+    pub release_year: Option<i32>,
     pub digital_released_at: Option<NaiveDateTime>,
     #[sqlx(json(nullable))]
     pub trailers: Option<Vec<Trailer>>,
@@ -3952,6 +3957,13 @@ impl Media {
         .collect()
     }
 
+    /// Release year from `released_at` if present, otherwise from `release_year` fallback.
+    pub fn effective_release_year(&self) -> Option<i32> {
+        self.released_at
+            .map(|d| d.year())
+            .or(self.release_year)
+    }
+
     /// `dedupe_by_title_year` for items that carry a value; see
     /// `dedupe_by_identity_with`.
     pub fn dedupe_by_title_year_with<T>(
@@ -3963,9 +3975,7 @@ impl Media {
             if !matches!(m.kind, MediaKind::Movie | MediaKind::Series) {
                 return None;
             }
-            let year = m
-                .released_at?
-                .year();
+            let year = m.effective_release_year()?;
             Some((
                 std::mem::discriminant(&m.kind),
                 m.title
@@ -9584,6 +9594,13 @@ impl TryFrom<sdks::stremio::Meta> for Media {
             released_at: meta
                 .released
                 .map(|x| x.naive_utc()),
+            release_year: matches!(media_kind, MediaKind::Movie | MediaKind::Series)
+                .then(|| {
+                    meta.release_info
+                        .as_ref()
+                        .and_then(|ri| ri.start_year())
+                })
+                .flatten(),
             live_start: (media_kind == MediaKind::TvProgram)
                 .then(|| {
                     meta.released
@@ -23430,5 +23447,104 @@ mod stream_fetch_tests {
         // Nothing recorded for the add-on: nothing to forget.
         Media::forget_stream_fetch(item, a);
         assert_eq!(Media::stream_addons_refreshed(item).len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod stremio_release_info_year_tests {
+    use super::*;
+
+    #[test]
+    fn stremio_release_info_year_dedupes_against_tmdb_result() {
+        let tmdb_movie = Media {
+            title: "Shared Title".into(),
+            kind: MediaKind::Movie,
+            released_at: Some(
+                chrono::NaiveDate::from_ymd_opt(2022, 6, 15)
+                    .unwrap()
+                    .and_hms_opt(0, 0, 0)
+                    .unwrap(),
+            ),
+            external_ids: ExternalIds {
+                tmdb: Some(12345),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let stremio_meta: sdks::stremio::Meta =
+            serde_json::from_value(serde_json::json!({
+                "id": "tt9876543",
+                "type": "movie",
+                "name": "Shared Title",
+                "releaseInfo": "2022"
+            }))
+            .unwrap();
+        let stremio_movie = Media::try_from(stremio_meta).unwrap();
+        let deduped = Media::dedupe_by_title_year(vec![tmdb_movie, stremio_movie]);
+        assert_eq!(
+            deduped.len(),
+            1,
+            "Stremio movie with releaseInfo=2022 should deduplicate against TMDB 2022 result"
+        );
+
+        let tmdb_series = Media {
+            title: "Shared Show".into(),
+            kind: MediaKind::Series,
+            released_at: Some(
+                chrono::NaiveDate::from_ymd_opt(2021, 9, 1)
+                    .unwrap()
+                    .and_hms_opt(0, 0, 0)
+                    .unwrap(),
+            ),
+            external_ids: ExternalIds {
+                tmdb: Some(22222),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let stremio_ongoing: sdks::stremio::Meta =
+            serde_json::from_value(serde_json::json!({
+                "id": "tt2222222",
+                "type": "series",
+                "name": "Shared Show",
+                "releaseInfo": "2021-"
+            }))
+            .unwrap();
+        let stremio_ended: sdks::stremio::Meta =
+            serde_json::from_value(serde_json::json!({
+                "id": "tt3333333",
+                "type": "series",
+                "name": "Shared Show",
+                "releaseInfo": "2021-2023"
+            }))
+            .unwrap();
+        let deduped_ongoing = Media::dedupe_by_title_year(vec![
+            tmdb_series,
+            Media::try_from(stremio_ongoing).unwrap(),
+        ]);
+        assert_eq!(
+            deduped_ongoing.len(),
+            1,
+            "Stremio Ongoing releaseInfo='2021-' should deduplicate with TMDB 2021 series"
+        );
+        // Guard check: distinct IMDb IDs on two 2021 items must stay separate despite matching title+year.
+        let distinct_ids = Media::dedupe_by_title_year(vec![
+            Media::try_from(
+                serde_json::from_value::<sdks::stremio::Meta>(serde_json::json!({
+                    "id": "tt1111111",
+                    "type": "series",
+                    "name": "Shared Show",
+                    "releaseInfo": "2021-"
+                }))
+                .unwrap(),
+            )
+            .unwrap(),
+            Media::try_from(stremio_ended).unwrap(),
+        ]);
+        assert_eq!(
+            distinct_ids.len(),
+            2,
+            "Distinct same-provider IDs must not be folded even with matching title+year"
+        );
     }
 }
