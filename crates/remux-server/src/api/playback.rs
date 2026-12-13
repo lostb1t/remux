@@ -1878,6 +1878,157 @@ fn progressive_output_dimensions(
     (Some(out_w), Some(out_h))
 }
 
+/// Serve a DirectPlay HLS master through remux with subtitle renditions
+/// injected. The upstream master is fetched without the client's `Range`,
+/// every URI is absolutized against the final upstream URL (variants and
+/// segments keep resolving on the upstream host), and the rendition snapshot
+/// is kept under the PlaySessionId capability for the rendition routes.
+///
+/// `None` means "keep the existing behaviour": not an HLS master, no
+/// rendition plan, or any upstream failure.
+#[allow(clippy::too_many_arguments)]
+async fn serve_rendition_master(
+    state: &AppState,
+    item_id: Uuid,
+    media: &db::Media,
+    si: &crate::stream::StreamInfo,
+    descriptor: &crate::stream::StreamDescriptor,
+    q: &api::VideoStreamQuery,
+    playback_id: Option<&str>,
+    device_id: Option<&str>,
+    encoding_opts: &api::EncodingOptions,
+) -> Option<Response<Body>> {
+    if !encoding_opts
+        .enable_hls_subtitle_renditions
+        .unwrap_or(true)
+    {
+        return None;
+    }
+    let is_hls = si
+        .passthrough_hls_url()
+        .is_some()
+        || media.probes_as_hls()
+        || descriptor
+            .as_http_url()
+            .is_some_and(|url| {
+                url::Url::parse(url).is_ok_and(|parsed| {
+                    parsed
+                        .path()
+                        .to_ascii_lowercase()
+                        .ends_with(".m3u8")
+                })
+            });
+    if !is_hls {
+        return None;
+    }
+    let psid = playback_id?;
+    let item = db::Media::get_by_id(
+        &state
+            .ctx
+            .db,
+        &item_id,
+    )
+    .await
+    .ok()??;
+    let runtime_ticks = media
+        .runtime
+        .or(item.runtime)
+        .filter(|&seconds| seconds > 0)
+        .map(|seconds| seconds * 10_000_000)
+        .or_else(|| {
+            media
+                .probe_data
+                .as_ref()
+                .and_then(|probe| probe.run_time_ticks)
+        })?;
+    let client_profile = match device_id {
+        Some(device_id) => db::auth::Device::get_by_id(
+            &state
+                .ctx
+                .db,
+            device_id,
+        )
+        .await
+        .ok()
+        .flatten()
+        .and_then(|device| device.parsed_device_profile()),
+        None => None,
+    };
+    let hls_q = api::HlsVideoQuery {
+        play_session_id: Some(psid.to_string()),
+        media_source_id: Some(media.id),
+        subtitle_stream_index: q
+            .subtitle_stream_index
+            .map(|index| index as i32),
+        subtitle_method: q
+            .subtitle_method
+            .as_deref()
+            .filter(|method| method.eq_ignore_ascii_case("hls"))
+            .map(|_| api::SubtitleDeliveryMethod::Hls),
+        ..Default::default()
+    };
+    let (renditions, default_index, probe, _attempted) =
+        crate::api::hls::subtitle_renditions_for(
+            state,
+            media,
+            device_id.unwrap_or_default(),
+            item_id,
+            media.id,
+            &hls_q,
+            false,
+            item.is_live(),
+            runtime_ticks,
+            client_profile.as_ref(),
+            encoding_opts,
+        )
+        .await;
+    if renditions.is_empty() {
+        return None;
+    }
+    let media_lines =
+        crate::playback::engine::subtitle_media_lines(&renditions, default_index, psid);
+    let media_lines: Vec<String> = media_lines
+        .lines()
+        .map(str::to_string)
+        .collect();
+    let (body, final_url) = descriptor
+        .fetch_playlist_text()
+        .await
+        .ok()?;
+    let rewritten =
+        crate::playback::hls_playlist::rewrite_master(&body, &final_url, &media_lines)?;
+    state
+        .ctx
+        .store
+        .insert(
+            crate::store_keys::upstream_renditions(psid),
+            crate::playback::session::UpstreamRenditionSession {
+                item_id,
+                media_source_id: media.id,
+                input_url: descriptor.server_input(
+                    media.id,
+                    state
+                        .ctx
+                        .config
+                        .port,
+                ),
+                renditions,
+                default_stream_index: default_index,
+                probe,
+                runtime_ticks,
+            },
+            std::time::Duration::from_secs(12 * 60 * 60),
+        );
+    Some(
+        Response::builder()
+            .status(StatusCode::OK)
+            .header("Content-Type", "application/vnd.apple.mpegurl")
+            .header("Cache-Control", "no-cache, no-store")
+            .body(Body::from(rewritten))
+            .unwrap(),
+    )
+}
+
 async fn videos_stream_inner(
     headers: headers::HeaderMap,
     state: AppState,
@@ -2089,6 +2240,29 @@ async fn videos_stream_inner(
         || resolved_codecs.direct_play_only
     {
         record_served(ServedPlayback::Direct);
+        // A DirectPlay HLS master comes through here too (the client asks
+        // this endpoint for it). When subtitle renditions are planned, serve
+        // a rewritten master with them injected so an AirPlay receiver can
+        // select the subtitles itself; any failure falls through to the
+        // existing redirect/proxy behaviour below.
+        if !download
+            && let Some(response) = serve_rendition_master(
+                &state,
+                id,
+                &media,
+                &si,
+                &descriptor,
+                &q,
+                playback_id.as_deref(),
+                q.device_id
+                    .as_deref()
+                    .or(device_id.as_deref()),
+                &encoding_opts,
+            )
+            .await
+        {
+            return Ok(response.into_response());
+        }
         // A live HLS playlist is only played statically when the client plays
         // it itself (`ProbeOrigin::Passthrough`), or when it probed as HLS and
         // the client can reach it, whatever its URL says. Proxied, its

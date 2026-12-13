@@ -234,6 +234,27 @@ pub struct SubtitleRendition {
     pub cues_load_lock: tokio::sync::Mutex<()>,
 }
 
+/// The rendition snapshot of a DirectPlay HLS session served through remux.
+///
+/// No ffmpeg runs and no [`TranscodeSession`] exists: the video variants and
+/// segments stay on the upstream host, and remux serves only the rewritten
+/// master playlist and the subtitle renditions. Kept in the shared store under
+/// the PlaySessionId capability (`store_keys::upstream_renditions`), so the
+/// rendition routes resolve it exactly like a transcode session.
+pub struct UpstreamRenditionSession {
+    pub item_id: Uuid,
+    pub media_source_id: Uuid,
+    /// The upstream media URL embedded-track extraction reads.
+    pub input_url: String,
+    pub renditions: Vec<Arc<SubtitleRendition>>,
+    /// Stream index the master marks `DEFAULT=YES`, when the client asked
+    /// for HLS delivery explicitly.
+    pub default_stream_index: Option<i32>,
+    /// Probe snapshot embedded renditions extract from.
+    pub probe: Option<Arc<crate::api::MediaSourceInfo>>,
+    pub runtime_ticks: i64,
+}
+
 pub struct TranscodeSession {
     pub id: String,
     /// The user whose request created this transcode.

@@ -2740,18 +2740,32 @@ pub(crate) const SUBTITLE_SEGMENT_LENGTH_SECS: i64 = 30;
 /// carries, in rendition order. Empty when the session has none
 /// (live, burn-in, no selected text track, or renditions disabled).
 fn subtitle_rendition_media_lines(session: &TranscodeSession) -> String {
+    subtitle_media_lines(
+        &session.subtitle_renditions,
+        session.subtitle_rendition_default,
+        &session.id,
+    )
+}
+
+/// One `#EXT-X-MEDIA:TYPE=SUBTITLES` line per rendition, in rendition order,
+/// for a subtitle group served at `subs/{ordinal}/...` under
+/// `play_session_id`. Shared by locally transcoded sessions and by the
+/// upstream master rewrite of a DirectPlay HLS session.
+pub fn subtitle_media_lines(
+    renditions: &[std::sync::Arc<crate::playback::session::SubtitleRendition>],
+    default_stream_index: Option<i32>,
+    play_session_id: &str,
+) -> String {
     let mut out = String::new();
     // NAMEs must be unique within the group (HLS spec); two tracks
     // can share a display title after sanitisation.
     let mut seen_names: std::collections::HashSet<String> =
         std::collections::HashSet::new();
-    for (ordinal, rendition) in session
-        .subtitle_renditions
+    for (ordinal, rendition) in renditions
         .iter()
         .enumerate()
     {
-        let default =
-            session.subtitle_rendition_default == Some(rendition.stream_index);
+        let default = default_stream_index == Some(rendition.stream_index);
         let language = rendition
             .language
             .as_deref()
@@ -2776,7 +2790,7 @@ fn subtitle_rendition_media_lines(session: &TranscodeSession) -> String {
             "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"{name}\",DEFAULT={},FORCED={},AUTOSELECT=YES,URI=\"subs/{ordinal}/subtitles.m3u8?PlaySessionId={}\"{language}\n",
             if default { "YES" } else { "NO" },
             if rendition.is_forced { "YES" } else { "NO" },
-            session.id,
+            play_session_id,
         ));
     }
     out
@@ -2821,36 +2835,43 @@ pub fn generate_subtitle_playlist(
     session: &TranscodeSession,
     ordinal: usize,
 ) -> Option<String> {
-    if session
-        .subtitle_renditions
-        .get(ordinal)
-        .is_none()
-    {
+    generate_subtitle_playlist_for(
+        session.runtime_ticks,
+        session
+            .subtitle_renditions
+            .len(),
+        ordinal,
+        &session.id,
+    )
+}
+
+/// Static VOD WebVTT rendition playlist over `runtime_ticks`, independent of
+/// any running transcode: the shape Jellyfin serves, shared by locally
+/// transcoded sessions and by upstream HLS master rewrites.
+pub fn generate_subtitle_playlist_for(
+    runtime_ticks: i64,
+    rendition_count: usize,
+    ordinal: usize,
+    play_session_id: &str,
+) -> Option<String> {
+    if ordinal >= rendition_count {
         return None;
     }
     let segment_ticks = SUBTITLE_SEGMENT_LENGTH_SECS * 10_000_000;
-    if session.runtime_ticks <= 0 || segment_ticks <= 0 {
+    if runtime_ticks <= 0 || segment_ticks <= 0 {
         return None;
     }
-    let total = session
-        .runtime_ticks
-        .div_euclid(segment_ticks)
-        + i64::from(
-            session
-                .runtime_ticks
-                .rem_euclid(segment_ticks)
-                != 0,
-        );
+    let total = runtime_ticks.div_euclid(segment_ticks)
+        + i64::from(runtime_ticks.rem_euclid(segment_ticks) != 0);
     let mut buf = format!(
         "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:{SUBTITLE_SEGMENT_LENGTH_SECS}\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n"
     );
     for index in 0..total {
-        let (start, end) = subtitle_segment_window(session.runtime_ticks, index)?;
+        let (start, end) = subtitle_segment_window(runtime_ticks, index)?;
         let _ = start;
         let duration_secs = (end - start) as f64 / 10_000_000.0;
         buf.push_str(&format!(
-            "#EXTINF:{duration_secs:.6},\nseg_{index:05}.vtt?PlaySessionId={}\n",
-            session.id
+            "#EXTINF:{duration_secs:.6},\nseg_{index:05}.vtt?PlaySessionId={play_session_id}\n"
         ));
     }
     buf.push_str("#EXT-X-ENDLIST\n");

@@ -308,6 +308,41 @@ impl StreamDescriptor {
         }
     }
 
+    /// Fetch an HLS playlist through the stream proxy's HTTP client,
+    /// forwarding the stream's configured request headers. Returns the body
+    /// together with the final URL after redirects, which relative playlist
+    /// URIs must resolve against.
+    pub async fn fetch_playlist_text(&self) -> anyhow::Result<(String, url::Url)> {
+        let Self::Http {
+            url,
+            request_headers,
+            ..
+        } = self
+        else {
+            anyhow::bail!("only an HTTP source can be fetched as a playlist");
+        };
+        let mut request = STREAM_PROXY_CLIENT.get(url);
+        for (name, value) in request_headers {
+            request = request.header(name.as_str(), value.as_str());
+        }
+        let response = request
+            .send()
+            .await?;
+        if !response
+            .status()
+            .is_success()
+        {
+            anyhow::bail!("upstream playlist request failed: {}", response.status());
+        }
+        let final_url = response
+            .url()
+            .clone();
+        let body = response
+            .text()
+            .await?;
+        Ok((body, final_url))
+    }
+
     /// The raw HTTP URL for `Http` variants, or `None` for everything else.
     pub fn as_http_url(&self) -> Option<&str> {
         match self {

@@ -36,6 +36,12 @@ pub fn play_session_tracks(play_session_id: &str) -> String {
     format!("ptracks:{play_session_id}")
 }
 
+/// The subtitle rendition snapshot of a DirectPlay HLS session served
+/// through remux, by its PlaySessionId capability.
+pub fn upstream_renditions(play_session_id: &str) -> String {
+    format!("upath:{play_session_id}")
+}
+
 /// The item a user last saw a stream group under.
 pub fn group_item(user_id: UserId, group_id: StreamGroupId) -> String {
     format!("gitem:{user_id}:{group_id}")
