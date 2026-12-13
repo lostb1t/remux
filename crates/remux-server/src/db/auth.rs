@@ -890,7 +890,7 @@ impl FromRequestParts<AppState> for AdminSession {
             .user
             .is_admin
         {
-            return Err(anyhow::anyhow!("forbidden").context_unauthorized("forbidden"));
+            return Err(anyhow::anyhow!("forbidden").context_forbidden("forbidden"));
         }
         Ok(AdminSession(session))
     }
@@ -1551,5 +1551,61 @@ mod tests {
                 .is_4k_capable,
             None
         );
+    }
+
+    #[tokio::test]
+    async fn admin_session_returns_403_for_non_admin_and_401_for_unauthenticated() {
+        use crate::integration_test::{auth_header_with_token, authenticated_server};
+        use http::StatusCode;
+        use http::header::{AUTHORIZATION, HeaderValue};
+        use serde_json::json;
+
+        let (server, _guard, admin_token) = authenticated_server().await;
+        let admin_header = auth_header_with_token(&admin_token);
+
+        // Unauthenticated request to an AdminSession-guarded route must stay 401.
+        server
+            .get("/remux/logs")
+            .expect_failure()
+            .await
+            .assert_status(StatusCode::UNAUTHORIZED);
+
+        // Create a non-admin viewer and authenticate as them.
+        server
+            .post("/users/new")
+            .add_header(AUTHORIZATION, HeaderValue::from_str(&admin_header).unwrap())
+            .json(&json!({"Name": "viewer-403", "Password": "pw"}))
+            .await
+            .assert_status_ok();
+
+        let auth_resp = server
+            .post("/users/authenticatebyname")
+            .add_header(
+                AUTHORIZATION,
+                HeaderValue::from_static(
+                    r#"MediaBrowser Client="Test", Device="Test", DeviceId="viewer-403-dev", Version="1.0""#,
+                ),
+            )
+            .json(&json!({"Username": "viewer-403", "Pw": "pw"}))
+            .await;
+        auth_resp.assert_status_ok();
+        let viewer: remux_sdks::remux::AuthenticationInfo = auth_resp.json();
+        let viewer_header = auth_header_with_token(
+            viewer
+                .access_token
+                .as_deref()
+                .unwrap(),
+        );
+
+        // Authenticated non-admin must receive 403 Forbidden, not 401 Unauthorized.
+        server
+            .get("/remux/logs")
+            .add_header(
+                AUTHORIZATION,
+                HeaderValue::from_str(&viewer_header).unwrap(),
+            )
+            .expect_failure()
+            .await
+            .assert_status(StatusCode::FORBIDDEN);
     }
 }
