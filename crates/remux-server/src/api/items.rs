@@ -1614,11 +1614,13 @@ pub async fn items_flat(
     State(state): State<AppState>,
     session: auth::AuthSession,
     auth::TargetUser(user): auth::TargetUser,
-    Query(mut q): Query<api::GetItemsQuery>,
+    Query(latest): Query<api::ItemsLatestQuery>,
 ) -> Result<impl IntoResponse> {
-    // Jellyfin ignores the MediaTypes query parameter for this request.
-    // Without this, supplying a value (e.g. Video) would exclude Series collections.
-    q.media_types = None;
+    let explicit_played = latest.is_played;
+    let mut q = api::GetItemsQuery::from(latest);
+    // Jellyfin's GetLatestMedia defaults Limit to 20 when omitted.
+    q.limit
+        .get_or_insert(20);
     let client = session
         .device
         .jellyfin_client();
@@ -1631,7 +1633,9 @@ pub async fn items_flat(
             if parent.id != parent_id {
                 q.parent_id = Some(parent.id);
             }
-            if parent.collection_latest_auto_unplayed == Some(true) {
+            if explicit_played.is_none()
+                && parent.collection_latest_auto_unplayed == Some(true)
+            {
                 let mut filters = q
                     .filters
                     .clone()
@@ -9239,6 +9243,79 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         assert_eq!(items[0]["Name"], "Movie B");
+    }
+
+    #[tokio::test]
+    async fn items_latest_defaults_limit_to_20_and_honors_is_played() {
+        let (server, guard, token) = authenticated_server().await;
+        let auth_hdr = auth_header_with_token(&token);
+        let db = &guard
+            .0
+            .db;
+        let user: db::User = sqlx::query_as("SELECT * FROM users LIMIT 1")
+            .fetch_one(db)
+            .await
+            .unwrap();
+
+        let released = Utc::now().naive_utc() - chrono::Duration::days(30);
+        let mut movies = Vec::new();
+        for idx in 0..25 {
+            let imdb = format!("tt7700{idx:03}");
+            let mut m = db::Media {
+                title: format!("Latest Movie {idx}"),
+                kind: db::MediaKind::Movie,
+                digital_released_at: Some(released),
+                external_ids: db::ExternalIds {
+                    imdb: db::NonEmptyString::try_new(imdb).ok(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            m.save(db)
+                .await
+                .unwrap();
+            movies.push(m);
+        }
+        let mut ms = db::UserMediaState::get_or_new(db, &user, &movies[0])
+            .await
+            .unwrap();
+        ms.play_count = 1;
+        ms.save(db)
+            .await
+            .unwrap();
+
+        let default_resp = server
+            .get("/items/latest")
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth_hdr).unwrap(),
+            )
+            .await;
+        default_resp.assert_status_ok();
+        let default_items: Vec<serde_json::Value> = default_resp.json();
+        assert_eq!(
+            default_items.len(),
+            20,
+            "/items/latest must default Limit to 20 per Jellyfin spec"
+        );
+
+        let played_resp = server
+            .get("/items/latest?isPlayed=true")
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth_hdr).unwrap(),
+            )
+            .await;
+        played_resp.assert_status_ok();
+        let played_items: Vec<serde_json::Value> = played_resp.json();
+        assert_eq!(played_items.len(), 1);
+        assert_eq!(
+            played_items[0]["Id"],
+            movies[0]
+                .id
+                .simple()
+                .to_string()
+        );
     }
 
     // Regression: resolve_item's fast path handles Uuid aliases (store has alias→canonical Uuid).

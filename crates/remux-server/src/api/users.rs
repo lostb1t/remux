@@ -1617,7 +1617,7 @@ pub async fn users_items_latest(
     State(state): State<AppState>,
     session: auth::AuthSession,
     target: auth::TargetUser,
-    Query(q): Query<api::GetItemsQuery>,
+    Query(q): Query<api::ItemsLatestQuery>,
 ) -> Result<impl IntoResponse> {
     items_flat(State(state), session, target, Query(q)).await
 }
@@ -2029,8 +2029,9 @@ async fn resume_items(
     state: AppState,
     user: &db::User,
     device: &auth::Device,
-    mut q: api::GetItemsQuery,
+    resume_q: api::ResumeItemsQuery,
 ) -> Result<Json<serde_json::Value>> {
+    let mut q = api::GetItemsQuery::from(resume_q);
     q.filters = Some(vec![api::ItemFilter::IsResumable]);
     let limit = *q
         .limit
@@ -2174,7 +2175,7 @@ pub async fn users_items_resume(
     State(state): State<AppState>,
     session: auth::AuthSession,
     auth::TargetUser(user): auth::TargetUser,
-    Query(q): Query<api::GetItemsQuery>,
+    Query(q): Query<api::ResumeItemsQuery>,
 ) -> Result<impl IntoResponse> {
     resume_items(state, &user, &session.device, q).await
 }
@@ -2218,7 +2219,7 @@ pub async fn useritems_resume(
     State(state): State<AppState>,
     session: auth::AuthSession,
     auth::TargetUser(user): auth::TargetUser,
-    Query(q): Query<api::GetItemsQuery>,
+    Query(q): Query<api::ResumeItemsQuery>,
 ) -> Result<impl IntoResponse> {
     resume_items(state, &user, &session.device, q).await
 }
@@ -2900,6 +2901,58 @@ mod e2e_tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn resume_defaults_limit_to_50_not_250() {
+        let (server, guard, token) = authenticated_server().await;
+        let auth = HeaderValue::from_str(&auth_header_with_token(&token)).unwrap();
+        let db = &guard
+            .0
+            .db;
+        let user: db::User = sqlx::query_as("SELECT * FROM users LIMIT 1")
+            .fetch_one(db)
+            .await
+            .unwrap();
+
+        for idx in 0..60 {
+            let mut movie = db::Media {
+                title: format!("Resume Movie {idx}"),
+                kind: db::MediaKind::Movie,
+                external_ids: db::ExternalIds {
+                    imdb: db::NonEmptyString::try_new(format!("tt7800{idx:03}")).ok(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            movie
+                .save(db)
+                .await
+                .unwrap();
+            let mut st = db::UserMediaState::get_or_new(db, &user, &movie)
+                .await
+                .unwrap();
+            st.playback_position = 10_000_000;
+            st.save(db)
+                .await
+                .unwrap();
+        }
+
+        let resp = server
+            .get("/users/me/items/resume")
+            .add_header(http::header::AUTHORIZATION, auth)
+            .await;
+        resp.assert_status_ok();
+        let body: serde_json::Value = resp.json();
+        assert_eq!(
+            body["Items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            50,
+            "/users/me/items/resume must default to 50 items"
+        );
+        assert_eq!(body["TotalRecordCount"], 60);
     }
 
     #[tokio::test]

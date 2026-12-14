@@ -37,16 +37,15 @@ pub async fn shows_seasons(
     session: auth::AuthSession,
     auth::TargetUser(user): auth::TargetUser,
     ResolvedItem(item): ResolvedItem,
-    Query(mut q): Query<api::GetItemsQuery>,
+    Query(sq): Query<api::SeasonsQuery>,
 ) -> Result<impl IntoResponse> {
+    let mut q = api::GetItemsQuery::from(sq);
     q.parent_id = Some(item.id);
     q.include_item_types = Some(vec![api::MediaType::Season]);
-    if q.sort_by
-        .is_none()
-    {
-        q.sort_by = Some(vec![api::ItemSortBy::IndexNumber]);
-        q.sort_order = Some(vec![api::SortOrder::Ascending]);
-    }
+    q.sort_by
+        .get_or_insert_with(|| vec![api::ItemSortBy::IndexNumber]);
+    q.sort_order
+        .get_or_insert_with(|| vec![api::SortOrder::Ascending]);
     let items = get_items(state.clone(), &user, &session.device, q.clone(), true)
         .await?
         .with_permissions()
@@ -71,14 +70,9 @@ pub async fn shows_episodes(
     session: auth::AuthSession,
     auth::TargetUser(user): auth::TargetUser,
     ResolvedItem(item): ResolvedItem,
-    Query(mut q): Query<api::GetItemsQuery>,
+    Query(eq): Query<api::EpisodesQuery>,
 ) -> Result<impl IntoResponse> {
-    // Jellyfin returns every episode unless the client sets a limit; drop the
-    // default that `GetItemsQuery` applies to omitted limits.
-    if q.limit == Some(api::DEFAULT_ITEMS_LIMIT) {
-        q.limit = None;
-    }
-
+    let mut q = api::GetItemsQuery::from(eq);
     // Filter episodes directly so seasons without release dates (notably specials)
     // do not disappear during a season-item lookup.
     if q.season_id
@@ -87,26 +81,21 @@ pub async fn shows_episodes(
         q.parent_index_number = q
             .parent_index_number
             .or(q.season);
-    }
-
-    // Some Jellyfin clients accidentally pass the season ID as the show ID in the path.
-    // If season_id is given, it's sufficient on its own (maps to parent_id in get_items),
-    // so skip setting series_id to avoid filtering by the wrong ID.
-    if q.season_id
-        .is_none()
-    {
+        // Some Jellyfin clients accidentally pass the season ID as the show ID in the path.
+        // If season_id is given, it's sufficient on its own (maps to parent_id in get_items),
+        // so skip setting series_id to avoid filtering by the wrong ID.
         q.series_id = Some(item.id);
     }
     q.include_item_types = Some(vec![api::MediaType::Episode]);
-    if q.sort_by
-        .is_none()
-    {
-        q.sort_by = Some(vec![
-            api::ItemSortBy::ParentIndexNumber,
-            api::ItemSortBy::IndexNumber,
-        ]);
-        q.sort_order = Some(vec![api::SortOrder::Ascending]);
-    }
+    q.sort_by
+        .get_or_insert_with(|| {
+            vec![
+                api::ItemSortBy::ParentIndexNumber,
+                api::ItemSortBy::IndexNumber,
+            ]
+        });
+    q.sort_order
+        .get_or_insert_with(|| vec![api::SortOrder::Ascending]);
     if let Some(start_id) = q
         .start_item_id
         .take()
@@ -166,8 +155,9 @@ pub async fn shows_nextup(
     State(state): State<AppState>,
     session: auth::AuthSession,
     auth::TargetUser(user): auth::TargetUser,
-    Query(q): Query<api::GetItemsQuery>,
+    Query(nq): Query<api::NextUpQuery>,
 ) -> Result<impl IntoResponse> {
+    let q = api::GetItemsQuery::from(nq);
     // Home-screen call: no seriesId — return one next-up episode per in-progress series.
     // When the unified setting is on, this feed is folded into Continue
     // Watching instead — but only for this seriesId-less aggregate call; a
@@ -2836,5 +2826,84 @@ pub(crate) mod test {
                 Some(expected.len() as i64)
             );
         }
+    }
+
+    #[tokio::test]
+    async fn shows_episodes_preserves_explicit_limit_250() {
+        use crate::integration_test::{auth_header_with_token, authenticated_server};
+        use http::header::HeaderValue;
+
+        let (server, guard, token) = authenticated_server().await;
+        let auth = auth_header_with_token(&token);
+        let db = &guard
+            .0
+            .db;
+        let mut series = db::Media {
+            title: "Long Show".into(),
+            kind: db::MediaKind::Series,
+            external_ids: db::ExternalIds {
+                imdb: db::NonEmptyString::try_new("tt7900001".to_string()).ok(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        series
+            .save(db)
+            .await
+            .unwrap();
+        let season_id = crate::common::stable_media_uuid(
+            &db::MediaKind::Season,
+            &format!("{}:1", series.id),
+        );
+        let mut season = db::Media {
+            id: season_id,
+            title: "Season 1".into(),
+            kind: db::MediaKind::Season,
+            parent_id: Some(series.id),
+            grandparent_id: Some(series.id),
+            idx: Some(1),
+            ..Default::default()
+        };
+        season
+            .save(db)
+            .await
+            .unwrap();
+        let aired = NaiveDate::from_ymd_opt(2020, 1, 1)
+            .unwrap()
+            .and_hms_opt(0, 0, 0);
+        for idx in 1..=260i64 {
+            let mut ep = db::Media {
+                title: format!("Ep {idx}"),
+                kind: db::MediaKind::Episode,
+                parent_id: Some(season_id),
+                grandparent_id: Some(series.id),
+                parent_idx: Some(1),
+                idx: Some(idx),
+                released_at: aired,
+                ..Default::default()
+            };
+            ep.save(db)
+                .await
+                .unwrap();
+        }
+
+        let resp = server
+            .get(&format!("/shows/{}/episodes?limit=250", series.id))
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth).unwrap(),
+            )
+            .await;
+        resp.assert_status_ok();
+        let body: serde_json::Value = resp.json();
+        assert_eq!(
+            body["Items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            250,
+            "explicit limit=250 must not be cleared"
+        );
+        assert_eq!(body["TotalRecordCount"], 260);
     }
 }
