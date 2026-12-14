@@ -1383,14 +1383,14 @@ mod tests {
             .add_header(AUTHORIZATION, HeaderValue::from_str(&viewer).unwrap())
             .expect_failure()
             .await
-            .assert_status(StatusCode::UNAUTHORIZED);
+            .assert_status(StatusCode::FORBIDDEN);
         server
             .post(&path)
             .add_header(AUTHORIZATION, HeaderValue::from_str(&viewer).unwrap())
             .text("aGVsbG8=")
             .expect_failure()
             .await
-            .assert_status(StatusCode::UNAUTHORIZED);
+            .assert_status(StatusCode::FORBIDDEN);
         assert!(
             db::MediaImage::get_for_media(&ctx.db, &movie.id)
                 .await

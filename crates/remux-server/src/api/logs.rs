@@ -905,7 +905,7 @@ mod tests {
             )
             .expect_failure()
             .await
-            .assert_status(StatusCode::UNAUTHORIZED);
+            .assert_status(StatusCode::FORBIDDEN);
 
         let response = server
             .get("/remux/logs?level=warn&search=target&limit=1")
