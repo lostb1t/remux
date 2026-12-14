@@ -2020,7 +2020,7 @@ async fn serve_rendition_master(
     state
         .ctx
         .store
-        .insert(
+        .save(
             crate::store_keys::upstream_renditions(psid),
             crate::playback::session::UpstreamRenditionSession {
                 item_id,

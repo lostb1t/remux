@@ -1409,7 +1409,7 @@ pub(crate) fn build_hls_args(params: &TranscodeParams) -> Vec<String> {
                 audio.to_string(),
             ]);
         } else if let Some(audio) = audio_map_specifier(params) {
-            args.extend(["-map".into(), "0:v:0".into(), "-map".into(), audio]);
+            args.extend(["-map".into(), "0:v:0?".into(), "-map".into(), audio]);
         } else {
             // ffmpeg picks the streams itself; keep it from picking a
             // subtitle the output can't carry, as Jellyfin does without
@@ -2782,6 +2782,8 @@ pub fn subtitle_media_lines(
     play_session_id: &str,
 ) -> String {
     let mut out = String::new();
+    let play_session_id =
+        crate::playback::hls_master::encode_uri_component(play_session_id);
     // NAMEs must be unique within the group (HLS spec); two tracks
     // can share a display title after sanitisation.
     let mut seen_names: std::collections::HashSet<String> =
@@ -2812,9 +2814,12 @@ pub fn subtitle_media_lines(
             name = format!("{name} ({suffix})");
         }
         out.push_str(&format!(
-            "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"{name}\",DEFAULT={},FORCED={},AUTOSELECT=YES,URI=\"subs/{ordinal}/subtitles.m3u8?PlaySessionId={}\"{language}\n",
+            "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"{name}\",DEFAULT={},FORCED={},AUTOSELECT={},URI=\"subs/{ordinal}/subtitles.m3u8?PlaySessionId={}\"{language}\n",
             if default { "YES" } else { "NO" },
             if rendition.is_forced { "YES" } else { "NO" },
+            // Only the default rendition may be auto-enabled: a non-default
+            // track in another language must not switch itself on.
+            if default { "YES" } else { "NO" },
             play_session_id,
         ));
     }
@@ -2882,6 +2887,10 @@ pub fn generate_subtitle_playlist_for(
     if ordinal >= rendition_count {
         return None;
     }
+    // The session id lands in a URI query, so it must be percent-encoded: a
+    // raw `&`, `"` or newline would corrupt the playlist.
+    let play_session_id =
+        crate::playback::hls_master::encode_uri_component(play_session_id);
     let segment_ticks = SUBTITLE_SEGMENT_LENGTH_SECS * 10_000_000;
     if runtime_ticks <= 0 || segment_ticks <= 0 {
         return None;
@@ -4196,13 +4205,47 @@ mod tests {
             ),
             "playlist: {playlist}"
         );
+        // A non-default rendition must not be auto-enabled.
         assert!(
-            playlist.contains("DEFAULT=NO,FORCED=YES,AUTOSELECT=YES,URI=\"subs/1/subtitles.m3u8?PlaySessionId=play-session\",LANGUAGE=\"spa\""),
+            playlist.contains("DEFAULT=NO,FORCED=YES,AUTOSELECT=NO,URI=\"subs/1/subtitles.m3u8?PlaySessionId=play-session\",LANGUAGE=\"spa\""),
             "playlist: {playlist}"
         );
         assert!(
             playlist
                 .contains(",SUBTITLES=\"subs\"\nmain.m3u8?PlaySessionId=play-session"),
+            "playlist: {playlist}"
+        );
+    }
+
+    #[test]
+    fn play_session_id_is_percent_encoded_in_subtitle_uris() {
+        let mut session = hevc_session("copy", None);
+        session.id = "ps&id\"x".into();
+        session.runtime_ticks = 10i64
+            .to_ticks(TickUnit::Seconds)
+            .unwrap();
+        session.subtitle_renditions =
+            vec![Arc::new(crate::playback::session::SubtitleRendition {
+                stream_index: 2,
+                language: Some("eng".into()),
+                title: "English".into(),
+                is_forced: false,
+                source: crate::playback::session::SubtitleRenditionSource::Embedded {
+                    stream_index: 2,
+                },
+                cues: tokio::sync::OnceCell::new(),
+                cues_failed_at: tokio::sync::Mutex::new(None),
+                cues_load_lock: tokio::sync::Mutex::new(()),
+            })];
+        session.subtitle_rendition_default = Some(2);
+        let master = generate_master_playlist(&session);
+        assert!(
+            master.contains("subtitles.m3u8?PlaySessionId=ps%26id%22x"),
+            "master: {master}"
+        );
+        let playlist = generate_subtitle_playlist(&session, 0).unwrap();
+        assert!(
+            playlist.contains("seg_00000.vtt?PlaySessionId=ps%26id%22x"),
             "playlist: {playlist}"
         );
     }
@@ -4459,7 +4502,7 @@ mod tests {
             audio_stream_ordinal: Some(0),
             ..default_hls(PathBuf::from("/tmp/test_vf_audio_ordinal"))
         });
-        assert_eq!(mapped_streams(&args), ["0:v:0", "0:a:0"]);
+        assert_eq!(mapped_streams(&args), ["0:v:0?", "0:a:0"]);
     }
 
     /// A subtitle delivered as an HLS rendition is not an input stream to map
@@ -4474,7 +4517,7 @@ mod tests {
             burn_subtitle: false,
             ..default_hls(PathBuf::from("/tmp/test_hls_subtitle_map"))
         });
-        assert_eq!(mapped_streams(&args), ["0:v:0", "0:a:0"]);
+        assert_eq!(mapped_streams(&args), ["0:v:0?", "0:a:0"]);
     }
 
     #[test]

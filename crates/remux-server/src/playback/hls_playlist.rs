@@ -176,10 +176,12 @@ pub fn absolutize(base: &Url, uri: &str) -> String {
             trimmed.to_string()
         }
         Ok(_) => trimmed.to_string(),
-        Err(_) => base
-            .join(trimmed)
+        // `Url::join` alone would drop the base's query (the source token) for
+        // a relative reference with a path; `resolve_uri` keeps it on the
+        // base's origin, exactly like the master rewrite.
+        Err(_) => crate::playback::hls_master::resolve_uri(base, trimmed)
             .map(|u| u.to_string())
-            .unwrap_or_else(|_| trimmed.to_string()),
+            .unwrap_or_else(|| trimmed.to_string()),
     }
 }
 
@@ -263,7 +265,14 @@ pub fn rewrite_master(
                 );
                 inserted = true;
             }
-            out.push(add_subtitle_group(line, "subs"));
+            // Only reference the group we actually injected: joining "subs"
+            // into a variant with no injected rendition would point at a
+            // group that does not exist.
+            if media_lines.is_empty() {
+                out.push(line.to_string());
+            } else {
+                out.push(add_subtitle_group(line, "subs"));
+            }
             expect_variant_uri = true;
         } else if expect_variant_uri
             && !line.starts_with('#')
@@ -409,9 +418,10 @@ pub fn first_variant(body: &str, base: &Url) -> Option<Url> {
         if line.starts_with("#EXT-X-STREAM-INF:") {
             expect_uri = true;
         } else if expect_uri && !line.starts_with('#') && !line.is_empty() {
-            return base
-                .join(line)
-                .ok();
+            // Same query-inheriting resolution as the rest of the master
+            // rewrite: a variant URI must keep the source token of a master
+            // fetched as `...?token=x`.
+            return crate::playback::hls_master::resolve_uri(base, line);
         }
     }
     None
@@ -436,17 +446,36 @@ https://cdn.example/360p.m3u8?key=1\n";
     #[test]
     fn absolutizes_variant_and_media_uris() {
         let out = rewrite_master(MASTER, &base(), &[]).unwrap();
+        // The master's query (the source token) is inherited: the rendition
+        // URIs stay on the same origin and need it too.
         assert!(
-            out.contains("URI=\"https://origin.example/a/b/audio/en.m3u8\""),
+            out.contains(
+                "URI=\"https://origin.example/a/b/audio/en.m3u8?token=secret\""
+            ),
             "{out}"
         );
         assert!(
-            out.contains("https://origin.example/a/b/1080p/variant.m3u8"),
+            out.contains("https://origin.example/a/b/1080p/variant.m3u8?token=secret"),
             "{out}"
         );
+        // Another host keeps its own query and never receives the token.
         assert!(out.contains("https://cdn.example/360p.m3u8?key=1"), "{out}");
         // Comments and attribute order survive.
         assert!(out.contains("#EXT-X-VERSION:7"));
+    }
+
+    #[test]
+    fn a_relative_uri_keeps_its_own_query_and_gains_the_missing_token() {
+        let base =
+            Url::parse("https://origin.example/a/b/master.m3u8?token=secret").unwrap();
+        assert_eq!(
+            absolutize(&base, "v.m3u8?range=1").as_str(),
+            "https://origin.example/a/b/v.m3u8?range=1&token=secret"
+        );
+        assert_eq!(
+            absolutize(&base, "https://cdn.example/v.m3u8?range=1").as_str(),
+            "https://cdn.example/v.m3u8?range=1"
+        );
     }
 
     #[test]
@@ -480,8 +509,21 @@ https://cdn.example/360p.m3u8?key=1\n";
     fn merges_an_existing_subtitles_group() {
         let master =
             "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1,SUBTITLES=\"upstream\"\nv.m3u8\n";
-        let out = rewrite_master(master, &base(), &[]).unwrap();
+        let media = vec![
+            "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"English\",URI=\"subs/0.m3u8\""
+                .to_string(),
+        ];
+        let out = rewrite_master(master, &base(), &media).unwrap();
         assert!(out.contains("SUBTITLES=\"upstream,subs\""), "{out}");
+    }
+
+    #[test]
+    fn does_not_reference_a_subtitle_group_without_injected_renditions() {
+        let master =
+            "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1,SUBTITLES=\"upstream\"\nv.m3u8\n";
+        let out = rewrite_master(master, &base(), &[]).unwrap();
+        assert!(out.contains("SUBTITLES=\"upstream\""), "{out}");
+        assert!(!out.contains("subs"), "{out}");
     }
 
     #[test]
@@ -557,7 +599,7 @@ https://cdn.example/360p.m3u8?key=1\n";
         let url = first_variant(MASTER, &base()).unwrap();
         assert_eq!(
             url.as_str(),
-            "https://origin.example/a/b/1080p/variant.m3u8"
+            "https://origin.example/a/b/1080p/variant.m3u8?token=secret"
         );
     }
 }

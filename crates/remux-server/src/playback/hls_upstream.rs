@@ -116,9 +116,14 @@ fn host_allowed(source: &url::Url, target: &url::Url) -> bool {
     if source.host_str() == Some(host) {
         return true;
     }
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        // `is_internal_host` also covers private ranges, which are
-        // legitimate here; only the never-a-media-source ones are refused.
+    // `Url::host_str` keeps an IPv6 literal's brackets.
+    let bare_host = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Ok(ip) = bare_host.parse::<IpAddr>() {
+        // Private ranges are legitimate here (self-hosted IPTV lives there);
+        // only the never-a-media-source addresses are refused.
         let never_a_media_source = match ip {
             IpAddr::V4(v4) => {
                 v4.is_loopback()
@@ -136,7 +141,7 @@ fn host_allowed(source: &url::Url, target: &url::Url) -> bool {
                     || (v6.segments()[0] & 0xfe00) == 0xfc00
             }
         };
-        return !crate::stream::is_internal_host(host) || !never_a_media_source;
+        return !never_a_media_source;
     }
     let host = host.to_ascii_lowercase();
     !host.eq_ignore_ascii_case("localhost")
@@ -378,6 +383,33 @@ mod tests {
 
     fn url(value: &str) -> url::Url {
         url::Url::parse(value).unwrap()
+    }
+
+    #[test]
+    fn host_policy_allows_private_ranges_but_refuses_never_media_sources() {
+        let source = url("http://provider.example/master.m3u8?token=x");
+        for allowed in [
+            "http://192.168.1.5/seg.ts",
+            "http://10.0.0.2/seg.ts",
+            "http://100.64.0.5/seg.ts",
+            "http://8.8.8.8/seg.ts",
+            "http://provider.example/variant.m3u8",
+        ] {
+            assert!(host_allowed(&source, &url(allowed)), "{allowed}");
+        }
+        for refused in [
+            "http://127.0.0.1/x",
+            "http://169.254.169.254/x",
+            "http://239.1.1.1/x",
+            "http://0.0.0.0/x",
+            "http://[::1]/x",
+            "http://[fe80::1]/x",
+            "http://localhost/x",
+            "http://metadata.google.internal/x",
+            "ftp://provider.example/x",
+        ] {
+            assert!(!host_allowed(&source, &url(refused)), "{refused}");
+        }
     }
 
     #[test]

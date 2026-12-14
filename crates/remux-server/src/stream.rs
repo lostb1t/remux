@@ -308,11 +308,13 @@ impl StreamDescriptor {
         }
     }
 
-    /// Fetch an HLS playlist through the stream proxy's HTTP client,
-    /// forwarding the stream's configured request headers. Returns the body
-    /// together with the final URL after redirects, which relative playlist
-    /// URIs must resolve against.
+    /// Fetch an HLS playlist through the HLS upstream client, which sends the
+    /// stream's configured request headers only to the source's own origin,
+    /// checks every redirect hop, caps the body and bounds the request in
+    /// time. Returns the body together with the final URL after redirects,
+    /// which relative playlist URIs must resolve against.
     pub async fn fetch_playlist_text(&self) -> anyhow::Result<(String, url::Url)> {
+        use crate::playback::hls_upstream::{HlsUpstream, PLAYLIST_MAX_BYTES};
         let Self::Http {
             url,
             request_headers,
@@ -321,26 +323,12 @@ impl StreamDescriptor {
         else {
             anyhow::bail!("only an HTTP source can be fetched as a playlist");
         };
-        let mut request = STREAM_PROXY_CLIENT.get(url);
-        for (name, value) in request_headers {
-            request = request.header(name.as_str(), value.as_str());
-        }
-        let response = request
-            .send()
-            .await?;
-        if !response
-            .status()
-            .is_success()
-        {
-            anyhow::bail!("upstream playlist request failed: {}", response.status());
-        }
-        let final_url = response
-            .url()
-            .clone();
-        let body = response
-            .text()
-            .await?;
-        Ok((body, final_url))
+        let target = url::Url::parse(url)?;
+        let upstream = HlsUpstream::new(url, request_headers.clone())
+            .ok_or_else(|| anyhow::anyhow!("invalid stream URL"))?;
+        upstream
+            .get_text(&target, PLAYLIST_MAX_BYTES)
+            .await
     }
 
     /// The raw HTTP URL for `Http` variants, or `None` for everything else.

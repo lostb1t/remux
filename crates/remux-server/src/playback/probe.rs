@@ -1496,10 +1496,7 @@ fn apply_hls_renditions(
     info: &mut api::MediaSourceInfo,
     renditions: &[crate::playback::hls_master::SubtitleRendition],
 ) -> bool {
-    let had = info
-        .media_streams
-        .iter()
-        .any(|s| s.delivery_method == Some(api::SubtitleDeliveryMethod::Hls));
+    let previous = hls_rendition_identities(info);
     info.media_streams
         .retain(|s| s.delivery_method != Some(api::SubtitleDeliveryMethod::Hls));
     let mut index = info
@@ -1515,7 +1512,30 @@ fn apply_hls_renditions(
             ));
         index += 1;
     }
-    had || !renditions.is_empty()
+    previous != hls_rendition_identities(info)
+}
+
+/// What identifies an HLS subtitle rendition stream for change detection: a
+/// master read that returns the same renditions must not cause a database
+/// write, so compare the fields a rendition is built from rather than the
+/// whole stream (which carries per-response derived values).
+fn hls_rendition_identities(
+    info: &api::MediaSourceInfo,
+) -> Vec<(i64, Option<String>, Option<String>, bool)> {
+    info.media_streams
+        .iter()
+        .filter(|s| s.delivery_method == Some(api::SubtitleDeliveryMethod::Hls))
+        .map(|s| {
+            (
+                s.index,
+                s.title
+                    .clone(),
+                s.language
+                    .clone(),
+                s.is_forced,
+            )
+        })
+        .collect()
 }
 
 /// Keep the rendition streams a previous probe stored when the master cannot
@@ -1615,21 +1635,33 @@ pub(crate) async fn probe_stream(
                 // provider info, which must not be written back.
                 if let Some(renditions) =
                     hls_subtitle_renditions(&info, stream, store).await
+                    && let Some(mut persisted) = stream
+                        .probe_data
+                        .clone()
+                    && apply_hls_renditions(&mut persisted, &renditions)
                 {
-                    let changed = apply_hls_renditions(&mut info, &renditions);
-                    if changed {
-                        if let Some(mut persisted) = stream
-                            .probe_data
-                            .clone()
-                        {
-                            apply_hls_renditions(&mut persisted, &renditions);
-                            if let Err(e) =
-                                db::Media::save_probe_data(db, &stream.id, &persisted)
-                                    .await
-                            {
-                                warn!(id = %stream.id, error = %e, "failed to save HLS subtitle renditions");
-                            }
-                        }
+                    // The response copy gets the same rendition streams, but
+                    // it carries the public provider info, which must not be
+                    // written back: persist the probe copy, mirror its
+                    // renditions into the response.
+                    let hls_streams: Vec<api::MediaStream> = persisted
+                        .media_streams
+                        .iter()
+                        .filter(|s| {
+                            s.delivery_method == Some(api::SubtitleDeliveryMethod::Hls)
+                        })
+                        .cloned()
+                        .collect();
+                    info.media_streams
+                        .retain(|s| {
+                            s.delivery_method != Some(api::SubtitleDeliveryMethod::Hls)
+                        });
+                    info.media_streams
+                        .extend(hls_streams);
+                    if let Err(e) =
+                        db::Media::save_probe_data(db, &stream.id, &persisted).await
+                    {
+                        warn!(id = %stream.id, error = %e, "failed to save HLS subtitle renditions");
                     }
                 }
                 return Ok((info, stream.clone(), ProbeOutcome::Cached));
@@ -3534,6 +3566,29 @@ mod probe_tests {
         );
         // Nothing left to change: no second database write.
         assert!(!super::apply_hls_renditions(&mut info, &[]));
+    }
+
+    #[test]
+    fn identical_renditions_do_not_rewrite_probe_data() {
+        use crate::playback::hls_master::SubtitleRendition;
+        let rendition = SubtitleRendition {
+            group_id: Some("subs".into()),
+            name: Some("English".into()),
+            language: Some("en".into()),
+            is_default: false,
+            is_forced: false,
+            uri: "subs/en.m3u8".into(),
+        };
+        let mut info = api::MediaSourceInfo::default();
+        assert!(super::apply_hls_renditions(
+            &mut info,
+            std::slice::from_ref(&rendition)
+        ));
+        // A probe cache hit with the same master must not write to the DB.
+        assert!(!super::apply_hls_renditions(
+            &mut info,
+            std::slice::from_ref(&rendition)
+        ));
     }
 
     #[test]

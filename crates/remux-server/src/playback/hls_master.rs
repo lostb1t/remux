@@ -472,10 +472,12 @@ pub(crate) fn rewrite_subtitle_playlist_window(
     let mut out = String::with_capacity(playlist.len());
     let mut position = 0usize;
     let mut skipping = false;
+    let mut media_sequence_written = false;
     for line in playlist.lines() {
         let trimmed = clean_line(line);
         if trimmed.starts_with("#EXT-X-MEDIA-SEQUENCE:") {
             out.push_str(&format!("#EXT-X-MEDIA-SEQUENCE:{first_kept}\n"));
+            media_sequence_written = true;
         } else if trimmed.starts_with("#EXTINF:") {
             if position < dropped {
                 skipping = true;
@@ -499,6 +501,14 @@ pub(crate) fn rewrite_subtitle_playlist_window(
             out.push_str(line);
             out.push('\n');
         }
+    }
+    if !media_sequence_written {
+        // A media sequence is mandatory once the window drops segments; an
+        // upstream playlist that omitted it starts at 0.
+        let at = out
+            .find("#EXTINF:")
+            .unwrap_or(out.len());
+        out.insert_str(at, &format!("#EXT-X-MEDIA-SEQUENCE:{first_kept}\n"));
     }
     out
 }
@@ -623,6 +633,7 @@ pub(crate) fn subtitle_playlist_is_proxyable(playlist: &str) -> bool {
         .all(|line| {
             let line = clean_line(line);
             if line.starts_with("#EXT-X-MAP:")
+                || line.starts_with("#EXT-X-STREAM-INF:")
                 || line.starts_with("#EXT-X-BYTERANGE:")
                 || line.starts_with("#EXT-X-PART:")
                 || line.starts_with("#EXT-X-PRELOAD-HINT:")
@@ -1350,6 +1361,33 @@ mod tests {
     }
 
     #[test]
+    fn a_window_emits_a_media_sequence_the_upstream_omitted() {
+        let playlist = "#EXTM3U\n\
+            #EXT-X-VERSION:3\n\
+            #EXT-X-TARGETDURATION:4\n\
+            #EXTINF:4.000,\n\
+            seg0.vtt\n\
+            #EXTINF:4.000,\n\
+            seg1.vtt\n\
+            #EXTINF:4.000,\n\
+            seg2.vtt\n";
+        let out = rewrite_subtitle_playlist_window(playlist, 4.0, |sequence| {
+            format!("segment/{sequence}.vtt")
+        });
+        assert!(out.contains("#EXT-X-MEDIA-SEQUENCE:2"), "{out}");
+        assert!(out.contains("segment/2.vtt"), "{out}");
+        // It precedes the first segment entry.
+        assert!(
+            out.find("#EXT-X-MEDIA-SEQUENCE:")
+                .unwrap()
+                < out
+                    .find("#EXTINF:")
+                    .unwrap(),
+            "{out}"
+        );
+    }
+
+    #[test]
     fn a_rendition_is_renumbered_into_the_video_timeline() {
         let video = vec![
             VideoTimelineEntry {
@@ -1529,6 +1567,10 @@ mod tests {
         ));
         assert!(!subtitle_playlist_is_proxyable(
             "#EXTM3U\n#EXT-X-PART:DURATION=1.0,URI=\"p.mp4\"\n"
+        ));
+        // A master playlist's URI lines are variants, not segments.
+        assert!(!subtitle_playlist_is_proxyable(
+            "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nvariant.m3u8\n"
         ));
     }
 
