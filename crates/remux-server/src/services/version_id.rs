@@ -53,36 +53,77 @@ impl VersionId {
     /// The version `id` names, if it is one. Only call this for an id that is
     /// not a media row itself: it costs a query per call.
     pub(crate) async fn decode(db: &SqlitePool, id: Uuid) -> Option<Self> {
-        let groups: Vec<Uuid> =
-            sqlx::query_scalar("SELECT id FROM media WHERE kind = 'stream_group'")
+        Self::decode_many(db, &[id])
+            .await
+            .remove(&id)
+    }
+
+    /// Batch version of [`Self::decode`]: loads stream groups once and checks
+    /// candidate owner IDs in bulk so multi-ID item lookups never do N+1 queries.
+    pub(crate) async fn decode_many(
+        db: &SqlitePool,
+        ids: &[Uuid],
+    ) -> std::collections::HashMap<Uuid, Self> {
+        use std::collections::{HashMap, HashSet};
+
+        let mut decoded = HashMap::new();
+        if ids.is_empty() {
+            return decoded;
+        }
+        let Ok(groups) = sqlx::query_scalar::<_, Uuid>(
+            "SELECT id FROM media WHERE kind = 'stream_group'",
+        )
+        .fetch_all(db)
+        .await
+        else {
+            return decoded;
+        };
+        if groups.is_empty() {
+            return decoded;
+        }
+
+        let mut pairs: Vec<(Uuid, Self)> = Vec::with_capacity(ids.len() * groups.len());
+        let mut candidate_owners: Vec<Uuid> = Vec::with_capacity(pairs.capacity());
+        let mut seen_owners = HashSet::new();
+        for &id in ids {
+            for &group in &groups {
+                let candidate =
+                    Self::new(Uuid::from_u128(id.as_u128() ^ Self::mask(group)), group);
+                if seen_owners.insert(candidate.owner) {
+                    candidate_owners.push(candidate.owner);
+                }
+                pairs.push((id, candidate));
+            }
+        }
+
+        let mut valid_owners = HashSet::new();
+        for chunk in candidate_owners.chunks(900) {
+            let mut qb = sqlx::QueryBuilder::new(
+                "SELECT id FROM media WHERE kind IN ('movie', 'episode') AND id IN (",
+            );
+            let mut sep = qb.separated(", ");
+            for owner in chunk {
+                sep.push_bind(owner);
+            }
+            qb.push(")");
+            let Ok(found) = qb
+                .build_query_scalar::<Uuid>()
                 .fetch_all(db)
                 .await
-                .ok()?;
-        let candidates: Vec<Self> = groups
-            .into_iter()
-            .map(|group| {
-                Self::new(Uuid::from_u128(id.as_u128() ^ Self::mask(group)), group)
-            })
-            .collect();
-        if candidates.is_empty() {
-            return None;
+            else {
+                return decoded;
+            };
+            valid_owners.extend(found);
         }
-        let mut qb = sqlx::QueryBuilder::new(
-            "SELECT id FROM media WHERE kind IN ('movie', 'episode') AND id IN (",
-        );
-        let mut sep = qb.separated(", ");
-        for candidate in &candidates {
-            sep.push_bind(candidate.owner);
+
+        for (input_id, candidate) in pairs {
+            if valid_owners.contains(&candidate.owner) {
+                decoded
+                    .entry(input_id)
+                    .or_insert(candidate);
+            }
         }
-        qb.push(")");
-        let owner: Uuid = qb
-            .build_query_scalar()
-            .fetch_optional(db)
-            .await
-            .ok()??;
-        candidates
-            .into_iter()
-            .find(|c| c.owner == owner)
+        decoded
     }
 }
 

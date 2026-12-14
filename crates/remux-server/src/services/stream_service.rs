@@ -26,6 +26,8 @@ pub(crate) struct ProbeResult {
     /// Addon subtitles fetched for `effective_stream`'s release, alongside its
     /// probe. Empty for candidates that were not probed.
     pub external_subtitles: Vec<crate::addons::SubtitleInfo>,
+    /// Stream group ID when this source came from a stream group.
+    pub group_id: Option<Uuid>,
 }
 
 /// The source for a live HLS stream the client plays itself (see
@@ -852,7 +854,7 @@ impl StreamService {
                 )
                 .await,
         );
-        let candidates = db::StreamGroup::streams_for(
+        let mut candidates = db::StreamGroup::streams_for(
             &self
                 .ctx
                 .db,
@@ -861,9 +863,6 @@ impl StreamService {
             scope.clone(),
         )
         .await?;
-        if candidates.is_empty() {
-            return Err(anyhow::anyhow!("no streams available for group {}", gid));
-        }
         let cascade = db::StreamGroup::streams_per_group_after(
             &self
                 .ctx
@@ -874,6 +873,16 @@ impl StreamService {
         )
         .await
         .unwrap_or_default();
+        let user_filter = self
+            .stream_filter
+            .as_ref()
+            .filter(|sf| {
+                !sf.rules
+                    .is_empty()
+            });
+        if let Some(sf) = user_filter {
+            candidates = db::apply_stream_filter(sf, candidates);
+        }
         // The group's own streams best first, then those of each later group,
         // ranked within their own group so the fallback still goes group by
         // group, in the admin's order.
@@ -881,28 +890,30 @@ impl StreamService {
             .ranked(candidates, ranking, prefs)
             .await;
         for later in cascade {
+            let later = match user_filter {
+                Some(sf) => db::apply_stream_filter(sf, later),
+                None => later,
+            };
+            if later.is_empty() {
+                continue;
+            }
             candidates.extend(
                 self.ranked(later, ranking, prefs)
                     .await,
             );
         }
-        self.stream = Some(candidates[0].clone());
+        self.stream = candidates
+            .first()
+            .cloned();
         self.group = Some((gid, gtitle, candidates));
         Ok(())
-    }
-
-    /// The concrete resolved stream. Panics if called before `resolve()`.
-    pub fn candidate(&self) -> &db::Media {
-        self.stream
-            .as_ref()
-            .expect("StreamService::load() must be called first")
     }
 
     /// UUID for `MediaSources[idx].Id`, using the probe-fallback effective stream.
     pub fn source_id_for(&self, effective: &db::Media) -> Uuid {
         self.group
             .as_ref()
-            .map(|(gid, _, _)| *gid)
+            .map(|(gid, _, _)| crate::services::VersionId::new(self.item_id, *gid).id())
             .unwrap_or(effective.id)
     }
 
@@ -987,10 +998,11 @@ impl StreamService {
             .is_some()
         {
             return StreamSelection {
-                candidates: vec![
-                    self.candidate()
-                        .clone(),
-                ],
+                candidates: self
+                    .stream
+                    .clone()
+                    .into_iter()
+                    .collect(),
                 probe_pool: self
                     .candidates()
                     .to_vec(),
@@ -1364,12 +1376,11 @@ impl StreamService {
                 }
             }
 
-            // Use the StreamGroup UUID when this candidate is a group representative
-            // (group_id is set by filter_sources). This ensures the client sends back
-            // the stable group UUID, not a stream UUID that can change after a refresh.
+            // Use a per-(title, group) VersionId when this candidate is a group
+            // representative so clients never depend on global group→item state.
             let (cid, name) = if let Some(gid) = stream.group_id {
                 (
-                    gid,
+                    crate::services::VersionId::new(self.item_id, gid).id(),
                     stream
                         .title
                         .clone(),
@@ -1484,12 +1495,20 @@ impl StreamService {
                         .await
                 }
             };
+            let group_id = stream
+                .group_id
+                .or_else(|| {
+                    self.group
+                        .as_ref()
+                        .map(|(gid, _, _)| *gid)
+                });
             results.push(ProbeResult {
                 source,
                 stream,
                 effective_stream,
                 allow_subtitle_extraction,
                 external_subtitles,
+                group_id,
             });
         }
 
@@ -1879,12 +1898,17 @@ impl StreamService {
         let Some((gid, _, _)) = &self.group else {
             return;
         };
+        let Some(candidate) = self
+            .stream
+            .as_ref()
+        else {
+            return;
+        };
         self.ctx
             .store
             .save(
                 crate::store_keys::device_stream(self.item_id, device_key),
-                self.candidate()
-                    .id,
+                candidate.id,
                 std::time::Duration::from_secs(24 * 3600),
             );
         if let Some(uid) = self.user_id {

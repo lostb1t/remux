@@ -236,15 +236,27 @@ async fn create_hls_session(
                     ),
                 )
                 .await;
-            let candidates = db::StreamGroup::streams_for(
+            let mut candidates = db::StreamGroup::streams_for(
                 &state
                     .ctx
                     .db,
                 &gid,
                 &id,
-                Some(scope),
+                Some(scope.clone()),
             )
             .await?;
+            if candidates.is_empty() {
+                candidates = db::StreamGroup::streams_for_groups_after(
+                    &state
+                        .ctx
+                        .db,
+                    &gid,
+                    &id,
+                    Some(scope),
+                )
+                .await
+                .unwrap_or_default();
+            }
             resolved_media = candidates
                 .into_iter()
                 .next()

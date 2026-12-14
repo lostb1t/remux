@@ -1289,6 +1289,76 @@ impl MediaResolveService {
         }
     }
 
+    /// Batch counterpart to [`Self::playable_item_id`]: resolves a list of IDs
+    /// (preserving order and deduplicating) without issuing per-item queries
+    /// on hot home-screen / Next Up / Resume paths.
+    pub(crate) async fn playable_item_ids(
+        ctx: &AppContext,
+        user_id: UserId,
+        ids: &[Uuid],
+    ) -> Vec<Uuid> {
+        use std::collections::{HashMap, HashSet};
+
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        if ids.len() == 1 {
+            return vec![Self::playable_item_id(ctx, user_id, ids[0]).await];
+        }
+
+        let mut rows_by_id: HashMap<Uuid, (db::MediaKind, Option<Uuid>)> =
+            HashMap::new();
+        for chunk in ids.chunks(900) {
+            let mut qb = sqlx::QueryBuilder::new(
+                "SELECT id, kind, parent_id FROM media WHERE id IN (",
+            );
+            let mut sep = qb.separated(", ");
+            for id in chunk {
+                sep.push_bind(id);
+            }
+            qb.push(")");
+            if let Ok(rows) = qb
+                .build_query_as::<(Uuid, db::MediaKind, Option<Uuid>)>()
+                .fetch_all(&ctx.db)
+                .await
+            {
+                for (id, kind, parent_id) in rows {
+                    rows_by_id.insert(id, (kind, parent_id));
+                }
+            }
+        }
+
+        let missing: Vec<Uuid> = ids
+            .iter()
+            .copied()
+            .filter(|id| !rows_by_id.contains_key(id))
+            .collect();
+        let decoded = if missing.is_empty() {
+            HashMap::new()
+        } else {
+            crate::services::VersionId::decode_many(&ctx.db, &missing).await
+        };
+
+        let mut seen = HashSet::with_capacity(ids.len());
+        let mut out = Vec::with_capacity(ids.len());
+        for &id in ids {
+            let resolved = match rows_by_id.get(&id) {
+                Some((db::MediaKind::Stream, parent_id)) => parent_id.unwrap_or(id),
+                Some((db::MediaKind::StreamGroup, _)) => {
+                    Self::playable_item_id(ctx, user_id, id).await
+                }
+                Some(_) => id,
+                None => decoded
+                    .get(&id)
+                    .map_or(id, |v| v.owner),
+            };
+            if seen.insert(resolved) {
+                out.push(resolved);
+            }
+        }
+        out
+    }
+
     /// [`Self::resolve_item`], but a version resolves to the item it plays (see
     /// [`Self::playable_item_id`]).
     pub(crate) async fn resolve_playable_item(
@@ -1345,8 +1415,23 @@ impl MediaResolveService {
     pub(crate) async fn resolve_ids(ids: &[Uuid], ctx: &AppContext) -> Vec<Uuid> {
         let mut resolved = Vec::with_capacity(ids.len());
         for &id in ids {
-            match Self::resolve_item(id, ctx).await {
-                Ok(Some(media)) => resolved.push(media.id),
+            let lookup_id = match db::Media::get_by_id(&ctx.db, &id).await {
+                Ok(None) => crate::services::VersionId::decode(&ctx.db, id)
+                    .await
+                    .map_or(id, |v| v.owner),
+                _ => id,
+            };
+            match Self::resolve_item(lookup_id, ctx).await {
+                Ok(Some(media)) => {
+                    let target_id = if media.kind == db::MediaKind::Stream {
+                        media
+                            .parent_id
+                            .unwrap_or(media.id)
+                    } else {
+                        media.id
+                    };
+                    resolved.push(target_id);
+                }
                 Ok(None) => {
                     warn!(%id, "resolve_ids: could not resolve item, skipping")
                 }

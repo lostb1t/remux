@@ -559,7 +559,7 @@ const IMAGE_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; sandbox"
 #[get("/items/{id}/images")]
 pub async fn get_item_image_infos(
     State(state): State<AppState>,
-    _session: auth::AuthSession,
+    session: auth::AuthSession,
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse> {
     #[derive(serde::Serialize)]
@@ -577,6 +577,16 @@ pub async fn get_item_image_infos(
         size: u64,
     }
 
+    let id = crate::services::MediaResolveService::playable_item_id(
+        &state.ctx,
+        crate::ids::UserId(
+            session
+                .user
+                .id,
+        ),
+        id,
+    )
+    .await;
     let images = db::MediaImage::get_for_media(
         &state
             .ctx

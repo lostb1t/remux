@@ -72,6 +72,8 @@ struct SourceExtras {
     /// Never started for the other candidates: on a remote source it reads
     /// the whole file.
     subtitle_prefetch: Option<SubtitlePrefetch>,
+    /// Underlying stream group ID when this source came from a stream group.
+    group_id: Option<Uuid>,
 }
 
 struct SubtitlePrefetch {
@@ -789,6 +791,7 @@ async fn items_playbackinfo_inner(
         effective_stream,
         allow_subtitle_extraction,
         external_subtitles,
+        group_id,
     } in probed.results
     {
         // Before any stream is dropped for the device, as the item does.
@@ -1147,6 +1150,7 @@ async fn items_playbackinfo_inner(
             effective_release: Release::of(&effective_stream),
             first_free,
             subtitle_prefetch,
+            group_id,
         });
         media_sources.push(source);
     }
@@ -1271,38 +1275,37 @@ async fn items_playbackinfo_inner(
         let (delivery_source_id, routes) = extras.subtitle_routes;
         // Subtitle URLs carry this id and no PlaySessionId, so the device's
         // selection must be findable under it, refreshed for this answer.
-        StreamService::save_device_selection(
-            &state.ctx,
-            &session
-                .device
-                .id,
-            id,
-            delivery_source_id,
-            extras.effective_stream_id,
-        );
-        // DeliveryUrl contains the source ID from apply_subtitle_delivery, while
-        // some clients construct the route from the final MediaSourceInfo ID.
-        // Cache both keys when auto-play rewrites the first source ID.
+        // Also key under the rewritten auto-play source.id and the plain group
+        // id (for version_target() lookups) whenever they differ.
+        let mut keys = vec![delivery_source_id];
         if source.id != delivery_source_id {
+            keys.push(source.id);
+        }
+        if let Some(gid) = extras.group_id
+            && !keys.contains(&gid)
+        {
+            keys.push(gid);
+        }
+        for key in keys {
+            StreamService::save_device_selection(
+                &state.ctx,
+                &session
+                    .device
+                    .id,
+                id,
+                key,
+                extras.effective_stream_id,
+            );
             save_sidecar_subtitle_routes(
                 &state.ctx,
                 &session
                     .device
                     .id,
                 id,
-                source.id,
+                key,
                 routes.clone(),
             );
         }
-        save_sidecar_subtitle_routes(
-            &state.ctx,
-            &session
-                .device
-                .id,
-            id,
-            delivery_source_id,
-            routes,
-        );
     }
 
     // Live TV: apply stream flags on top of whatever the probe/transcoding decided.
@@ -1587,11 +1590,21 @@ pub async fn items_file(
     Query(mut q): Query<api::VideoStreamQuery>,
 ) -> Result<impl IntoResponse> {
     q.static_ = Some(true);
+    let lookup_id = MediaResolveService::playable_item_id(
+        &state.ctx,
+        UserId(
+            session
+                .user
+                .id,
+        ),
+        id,
+    )
+    .await;
     let filename = db::Media::get_by_id(
         &state
             .ctx
             .db,
-        &id,
+        &lookup_id,
     )
     .await
     .ok()
@@ -2300,6 +2313,16 @@ pub async fn audio_universal(
     Path(id): Path<Uuid>,
     Query(q): Query<UniversalAudioQuery>,
 ) -> Result<impl IntoResponse> {
+    let id = MediaResolveService::playable_item_id(
+        &state.ctx,
+        UserId(
+            session
+                .user
+                .id,
+        ),
+        id,
+    )
+    .await;
     let mut media = db::Media::get_by_id(
         &state
             .ctx
@@ -6885,16 +6908,17 @@ mod tests {
                 .simple()
                 .to_string()
         );
-        // Source[1] (Blu-ray group) must carry the StreamGroup UUID, not a stream UUID
+        let bluray_version =
+            crate::services::VersionId::new(movie.id, bluray_group.id).id();
+        // Source[1] (Blu-ray group) carries the per-(movie, group) VersionId
         assert_eq!(
             sources[1]["Id"]
                 .as_str()
                 .unwrap(),
-            bluray_group
-                .id
+            bluray_version
                 .simple()
                 .to_string(),
-            "blu-ray group source Id must be the StreamGroup UUID"
+            "blu-ray group source Id must be the per-movie VersionId"
         );
 
         let resp2 = server
@@ -6916,16 +6940,15 @@ mod tests {
             1,
             "specific group request must return one source"
         );
-        // The source Id must remain the group UUID (not the item Id)
+        // The source Id uses the per-movie VersionId (while raw group_id requests still resolve)
         assert_eq!(
             sources2[0]["Id"]
                 .as_str()
                 .unwrap(),
-            bluray_group
-                .id
+            bluray_version
                 .simple()
                 .to_string(),
-            "source Id must be the Blu-ray group UUID"
+            "source Id must be the Blu-ray VersionId"
         );
         // Path must reference the blu-ray stream file, not the WEB stream
         let path = sources2[0]["Path"]
@@ -6939,6 +6962,38 @@ mod tests {
             ),
             "source Path must reference the Blu-ray stream ({}), got: {path}",
             bluray_stream.id
+        );
+
+        // Requesting an empty stream group returns HTTP 200 with the no-streams placeholder, not 500.
+        let empty_group = crate::db::StreamGroup::create(
+            &ctx.db,
+            "4K Only",
+            remux_sdks::remux::StreamFilter {
+                match_mode: remux_sdks::remux::FilterMatchMode::All,
+                rules: vec![remux_sdks::remux::StreamRule::Resolution {
+                    op: remux_sdks::remux::SetOp::In,
+                    values: vec![remux_sdks::remux::StreamResolution::R2160p],
+                }],
+            },
+            99,
+        )
+        .await
+        .unwrap();
+        let empty_version =
+            crate::services::VersionId::new(movie.id, empty_group.id).id();
+        let empty_resp = server
+            .post(&format!("/items/{empty_version}/playbackinfo"))
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth).unwrap(),
+            )
+            .json(&json!({}))
+            .await;
+        empty_resp.assert_status_ok();
+        let empty_body: serde_json::Value = empty_resp.json();
+        assert_eq!(
+            empty_body["MediaSources"][0]["Name"].as_str(),
+            Some("No streams found")
         );
     }
 

@@ -1029,18 +1029,46 @@ pub async fn attachment_stream(
     session: auth::AuthSession,
     Path((item_id, media_source_id, index)): Path<(Uuid, Uuid, i64)>,
 ) -> Result<impl IntoResponse> {
+    let user_id = Some(crate::ids::UserId(
+        session
+            .user
+            .id,
+    ));
+    let (resolved_item_id, resolved_source_id) =
+        crate::services::StreamService::version_target(
+            &state.ctx,
+            user_id,
+            item_id,
+            Some(media_source_id),
+        )
+        .await;
     let selected_id = crate::services::StreamService::device_selected_stream_for(
         &state.ctx,
         &session
             .device
             .id,
-        item_id,
+        resolved_item_id,
         media_source_id,
     )
+    .or_else(|| {
+        resolved_source_id
+            .filter(|rs| *rs != media_source_id)
+            .and_then(|rs| {
+                crate::services::StreamService::device_selected_stream_for(
+                    &state.ctx,
+                    &session
+                        .device
+                        .id,
+                    resolved_item_id,
+                    rs,
+                )
+            })
+    })
+    .or(resolved_source_id)
     .unwrap_or(media_source_id);
     let Ok(media) = crate::services::StreamService::lookup(
         &state.ctx,
-        item_id,
+        resolved_item_id,
         Some(selected_id),
         None,
         Some(
@@ -1487,13 +1515,22 @@ async fn subtitles_stream_inner(
     stream_index: i64,
     format: String,
 ) -> Result<Response<Body>> {
+    let raw_item_id = item_id;
     let session = match session {
         Ok(session) => session,
         Err(e) => {
+            let (resolved_item_id, resolved_source_id) =
+                crate::services::StreamService::version_target(
+                    &state.ctx,
+                    None,
+                    raw_item_id,
+                    Some(media_source_id),
+                )
+                .await;
             return match local_sidecar_response(
                 &state,
-                item_id,
-                media_source_id,
+                resolved_item_id,
+                resolved_source_id.unwrap_or(media_source_id),
                 stream_index,
                 &format,
                 None,
@@ -1505,6 +1542,18 @@ async fn subtitles_stream_inner(
             };
         }
     };
+    let user_id = Some(crate::ids::UserId(
+        session
+            .user
+            .id,
+    ));
+    let (item_id, resolved_source_id) = crate::services::StreamService::version_target(
+        &state.ctx,
+        user_id,
+        raw_item_id,
+        Some(media_source_id),
+    )
+    .await;
     // The URL carries no PlaySessionId: use the stream this device's last
     // PlaybackInfo selected for the source id. After a probe fallback, or with
     // an auto-play id, resolving the id directly picks another release.
@@ -1516,6 +1565,33 @@ async fn subtitles_stream_inner(
         item_id,
         media_source_id,
     )
+    .or_else(|| {
+        resolved_source_id
+            .filter(|rs| *rs != media_source_id)
+            .and_then(|rs| {
+                crate::services::StreamService::device_selected_stream_for(
+                    &state.ctx,
+                    &session
+                        .device
+                        .id,
+                    item_id,
+                    rs,
+                )
+            })
+    })
+    .or_else(|| {
+        (item_id != raw_item_id).then(|| {
+            crate::services::StreamService::device_selected_stream_for(
+                &state.ctx,
+                &session
+                    .device
+                    .id,
+                raw_item_id,
+                media_source_id,
+            )
+        })?
+    })
+    .or(resolved_source_id)
     .unwrap_or(media_source_id);
     let sidecar_routes = load_sidecar_subtitle_routes(
         &state.ctx,
@@ -1524,7 +1600,33 @@ async fn subtitles_stream_inner(
             .id,
         item_id,
         media_source_id,
-    );
+    )
+    .or_else(|| {
+        resolved_source_id
+            .filter(|rs| *rs != media_source_id)
+            .and_then(|rs| {
+                load_sidecar_subtitle_routes(
+                    &state.ctx,
+                    &session
+                        .device
+                        .id,
+                    item_id,
+                    rs,
+                )
+            })
+    })
+    .or_else(|| {
+        (item_id != raw_item_id).then(|| {
+            load_sidecar_subtitle_routes(
+                &state.ctx,
+                &session
+                    .device
+                    .id,
+                raw_item_id,
+                media_source_id,
+            )
+        })?
+    });
     if let Some(response) = sidecar_subtitle_response(
         &state,
         sidecar_routes
@@ -3824,5 +3926,122 @@ mod tests {
             .assert_status(StatusCode::NO_CONTENT);
 
         assert_extraction_stopped(conn, extraction, media.id).await;
+    }
+
+    #[tokio::test]
+    async fn subtitles_stream_resolves_stream_group_version_id() {
+        use httpmock::prelude::*;
+        use remux_sdks::remux::{
+            FilterMatchMode, SetOp, StreamFilter, StreamQuality, StreamRule,
+        };
+
+        let (server, guard, token) = authenticated_server().await;
+        let auth = auth_header_with_token(&token);
+        let ctx = &guard.0;
+        let now = chrono::Utc::now().naive_utc();
+
+        let sub_server = MockServer::start();
+        sub_server.mock(|when, then| {
+            when.method(GET)
+                .path("/sub.srt");
+            then.status(200)
+                .header("content-type", "text/plain; charset=utf-8")
+                .body("1\n00:00:01,000 --> 00:00:02,000\nHello version\n");
+        });
+
+        let group = db::StreamGroup::create(
+            &ctx.db,
+            "1080p · Blu-ray",
+            StreamFilter {
+                match_mode: FilterMatchMode::All,
+                rules: vec![StreamRule::Quality {
+                    op: SetOp::In,
+                    values: vec![StreamQuality::BluRay],
+                }],
+            },
+            1,
+        )
+        .await
+        .unwrap();
+
+        let movie = crate::integration_test::seed_movie(ctx).await;
+        sqlx::query("UPDATE media SET streams_refreshed_at = ? WHERE id = ?")
+            .bind(now)
+            .bind(movie.id)
+            .execute(&ctx.db)
+            .await
+            .unwrap();
+
+        let mut source = db::Media {
+            title: "TestMovie.2026.1080p.BluRay.x264.mkv".to_string(),
+            kind: db::MediaKind::Stream,
+            parent_id: Some(movie.id),
+            idx: Some(0),
+            stream_info: Some(crate::stream::StreamInfo {
+                descriptor: crate::stream::StreamDescriptor::Local(
+                    "TestMovie.2026.1080p.BluRay.x264.mkv".into(),
+                ),
+                filename: Some("TestMovie.2026.1080p.BluRay.x264.mkv".to_string()),
+                subtitles: vec![crate::sdks::stremio::Subtitle {
+                    id: "sub1".to_string(),
+                    url: sub_server.url("/sub.srt"),
+                    lang: Some("eng".to_string()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            probe_data: Some(api::MediaSourceInfo {
+                container: Some(api::VideoContainer::Mkv),
+                run_time_ticks: Some(72_000_000_000),
+                media_streams: vec![api::MediaStream {
+                    type_: api::MediaStreamType::Video,
+                    codec: Some("h264".to_string()),
+                    index: 0,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            created_at: now,
+            updated_at: now,
+            ..Default::default()
+        };
+        source
+            .save(&ctx.db)
+            .await
+            .unwrap();
+
+        let version = crate::services::VersionId::new(movie.id, group.id).id();
+        let pb_resp = server
+            .post(&format!("/items/{version}/playbackinfo"))
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth).unwrap(),
+            )
+            .json(&serde_json::json!({ "MediaSourceId": version.simple().to_string() }))
+            .await;
+        pb_resp.assert_status_ok();
+        let pb_body: serde_json::Value = pb_resp.json();
+        let sub_url = pb_body["MediaSources"][0]["MediaStreams"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["Type"] == "Subtitle")
+            .and_then(|s| s["DeliveryUrl"].as_str())
+            .expect("subtitle DeliveryUrl must be present on PlaybackInfo")
+            .to_string();
+
+        let sub_resp = server
+            .get(&sub_url)
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth).unwrap(),
+            )
+            .await;
+        sub_resp.assert_status_ok();
+        assert!(
+            sub_resp
+                .text()
+                .contains("Hello version")
+        );
     }
 }

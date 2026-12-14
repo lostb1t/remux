@@ -2201,6 +2201,16 @@ pub async fn users_items_intros(
     session: auth::AuthSession,
     Path((_user_id, id)): Path<(Uuid, Uuid)>,
 ) -> Result<impl IntoResponse> {
+    let id = MediaResolveService::playable_item_id(
+        &state.ctx,
+        UserId(
+            session
+                .user
+                .id,
+        ),
+        id,
+    )
+    .await;
     crate::api::intro::get_intros_inner(state, session, id).await
 }
 
@@ -2210,6 +2220,16 @@ pub async fn users_items_local_trailers(
     session: auth::AuthSession,
     Path((_user_id, id)): Path<(Uuid, Uuid)>,
 ) -> Result<impl IntoResponse> {
+    let id = MediaResolveService::playable_item_id(
+        &state.ctx,
+        UserId(
+            session
+                .user
+                .id,
+        ),
+        id,
+    )
+    .await;
     crate::api::items::local_trailers_inner(state, session, id).await
 }
 

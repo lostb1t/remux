@@ -1321,6 +1321,17 @@ pub async fn get_items(
             .take();
     }
 
+    // Multi-ID (or strict-filtered) lookups bypass item_for_user, so map any
+    // picked VersionId or StreamGroup back to its owning item before SQL.
+    if let Some(ids) = q
+        .ids
+        .as_mut()
+        && (ids.len() > 1 || q.strict_item_filters)
+    {
+        *ids = MediaResolveService::playable_item_ids(&state.ctx, UserId(user.id), ids)
+            .await;
+    }
+
     // A person's page lists their remote titles after the library ones, so it
     // needs the library count to place them even when no total was asked for.
     let want_total = q
@@ -10115,12 +10126,12 @@ mod tests {
                 .to_string(),
             "source[0] keeps the item id in the default listing"
         );
+        let version = crate::services::VersionId::new(movie.id, bluray_group.id).id();
         assert_eq!(
             sources[1]["Id"]
                 .as_str()
                 .unwrap(),
-            bluray_group
-                .id
+            version
                 .simple()
                 .to_string(),
         );
@@ -10298,6 +10309,52 @@ mod tests {
             .get(&format!("/items/{version}/images/primary"))
             .await
             .assert_status_ok();
+
+        // Android TV & Jellyfin item/user routes resolve VersionId to the owning movie:
+        let image_infos: serde_json::Value =
+            request(http::Method::GET, format!("/items/{version}/images"))
+                .await
+                .json();
+        assert_eq!(
+            image_infos
+                .as_array()
+                .map(|a| a.len()),
+            Some(1),
+            "/items/{{version}}/images must return the movie's images"
+        );
+
+        request(
+            http::Method::GET,
+            format!("/users/{user_id}/items/{version}/intros"),
+        )
+        .await
+        .assert_status_ok();
+
+        request(
+            http::Method::GET,
+            format!("/users/{user_id}/items/{version}/localtrailers"),
+        )
+        .await
+        .assert_status_ok();
+
+        // Multi-ID /items?Ids=... must keep VersionId items rather than dropping them.
+        let batch: serde_json::Value = request(
+            http::Method::GET,
+            format!("/items?Ids={},{}", simple(version), simple(other.id)),
+        )
+        .await
+        .json();
+        let batch_ids: Vec<&str> = batch["Items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|item| item["Id"].as_str())
+            .collect();
+        assert!(
+            batch_ids.contains(&simple(movie.id).as_str())
+                && batch_ids.contains(&simple(other.id).as_str()),
+            "multi-ID /items must resolve VersionId to its owning movie: {batch_ids:?}"
+        );
     }
 
     /// As in Jellyfin, fetching a version by its id returns that version as the

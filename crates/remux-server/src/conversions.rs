@@ -435,9 +435,13 @@ impl From<db::Media> for api::MediaSourceInfo {
         let is_remote = false;
         let protocol = api::MediaProtocol::File;
 
-        let client_id = source
-            .group_id
-            .unwrap_or(source.id);
+        let client_id = match (source.parent_id, source.group_id) {
+            (Some(owner), Some(gid)) => {
+                crate::services::VersionId::new(owner, gid).id()
+            }
+            (_, Some(gid)) => gid,
+            (_, None) => source.id,
+        };
         let probe_ticks = source
             .probe_data
             .as_ref()
