@@ -932,7 +932,7 @@ pub async fn delete_item_image_indexed(
     delete_item_image_for(state, session, id, parse_image_kind(&image_type), q).await
 }
 
-#[derive(Deserialize)]
+#[derive(::schemars::JsonSchema, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct RemoteImageDownloadQuery {
     #[serde(rename = "Type")]

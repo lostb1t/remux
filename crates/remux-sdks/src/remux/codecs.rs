@@ -56,6 +56,7 @@ impl SubtitleCodec {
     Debug, Clone, PartialEq, Eq, strum_macros::EnumString, strum_macros::Display,
 )]
 #[strum(ascii_case_insensitive)]
+#[derive(::schemars::JsonSchema)]
 pub enum VideoCodec {
     #[strum(
         to_string = "h264",
@@ -128,6 +129,7 @@ impl serde::Serialize for VideoCodec {
     Debug, Clone, PartialEq, Eq, strum_macros::EnumString, strum_macros::Display,
 )]
 #[strum(ascii_case_insensitive)]
+#[derive(::schemars::JsonSchema)]
 pub enum AudioCodec {
     #[strum(
         to_string = "aac",
@@ -256,6 +258,7 @@ impl AudioContainer {
     Debug, Clone, PartialEq, Eq, strum_macros::EnumString, strum_macros::Display,
 )]
 #[strum(ascii_case_insensitive)]
+#[derive(::schemars::JsonSchema)]
 pub enum VideoContainer {
     #[strum(to_string = "mkv", serialize = "mkv", serialize = "matroska")]
     Mkv,
@@ -381,6 +384,7 @@ impl AudioCodec {
     Debug, Clone, PartialEq, Eq, strum_macros::EnumString, strum_macros::Display,
 )]
 #[strum(ascii_case_insensitive)]
+#[derive(::schemars::JsonSchema)]
 pub enum TranscodingProtocol {
     #[strum(to_string = "http")]
     Http,
@@ -408,6 +412,7 @@ impl<'de> serde::Deserialize<'de> for TranscodingProtocol {
     Debug, Clone, PartialEq, Eq, strum_macros::EnumString, strum_macros::Display,
 )]
 #[strum(ascii_case_insensitive)]
+#[derive(::schemars::JsonSchema)]
 pub enum DlnaProfileType {
     Video,
     Audio,
@@ -425,6 +430,7 @@ pub enum DlnaProfileType {
     Debug, Clone, PartialEq, Eq, strum_macros::EnumString, strum_macros::Display,
 )]
 #[strum(ascii_case_insensitive)]
+#[derive(::schemars::JsonSchema)]
 pub enum CodecProfileType {
     Video,
     VideoAudio,

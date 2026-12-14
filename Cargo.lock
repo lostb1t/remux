@@ -7165,6 +7165,7 @@ dependencies = [
  "reqwest-middleware",
  "reqwest-retry",
  "rust_iso639",
+ "schemars 1.2.1",
  "serde",
  "serde-aux",
  "serde_alias",

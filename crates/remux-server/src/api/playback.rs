@@ -79,7 +79,7 @@ struct SubtitlePrefetch {
     delivery_format: String,
 }
 
-#[post("/items/{id}/playbackinfo")]
+#[post("/items/{id}/playbackinfo", response = crate::api::PlaybackInfoResponse)]
 pub async fn items_playbackinfo(
     State(state): State<AppState>,
     session: auth::AuthSession,
@@ -141,7 +141,7 @@ pub async fn items_playbackinfo(
     items_playbackinfo_inner(state, session, id, q).await
 }
 
-#[get("/items/{id}/playbackinfo")]
+#[get("/items/{id}/playbackinfo", response = crate::api::PlaybackInfoResponse)]
 pub async fn items_playbackinfo_get(
     State(state): State<AppState>,
     session: auth::AuthSession,

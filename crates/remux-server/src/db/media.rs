@@ -259,6 +259,7 @@ pub enum MetadataField {
 #[strum(serialize_all = "snake_case")]
 //#[sqlx(rename_all = "lowercase")]
 #[sqlx(type_name = "TEXT", rename_all = "snake_case")]
+#[derive(::schemars::JsonSchema)]
 pub enum MediaKind {
     Movie,
     Series,

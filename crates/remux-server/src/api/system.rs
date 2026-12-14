@@ -64,7 +64,7 @@ fn request_local_address(headers: &HeaderMap, fallback_port: u16) -> String {
     )
 }
 
-#[get("/system/info/public")]
+#[get("/system/info/public", response = crate::api::PublicSystemInfo)]
 pub async fn system_info_public(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -930,7 +930,7 @@ async fn shutdown_server() -> Result<()> {
     std::process::exit(0);
 }
 
-#[get("/system/info")]
+#[get("/system/info", response = crate::api::SystemInfo)]
 pub async fn system_info(
     State(state): State<AppState>,
     session: auth::AuthSession,

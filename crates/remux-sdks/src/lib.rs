@@ -866,9 +866,24 @@ impl<EP: Endpoint> Endpoint for WithExtraQuery<EP> {
     }
 }
 
+/// On the wire this is a single comma-separated string (`a,b,c`).
 #[derive(Debug, Clone, Default)]
 pub struct CommaSeparatedList<T> {
     data: Vec<T>,
+}
+
+impl<T> ::schemars::JsonSchema for CommaSeparatedList<T> {
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn schema_name() -> ::std::borrow::Cow<'static, str> {
+        "CommaSeparatedList".into()
+    }
+
+    fn json_schema(_: &mut ::schemars::SchemaGenerator) -> ::schemars::Schema {
+        ::schemars::json_schema!({ "type": "string", "description": "Comma-separated list of values." })
+    }
 }
 
 impl<T> CommaSeparatedList<T> {

@@ -1614,7 +1614,7 @@ fn countdown_label(days: i64) -> String {
     }
 }
 
-#[get("/items/latest")]
+#[get("/items/latest", response = Vec<crate::api::BaseItemDto>)]
 pub async fn items_flat(
     State(state): State<AppState>,
     session: auth::AuthSession,
@@ -1703,7 +1703,7 @@ pub async fn items_flat(
     Ok(Json(items.serialized_items()))
 }
 
-#[get("/items")]
+#[get("/items", response = crate::api::BaseItemDtoQueryResult)]
 pub async fn items(
     State(state): State<AppState>,
     session: auth::AuthSession,
@@ -2467,7 +2467,7 @@ pub async fn item(
 /// `MediaSources`, and clients rely on that. `RemuxSkipSources` is Remux's own
 /// opt-out, used by the web client's fast first fetch of a detail page, which
 /// loads the sources in a second request.
-#[derive(Debug, Default, serde::Deserialize)]
+#[derive(::schemars::JsonSchema, Debug, Default, serde::Deserialize)]
 pub struct SingleItemQuery {
     #[serde(rename = "RemuxSkipSources", default)]
     pub remux_skip_sources: bool,
@@ -3518,7 +3518,7 @@ pub async fn items_livetv(_session: auth::AuthSession) -> Result<impl IntoRespon
     Ok(Json(super::shows::livetv_view_item()))
 }
 
-#[get("/items/{id}")]
+#[get("/items/{id}", response = crate::api::BaseItemDto)]
 pub async fn items_get(
     State(state): State<AppState>,
     session: auth::AuthSession,
