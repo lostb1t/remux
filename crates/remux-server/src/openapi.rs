@@ -13,6 +13,41 @@ use remux_macros::get;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 
+/// Produces the schema of a request or response type.
+///
+/// Returns `None` when the type does not implement `JsonSchema` yet; the
+/// operation is then documented without a schema.
+pub type SchemaFn = fn(&mut schemars::SchemaGenerator) -> Option<schemars::Schema>;
+
+/// Autoref specialisation used by the route macros: types that derive
+/// `JsonSchema` get a real schema, all others fall back to `None`, so
+/// schemas can be added type by type without breaking the build.
+#[doc(hidden)]
+pub mod probe {
+    use schemars::{JsonSchema, Schema, SchemaGenerator};
+    use std::marker::PhantomData;
+
+    pub struct Probe<T>(pub PhantomData<T>);
+
+    pub trait SchemaPresent {
+        fn schema(&self, g: &mut SchemaGenerator) -> Option<Schema>;
+    }
+    impl<T: JsonSchema> SchemaPresent for Probe<T> {
+        fn schema(&self, g: &mut SchemaGenerator) -> Option<Schema> {
+            Some(g.subschema_for::<T>())
+        }
+    }
+
+    pub trait SchemaMissing {
+        fn schema(&self, g: &mut SchemaGenerator) -> Option<Schema>;
+    }
+    impl<T> SchemaMissing for &Probe<T> {
+        fn schema(&self, _: &mut SchemaGenerator) -> Option<Schema> {
+            None
+        }
+    }
+}
+
 /// Compile-time description of one route, submitted by the route macros.
 pub struct RouteDoc {
     pub methods: &'static [&'static str],
@@ -21,6 +56,10 @@ pub struct RouteDoc {
     pub module: &'static str,
     pub docs: &'static str,
     pub json_body: bool,
+    /// Schema of the `Json<T>` request body, when `T` is visible to the macro.
+    pub body_schema: Option<SchemaFn>,
+    /// Schema of an explicit `Json<T>` response.
+    pub response_schema: Option<SchemaFn>,
 }
 
 inventory::collect!(RouteDoc);
@@ -61,6 +100,7 @@ pub fn build_spec(version: &str) -> Value {
         .collect();
     docs.sort_by_key(|d| (d.path, d.handler));
 
+    let mut generator = schemars::generate::SchemaSettings::openapi3().into_generator();
     let mut paths: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
     for doc in docs {
         let (path, params) = template(doc.path);
@@ -87,13 +127,29 @@ pub fn build_spec(version: &str) -> Value {
                 })).collect::<Vec<_>>(),
                 "responses": { "default": { "description": "Response" } },
             });
+            if let Some(schema) = doc
+                .response_schema
+                .and_then(|f| f(&mut generator))
+            {
+                op["responses"] = json!({ "200": {
+                    "description": "Success",
+                    "content": { "application/json": { "schema": schema } },
+                } });
+            }
             if !summary.is_empty() {
                 op["summary"] = json!(summary);
                 op["description"] = json!(doc.docs);
             }
             if doc.json_body && method != "get" {
+                let schema = match doc
+                    .body_schema
+                    .and_then(|f| f(&mut generator))
+                {
+                    Some(schema) => json!(schema),
+                    None => json!({ "type": "object" }),
+                };
                 op["requestBody"] = json!({
-                    "content": { "application/json": { "schema": { "type": "object" } } },
+                    "content": { "application/json": { "schema": schema } },
                 });
             }
             item.insert(method, op);
@@ -109,6 +165,7 @@ pub fn build_spec(version: &str) -> Value {
         },
         "paths": paths,
         "components": {
+            "schemas": generator.take_definitions(true),
             "securitySchemes": {
                 "MediaBrowser": {
                     "type": "apiKey", "in": "header", "name": "Authorization",
@@ -143,6 +200,21 @@ mod tests {
             )
         );
         assert_eq!(template("/system/info"), ("/system/info".into(), vec![]));
+    }
+
+    #[test]
+    fn typed_json_responses_get_schemas() {
+        let spec = build_spec("test");
+        let op = &spec["paths"]["/remux/watch-providers"]["get"];
+        assert!(
+            op["responses"]["200"]["content"]["application/json"]["schema"].is_object()
+        );
+        assert!(spec["components"]["schemas"]["StreamProvider"].is_object());
+        // Untyped handlers keep the generic response.
+        assert!(
+            spec["paths"]["/system/info/public"]["get"]["responses"]["default"]
+                .is_object()
+        );
     }
 
     #[test]

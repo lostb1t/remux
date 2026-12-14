@@ -148,6 +148,7 @@ opentelemetry_sdk = { version = "0.32.1", features = ["rt-tokio"] }
 # span export must not block a tokio worker thread.
 opentelemetry-otlp = { version = "0.32.0", default-features = false, features = ["grpc-tonic", "trace"] }
 tracing-opentelemetry = "0.33.0"
+schemars = { version = "1", features = ["uuid1", "chrono04"] }
 [features]
 default = ["jemalloc"]
 jemalloc = ["tikv-jemallocator"]
