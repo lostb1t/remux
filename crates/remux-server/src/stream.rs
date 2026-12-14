@@ -493,6 +493,8 @@ pub struct StreamInfo {
     pub service_cached: Option<bool>,
     pub seeders: Option<i64>,
     pub size: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_hash: Option<String>,
     pub duration: Option<i64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub subtitles: Vec<crate::sdks::stremio::Subtitle>,
@@ -545,6 +547,50 @@ pub struct StreamInfo {
 
 fn is_false(value: &bool) -> bool {
     !*value
+}
+
+/// Compute the 64-bit OpenSubtitles hash for a local media file (`file_size` +
+/// wrapping sum of little-endian 64-bit words in the first and last 64 KiB).
+/// Returns `Ok(None)` when the file is smaller than 64 KiB.
+pub fn compute_opensubtitles_hash(
+    path: &std::path::Path,
+) -> std::io::Result<Option<String>> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    const CHUNK_SIZE: usize = 65_536;
+    let mut file = std::fs::File::open(path)?;
+    let file_size = file
+        .metadata()?
+        .len();
+    if file_size < CHUNK_SIZE as u64 {
+        return Ok(None);
+    }
+
+    let mut hash = file_size;
+    let mut buf = vec![0u8; CHUNK_SIZE];
+
+    file.read_exact(&mut buf)?;
+    for chunk in buf.chunks_exact(8) {
+        let word = u64::from_le_bytes(
+            chunk
+                .try_into()
+                .expect("8-byte chunk"),
+        );
+        hash = hash.wrapping_add(word);
+    }
+
+    file.seek(SeekFrom::End(-(CHUNK_SIZE as i64)))?;
+    file.read_exact(&mut buf)?;
+    for chunk in buf.chunks_exact(8) {
+        let word = u64::from_le_bytes(
+            chunk
+                .try_into()
+                .expect("8-byte chunk"),
+        );
+        hash = hash.wrapping_add(word);
+    }
+
+    Ok(Some(format!("{hash:016x}")))
 }
 
 /// Sizes shown to three significant digits ("11.9 GB") are off by up to 1/200.
@@ -2217,6 +2263,32 @@ mod tests {
             !StreamDescriptor::http(server.url("/movie.mp4"))
                 .resolves_to_downloading_clip()
                 .await
+        );
+    }
+
+    #[test]
+    fn compute_opensubtitles_hash_requires_64kib_and_hashes_head_and_tail() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let small = dir
+            .path()
+            .join("small.mkv");
+        std::fs::write(&small, vec![1u8; 65_535]).unwrap();
+        assert_eq!(super::compute_opensubtitles_hash(&small).unwrap(), None);
+
+        let exact = dir
+            .path()
+            .join("exact.mkv");
+        let mut data = vec![0u8; 131_072];
+        data[0..8].copy_from_slice(&1u64.to_le_bytes());
+        data[131_064..131_072].copy_from_slice(&2u64.to_le_bytes());
+        std::fs::write(&exact, &data).unwrap();
+        // Size (131072 = 0x20000) + first 8 bytes (1) + last 8 bytes (2) = 0x20003.
+        assert_eq!(
+            super::compute_opensubtitles_hash(&exact)
+                .unwrap()
+                .as_deref(),
+            Some("0000000000020003")
         );
     }
 }

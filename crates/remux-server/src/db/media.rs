@@ -3037,7 +3037,15 @@ impl Media {
             rating_audience = COALESCE(excluded.rating_audience, media.rating_audience),
             description = COALESCE(excluded.description, media.description),
             trailers = COALESCE(excluded.trailers, media.trailers),
-            stream_info = COALESCE(excluded.stream_info, media.stream_info),
+            stream_info = CASE
+                WHEN excluded.stream_info IS NULL THEN media.stream_info
+                WHEN json_extract(excluded.stream_info, '$.video_hash') IS NULL
+                     AND json_extract(media.stream_info, '$.video_hash') IS NOT NULL
+                     AND json_extract(excluded.stream_info, '$.descriptor') = json_extract(media.stream_info, '$.descriptor')
+                     AND json_extract(excluded.stream_info, '$.size') IS json_extract(media.stream_info, '$.size')
+                THEN json_set(excluded.stream_info, '$.video_hash', json_extract(media.stream_info, '$.video_hash'))
+                ELSE excluded.stream_info
+            END,
             probe_data = COALESCE(excluded.probe_data, media.probe_data),
             grandparent_id = excluded.grandparent_id,
             -- Widened, not replaced: a write that resolved no ids of its own
@@ -3207,6 +3215,19 @@ impl Media {
     ) -> Result<()> {
         sqlx::query("UPDATE media SET probe_data = ?1 WHERE id = ?2")
             .bind(sqlx::types::Json(probe))
+            .bind(id)
+            .execute(db)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn save_stream_info(
+        db: &sqlx::SqlitePool,
+        id: &Uuid,
+        info: &crate::stream::StreamInfo,
+    ) -> Result<()> {
+        sqlx::query("UPDATE media SET stream_info = ?1 WHERE id = ?2")
+            .bind(sqlx::types::Json(info))
             .bind(id)
             .execute(db)
             .await?;
@@ -3427,7 +3448,15 @@ impl Media {
                 rating_audience = COALESCE(excluded.rating_audience, media.rating_audience),
                 description = COALESCE(excluded.description, media.description),
                 trailers = COALESCE(excluded.trailers, media.trailers),
-                stream_info = COALESCE(excluded.stream_info, media.stream_info),
+                stream_info = CASE
+                WHEN excluded.stream_info IS NULL THEN media.stream_info
+                WHEN json_extract(excluded.stream_info, '$.video_hash') IS NULL
+                     AND json_extract(media.stream_info, '$.video_hash') IS NOT NULL
+                     AND json_extract(excluded.stream_info, '$.descriptor') = json_extract(media.stream_info, '$.descriptor')
+                     AND json_extract(excluded.stream_info, '$.size') IS json_extract(media.stream_info, '$.size')
+                THEN json_set(excluded.stream_info, '$.video_hash', json_extract(media.stream_info, '$.video_hash'))
+                ELSE excluded.stream_info
+            END,
                 external_ids = json_patch(
                     CASE WHEN json_valid(media.external_ids)
                          THEN media.external_ids ELSE '{}' END,
@@ -9465,6 +9494,9 @@ impl From<sdks::stremio::Stream> for Media {
                 .clone(),
             seeders: source.seeders,
             size: source.size,
+            video_hash: source
+                .video_hash
+                .clone(),
             duration: source.duration,
             subtitles: source
                 .subtitles
@@ -23658,6 +23690,76 @@ mod stremio_release_info_year_tests {
             distinct_ids.len(),
             2,
             "Distinct same-provider IDs must not be folded even with matching title+year"
+        );
+    }
+
+    #[tokio::test]
+    async fn upsert_preserves_cached_video_hash_for_same_file_and_clears_on_size_change()
+     {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let mut source = crate::integration_test::insert_test_source(ctx).await;
+        let path = std::path::PathBuf::from("/tmp/cached-hash-test.mkv");
+        source.stream_info = Some(crate::stream::StreamInfo {
+            descriptor: crate::stream::StreamDescriptor::Local(path.clone()),
+            size: Some(131_072),
+            video_hash: Some("0000000000020003".into()),
+            ..Default::default()
+        });
+        source
+            .save(&ctx.db)
+            .await
+            .unwrap();
+
+        // Same descriptor + size, incoming video_hash is None -> preserved.
+        let mut refreshed = source.clone();
+        refreshed
+            .stream_info
+            .as_mut()
+            .unwrap()
+            .video_hash = None;
+        Media::upsert(&ctx.db, &[refreshed])
+            .await
+            .unwrap();
+        let after_same = Media::get_by_id(&ctx.db, &source.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            after_same
+                .stream_info
+                .as_ref()
+                .and_then(|s| s
+                    .video_hash
+                    .as_deref()),
+            Some("0000000000020003")
+        );
+
+        // Size changed -> cached video_hash is cleared.
+        let mut resized = source.clone();
+        let si = resized
+            .stream_info
+            .as_mut()
+            .unwrap();
+        si.size = Some(262_144);
+        si.video_hash = None;
+        Media::upsert(&ctx.db, &[resized])
+            .await
+            .unwrap();
+        let after_resize = Media::get_by_id(&ctx.db, &source.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            after_resize
+                .stream_info
+                .as_ref()
+                .and_then(|s| s
+                    .video_hash
+                    .as_deref()),
+            None
         );
     }
 }

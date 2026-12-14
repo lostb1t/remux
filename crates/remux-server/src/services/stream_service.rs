@@ -53,6 +53,10 @@ fn subtitle_query_for(stream: &db::Media) -> crate::addons::SubtitleQuery {
                 .clone()
         }),
         video_size: info.and_then(|info| info.size),
+        video_hash: info.and_then(|info| {
+            info.video_hash
+                .clone()
+        }),
     }
 }
 
@@ -1347,11 +1351,10 @@ impl StreamService {
                 }
                 Err(error) => return Err(anyhow::anyhow!("{error:?}")),
             };
-            // The probe failed over to another release, whose subtitles are
-            // for a different file than the ones just fetched.
-            if effective_stream.id != stream.id
-                && subtitle_query_for(&effective_stream) != subtitle_query_for(&stream)
-            {
+            // The probe failed over to another release, or computed a local
+            // file's OpenSubtitles hash for the first time, so the subtitles
+            // fetched before probing need a refresh.
+            if subtitle_query_for(&effective_stream) != subtitle_query_for(&stream) {
                 if let Some(mut media) = item
                     .clone()
                     .filter(|it| !it.is_live())
@@ -2363,6 +2366,7 @@ mod tests {
             stream_info: Some(StreamInfo {
                 filename: Some("Show.S01E02.1080p.mkv".into()),
                 size: Some(42),
+                video_hash: Some("8e245d9679d31e12".into()),
                 ..Default::default()
             }),
             ..Default::default()
@@ -2372,6 +2376,7 @@ mod tests {
             crate::addons::SubtitleQuery {
                 filename: Some("Show.S01E02.1080p.mkv".into()),
                 video_size: Some(42),
+                video_hash: Some("8e245d9679d31e12".into()),
             }
         );
         assert_eq!(
