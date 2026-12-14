@@ -4,12 +4,21 @@ use chrono::Utc;
 use futures_util::TryStreamExt;
 use opendal::EntryMode;
 use regex::Regex;
-use std::{pin::Pin, sync::Arc, time::Duration};
+use std::{
+    pin::Pin,
+    sync::{Arc, LazyLock},
+    time::Duration,
+};
 use uuid::Uuid;
 
 use futures::Stream;
 use remux_sdks::stremio::MediaType as StremioMediaType;
 use tracing::{debug, info, warn};
+
+/// One Hunch pipeline for the whole process. Building it compiles every rule
+/// regex, so a fresh `hunch::hunch()` per file would redo that work thousands
+/// of times during a library scan.
+static HUNCH: LazyLock<hunch::Pipeline> = LazyLock::new(hunch::Pipeline::new);
 
 use super::{
     AddonCapabilities, AddonKind, AddonMetadata, AddonOption, AddonOptionType,
@@ -1188,10 +1197,10 @@ impl TreeAddon for OpendalAddon {
 const SUBTITLE_EXTENSIONS: &[&str] = &["srt", "ass", "ssa", "vtt", "sub", "sup"];
 
 /// Extract the file stem (filename without the last extension).
-fn stem_without_ext(name: &str) -> String {
+fn stem_without_ext(name: &str) -> &str {
     match name.rsplit_once('.') {
-        Some((stem, _)) => stem.to_string(),
-        None => name.to_string(),
+        Some((stem, _)) => stem,
+        None => name,
     }
 }
 
@@ -1207,7 +1216,7 @@ fn is_other_kind(media_kind: OpendalKind, name: &str) -> bool {
         .unwrap_or(name);
     match media_kind {
         OpendalKind::Episode => {
-            let parsed = hunch::hunch(stem);
+            let parsed = HUNCH.run(stem);
             parsed
                 .season()
                 .is_none()
@@ -1216,7 +1225,7 @@ fn is_other_kind(media_kind: OpendalKind, name: &str) -> bool {
                     .is_none()
         }
         OpendalKind::Movie => {
-            let parsed = hunch::hunch(stem);
+            let parsed = HUNCH.run(stem);
             parsed
                 .season()
                 .is_some()
@@ -1270,22 +1279,20 @@ fn split_subtitle_stem(stem: &str) -> (String, Option<String>, bool, bool) {
     let mut is_hi = false;
 
     while suffix_start > 0 {
-        match parts[suffix_start - 1]
-            .to_ascii_lowercase()
-            .as_str()
+        let part = parts[suffix_start - 1];
+        if part.eq_ignore_ascii_case("forced") {
+            is_forced = true;
+            suffix_start -= 1;
+        } else if part.eq_ignore_ascii_case("hi")
+            || part.eq_ignore_ascii_case("sdh")
+            || part.eq_ignore_ascii_case("cc")
         {
-            "forced" => {
-                is_forced = true;
-                suffix_start -= 1;
-            }
-            "hi" | "sdh" | "cc" => {
-                is_hi = true;
-                suffix_start -= 1;
-            }
-            "default" => {
-                suffix_start -= 1;
-            }
-            _ => break,
+            is_hi = true;
+            suffix_start -= 1;
+        } else if part.eq_ignore_ascii_case("default") {
+            suffix_start -= 1;
+        } else {
+            break;
         }
     }
 
@@ -1565,11 +1572,9 @@ async fn scan_addon(
                 continue;
             }
 
-            let entry_rel = entry
-                .path()
-                .to_string();
+            let entry_rel = entry.path();
             let path = if path_prefix.is_empty() {
-                entry_rel.clone()
+                entry_rel.to_string()
             } else {
                 format!(
                     "{}/{}",
@@ -1577,14 +1582,12 @@ async fn scan_addon(
                     entry_rel.trim_start_matches('/')
                 )
             };
-            let name = entry
-                .name()
-                .to_string();
-            let ext = std::path::Path::new(&name)
+            let name = entry.name();
+            let ext = std::path::Path::new(name)
                 .extension()
                 .and_then(|e| e.to_str())
                 .unwrap_or("")
-                .to_lowercase();
+                .to_ascii_lowercase();
 
             // Subtitle files are linked to their video once the whole listing
             // has been seen, whatever order the two were listed in.
@@ -1592,7 +1595,7 @@ async fn scan_addon(
                 pending_subs.push(PendingSub {
                     dir: parent_dir(&path),
                     path,
-                    name,
+                    name: name.to_string(),
                 });
                 continue;
             }
@@ -1643,43 +1646,45 @@ async fn scan_addon(
                 "-extra",
                 "-other",
             ];
-            let path_components: Vec<&str> = entry_rel
+            let dir_part = entry_rel
                 .trim_end_matches('/')
+                .rsplit_once('/')
+                .map_or("", |(dir, _)| dir);
+            if dir_part
                 .split('/')
-                .collect();
-            let dir_components = path_components
-                .len()
-                .saturating_sub(1);
-            if path_components[..dir_components]
-                .iter()
                 .any(|c| {
-                    let lower = c.to_lowercase();
-                    let normalized = lower.trim_matches(|ch: char| {
+                    let normalized = c.trim_matches(|ch: char| {
                         ch == '.' || ch == '[' || ch == ']' || ch.is_whitespace()
                     });
                     SKIP_DIRS
                         .iter()
-                        .any(|s| normalized == *s)
+                        .any(|s| normalized.eq_ignore_ascii_case(s))
                 })
             {
                 debug!(path, "opendal: skipping file in special-feature subdir");
                 continue;
             }
-            let stem_lower = std::path::Path::new(&name)
+            let stem = std::path::Path::new(name)
                 .file_stem()
                 .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_lowercase();
-            if SKIP_STEMS.contains(&stem_lower.as_str())
+                .unwrap_or("");
+            if SKIP_STEMS
+                .iter()
+                .any(|s| stem.eq_ignore_ascii_case(s))
                 || SKIP_SUFFIXES
                     .iter()
-                    .any(|s| stem_lower.ends_with(s))
+                    .any(|s| {
+                        stem.len() >= s.len()
+                            && stem
+                                .get(stem.len() - s.len()..)
+                                .is_some_and(|tail| tail.eq_ignore_ascii_case(s))
+                    })
             {
                 debug!(path, "opendal: skipping extra file by filename");
                 continue;
             }
 
-            if is_other_kind(media_kind, &name) {
+            if is_other_kind(media_kind, name) {
                 debug!(path, kind = %media_kind, "opendal: video is not of this addon's kind, skipping");
                 continue;
             }
@@ -1688,7 +1693,7 @@ async fn scan_addon(
 
             let stored_path: String = if ext == "strm" {
                 match operator
-                    .read(&entry_rel)
+                    .read(entry_rel)
                     .await
                 {
                     Ok(buf) => {
@@ -1710,10 +1715,10 @@ async fn scan_addon(
                 path.clone()
             };
 
-            let stem = std::path::Path::new(&name)
+            let stem = std::path::Path::new(name)
                 .file_stem()
                 .and_then(|s| s.to_str())
-                .unwrap_or(&name)
+                .unwrap_or(name)
                 .to_string();
 
             let jellyfin_ids = db::ExternalIds::from_path(&path);
@@ -1736,7 +1741,7 @@ async fn scan_addon(
                     } else {
                         stem.clone()
                     };
-                    let parsed = hunch::hunch(&clean_stem);
+                    let parsed = HUNCH.run(&clean_stem);
                     let title = parsed
                         .title()
                         .unwrap_or(clean_stem.as_str())
@@ -1744,7 +1749,7 @@ async fn scan_addon(
                     (Some(title), None, None, track_number, None, None)
                 }
                 OpendalKind::Episode => {
-                    let parsed = hunch::hunch(&stem);
+                    let parsed = HUNCH.run(&stem);
                     let season = parsed
                         .season()
                         .map(|s| s as i64);
@@ -1766,9 +1771,16 @@ async fn scan_addon(
                                 .map(|y| y as i64);
                             (t.to_string(), year)
                         }
-                        None if path_components.len() >= 2 => {
-                            let series_dir = path_components[0];
-                            let dir_parsed = hunch::hunch(series_dir);
+                        None if entry_rel
+                            .trim_end_matches('/')
+                            .contains('/') =>
+                        {
+                            let series_dir = entry_rel
+                                .trim_end_matches('/')
+                                .split('/')
+                                .next()
+                                .unwrap_or(entry_rel);
+                            let dir_parsed = HUNCH.run(series_dir);
                             let title = dir_parsed
                                 .title()
                                 .filter(|t| !t.is_empty())
@@ -1830,7 +1842,7 @@ async fn scan_addon(
                 }
                 _ => {
                     // movie
-                    let parsed = hunch::hunch(&stem);
+                    let parsed = HUNCH.run(&stem);
                     let year = parsed
                         .year()
                         .map(|y| y as i64);
@@ -1951,7 +1963,7 @@ async fn scan_addon(
             .bind(addon.id)
             .bind(media_kind.as_ref())
             .bind(&stored_path)
-            .bind(&name)
+            .bind(name)
             .bind(title.as_deref())
             .bind(imdb_id.as_deref())
             .bind(season)
@@ -2041,7 +2053,7 @@ async fn scan_addon(
             .get(&(dir.clone(), stem.to_lowercase()))
             .or_else(|| videos.get(&(dir.clone(), base_stem.to_lowercase())));
         let jellyfin_ids = db::ExternalIds::from_path(&path);
-        let parsed = hunch::hunch(&base_stem);
+        let parsed = HUNCH.run(&base_stem);
 
         let (imdb_id, season, episode, year, title_str) = if let Some(video) = sibling {
             (
@@ -2444,7 +2456,7 @@ fn has_media_extension(path: &str) -> bool {
     std::path::Path::new(name)
         .extension()
         .and_then(|e| e.to_str())
-        .map(str::to_lowercase)
+        .map(str::to_ascii_lowercase)
         .is_some_and(|ext| {
             ext == "strm"
                 || remux_sdks::remux::VideoContainer::parse_known(&ext).is_some()
