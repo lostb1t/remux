@@ -1969,6 +1969,42 @@ fn downloads_dir(state: &AppState) -> std::path::PathBuf {
     .join("downloads")
 }
 
+/// Best-effort byte size of a progressive output: its run time times the
+/// summed bitrates of the streams it carries. Only ever a hint (see
+/// `download_estimate_headers`) - FFmpeg's real output size is known only
+/// once it has finished writing.
+fn estimated_download_size(
+    duration_ticks: Option<i64>,
+    bitrate_bps: u64,
+) -> Option<u64> {
+    let secs = duration_ticks
+        .filter(|ticks| *ticks > 0)
+        .map(|ticks| ticks as f64 / 10_000_000.0)?;
+    (bitrate_bps > 0).then(|| (secs * bitrate_bps as f64 / 8.0).round() as u64)
+}
+
+/// Informational headers for a download whose final size is not known yet.
+/// They are hints for a client that wants to show a size or a percentage;
+/// the response itself stays chunked, because a guessed `Content-Length`
+/// that is off by a byte either truncates the file or leaves the client
+/// waiting for bytes that never come.
+fn download_estimate_headers(
+    duration_ticks: Option<i64>,
+    estimated_size: Option<u64>,
+) -> Vec<(&'static str, String)> {
+    let mut headers = Vec::new();
+    if let Some(secs) = duration_ticks
+        .filter(|ticks| *ticks > 0)
+        .map(|ticks| ticks as f64 / 10_000_000.0)
+    {
+        headers.push(("X-Content-Duration", format!("{secs:.3}")));
+    }
+    if let Some(size) = estimated_size.filter(|size| *size > 0) {
+        headers.push(("X-Remux-Estimated-Size", size.to_string()));
+    }
+    headers
+}
+
 /// Serve an HLS download from its spooled cache file: directly with
 /// Range/Content-Length once complete, or by tailing the temp file
 /// while the spool job is still writing it.
@@ -1978,6 +2014,19 @@ async fn serve_spooled_download(
     params: crate::playback::engine::ProgressiveTranscodeParams,
     format: &crate::playback::engine::ProgressiveFormat,
 ) -> Result<axum::response::Response> {
+    // The exact size is only known once FFmpeg has written the spool, so a
+    // still-filling download carries an estimate instead; `params` is moved
+    // into the spool job below, hence taken here.
+    let bitrate_bps = params
+        .video_bitrate
+        .unwrap_or(0) as u64
+        + params
+            .audio_bitrate
+            .unwrap_or(0) as u64;
+    let estimate_headers = download_estimate_headers(
+        params.duration_ticks,
+        estimated_download_size(params.duration_ticks, bitrate_bps),
+    );
     let ext = format.extension();
     let dir = downloads_dir(state);
     tokio::fs::create_dir_all(&dir).await?;
@@ -2004,10 +2053,14 @@ async fn serve_spooled_download(
             SpoolReady::Running(path, rx) => (path, rx),
         };
     let stream = tail_download_stream(running_path, Some(final_path.clone()), done_rx);
-    Ok(Response::builder()
+    let mut response = Response::builder()
         .status(StatusCode::OK)
         .header("Content-Type", crate::stream::mime_from_path(&final_path))
-        .header("Cache-Control", "no-cache, no-store")
+        .header("Cache-Control", "no-cache, no-store");
+    for (name, value) in estimate_headers {
+        response = response.header(name, value);
+    }
+    Ok(response
         .body(Body::from_stream(stream))
         .unwrap())
 }
@@ -3963,6 +4016,17 @@ mod tests {
             disposition.contains("episode.mkv"),
             "unexpected content-disposition: {disposition}"
         );
+        // While the spool is filling, the exact size is unknown: the response
+        // carries hints (never a Content-Length that could truncate it) for a
+        // client that wants to show a size or a percentage.
+        assert_eq!(response.header("x-content-duration"), "4.000");
+        let estimated: u64 = response
+            .header("x-remux-estimated-size")
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(estimated > 0);
         let body = response.as_bytes();
         assert!(
             body.len() > 10_000,
@@ -4114,6 +4178,28 @@ mod tests {
             .unwrap();
     }
 
+    #[test]
+    fn download_estimate_headers_are_hints_from_duration_and_bitrate() {
+        use super::{download_estimate_headers, estimated_download_size};
+
+        // One hour at 8 Mbps is 3.6 GB.
+        assert_eq!(
+            estimated_download_size(Some(3600 * 10_000_000), 8_000_000),
+            Some(3_600_000_000)
+        );
+        assert_eq!(estimated_download_size(None, 8_000_000), None);
+        assert_eq!(estimated_download_size(Some(0), 8_000_000), None);
+        assert_eq!(estimated_download_size(Some(10_000_000), 0), None);
+        assert_eq!(
+            download_estimate_headers(Some(3600 * 10_000_000), Some(3_600_000_000)),
+            vec![
+                ("X-Content-Duration", "3600.000".to_string()),
+                ("X-Remux-Estimated-Size", "3600000000".to_string()),
+            ]
+        );
+        assert!(download_estimate_headers(None, None).is_empty());
+    }
+
     #[tokio::test]
     async fn spool_tail_reports_failure_instead_of_clean_eof() {
         use super::{SpoolOutcome, tail_download_stream};
@@ -4249,6 +4335,7 @@ mod tests {
             encoding_preset: None,
             source_video_codec: None,
             source_audio_codec: None,
+            source_frame_rate: None,
             hevc_copy_tag: None,
             accelerator: Box::new(crate::playback::hw_accel::NoAccel),
             source_video_range_type: None,
@@ -4387,6 +4474,7 @@ mod tests {
             encoding_preset: None,
             source_video_codec: None,
             source_audio_codec: None,
+            source_frame_rate: None,
             hevc_copy_tag: None,
             accelerator: Box::new(crate::playback::hw_accel::NoAccel),
             source_video_range_type: None,
