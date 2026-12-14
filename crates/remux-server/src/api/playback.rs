@@ -1562,19 +1562,7 @@ fn is_uncached_debrid(source: &db::Media) -> bool {
     source
         .stream_info
         .as_ref()
-        .is_some_and(|si| {
-            !si.descriptor
-                .is_local()
-                && !matches!(
-                    si.descriptor,
-                    crate::stream::StreamDescriptor::Opendal { .. }
-                )
-                && si.service_cached != Some(true)
-                && (si.service_cached == Some(false)
-                    || si
-                        .service_id
-                        .is_some())
-        })
+        .is_some_and(crate::stream::StreamInfo::is_uncached_debrid)
 }
 
 #[get("/videos/no-streams")]
