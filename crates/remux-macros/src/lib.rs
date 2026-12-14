@@ -51,6 +51,76 @@ impl syn::parse::Parse for MultiPath {
     }
 }
 
+/// Collapse a function's `///` doc comments into a single string.
+fn doc_string(func: &ItemFn) -> String {
+    func.attrs
+        .iter()
+        .filter(|a| {
+            a.path()
+                .is_ident("doc")
+        })
+        .filter_map(|a| match &a.meta {
+            syn::Meta::NameValue(nv) => match &nv.value {
+                syn::Expr::Lit(syn::ExprLit {
+                    lit: syn::Lit::Str(s),
+                    ..
+                }) => Some(
+                    s.value()
+                        .trim()
+                        .to_string(),
+                ),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// True when the handler takes a `Json<..>` extractor, i.e. a request body.
+fn takes_json_body(func: &ItemFn) -> bool {
+    func.sig
+        .inputs
+        .iter()
+        .any(|arg| match arg {
+            syn::FnArg::Typed(pt) => match &*pt.ty {
+                Type::Path(tp) => tp
+                    .path
+                    .segments
+                    .last()
+                    .is_some_and(|seg| seg.ident == "Json"),
+                _ => false,
+            },
+            _ => false,
+        })
+}
+
+/// Emit the `RouteDoc` inventory entry that feeds the generated OpenAPI spec.
+fn route_doc(
+    methods: &[String],
+    path: &LitStr,
+    func: &ItemFn,
+) -> proc_macro2::TokenStream {
+    let handler = func
+        .sig
+        .ident
+        .to_string();
+    let docs = doc_string(func);
+    let body = takes_json_body(func);
+    quote! {
+        ::inventory::submit! {
+            crate::openapi::RouteDoc {
+                methods: &[#(#methods),*],
+                path: #path,
+                handler: #handler,
+                module: ::core::module_path!(),
+                docs: #docs,
+                json_body: #body,
+            }
+        }
+    }
+}
+
 /// Internal: generates a handler function + inventory registration(s) for a given HTTP method.
 /// Accepts one or more paths: `#[get("/a", "/b")]` registers both.
 fn route_macro(method: &str, args: TokenStream, input: TokenStream) -> TokenStream {
@@ -64,6 +134,7 @@ fn route_macro(method: &str, args: TokenStream, input: TokenStream) -> TokenStre
     let method_ident = format_ident!("{}", method);
 
     let registrations = paths.iter().enumerate().map(|(i, path)| {
+        let doc = route_doc(&[method.to_uppercase()], path, &func);
         let register_fn = if i == 0 {
             format_ident!("__register_route_{}", fn_name)
         } else {
@@ -79,6 +150,8 @@ fn route_macro(method: &str, args: TokenStream, input: TokenStream) -> TokenStre
             ::inventory::submit! {
                 crate::RouteRegistration(#register_fn)
             }
+
+            #doc
         }
     });
 
@@ -169,6 +242,19 @@ pub fn route(args: TokenStream, input: TokenStream) -> TokenStream {
         })
         .collect();
 
+    let doc = route_doc(
+        &parsed
+            .methods
+            .iter()
+            .map(|m| {
+                m.value()
+                    .to_uppercase()
+            })
+            .collect::<Vec<_>>(),
+        path,
+        &func,
+    );
+
     let output = quote! {
         #func
 
@@ -181,6 +267,8 @@ pub fn route(args: TokenStream, input: TokenStream) -> TokenStream {
         ::inventory::submit! {
             crate::RouteRegistration(#register_fn)
         }
+
+        #doc
     };
 
     output.into()
