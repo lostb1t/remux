@@ -1562,7 +1562,19 @@ fn is_uncached_debrid(source: &db::Media) -> bool {
     source
         .stream_info
         .as_ref()
-        .is_some_and(crate::stream::StreamInfo::is_uncached_debrid)
+        .is_some_and(|si| {
+            !si.descriptor
+                .is_local()
+                && !matches!(
+                    si.descriptor,
+                    crate::stream::StreamDescriptor::Opendal { .. }
+                )
+                && si.service_cached != Some(true)
+                && (si.service_cached == Some(false)
+                    || si
+                        .service_id
+                        .is_some())
+        })
 }
 
 #[get("/videos/no-streams")]
@@ -2046,10 +2058,7 @@ async fn videos_stream_inner(
                 request_headers: request_headers.clone(),
                 response_headers: response_headers.clone(),
             }
-            .serve_with_downloading_clip(
-                &headers,
-                !download && is_uncached_debrid(&media),
-            )
+            .serve_with_downloading_clip(&headers, !download)
             .await?
         } else {
             descriptor
@@ -2186,10 +2195,7 @@ async fn videos_stream_inner(
                 request_headers: request_headers.clone(),
                 response_headers: response_headers.clone(),
             }
-            .serve_with_downloading_clip(
-                &headers,
-                !download && is_uncached_debrid(&media),
-            )
+            .serve_with_downloading_clip(&headers, !download)
             .await?
         } else {
             descriptor

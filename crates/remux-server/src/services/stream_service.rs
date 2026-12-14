@@ -1292,11 +1292,7 @@ impl StreamService {
                 sel.restrict_resolution,
                 sel.specific_requested,
             );
-            let allow_short_placeholder = sel.specific_requested
-                && stream
-                    .stream_info
-                    .as_ref()
-                    .is_some_and(|si| si.is_uncached_debrid());
+            let allow_downloading_clip = sel.specific_requested;
             let probed = probe_stream(
                 &stream,
                 url_opt,
@@ -1306,7 +1302,7 @@ impl StreamService {
                 max_retries,
                 pool,
                 restrict_resolution,
-                allow_short_placeholder,
+                allow_downloading_clip,
                 port,
                 &self
                     .ctx

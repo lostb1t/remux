@@ -1457,7 +1457,7 @@ pub(crate) async fn probe_stream(
     max_retries: usize,
     probe_pool: &[db::Media],
     restrict_resolution: bool,
-    allow_short_placeholder: bool,
+    allow_downloading_clip: bool,
     port: u16,
     db: &sqlx::SqlitePool,
     store: &remux_utils::Store,
@@ -1519,7 +1519,7 @@ pub(crate) async fn probe_stream(
         max_retries,
         probe_pool,
         restrict_resolution,
-        allow_short_placeholder,
+        allow_downloading_clip,
         port,
         db,
         move |url, headers| {
@@ -1723,7 +1723,7 @@ async fn probe_with_fallback_options<F>(
     max_retries: usize,
     probe_pool: &[db::Media],
     restrict_resolution: bool,
-    allow_short_placeholder: bool,
+    allow_downloading_clip: bool,
     port: u16,
     db: &sqlx::SqlitePool,
     probe_fn: F,
@@ -1825,15 +1825,27 @@ where
                             .unwrap_or(0),
                     };
                     if probed_ticks < threshold_ticks {
-                        if !is_retry
-                            && allow_short_placeholder
+                        let is_downloading_clip = !is_retry
+                            && allow_downloading_clip
                             && has_playable_stream(&probed)
-                        {
+                            && match stream
+                                .stream_info
+                                .as_ref()
+                                .map(|si| &si.descriptor)
+                            {
+                                Some(descriptor) => {
+                                    descriptor
+                                        .resolves_to_downloading_clip()
+                                        .await
+                                }
+                                None => false,
+                            };
+                        if is_downloading_clip {
                             info!(
                                 id = %stream.id,
                                 url = %redact_url(&url),
                                 probed_ticks,
-                                "uncached stream served a short caching clip; playing without persisting probe data"
+                                "specifically requested stream resolved to downloading.mp4; playing without persisting probe data"
                             );
                             is_placeholder = true;
                         } else {
@@ -2940,9 +2952,24 @@ mod probe_tests {
     }
 
     #[tokio::test]
-    async fn uncached_short_placeholder_succeeds_without_persisting_probe_data() {
+    async fn downloading_clip_placeholder_succeeds_even_when_marked_cached() {
+        let server = httpmock::MockServer::start();
+        server.mock(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path("/playback/evicted");
+            then.status(307)
+                .header("Location", "/static/downloading.mp4");
+        });
+        server.mock(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path("/static/downloading.mp4");
+            then.status(200)
+                .body("caching clip");
+        });
+
         let db = test_db().await;
-        let mut primary = http_media("http://uncached.example.com");
+        let url = server.url("/playback/evicted");
+        let mut primary = http_media(&url);
         primary.kind = db::MediaKind::Stream;
         primary.runtime = Some(7200);
         if let Some(si) = primary
@@ -2950,7 +2977,7 @@ mod probe_tests {
             .as_mut()
         {
             si.service_id = Some("realdebrid".to_string());
-            si.service_cached = Some(false);
+            si.service_cached = Some(true);
         }
         primary
             .save(&db)
@@ -2970,7 +2997,7 @@ mod probe_tests {
         let all = vec![primary.clone()];
         let (probed, effective, is_placeholder) = probe_with_fallback_options(
             primary.clone(),
-            Some("http://uncached.example.com".to_string()),
+            Some(url.clone()),
             10,
             false,
             0,
@@ -2979,7 +3006,7 @@ mod probe_tests {
             true,
             3000,
             &db,
-            queued_probe(vec![Ok((short_clip, Default::default()))]),
+            queued_probe(vec![Ok((short_clip.clone(), Default::default()))]),
         )
         .await
         .unwrap();
@@ -2996,6 +3023,82 @@ mod probe_tests {
                 .probe_data
                 .is_none(),
             "short caching clip must not be persisted into probe_data"
+        );
+
+        let rejected = probe_with_fallback_options(
+            primary.clone(),
+            Some(url),
+            10,
+            false,
+            0,
+            &all,
+            false,
+            false,
+            3000,
+            &db,
+            queued_probe(vec![Ok((short_clip, Default::default()))]),
+        )
+        .await;
+        assert!(
+            rejected.is_err(),
+            "auto-play (allow_downloading_clip = false) must still reject downloading.mp4"
+        );
+    }
+
+    #[tokio::test]
+    async fn non_downloading_short_clip_is_rejected_even_when_specifically_requested() {
+        let server = httpmock::MockServer::start();
+        server.mock(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path("/playback/error");
+            then.status(307)
+                .header("Location", "/static/500.mp4");
+        });
+        server.mock(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path("/static/500.mp4");
+            then.status(200)
+                .body("error clip");
+        });
+
+        let db = test_db().await;
+        let url = server.url("/playback/error");
+        let mut primary = http_media(&url);
+        primary.kind = db::MediaKind::Stream;
+        primary.runtime = Some(7200);
+        primary
+            .save(&db)
+            .await
+            .unwrap();
+
+        let short_clip = api::MediaSourceInfo {
+            run_time_ticks: Some(15_i64 * 10_000_000),
+            media_streams: vec![api::MediaStream {
+                type_: api::MediaStreamType::Video,
+                codec: Some("h264".to_string()),
+                index: 0,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let all = vec![primary.clone()];
+        let rejected = probe_with_fallback_options(
+            primary,
+            Some(url),
+            10,
+            false,
+            0,
+            &all,
+            false,
+            true,
+            3000,
+            &db,
+            queued_probe(vec![Ok((short_clip, Default::default()))]),
+        )
+        .await;
+        assert!(
+            rejected.is_err(),
+            "non-downloading short clip (500.mp4) must be rejected even when specifically requested"
         );
     }
 
