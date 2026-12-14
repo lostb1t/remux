@@ -832,7 +832,20 @@ const MAX_STALLED_RETRIES: u32 = 3;
 const MAX_TOTAL_RECONNECTS: u32 = 12;
 const INITIAL_RECONNECT_BACKOFF: std::time::Duration =
     std::time::Duration::from_millis(250);
-const DEFAULT_STALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn stall_timeout_for(
+    cfg: &crate::api::ServerConfiguration,
+    is_p2p: bool,
+) -> std::time::Duration {
+    let secs = if is_p2p {
+        cfg.probe_timeout_p2p_secs
+            .unwrap_or(60)
+    } else {
+        cfg.probe_timeout_secs
+            .unwrap_or(20)
+    };
+    std::time::Duration::from_secs(secs.max(1) as u64)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ContentRange {
@@ -1180,6 +1193,7 @@ fn resumable_upstream_stream(
 }
 
 impl HttpSource {
+    #[cfg(test)]
     async fn serve_inner(
         &self,
         headers: &HeaderMap,
@@ -1189,7 +1203,7 @@ impl HttpSource {
             headers,
             bound_finite_ranges,
             INITIAL_RECONNECT_BACKOFF,
-            DEFAULT_STALL_TIMEOUT,
+            stall_timeout_for(&Default::default(), false),
         )
         .await
     }
@@ -1508,9 +1522,21 @@ fn parse_open_or_finite_range(range: &str) -> Option<(u64, Option<u64>)> {
 
 #[async_trait]
 impl StreamSource for HttpSource {
-    async fn serve(&self, _state: &AppState, headers: &HeaderMap) -> Result<Response> {
-        self.serve_inner(headers, false)
-            .await
+    async fn serve(&self, state: &AppState, headers: &HeaderMap) -> Result<Response> {
+        let cfg = crate::db::Settings::get_config_or_default(
+            &state
+                .ctx
+                .db,
+        )
+        .await;
+        let stall_timeout = stall_timeout_for(&cfg, false);
+        self.serve_inner_with_options(
+            headers,
+            false,
+            INITIAL_RECONNECT_BACKOFF,
+            stall_timeout,
+        )
+        .await
     }
 }
 
@@ -1592,12 +1618,24 @@ impl StreamSource for TorrentSource {
             .await
             .context_bad_request("failed to resolve torrent")?;
 
+        let cfg = crate::db::Settings::get_config_or_default(
+            &state
+                .ctx
+                .db,
+        )
+        .await;
+        let stall_timeout = stall_timeout_for(&cfg, true);
         let response = HttpSource {
             url: resolved,
             request_headers: Default::default(),
             response_headers: Default::default(),
         }
-        .serve_inner(headers, true)
+        .serve_inner_with_options(
+            headers,
+            true,
+            INITIAL_RECONNECT_BACKOFF,
+            stall_timeout,
+        )
         .await?;
         let (parts, body) = response.into_parts();
         let stream = async_stream::stream! {
@@ -1691,9 +1729,9 @@ pub fn mime_from_path(path: &std::path::Path) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::{
-        ContentRange, DEFAULT_STALL_TIMEOUT, HttpSource, RangeRequest,
-        STREAM_PROXY_CLIENT, StreamDescriptor, StreamInfo, TrackerUrl, is_tracker_url,
-        mime_from_path, parse_content_range, resolve_range,
+        ContentRange, HttpSource, RangeRequest, STREAM_PROXY_CLIENT, StreamDescriptor,
+        StreamInfo, StreamSource, TrackerUrl, is_tracker_url, mime_from_path,
+        parse_content_range, resolve_range, stall_timeout_for,
     };
     use axum::response::Response;
     use std::path::Path;
@@ -2575,7 +2613,7 @@ mod tests {
                 &http::HeaderMap::new(),
                 false,
                 std::time::Duration::ZERO,
-                DEFAULT_STALL_TIMEOUT,
+                stall_timeout_for(&Default::default(), false),
             )
             .await
             .unwrap();
@@ -2648,7 +2686,7 @@ mod tests {
                     &http::HeaderMap::new(),
                     false,
                     std::time::Duration::ZERO,
-                    DEFAULT_STALL_TIMEOUT,
+                    stall_timeout_for(&Default::default(), false),
                 )
                 .await
                 .unwrap();
@@ -2713,7 +2751,7 @@ mod tests {
                     &http::HeaderMap::new(),
                     false,
                     std::time::Duration::ZERO,
-                    DEFAULT_STALL_TIMEOUT,
+                    stall_timeout_for(&Default::default(), false),
                 )
                 .await
                 .unwrap();
@@ -2891,6 +2929,158 @@ mod tests {
         let body = axum::body::to_bytes(response.into_body(), 32_768)
             .await
             .unwrap();
+        server_task
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), expected.as_slice());
+    }
+
+    #[test]
+    fn stall_timeout_uses_probe_timeouts_for_http_and_p2p() {
+        let default_cfg = crate::api::ServerConfiguration::default();
+        assert_eq!(
+            stall_timeout_for(&default_cfg, false),
+            std::time::Duration::from_secs(20)
+        );
+        assert_eq!(
+            stall_timeout_for(&default_cfg, true),
+            std::time::Duration::from_secs(60)
+        );
+
+        let custom_cfg = crate::api::ServerConfiguration {
+            probe_timeout_secs: Some(12),
+            probe_timeout_p2p_secs: Some(90),
+            ..Default::default()
+        };
+        assert_eq!(
+            stall_timeout_for(&custom_cfg, false),
+            std::time::Duration::from_secs(12)
+        );
+        assert_eq!(
+            stall_timeout_for(&custom_cfg, true),
+            std::time::Duration::from_secs(90)
+        );
+
+        let clamped_cfg = crate::api::ServerConfiguration {
+            probe_timeout_secs: Some(0),
+            probe_timeout_p2p_secs: Some(-5),
+            ..Default::default()
+        };
+        assert_eq!(
+            stall_timeout_for(&clamped_cfg, false),
+            std::time::Duration::from_secs(1)
+        );
+        assert_eq!(
+            stall_timeout_for(&clamped_cfg, true),
+            std::time::Duration::from_secs(1)
+        );
+    }
+
+    #[tokio::test]
+    async fn http_source_serve_honors_configured_probe_timeout_secs() {
+        use tokio::io::AsyncWriteExt;
+
+        let (_server, guard, _token) =
+            crate::integration_test::authenticated_server().await;
+        let state = crate::AppState {
+            ctx: guard
+                .0
+                .clone(),
+            tasks: crate::tasks::TaskService::new(
+                guard
+                    .0
+                    .clone(),
+            )
+            .await
+            .unwrap(),
+        };
+        let mut cfg = crate::db::Settings::get_config_or_default(
+            &state
+                .ctx
+                .db,
+        )
+        .await;
+        cfg.probe_timeout_secs = Some(1);
+        crate::db::Settings::set_config(
+            &state
+                .ctx
+                .db,
+            &cfg,
+        )
+        .await
+        .unwrap();
+
+        let payload: Vec<u8> = (0..16_384)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let expected = payload.clone();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let addr = listener
+            .local_addr()
+            .unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let (mut s1, _) = listener
+                .accept()
+                .await
+                .unwrap();
+            let _ = read_http_request_headers(&mut s1).await;
+            s1.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 16384\r\nAccept-Ranges: bytes\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            s1.write_all(&payload[..4096])
+                .await
+                .unwrap();
+            s1.flush()
+                .await
+                .unwrap();
+            let _stalled = s1;
+
+            let (mut s2, _) = listener
+                .accept()
+                .await
+                .unwrap();
+            let req2 = read_http_request_headers(&mut s2)
+                .await
+                .to_ascii_lowercase();
+            assert!(req2.contains("range: bytes=4096-16383"));
+            s2.write_all(
+                b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4096-16383/16384\r\nContent-Length: 12288\r\nAccept-Ranges: bytes\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            s2.write_all(&payload[4096..])
+                .await
+                .unwrap();
+            s2.flush()
+                .await
+                .unwrap();
+        });
+
+        let source = HttpSource {
+            url: format!("http://{addr}/cfg-stall.mkv"),
+            request_headers: Default::default(),
+            response_headers: Default::default(),
+        };
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            source.serve(&state, &http::HeaderMap::new()),
+        )
+        .await
+        .expect("HttpSource::serve should not hang")
+        .unwrap();
+        let body = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            axum::body::to_bytes(response.into_body(), 32_768),
+        )
+        .await
+        .expect("configured 1s probe_timeout_secs should trigger stall-reconnect well within 5s")
+        .unwrap();
         server_task
             .await
             .unwrap();
