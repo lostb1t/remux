@@ -94,6 +94,46 @@ fn tag(module: &str) -> &str {
         .unwrap_or(module)
 }
 
+/// OpenAPI 3.0 has no boolean schemas, but schemars emits `true` for "any
+/// value" (e.g. `serde_json::Value`). Rewrite them as `{}` / `{"not": {}}`.
+fn fix_boolean_schemas(v: &mut Value) {
+    fn schema(v: &mut Value) {
+        match v {
+            Value::Bool(true) => *v = json!({}),
+            Value::Bool(false) => *v = json!({ "not": {} }),
+            other => fix_boolean_schemas(other),
+        }
+    }
+    match v {
+        Value::Object(map) => {
+            for (key, val) in map.iter_mut() {
+                match key.as_str() {
+                    "schema" | "items" => schema(val),
+                    "allOf" | "anyOf" | "oneOf" => {
+                        if let Value::Array(items) = val {
+                            items
+                                .iter_mut()
+                                .for_each(schema);
+                        }
+                    }
+                    "properties" | "schemas" => {
+                        if let Value::Object(props) = val {
+                            props
+                                .values_mut()
+                                .for_each(schema);
+                        }
+                    }
+                    _ => fix_boolean_schemas(val),
+                }
+            }
+        }
+        Value::Array(items) => items
+            .iter_mut()
+            .for_each(fix_boolean_schemas),
+        _ => {}
+    }
+}
+
 pub fn build_spec(version: &str) -> Value {
     let mut docs: Vec<&RouteDoc> = inventory::iter::<RouteDoc>
         .into_iter()
@@ -101,11 +141,12 @@ pub fn build_spec(version: &str) -> Value {
     docs.sort_by_key(|d| (d.path, d.handler));
 
     let mut generator = schemars::generate::SchemaSettings::openapi3().into_generator();
+    let mut operation_ids = std::collections::HashSet::new();
     let mut paths: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
     for doc in docs {
         let (path, params) = template(doc.path);
         let item = paths
-            .entry(path)
+            .entry(path.clone())
             .or_default();
         for method in doc.methods {
             let method = method.to_ascii_lowercase();
@@ -114,12 +155,28 @@ pub fn build_spec(version: &str) -> Value {
                 .lines()
                 .next()
                 .unwrap_or_default();
+            // A handler registered on several paths or methods would repeat
+            // its name; operationId must be unique across the document.
+            let mut operation_id = if doc
+                .methods
+                .len()
+                > 1
+            {
+                format!("{}_{}", doc.handler, method)
+            } else {
+                doc.handler
+                    .to_string()
+            };
+            if !operation_ids.insert(operation_id.clone()) {
+                let suffix: String = path
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                    .collect();
+                operation_id = format!("{operation_id}{suffix}");
+                operation_ids.insert(operation_id.clone());
+            }
             let mut op = json!({
-                "operationId": if doc.methods.len() > 1 {
-                    format!("{}_{}", doc.handler, method)
-                } else {
-                    doc.handler.to_string()
-                },
+                "operationId": operation_id,
                 "tags": [tag(doc.module)],
                 "parameters": params.iter().map(|p| json!({
                     "name": p, "in": "path", "required": true,
@@ -156,7 +213,7 @@ pub fn build_spec(version: &str) -> Value {
         }
     }
 
-    json!({
+    let mut spec = json!({
         "openapi": "3.0.3",
         "info": {
             "title": "Remux API",
@@ -174,7 +231,9 @@ pub fn build_spec(version: &str) -> Value {
             },
         },
         "security": [{ "MediaBrowser": [] }],
-    })
+    });
+    fix_boolean_schemas(&mut spec);
+    spec
 }
 
 /// The generated OpenAPI document.
@@ -189,6 +248,50 @@ pub async fn openapi_json() -> impl axum::response::IntoResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `OPENAPI_DUMP=/tmp/openapi.json cargo test -p remux-server --lib dump_spec`
+    /// writes the spec to disk so it can be fed to an external validator.
+    #[test]
+    fn dump_spec() {
+        if let Ok(path) = std::env::var("OPENAPI_DUMP") {
+            std::fs::write(
+                path,
+                serde_json::to_vec_pretty(&build_spec("test")).unwrap(),
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn boolean_schemas_are_rewritten() {
+        let mut v = json!({ "a": { "schema": true, "properties": { "x": true, "y": { "type": "string" } } } });
+        fix_boolean_schemas(&mut v);
+        assert_eq!(v["a"]["schema"], json!({}));
+        assert_eq!(v["a"]["properties"]["x"], json!({}));
+        assert_eq!(v["a"]["properties"]["y"]["type"], "string");
+    }
+
+    #[test]
+    fn operation_ids_are_unique() {
+        let spec = build_spec("test");
+        let mut seen = std::collections::HashSet::new();
+        for item in spec["paths"]
+            .as_object()
+            .unwrap()
+            .values()
+        {
+            for op in item
+                .as_object()
+                .unwrap()
+                .values()
+            {
+                let id = op["operationId"]
+                    .as_str()
+                    .unwrap();
+                assert!(seen.insert(id.to_string()), "duplicate operationId {id}");
+            }
+        }
+    }
 
     #[test]
     fn templates_axum_paths() {
