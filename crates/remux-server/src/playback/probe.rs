@@ -1643,6 +1643,30 @@ pub(crate) fn is_rejected_master_playlist(error: &axum_anyhow::ApiError) -> bool
         })
 }
 
+/// Whether a short HLS stream is a recording still in progress (see
+/// `playback::recording`): short only because it is still being recorded, not
+/// an error clip. The playlist is only fetched for a short HLS probe.
+async fn is_recording_in_progress(
+    stream: &db::Media,
+    probed: &api::MediaSourceInfo,
+) -> bool {
+    let is_hls = probed
+        .container
+        .as_ref()
+        .is_some_and(|c| c.is_hls_input());
+    let Some(descriptor) = stream
+        .stream_info
+        .as_ref()
+        .map(|si| &si.descriptor)
+        .filter(|d| crate::playback::recording::may_be_recording(d, is_hls))
+    else {
+        return false;
+    };
+    crate::playback::recording::fetch(descriptor)
+        .await
+        .is_ok_and(|playlist| playlist.is_growing())
+}
+
 /// Probe a stream URL, retrying with the next matching candidate on failure.
 ///
 /// Returns a 500 error if all candidates fail to probe.
@@ -1767,7 +1791,9 @@ where
                             .to_ticks(TickUnit::Minutes)
                             .unwrap_or(0),
                     };
-                    if probed_ticks < threshold_ticks {
+                    if probed_ticks < threshold_ticks
+                        && !is_recording_in_progress(&stream, &probed).await
+                    {
                         warn!(
                             id = %stream.id,
                             url = %redact_url(&url),
