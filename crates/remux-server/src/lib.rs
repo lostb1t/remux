@@ -31,6 +31,7 @@ mod analytics;
 pub mod api;
 mod common;
 pub mod jellyfin_client;
+pub mod openapi;
 pub use common::stable_media_uuid;
 pub mod alloc_stats;
 pub mod db;

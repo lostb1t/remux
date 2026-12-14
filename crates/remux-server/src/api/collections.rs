@@ -31,7 +31,7 @@ pub struct CreateCollectionQuery {
     pub is_locked: Option<bool>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(schemars::JsonSchema, Debug, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct CollectionCreationResult {
     pub id: Uuid,
@@ -356,7 +356,7 @@ pub async fn move_collection_item(
 // POST /remux/collections/{id}/importcatalog
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Deserialize)]
 pub struct ImportCatalogBody {
     pub addon_id: Uuid,
     pub catalog_id: String,

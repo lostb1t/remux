@@ -149,6 +149,7 @@ opentelemetry_sdk = { version = "0.32.1", features = ["rt-tokio", "metrics"] }
 # own threads, never from a tokio worker.
 opentelemetry-otlp = { version = "0.32.0", default-features = false, features = ["grpc-tonic", "http-proto", "reqwest-blocking-client", "trace", "metrics"] }
 tracing-opentelemetry = "0.33.0"
+schemars = { version = "1", features = ["uuid1", "chrono04"] }
 [features]
 default = ["jemalloc"]
 jemalloc = ["tikv-jemallocator", "tikv-jemalloc-ctl"]
