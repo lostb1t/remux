@@ -2648,6 +2648,7 @@ fn spawn_progressive_ffmpeg(
 pub fn spawn_progressive_spool(
     mut params: ProgressiveTranscodeParams,
     dest: &std::path::Path,
+    progress: Option<Arc<ProgressiveProgress>>,
 ) -> Result<tokio::process::Child> {
     params.output_path = Some(dest.to_path_buf());
     if params
@@ -2656,7 +2657,7 @@ pub fn spawn_progressive_spool(
     {
         params.rw_timeout_us = Some(15_000_000);
     }
-    spawn_progressive_ffmpeg(&params, false, None)
+    spawn_progressive_ffmpeg(&params, false, progress)
 }
 
 /// Whether a spooled output that ended far short of the expected
@@ -2672,7 +2673,11 @@ pub(crate) fn spool_output_is_truncated(actual_secs: f64, expected_secs: f64) ->
     if !actual_secs.is_finite()
         || !expected_secs.is_finite()
         || expected_secs <= 0.0
-        || actual_secs < 0.0
+        // A zero (or negative) measurement is no measurement: judged as
+        // truncated it would reject a download whose duration the muxer
+        // simply did not report. A spool that wrote nothing is rejected by
+        // its size instead (see `wait_progressive_spool`).
+        || actual_secs <= 0.0
     {
         return false;
     }
@@ -2730,13 +2735,30 @@ pub async fn wait_progressive_spool(
     dest: &std::path::Path,
     expected_secs: Option<f64>,
 ) -> Result<()> {
-    let status = child
+    let status = match child
         .wait()
         .await
-        .map_err(|e| anyhow!("Failed to wait for ffmpeg: {e}"))?;
+    {
+        Ok(status) => status,
+        Err(e) => {
+            let _ = tokio::fs::remove_file(dest).await;
+            return Err(anyhow!("Failed to wait for ffmpeg: {e}"));
+        }
+    };
     if !status.success() {
         let _ = tokio::fs::remove_file(dest).await;
         anyhow::bail!("ffmpeg spool exited: {status}");
+    }
+    // An exit-0 FFmpeg that wrote nothing must not be published as a
+    // complete (empty) download.
+    if tokio::fs::metadata(dest)
+        .await
+        .map(|m| m.len())
+        .unwrap_or(0)
+        == 0
+    {
+        let _ = tokio::fs::remove_file(dest).await;
+        anyhow::bail!("ffmpeg spool wrote no bytes");
     }
     if let Some(expected) = expected_secs.filter(|s| *s > 0.0) {
         match probe_format_duration_secs(dest).await {
@@ -2744,6 +2766,12 @@ pub async fn wait_progressive_spool(
                 let _ = tokio::fs::remove_file(dest).await;
                 anyhow::bail!(
                     "ffmpeg spool truncated: expected {expected:.1}s, got {actual:.1}s"
+                );
+            }
+            Some(actual) if actual <= 0.0 => {
+                warn!(
+                    "spooled download reports no duration; not validating it: {}",
+                    dest.display()
                 );
             }
             Some(_) => {}
@@ -5825,8 +5853,11 @@ mod tests {
         assert!(spool_output_is_truncated(300.0, 360.0));
 
         // No expectation (live, unprobed) or no measurement never
-        // accuses: there is nothing to judge against.
+        // accuses: there is nothing to judge against. A zero measurement
+        // is no measurement, not a truncated file - an empty spool is
+        // rejected by its size instead.
         assert!(!spool_output_is_truncated(10.0, 0.0));
+        assert!(!spool_output_is_truncated(0.0, 100.0));
         assert!(!spool_output_is_truncated(f64::NAN, 100.0));
         assert!(!spool_output_is_truncated(10.0, f64::INFINITY));
     }

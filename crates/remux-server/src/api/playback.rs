@@ -1670,12 +1670,14 @@ fn ensure_download_spool(
     params: crate::playback::engine::ProgressiveTranscodeParams,
     temp_path: std::path::PathBuf,
     final_path: std::path::PathBuf,
+    expected_secs: Option<f64>,
+    progress: Option<std::sync::Arc<crate::playback_session::ProgressiveProgress>>,
 ) -> Result<SpoolReady> {
     let (tx, rx) = tokio::sync::watch::channel(None);
     {
         let mut spools = download_spools()
             .lock()
-            .unwrap();
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if std::fs::metadata(&final_path)
             .map(|m| m.len())
             .unwrap_or(0)
@@ -1690,39 +1692,11 @@ fn ensure_download_spool(
             ));
         }
         spools.insert(key.clone(), (temp_path.clone(), tx.clone()));
-        // The run time the finished spool must reach before it may be
-        // published as the complete download, net of an input seek
-        // (which rebases the output to zero, as the DURATION
-        // declaration does). MPEG-TS durations cannot be probed
-        // reliably, so they are not validated.
-        let expected_secs = {
-            let format = crate::playback::engine::ProgressiveFormat::for_request(
-                &params.container,
-                params
-                    .video_codec
-                    .is_copy(),
-            );
-            if format == crate::playback::engine::ProgressiveFormat::Mpegts {
-                None
-            } else {
-                params
-                    .duration_ticks
-                    .map(|ticks| {
-                        ticks.saturating_sub(
-                            params
-                                .start_time_ticks
-                                .unwrap_or(0),
-                        ) as f64
-                            / 10_000_000.0
-                    })
-                    .filter(|secs| *secs > 0.0)
-            }
-        };
         // Synchronous spawn under the lock (a process spawn, no await):
         // the entry above already makes this job the one spool for the
         // key, and a failure removes it again before propagating.
         let child = match crate::playback::engine::spawn_progressive_spool(
-            params, &temp_path,
+            params, &temp_path, progress,
         ) {
             Ok(child) => child,
             Err(e) => {
@@ -1798,6 +1772,10 @@ fn tail_download_stream(
         file: Option<tokio::fs::File>,
         failure: Option<String>,
         reported_failure: bool,
+        terminated: bool,
+        /// Reused between reads: a download is many 256 KiB chunks, and a
+        /// fresh Vec per chunk means allocating, zeroing and copying each.
+        buf: bytes::BytesMut,
         done: tokio::sync::watch::Receiver<SpoolOutcome>,
     }
     futures::stream::unfold(
@@ -1807,11 +1785,16 @@ fn tail_download_stream(
             file: None,
             failure: None,
             reported_failure: false,
+            terminated: false,
+            buf: bytes::BytesMut::new(),
             done,
         },
         |mut st| async move {
             use tokio::io::AsyncReadExt;
             loop {
+                if st.terminated {
+                    return None;
+                }
                 let outcome: SpoolOutcome = (*st
                     .done
                     .borrow())
@@ -1852,6 +1835,7 @@ fn tail_download_stream(
                                     && !st.reported_failure
                                 {
                                     st.reported_failure = true;
+                                    st.terminated = true;
                                     return Some((
                                         Err(std::io::Error::other(
                                             st.failure
@@ -1861,17 +1845,35 @@ fn tail_download_stream(
                                         st,
                                     ));
                                 }
+                                if st
+                                    .failure
+                                    .is_none()
+                                    && matches!(outcome, Some(Ok(())))
+                                {
+                                    // The job says the download is
+                                    // complete but its file cannot be
+                                    // read: an error, not a clean EOF
+                                    // a client would save as the file.
+                                    st.terminated = true;
+                                    return Some((
+                                        Err(std::io::Error::other(
+                                            "download finished but its spool file is missing",
+                                        )),
+                                        st,
+                                    ));
+                                }
                                 return None;
                             }
                         },
                     }
                 }
-                let mut buf = vec![0u8; 256 * 1024];
+                st.buf
+                    .reserve(256 * 1024);
                 match st
                     .file
                     .as_mut()
                     .unwrap()
-                    .read(&mut buf)
+                    .read_buf(&mut st.buf)
                     .await
                 {
                     Ok(0) => {
@@ -1897,11 +1899,17 @@ fn tail_download_stream(
                     }
                     Ok(n) => {
                         return Some((
-                            Ok(bytes::Bytes::copy_from_slice(&buf[..n])),
+                            Ok(st
+                                .buf
+                                .split_to(n)
+                                .freeze()),
                             st,
                         ));
                     }
-                    Err(e) => return Some((Err(e), st)),
+                    Err(e) => {
+                        st.terminated = true;
+                        return Some((Err(e), st));
+                    }
                 }
             }
         },
@@ -1949,6 +1957,11 @@ fn sweep_download_spools(dir: &std::path::Path) {
     });
 }
 
+/// Name of the download spool directory under the transcode scratch dir.
+/// `CleanTranscodeFolderTask` sweeps every other entry there as an orphaned
+/// session, so it has to know this one by name.
+pub(crate) const DOWNLOAD_SPOOL_DIR: &str = "downloads";
+
 /// Directory holding spooled download files: a `downloads` subdir of
 /// the established transcode scratch dir (`resolve_transcode_dir` —
 /// `<data_dir>/transcode_sessions` when writable, else the temp-dir
@@ -1966,7 +1979,7 @@ fn downloads_dir(state: &AppState) -> std::path::PathBuf {
             .config
             .data_dir,
     )
-    .join("downloads")
+    .join(DOWNLOAD_SPOOL_DIR)
 }
 
 /// Best-effort byte size of a progressive output: its run time times the
@@ -2005,6 +2018,24 @@ fn download_estimate_headers(
     headers
 }
 
+/// Start offset of a simple `Range: bytes=N-` request, if it names one.
+/// Suffix, multi-range and unparsable forms return `None` and are treated
+/// like no range: while a spool fills there is nothing spec-valid to answer
+/// them with, and the completed file resolves them properly afterwards.
+fn range_start_offset(headers: &headers::HeaderMap) -> Option<u64> {
+    let value = headers
+        .get(http::header::RANGE)?
+        .to_str()
+        .ok()?;
+    let (start, _) = value
+        .strip_prefix("bytes=")?
+        .split_once('-')?;
+    start
+        .trim()
+        .parse()
+        .ok()
+}
+
 /// Serve an HLS download from its spooled cache file: directly with
 /// Range/Content-Length once complete, or by tailing the temp file
 /// while the spool job is still writing it.
@@ -2013,10 +2044,22 @@ async fn serve_spooled_download(
     headers: &headers::HeaderMap,
     params: crate::playback::engine::ProgressiveTranscodeParams,
     format: &crate::playback::engine::ProgressiveFormat,
+    expected_secs: Option<f64>,
+    progress: Option<std::sync::Arc<crate::playback_session::ProgressiveProgress>>,
 ) -> Result<axum::response::Response> {
     // The exact size is only known once FFmpeg has written the spool, so a
     // still-filling download carries an estimate instead; `params` is moved
-    // into the spool job below, hence taken here.
+    // into the spool job below, hence taken here. A seek serves only the rest
+    // of the item, and the DURATION declaration nets the seek out too.
+    let remaining_ticks = params
+        .duration_ticks
+        .map(|ticks| {
+            ticks.saturating_sub(
+                params
+                    .start_time_ticks
+                    .unwrap_or(0),
+            )
+        });
     let bitrate_bps = params
         .video_bitrate
         .unwrap_or(0) as u64
@@ -2024,8 +2067,8 @@ async fn serve_spooled_download(
             .audio_bitrate
             .unwrap_or(0) as u64;
     let estimate_headers = download_estimate_headers(
-        params.duration_ticks,
-        estimated_download_size(params.duration_ticks, bitrate_bps),
+        remaining_ticks,
+        estimated_download_size(remaining_ticks, bitrate_bps),
     );
     let ext = format.extension();
     let dir = downloads_dir(state);
@@ -2045,13 +2088,53 @@ async fn serve_spooled_download(
         return serve_completed_download(state, headers, &final_path).await;
     }
     let temp_path = dir.join(format!("{key}.{ext}.part-{}", uuid::Uuid::new_v4()));
-    let (running_path, done_rx) =
-        match ensure_download_spool(key, params, temp_path, final_path.clone())? {
-            SpoolReady::Completed => {
-                return serve_completed_download(state, headers, &final_path).await;
+    let (running_path, mut done_rx) = match ensure_download_spool(
+        key,
+        params,
+        temp_path,
+        final_path.clone(),
+        expected_secs,
+        progress,
+    )? {
+        SpoolReady::Completed => {
+            return serve_completed_download(state, headers, &final_path).await;
+        }
+        SpoolReady::Running(path, rx) => (path, rx),
+    };
+    // A range can only be resolved against a file of known length. While the
+    // spool fills, a start offset is waited out (the job is already running
+    // and normally finishes in well under a minute) and then served from the
+    // completed file; answering 200 from byte 0 instead would corrupt a
+    // client that appends the body to its partial file.
+    if range_start_offset(headers).is_some_and(|start| start > 0) {
+        while done_rx
+            .borrow()
+            .is_none()
+        {
+            if done_rx
+                .changed()
+                .await
+                .is_err()
+            {
+                break;
             }
-            SpoolReady::Running(path, rx) => (path, rx),
+        }
+        let finished = matches!(&*done_rx.borrow(), Some(Ok(())))
+            && std::fs::metadata(&final_path)
+                .map(|m| m.len())
+                .unwrap_or(0)
+                > 0;
+        return if finished {
+            serve_completed_download(state, headers, &final_path).await
+        } else {
+            Ok((
+                StatusCode::SERVICE_UNAVAILABLE,
+                [(http::header::RETRY_AFTER, "10")],
+                "download is still being prepared",
+            )
+                .into_response())
         };
+    }
     let stream = tail_download_stream(running_path, Some(final_path.clone()), done_rx);
     let mut response = Response::builder()
         .status(StatusCode::OK)
@@ -2852,17 +2935,9 @@ async fn videos_stream_inner(
         start_time_ticks: q.start_time_ticks,
         // The probed run time of this source, else the item's; the
         // progressive muxer declares it upfront (see `duration_ticks`).
-        duration_ticks: media
-            .probe_data
-            .as_ref()
-            .and_then(|p| p.run_time_ticks)
-            .filter(|ticks| *ticks > 0)
-            .or_else(|| {
-                media
-                    .runtime
-                    .filter(|seconds| *seconds > 0)
-                    .map(|seconds| seconds * 10_000_000)
-            }),
+        // Reuses `runtime_ticks`, whose seconds-to-ticks conversion
+        // saturates instead of overflowing.
+        duration_ticks: Some(runtime_ticks).filter(|ticks| *ticks > 0),
         max_width: q
             .max_width
             .map(|v| v as u32),
@@ -2936,7 +3011,66 @@ async fn videos_stream_inner(
     // AAC has no usable extradata, and a finished file serves with
     // Content-Length and Range so clients can resume.
     if download && media.probes_as_hls() && !resolved_codecs.direct_play_only {
-        return serve_spooled_download(&state, &headers, params, &format).await;
+        let item_is_live = db::Media::get_by_id(
+            &state
+                .ctx
+                .db,
+            &id,
+        )
+        .await?
+        .is_some_and(|item| item.is_live());
+        if !item_is_live {
+            // Only a probed run time may reject a finished spool: the item's
+            // metadata run time is a catalogue figure that can be minutes off,
+            // and a rejected spool is deleted, so every retry would fail too.
+            // MPEG-TS durations cannot be probed reliably, so they are not
+            // validated either.
+            let expected_secs =
+                if format == crate::playback::engine::ProgressiveFormat::Mpegts {
+                    None
+                } else {
+                    media
+                        .probe_data
+                        .as_ref()
+                        .and_then(|p| p.run_time_ticks)
+                        .filter(|ticks| *ticks > 0)
+                        .map(|ticks| {
+                            (ticks
+                                .saturating_sub(
+                                    q.start_time_ticks
+                                        .unwrap_or(0),
+                                )
+                                .max(0)) as f64
+                                / 10_000_000.0
+                        })
+                        .filter(|secs| *secs > 0.0)
+                };
+            return serve_spooled_download(
+                &state,
+                &headers,
+                params,
+                &format,
+                expected_secs,
+                Some(progress.clone()),
+            )
+            .await;
+        }
+        // A live playlist never ends: a spool of it would grow forever and
+        // never publish. Keep the static branch's live handling instead -
+        // redirect when the client can open the source itself, else refuse.
+        if let Some(url) = si
+            .passthrough_hls_url()
+            .or_else(|| {
+                media
+                    .probes_as_hls()
+                    .then(|| si.client_reachable_url())
+                    .flatten()
+            })
+        {
+            return Ok(axum::response::Redirect::temporary(url).into_response());
+        }
+        return Err(anyhow!("live streams cannot be downloaded")
+            .context_bad_request("live streams cannot be downloaded"));
     }
 
     let stream =
@@ -4179,6 +4313,29 @@ mod tests {
     }
 
     #[test]
+    fn range_start_offset_reads_only_a_start_offset() {
+        use super::range_start_offset;
+
+        let mut headers: headers::HeaderMap = Default::default();
+        assert_eq!(range_start_offset(&headers), None);
+        for (value, expected) in [
+            ("bytes=0-", Some(0)),
+            ("bytes=1234-", Some(1234)),
+            ("bytes=1234-5678", Some(1234)),
+            // suffix and unparsable forms are left to the completed file
+            ("bytes=-500", None),
+            ("bytes=abc-", None),
+            ("items=0-", None),
+        ] {
+            headers.insert(
+                http::header::RANGE,
+                http::HeaderValue::from_str(value).unwrap(),
+            );
+            assert_eq!(range_start_offset(&headers), expected, "{value}");
+        }
+    }
+
+    #[test]
     fn download_estimate_headers_are_hints_from_duration_and_bitrate() {
         use super::{download_estimate_headers, estimated_download_size};
 
@@ -4357,6 +4514,8 @@ mod tests {
             params,
             temp_path.clone(),
             final_path.clone(),
+            None,
+            None,
         )
         .unwrap();
         let SpoolReady::Running(path, mut rx) = ready else {
@@ -4496,6 +4655,8 @@ mod tests {
             params,
             temp_path.clone(),
             final_path.clone(),
+            Some(60.0),
+            None,
         )
         .unwrap();
         let SpoolReady::Running(path, mut rx) = ready else {
