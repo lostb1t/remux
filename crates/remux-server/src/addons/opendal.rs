@@ -1671,12 +1671,14 @@ async fn scan_addon(
             if SKIP_STEMS
                 .iter()
                 .any(|s| stem.eq_ignore_ascii_case(s))
-                || SKIP_SUFFIXES.iter().any(|s| {
-                    stem.len() >= s.len()
-                        && stem
-                            .get(stem.len() - s.len()..)
-                            .is_some_and(|tail| tail.eq_ignore_ascii_case(s))
-                })
+                || SKIP_SUFFIXES
+                    .iter()
+                    .any(|s| {
+                        stem.len() >= s.len()
+                            && stem
+                                .get(stem.len() - s.len()..)
+                                .is_some_and(|tail| tail.eq_ignore_ascii_case(s))
+                    })
             {
                 debug!(path, "opendal: skipping extra file by filename");
                 continue;
