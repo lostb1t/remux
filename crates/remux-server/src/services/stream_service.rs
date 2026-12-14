@@ -1139,6 +1139,7 @@ impl StreamService {
             limits.max_retries,
             pool,
             restrict_resolution,
+            false,
             port,
             &self
                 .ctx
@@ -1291,6 +1292,11 @@ impl StreamService {
                 sel.restrict_resolution,
                 sel.specific_requested,
             );
+            let allow_short_placeholder = sel.specific_requested
+                && stream
+                    .stream_info
+                    .as_ref()
+                    .is_some_and(|si| si.is_uncached_debrid());
             let probed = probe_stream(
                 &stream,
                 url_opt,
@@ -1300,6 +1306,7 @@ impl StreamService {
                 max_retries,
                 pool,
                 restrict_resolution,
+                allow_short_placeholder,
                 port,
                 &self
                     .ctx
@@ -1436,8 +1443,8 @@ impl StreamService {
             let item_runtime = item
                 .as_ref()
                 .and_then(|it| it.runtime);
-            if outcome == ProbeOutcome::Cached {
-                debug!(id = %effective_stream.id, "remuxdb: skipping (cached probe or filename guess)");
+            if matches!(outcome, ProbeOutcome::Cached | ProbeOutcome::Placeholder) {
+                debug!(id = %effective_stream.id, "remuxdb: skipping (cached probe, filename guess, or placeholder)");
             } else if !remuxdb_enabled {
                 debug!(id = %effective_stream.id, "remuxdb: skipping (disabled)");
             } else if !is_remuxdb_kind {

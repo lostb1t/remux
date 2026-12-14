@@ -704,9 +704,20 @@ async fn items_playbackinfo_inner(
             service
                 .load(media, ranking, ranking_prefs)
                 .await?;
-            service
+            match service
                 .probe_candidates(ranking, ranking_prefs)
                 .await
+            {
+                Ok(probed) => Ok(probed),
+                Err(err) if !is_live => {
+                    warn!(%id, error = %err, "VOD stream probe failed; returning no-streams placeholder");
+                    Ok(crate::services::stream_service::ProbedStreams {
+                        results: Vec::new(),
+                        specific_requested: false,
+                    })
+                }
+                Err(err) => Err(err),
+            }
         },
         async {
             // `id` is the top-level Movie/Episode UUID even when the request
@@ -1551,19 +1562,7 @@ fn is_uncached_debrid(source: &db::Media) -> bool {
     source
         .stream_info
         .as_ref()
-        .is_some_and(|si| {
-            !si.descriptor
-                .is_local()
-                && !matches!(
-                    si.descriptor,
-                    crate::stream::StreamDescriptor::Opendal { .. }
-                )
-                && si.service_cached != Some(true)
-                && (si.service_cached == Some(false)
-                    || si
-                        .service_id
-                        .is_some())
-        })
+        .is_some_and(crate::stream::StreamInfo::is_uncached_debrid)
 }
 
 #[get("/videos/no-streams")]
@@ -2036,6 +2035,22 @@ async fn videos_stream_inner(
                 .context_not_found("addon does not support streams")?
                 .serve_stream(&descriptor, &headers)
                 .await?
+        } else if let crate::stream::StreamDescriptor::Http {
+            url,
+            request_headers,
+            response_headers,
+        } = descriptor
+        {
+            crate::stream::HttpSource {
+                url: url.clone(),
+                request_headers: request_headers.clone(),
+                response_headers: response_headers.clone(),
+            }
+            .serve_with_downloading_clip(
+                &headers,
+                !download && is_uncached_debrid(&media),
+            )
+            .await?
         } else {
             descriptor
                 .clone()
@@ -2160,6 +2175,22 @@ async fn videos_stream_inner(
                 .context_not_found("addon does not support streams")?
                 .serve_stream(&descriptor, &headers)
                 .await?
+        } else if let crate::stream::StreamDescriptor::Http {
+            url,
+            request_headers,
+            response_headers,
+        } = descriptor
+        {
+            crate::stream::HttpSource {
+                url: url.clone(),
+                request_headers: request_headers.clone(),
+                response_headers: response_headers.clone(),
+            }
+            .serve_with_downloading_clip(
+                &headers,
+                !download && is_uncached_debrid(&media),
+            )
+            .await?
         } else {
             descriptor
                 .clone()
@@ -7583,5 +7614,68 @@ mod tests {
             .assert_status(StatusCode::PARTIAL_CONTENT);
 
         let _ = tokio::fs::remove_file(fixture).await;
+    }
+
+    #[tokio::test]
+    async fn uncached_stream_probe_failure_returns_ok_with_placeholder_instead_of_500()
+    {
+        let upstream = httpmock::MockServer::start();
+        upstream.mock(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path("/uncached.mkv");
+            then.status(503)
+                .body("not cached yet");
+        });
+
+        let (server, guard, token) = authenticated_server().await;
+        let auth = auth_header_with_token(&token);
+        let ctx = &guard.0;
+        let now = chrono::Utc::now().naive_utc();
+
+        let movie = crate::integration_test::seed_movie(ctx).await;
+        sqlx::query("UPDATE media SET streams_refreshed_at = ? WHERE id = ?")
+            .bind(now)
+            .bind(movie.id)
+            .execute(&ctx.db)
+            .await
+            .unwrap();
+
+        let mut source = crate::db::Media {
+            title: "TestMovie.2026.1080p.WEB.mkv".to_string(),
+            kind: crate::db::MediaKind::Stream,
+            parent_id: Some(movie.id),
+            idx: Some(0),
+            stream_info: Some(crate::stream::StreamInfo {
+                descriptor: crate::stream::StreamDescriptor::http(
+                    upstream.url("/uncached.mkv"),
+                ),
+                filename: Some("TestMovie.2026.1080p.WEB.mkv".to_string()),
+                service_id: Some("realdebrid".to_string()),
+                service_cached: Some(false),
+                ..Default::default()
+            }),
+            created_at: now,
+            updated_at: now,
+            ..Default::default()
+        };
+        source
+            .save(&ctx.db)
+            .await
+            .unwrap();
+
+        let resp = server
+            .post(&format!("/items/{}/playbackinfo", movie.id))
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth).unwrap(),
+            )
+            .json(&json!({ "MediaSourceId": source.id.simple().to_string() }))
+            .await;
+        resp.assert_status_ok();
+        let body: serde_json::Value = resp.json();
+        assert_eq!(
+            body["MediaSources"][0]["Name"].as_str(),
+            Some("No streams found")
+        );
     }
 }

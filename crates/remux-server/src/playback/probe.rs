@@ -1442,6 +1442,9 @@ fn reuses_cached_probe(
 pub(crate) enum ProbeOutcome {
     Cached,
     Probed,
+    /// Explicitly selected uncached stream served a short "downloading" clip.
+    /// Must not be persisted to SQLite `probe_data` or submitted to RemuxDB.
+    Placeholder,
 }
 
 /// Resolve probe data for a single source: cache hit → skip → live probe with fallback.
@@ -1454,6 +1457,7 @@ pub(crate) async fn probe_stream(
     max_retries: usize,
     probe_pool: &[db::Media],
     restrict_resolution: bool,
+    allow_short_placeholder: bool,
     port: u16,
     db: &sqlx::SqlitePool,
     store: &remux_utils::Store,
@@ -1507,7 +1511,7 @@ pub(crate) async fn probe_stream(
             debug!(id = %stream.id, "probe cache stale, filename-guess only or of another file, re-probing");
         }
     }
-    let result = probe_with_fallback(
+    let result = probe_with_fallback_options(
         stream.clone(),
         url_opt,
         timeout_secs,
@@ -1515,6 +1519,7 @@ pub(crate) async fn probe_stream(
         max_retries,
         probe_pool,
         restrict_resolution,
+        allow_short_placeholder,
         port,
         db,
         move |url, headers| {
@@ -1527,7 +1532,8 @@ pub(crate) async fn probe_stream(
     )
     .await;
 
-    if let Ok((probed, effective)) = &result
+    if let Ok((probed, effective, is_placeholder)) = &result
+        && !is_placeholder
         && effective
             .stream_info
             .as_ref()
@@ -1542,7 +1548,8 @@ pub(crate) async fn probe_stream(
         store.save(mismatched_probe_key(effective), (), MISMATCHED_PROBE_TTL);
     }
     match result {
-        Ok((info, effective)) => Ok((info, effective, ProbeOutcome::Probed)),
+        Ok((info, effective, true)) => Ok((info, effective, ProbeOutcome::Placeholder)),
+        Ok((info, effective, false)) => Ok((info, effective, ProbeOutcome::Probed)),
         Err(error) if can_fallback_to_stale => {
             warn!(
                 id = %stream.id,
@@ -1580,6 +1587,14 @@ fn select_candidates(
         .iter()
         .filter(|c| {
             if c.id == primary.id {
+                return false;
+            }
+            // Never trigger downloads on confirmed uncached debrid siblings during automatic fallback
+            // (unknown cache state `None` remains eligible so non-reporting addons still failover).
+            if c.stream_info
+                .as_ref()
+                .is_some_and(|si| si.service_cached == Some(false))
+            {
                 return false;
             }
             let c_p2p = c
@@ -1660,6 +1675,7 @@ fn has_playable_stream(probed: &api::MediaSourceInfo) -> bool {
             .is_some()
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 async fn probe_with_fallback<F>(
     primary: db::Media,
     primary_url: Option<String>,
@@ -1672,6 +1688,46 @@ async fn probe_with_fallback<F>(
     db: &sqlx::SqlitePool,
     probe_fn: F,
 ) -> axum_anyhow::ApiResult<(api::MediaSourceInfo, db::Media)>
+where
+    F: Fn(
+            String,
+            Option<String>,
+        )
+            -> anyhow::Result<(api::MediaSourceInfo, remux_sdks::remux::MediaSegments)>
+        + Clone
+        + Send
+        + 'static,
+{
+    let (info, stream, _) = probe_with_fallback_options(
+        primary,
+        primary_url,
+        timeout_secs,
+        auto_next_stream,
+        max_retries,
+        probe_pool,
+        restrict_resolution,
+        false,
+        port,
+        db,
+        probe_fn,
+    )
+    .await?;
+    Ok((info, stream))
+}
+
+async fn probe_with_fallback_options<F>(
+    primary: db::Media,
+    primary_url: Option<String>,
+    timeout_secs: u64,
+    auto_next_stream: bool,
+    max_retries: usize,
+    probe_pool: &[db::Media],
+    restrict_resolution: bool,
+    allow_short_placeholder: bool,
+    port: u16,
+    db: &sqlx::SqlitePool,
+    probe_fn: F,
+) -> axum_anyhow::ApiResult<(api::MediaSourceInfo, db::Media, bool)>
 where
     F: Fn(
             String,
@@ -1749,6 +1805,7 @@ where
                 // placeholder videos, not real content. Skip for audio-only
                 // streams since short songs are legitimate, and for trailers,
                 // which are short by nature.
+                let mut is_placeholder = false;
                 if stream.kind != db::MediaKind::Trailer
                     && probed
                         .video_stream()
@@ -1768,15 +1825,28 @@ where
                             .unwrap_or(0),
                     };
                     if probed_ticks < threshold_ticks {
-                        warn!(
-                            id = %stream.id,
-                            url = %redact_url(&url),
-                            probed_ticks,
-                            threshold_ticks,
-                            known_runtime_secs = ?stream.runtime,
-                            "stream is suspiciously short, treating as probe failure"
-                        );
-                        continue;
+                        if !is_retry
+                            && allow_short_placeholder
+                            && has_playable_stream(&probed)
+                        {
+                            info!(
+                                id = %stream.id,
+                                url = %redact_url(&url),
+                                probed_ticks,
+                                "uncached stream served a short caching clip; playing without persisting probe data"
+                            );
+                            is_placeholder = true;
+                        } else {
+                            warn!(
+                                id = %stream.id,
+                                url = %redact_url(&url),
+                                probed_ticks,
+                                threshold_ticks,
+                                known_runtime_secs = ?stream.runtime,
+                                "stream is suspiciously short, treating as probe failure"
+                            );
+                            continue;
+                        }
                     }
                 }
 
@@ -1798,10 +1868,12 @@ where
                 if !segments.is_empty() {
                     probed.segments = Some(segments);
                 }
-                if let Err(e) =
-                    db::Media::save_probe_data(&db2, &stream2.id, &probed).await
-                {
-                    warn!(id = %stream2.id, error = %e, "failed to save probe data");
+                if !is_placeholder {
+                    if let Err(e) =
+                        db::Media::save_probe_data(&db2, &stream2.id, &probed).await
+                    {
+                        warn!(id = %stream2.id, error = %e, "failed to save probe data");
+                    }
                 }
                 if is_retry {
                     info!(
@@ -1810,7 +1882,7 @@ where
                         "probe succeeded on fallback stream"
                     );
                 }
-                return Ok((probed, stream));
+                return Ok((probed, stream, is_placeholder));
             }
             Ok(Ok(Err(e))) => {
                 warn!(url = %redact_url(&url), error = %e, "probe failed");
@@ -2827,6 +2899,104 @@ mod probe_tests {
         .await
         .unwrap();
         assert_eq!(effective.id, trailer_id);
+    }
+
+    #[test]
+    fn select_candidates_skips_uncached_debrid_streams() {
+        let primary = http_media("http://a.example.com");
+        let mut uncached = http_media("http://uncached.example.com");
+        if let Some(si) = uncached
+            .stream_info
+            .as_mut()
+        {
+            si.service_id = Some("realdebrid".to_string());
+            si.service_cached = Some(false);
+        }
+        let mut cached = http_media("http://cached.example.com");
+        if let Some(si) = cached
+            .stream_info
+            .as_mut()
+        {
+            si.service_id = Some("realdebrid".to_string());
+            si.service_cached = Some(true);
+        }
+        let mut unknown = http_media("http://unknown.example.com");
+        if let Some(si) = unknown
+            .stream_info
+            .as_mut()
+        {
+            si.service_id = Some("torbox".to_string());
+            si.service_cached = None;
+        }
+        let all = vec![primary.clone(), uncached, cached.clone(), unknown.clone()];
+        let result = select_candidates(&primary, &all, true, 5, false, 3000);
+        assert_eq!(
+            result
+                .iter()
+                .map(|(m, _)| m.id)
+                .collect::<Vec<_>>(),
+            vec![cached.id, unknown.id]
+        );
+    }
+
+    #[tokio::test]
+    async fn uncached_short_placeholder_succeeds_without_persisting_probe_data() {
+        let db = test_db().await;
+        let mut primary = http_media("http://uncached.example.com");
+        primary.kind = db::MediaKind::Stream;
+        primary.runtime = Some(7200);
+        if let Some(si) = primary
+            .stream_info
+            .as_mut()
+        {
+            si.service_id = Some("realdebrid".to_string());
+            si.service_cached = Some(false);
+        }
+        primary
+            .save(&db)
+            .await
+            .unwrap();
+
+        let short_clip = api::MediaSourceInfo {
+            run_time_ticks: Some(15_i64 * 10_000_000),
+            media_streams: vec![api::MediaStream {
+                type_: api::MediaStreamType::Video,
+                codec: Some("h264".to_string()),
+                index: 0,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let all = vec![primary.clone()];
+        let (probed, effective, is_placeholder) = probe_with_fallback_options(
+            primary.clone(),
+            Some("http://uncached.example.com".to_string()),
+            10,
+            false,
+            0,
+            &all,
+            false,
+            true,
+            3000,
+            &db,
+            queued_probe(vec![Ok((short_clip, Default::default()))]),
+        )
+        .await
+        .unwrap();
+
+        assert!(is_placeholder);
+        assert_eq!(effective.id, primary.id);
+        assert_eq!(probed.run_time_ticks, Some(15_i64 * 10_000_000));
+        let stored = db::Media::get_by_id(&db, &primary.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            stored
+                .probe_data
+                .is_none(),
+            "short caching clip must not be persisted into probe_data"
+        );
     }
 
     #[tokio::test]
