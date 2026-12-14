@@ -1447,38 +1447,29 @@ pub(crate) enum ProbeOutcome {
     Placeholder,
 }
 
-/// The subtitle renditions of an HLS master playlist, as extra
-/// `MediaStream`s numbered after `source`'s own streams.
+/// The subtitle renditions of an HLS master playlist: `Some` with the list a
+/// successful read returned (possibly empty), `None` when the master could
+/// not be read. The distinction matters: a successful empty read replaces old
+/// renditions, a failed one must keep them.
 ///
 /// ffprobe never reports `#EXT-X-MEDIA:TYPE=SUBTITLES` entries (they are a
 /// separate playlist, not a stream of the variant), so the master is read
-/// here. Best effort by design: an unreadable playlist, or one without
-/// renditions, leaves `source` exactly as ffprobe left it, and playback is
-/// never failed over subtitles.
+/// here. Best effort by design: playback is never failed over subtitles.
 ///
 /// The read goes through `hls_upstream::master_playlist`, which caches the
 /// parsed renditions (never a bare "already checked" marker) for ten minutes
-/// and single-flights misses. A cached hit therefore still yields the
-/// renditions a later probe needs, instead of dropping the streams a previous
-/// probe had stored.
-async fn hls_subtitle_streams(
+/// and single-flights misses.
+async fn hls_subtitle_renditions(
     source: &api::MediaSourceInfo,
     stream: &db::Media,
     store: &remux_utils::Store,
-) -> Vec<api::MediaStream> {
+) -> Option<Vec<crate::playback::hls_master::SubtitleRendition>> {
     if !source
         .container
         .as_ref()
         .is_some_and(|container| container.is_hls_input())
     {
-        return vec![];
-    }
-    if source
-        .media_streams
-        .iter()
-        .any(|s| s.delivery_method == Some(api::SubtitleDeliveryMethod::Hls))
-    {
-        return vec![];
+        return Some(vec![]);
     }
     let Some(crate::stream::StreamDescriptor::Http {
         url,
@@ -1489,35 +1480,76 @@ async fn hls_subtitle_streams(
         .as_ref()
         .map(|si| &si.descriptor)
     else {
-        return vec![];
+        return None;
     };
-    let Some(upstream) =
-        crate::playback::hls_upstream::HlsUpstream::new(url, request_headers.clone())
-    else {
-        return vec![];
-    };
-    let Some(master) =
-        crate::playback::hls_upstream::master_playlist(store, stream.id, &upstream)
-            .await
-    else {
-        return vec![];
-    };
-    let mut index = source
+    let upstream =
+        crate::playback::hls_upstream::HlsUpstream::new(url, request_headers.clone())?;
+    crate::playback::hls_upstream::master_playlist(store, stream.id, &upstream)
+        .await
+        .map(|master| master.renditions)
+}
+
+/// Replace `info`'s HLS rendition streams with `renditions`, numbered after
+/// its other streams. Returns whether anything changed, so an unchanged
+/// playlist costs no database write.
+fn apply_hls_renditions(
+    info: &mut api::MediaSourceInfo,
+    renditions: &[crate::playback::hls_master::SubtitleRendition],
+) -> bool {
+    let had = info
+        .media_streams
+        .iter()
+        .any(|s| s.delivery_method == Some(api::SubtitleDeliveryMethod::Hls));
+    info.media_streams
+        .retain(|s| s.delivery_method != Some(api::SubtitleDeliveryMethod::Hls));
+    let mut index = info
         .media_streams
         .iter()
         .map(|s| s.index)
         .max()
         .map_or(0, |index| index + 1);
-    master
-        .renditions
-        .iter()
-        .map(|rendition| {
-            let mapped =
-                crate::playback::hls_master::rendition_media_stream(index, rendition);
-            index += 1;
-            mapped
+    for rendition in renditions {
+        info.media_streams
+            .push(crate::playback::hls_master::rendition_media_stream(
+                index, rendition,
+            ));
+        index += 1;
+    }
+    had || !renditions.is_empty()
+}
+
+/// Keep the rendition streams a previous probe stored when the master cannot
+/// be read now, instead of dropping them from the saved probe data.
+fn carry_forward_hls_streams(
+    info: &mut api::MediaSourceInfo,
+    previous: Option<&api::MediaSourceInfo>,
+) -> bool {
+    let previous: Vec<api::MediaStream> = previous
+        .into_iter()
+        .flat_map(|probe| {
+            probe
+                .media_streams
+                .iter()
         })
-        .collect()
+        .filter(|s| s.delivery_method == Some(api::SubtitleDeliveryMethod::Hls))
+        .cloned()
+        .collect();
+    if previous.is_empty() {
+        return false;
+    }
+    let mut index = info
+        .media_streams
+        .iter()
+        .map(|s| s.index)
+        .max()
+        .map_or(0, |index| index + 1);
+    for mut stream in previous {
+        stream.index = index;
+        index += 1;
+        info.media_streams
+            .push(stream);
+    }
+    true
 }
 
 /// Resolve probe data for a single source: cache hit → skip → live probe with fallback.
@@ -1581,23 +1613,24 @@ pub(crate) async fn probe_stream(
                 // renditions: add them once and store them with the rest of
                 // the probe data. The response copy also carries the public
                 // provider info, which must not be written back.
-                let hls_streams = hls_subtitle_streams(&info, stream, store).await;
-                if !hls_streams.is_empty() {
-                    if let Some(mut persisted) = stream
-                        .probe_data
-                        .clone()
-                    {
-                        persisted
-                            .media_streams
-                            .extend(hls_streams.clone());
-                        if let Err(e) =
-                            db::Media::save_probe_data(db, &stream.id, &persisted).await
+                if let Some(renditions) =
+                    hls_subtitle_renditions(&info, stream, store).await
+                {
+                    let changed = apply_hls_renditions(&mut info, &renditions);
+                    if changed {
+                        if let Some(mut persisted) = stream
+                            .probe_data
+                            .clone()
                         {
-                            warn!(id = %stream.id, error = %e, "failed to save HLS subtitle renditions");
+                            apply_hls_renditions(&mut persisted, &renditions);
+                            if let Err(e) =
+                                db::Media::save_probe_data(db, &stream.id, &persisted)
+                                    .await
+                            {
+                                warn!(id = %stream.id, error = %e, "failed to save HLS subtitle renditions");
+                            }
                         }
                     }
-                    info.media_streams
-                        .extend(hls_streams);
                 }
                 return Ok((info, stream.clone(), ProbeOutcome::Cached));
             }
@@ -1645,50 +1678,24 @@ pub(crate) async fn probe_stream(
     match result {
         Ok((info, effective, true)) => Ok((info, effective, ProbeOutcome::Placeholder)),
         Ok((mut info, effective, false)) => {
-            let mut hls_streams = hls_subtitle_streams(&info, &effective, store).await;
-            if hls_streams.is_empty() {
-                // A master that could not be read (or lost its renditions)
-                // must not drop what an earlier probe stored: carry the old
-                // rendition streams forward, renumbered after this probe.
-                let previous: Vec<api::MediaStream> = effective
-                    .probe_data
-                    .as_ref()
-                    .into_iter()
-                    .flat_map(|probe| {
-                        probe
-                            .media_streams
-                            .iter()
-                    })
-                    .filter(|s| {
-                        s.delivery_method == Some(api::SubtitleDeliveryMethod::Hls)
-                    })
-                    .cloned()
-                    .collect();
-                if !previous.is_empty() {
-                    let mut index = info
-                        .media_streams
-                        .iter()
-                        .map(|s| s.index)
-                        .max()
-                        .map_or(0, |index| index + 1);
-                    hls_streams = previous
-                        .into_iter()
-                        .map(|mut s| {
-                            s.index = index;
-                            index += 1;
-                            s
-                        })
-                        .collect();
-                }
-            }
-            if !hls_streams.is_empty() {
-                info.media_streams
-                    .extend(hls_streams);
-                if let Err(e) =
+            let changed = match hls_subtitle_renditions(&info, &effective, store).await
+            {
+                // A successful read is the truth, even when it is empty: the
+                // provider dropped the renditions.
+                Some(renditions) => apply_hls_renditions(&mut info, &renditions),
+                // A failed read must not drop what an earlier probe stored.
+                None => carry_forward_hls_streams(
+                    &mut info,
+                    effective
+                        .probe_data
+                        .as_ref(),
+                ),
+            };
+            if changed
+                && let Err(e) =
                     db::Media::save_probe_data(db, &effective.id, &info).await
-                {
-                    warn!(id = %effective.id, error = %e, "failed to save HLS subtitle renditions");
-                }
+            {
+                warn!(id = %effective.id, error = %e, "failed to save HLS subtitle renditions");
             }
             Ok((info, effective, ProbeOutcome::Probed))
         }
@@ -3495,6 +3502,65 @@ mod probe_tests {
         assert!(!reuses_cached_probe(&stream, &cached, &store));
         store.save(mismatched_probe_key(&stream), (), MISMATCHED_PROBE_TTL);
         assert!(reuses_cached_probe(&stream, &cached, &store));
+    }
+
+    fn hls_stream(index: i64) -> api::MediaStream {
+        api::MediaStream {
+            type_: api::MediaStreamType::Subtitle,
+            index,
+            delivery_method: Some(api::SubtitleDeliveryMethod::Hls),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_successful_empty_master_read_replaces_old_renditions() {
+        let mut info = api::MediaSourceInfo {
+            media_streams: vec![
+                api::MediaStream {
+                    index: 0,
+                    ..Default::default()
+                },
+                hls_stream(1),
+            ],
+            ..Default::default()
+        };
+        assert!(super::apply_hls_renditions(&mut info, &[]));
+        assert!(
+            !info
+                .media_streams
+                .iter()
+                .any(|s| s.delivery_method == Some(api::SubtitleDeliveryMethod::Hls))
+        );
+        // Nothing left to change: no second database write.
+        assert!(!super::apply_hls_renditions(&mut info, &[]));
+    }
+
+    #[test]
+    fn a_failed_master_read_keeps_the_old_renditions() {
+        let mut info = api::MediaSourceInfo {
+            media_streams: vec![api::MediaStream {
+                index: 0,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let previous = api::MediaSourceInfo {
+            media_streams: vec![hls_stream(5)],
+            ..Default::default()
+        };
+        assert!(super::carry_forward_hls_streams(&mut info, Some(&previous)));
+        let carried = info
+            .media_streams
+            .iter()
+            .find(|s| s.delivery_method == Some(api::SubtitleDeliveryMethod::Hls))
+            .expect("carried rendition");
+        // Renumbered after the new probe's streams.
+        assert_eq!(carried.index, 1);
+        assert!(!super::carry_forward_hls_streams(
+            &mut api::MediaSourceInfo::default(),
+            None
+        ));
     }
 }
 

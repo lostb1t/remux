@@ -14,17 +14,31 @@
 //! every player that seeks back into the window.
 
 use anyhow::{Result, anyhow};
-use std::{collections::HashMap, future::Future, sync::LazyLock, time::Duration};
+use std::{
+    collections::HashMap,
+    future::Future,
+    net::IpAddr,
+    sync::{Arc, LazyLock},
+    time::Duration,
+};
 use uuid::Uuid;
 
-use crate::{keyed_lock::KeyedLock, playback::hls_master};
+use crate::{
+    keyed_lock::KeyedLock,
+    playback::hls_master::{self, same_origin},
+};
 
 /// A playlist is a few kilobytes; a megabyte is already generous.
 pub(crate) const PLAYLIST_MAX_BYTES: usize = 1024 * 1024;
 /// A WebVTT segment is small; 4 MB covers long cue windows.
 pub(crate) const SEGMENT_MAX_BYTES: usize = 4 * 1024 * 1024;
 /// How many upstream requests may run at once (a master fetch is one).
-const MAX_CONCURRENT_FETCHES: usize = 4;
+/// Generous enough that a burst of segment reads cannot starve the master or
+/// playlist read they depend on.
+const MAX_CONCURRENT_FETCHES: usize = 8;
+/// A request waits at most this long for a fetch slot, then fails (and is
+/// negatively cached) instead of piling up.
+const FETCH_PERMIT_TIMEOUT: Duration = Duration::from_secs(5);
 /// A master changes rarely; its renditions are re-read on this schedule.
 const MASTER_TTL: Duration = Duration::from_secs(10 * 60);
 /// A live media playlist moves with its target duration; a few seconds of
@@ -39,9 +53,16 @@ static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(3))
         .timeout(Duration::from_secs(10))
+        // Redirects are followed by hand: reqwest would copy the
+        // token-bearing URL into a Referer and replay headers across origins.
+        .redirect(reqwest::redirect::Policy::none())
+        .referer(false)
         .build()
         .expect("failed to build HLS client")
 });
+
+/// Redirect hops a playlist may take before it is refused.
+const MAX_REDIRECTS: usize = 5;
 
 /// Bounds the upstream connections a channel's burst can open.
 static FETCH_PERMITS: LazyLock<tokio::sync::Semaphore> =
@@ -50,20 +71,78 @@ static FETCH_PERMITS: LazyLock<tokio::sync::Semaphore> =
 /// One lock per cache key, so a miss is fetched once, not once per waiter.
 static CACHE_LOCKS: KeyedLock<String> = KeyedLock::new();
 
-/// Whether two URLs share scheme, host and port: the only case in which a
-/// credential meant for one may be sent to the other.
-pub(crate) fn same_origin(a: &url::Url, b: &url::Url) -> bool {
-    a.scheme() == b.scheme()
-        && a.host_str() == b.host_str()
-        && a.port_or_known_default() == b.port_or_known_default()
-}
-
 /// An upstream HLS source: the URL Remux was given, and the headers only
 /// that origin may receive.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) struct HlsUpstream {
     master: url::Url,
     request_headers: HashMap<String, String>,
+}
+
+impl std::fmt::Debug for HlsUpstream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HlsUpstream")
+            .field(
+                "master",
+                &crate::playback::probe::redact_url(
+                    self.master
+                        .as_str(),
+                ),
+            )
+            .field(
+                "request_headers",
+                &self
+                    .request_headers
+                    .len(),
+            )
+            .finish()
+    }
+}
+
+/// Whether `target` may be fetched on behalf of `source`.
+///
+/// The source's own host is always allowed (an IPTV relay is internal by
+/// design). Another host may not point at this machine or a cloud metadata
+/// endpoint: loopback, link-local (169.254.169.254), unspecified and
+/// multicast addresses are refused, as are names that only mean localhost or
+/// metadata. Private ranges stay allowed - self-hosted IPTV lives there.
+fn host_allowed(source: &url::Url, target: &url::Url) -> bool {
+    if !matches!(target.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = target.host_str() else {
+        return false;
+    };
+    if source.host_str() == Some(host) {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        // `is_internal_host` also covers private ranges, which are
+        // legitimate here; only the never-a-media-source ones are refused.
+        let never_a_media_source = match ip {
+            IpAddr::V4(v4) => {
+                v4.is_loopback()
+                    || v4.is_link_local()
+                    || v4.is_unspecified()
+                    || v4.is_multicast()
+            }
+            IpAddr::V6(v6) => {
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || v6.is_multicast()
+                    // fe80::/10
+                    || (v6.segments()[0] & 0xffc0) == 0xfe80
+                    // fc00::/7
+                    || (v6.segments()[0] & 0xfe00) == 0xfc00
+            }
+        };
+        return !crate::stream::is_internal_host(host) || !never_a_media_source;
+    }
+    let host = host.to_ascii_lowercase();
+    !host.eq_ignore_ascii_case("localhost")
+        && !host.ends_with(".localhost")
+        && host != "metadata"
+        && host != "metadata.google.internal"
 }
 
 impl HlsUpstream {
@@ -71,8 +150,9 @@ impl HlsUpstream {
         master_url: &str,
         request_headers: HashMap<String, String>,
     ) -> Option<Self> {
-        Some(Self {
-            master: url::Url::parse(master_url).ok()?,
+        let master = url::Url::parse(master_url).ok()?;
+        matches!(master.scheme(), "http" | "https").then_some(Self {
+            master,
             request_headers,
         })
     }
@@ -92,37 +172,59 @@ impl HlsUpstream {
         .then_some(&self.request_headers)
     }
 
-    /// A GET of `target`, capped at `max_bytes`. The returned URL is the one
-    /// that answered after redirects, which relative references in the body
-    /// must be resolved against.
+    /// A GET of `target`, capped at `max_bytes`. Redirects are followed by
+    /// hand, so each hop is checked against [`host_allowed`] and gets only the
+    /// headers its own origin is entitled to. The returned URL is the one
+    /// that answered, which relative references in the body must be resolved
+    /// against.
     pub(crate) async fn get(
         &self,
         target: &url::Url,
         max_bytes: usize,
     ) -> Result<HlsDocument> {
-        let _permit = FETCH_PERMITS
-            .acquire()
-            .await
-            .map_err(|_| anyhow!("HLS fetch limiter closed"))?;
-        let mut request = CLIENT.get(target.clone());
-        if let Some(headers) = self.headers_for(target) {
-            for (name, value) in headers {
-                request = request.header(name.as_str(), value.as_str());
+        let _permit =
+            tokio::time::timeout(FETCH_PERMIT_TIMEOUT, FETCH_PERMITS.acquire())
+                .await
+                .map_err(|_| anyhow!("HLS fetch limiter timed out"))?
+                .map_err(|_| anyhow!("HLS fetch limiter closed"))?;
+        let mut url = target.clone();
+        for _ in 0..=MAX_REDIRECTS {
+            if !host_allowed(&self.master, &url) {
+                return Err(anyhow!("upstream host is not allowed"));
             }
+            let mut request = CLIENT.get(url.clone());
+            if let Some(headers) = self.headers_for(&url) {
+                for (name, value) in headers {
+                    request = request.header(name.as_str(), value.as_str());
+                }
+            }
+            let response = request
+                .send()
+                .await
+                .map_err(|e| anyhow!("playlist request failed: {e}"))?;
+            let status = response.status();
+            if status.is_redirection() {
+                let location = response
+                    .headers()
+                    .get(http::header::LOCATION)
+                    .and_then(|value| {
+                        value
+                            .to_str()
+                            .ok()
+                    })
+                    .ok_or_else(|| anyhow!("upstream redirect has no location"))?;
+                url = url
+                    .join(location)
+                    .map_err(|e| anyhow!("upstream redirect is invalid: {e}"))?;
+                continue;
+            }
+            if !status.is_success() {
+                return Err(anyhow!("upstream status {status}"));
+            }
+            let body = read_capped(response, max_bytes).await?;
+            return Ok(HlsDocument { body, url });
         }
-        let response = request
-            .send()
-            .await
-            .map_err(|e| anyhow!("playlist request failed: {e}"))?;
-        let status = response.status();
-        if !status.is_success() {
-            return Err(anyhow!("upstream status {status}"));
-        }
-        let url = response
-            .url()
-            .clone();
-        let body = read_capped(response, max_bytes).await?;
-        Ok(HlsDocument { body, url })
+        Err(anyhow!("upstream redirected too many times"))
     }
 
     /// [`Self::get`] for a playlist, as text with a leading BOM removed.
@@ -194,7 +296,7 @@ pub(crate) async fn master_playlist(
     upstream: &HlsUpstream,
 ) -> Option<MasterPlaylist> {
     let key = master_key(source_id, upstream);
-    cached(store, key, MASTER_TTL, || async {
+    cached(store, key, MASTER_TTL, |_| 1, || async {
         match upstream
             .get_text(upstream.master_url(), PLAYLIST_MAX_BYTES)
             .await
@@ -213,6 +315,7 @@ pub(crate) async fn master_playlist(
         }
     })
     .await
+    .map(|master| (*master).clone())
 }
 
 /// Drop every cached master, so a test can change what the upstream serves.
@@ -226,20 +329,22 @@ pub(crate) fn clear_master_cache(store: &remux_utils::Store) {
 /// `store`'s value for `key`, or `fetch`'s (single-flighted, and cached with
 /// `ttl`, or [`NEGATIVE_TTL`] for a `None`).
 ///
-/// The stored type is `Option<T>` so a failure is a cache entry too, not a
-/// miss: callers get `None` without touching the upstream again.
+/// The stored type is `Option<Arc<T>>` so a failure is a cache entry too, not
+/// a miss, and a hit - even of a multi-megabyte segment - is a refcount bump
+/// rather than a copy. `weight` sizes the entry against the store's budget.
 pub(crate) async fn cached<T, F, Fut>(
     store: &remux_utils::Store,
     key: String,
     ttl: Duration,
+    weight: impl Fn(&T) -> u32,
     fetch: F,
-) -> Option<T>
+) -> Option<Arc<T>>
 where
-    T: Clone + Send + Sync + 'static,
+    T: Send + Sync + 'static,
     F: FnOnce() -> Fut,
     Fut: Future<Output = Option<T>>,
 {
-    if let Some(entry) = store.get::<Option<T>>(key.clone()) {
+    if let Some(entry) = store.get::<Option<Arc<T>>>(key.clone()) {
         return entry
             .as_ref()
             .clone();
@@ -247,15 +352,21 @@ where
     let _guard = CACHE_LOCKS
         .lock(key.clone())
         .await;
-    if let Some(entry) = store.get::<Option<T>>(key.clone()) {
+    if let Some(entry) = store.get::<Option<Arc<T>>>(key.clone()) {
         return entry
             .as_ref()
             .clone();
     }
-    let value = fetch().await;
-    store.save(
+    let value = fetch()
+        .await
+        .map(Arc::new);
+    let entry_weight = value
+        .as_ref()
+        .map_or(1, |value| weight(value));
+    store.save_with_weight(
         key,
         value.clone(),
+        entry_weight,
         if value.is_some() { ttl } else { NEGATIVE_TTL },
     );
     value
@@ -315,6 +426,19 @@ mod tests {
                 .headers_for(&url("http://captiond:9193/subs.m3u8"))
                 .is_none()
         );
+    }
+
+    /// The source's URL and headers carry credentials; its Debug form must not.
+    #[test]
+    fn debug_does_not_print_credentials() {
+        let upstream = HlsUpstream::new(
+            "http://captiond:9192/master.m3u8?token=s3cret",
+            HashMap::from([("Authorization".to_string(), "Bearer x".to_string())]),
+        )
+        .unwrap();
+        let debug = format!("{upstream:?}");
+        assert!(!debug.contains("s3cret"), "{debug}");
+        assert!(!debug.contains("Bearer"), "{debug}");
     }
 
     /// A source with no request headers never sends any, same origin or not.
@@ -404,6 +528,122 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(url.path(), "/real/master.m3u8");
+    }
+
+    #[test]
+    fn only_http_sources_are_accepted() {
+        assert!(HlsUpstream::new("ftp://host/x", HashMap::new()).is_none());
+        assert!(HlsUpstream::new("file:///tmp/x", HashMap::new()).is_none());
+        assert!(HlsUpstream::new("http://host/x", HashMap::new()).is_some());
+    }
+
+    /// A redirect to another origin is followed, but the source's headers are
+    /// not replayed there (the port makes it a different origin here).
+    #[tokio::test]
+    async fn redirects_do_not_carry_credentials_to_another_origin() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        let saw_authorization = Arc::new(AtomicBool::new(false));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let target_addr = listener
+            .local_addr()
+            .unwrap();
+        let flag = saw_authorization.clone();
+        tokio::spawn(async move {
+            let app = axum::Router::new().route(
+                "/subs.m3u8",
+                axum::routing::get(move |headers: http::HeaderMap| {
+                    let flag = flag.clone();
+                    async move {
+                        if headers.contains_key(http::header::AUTHORIZATION) {
+                            flag.store(true, Ordering::SeqCst);
+                        }
+                        "#EXTM3U\n"
+                    }
+                }),
+            );
+            axum::serve(listener, app)
+                .await
+                .unwrap();
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let addr = listener
+            .local_addr()
+            .unwrap();
+        let target = format!("http://{target_addr}/subs.m3u8");
+        tokio::spawn(async move {
+            let app = axum::Router::new().route(
+                "/master.m3u8",
+                axum::routing::get(move || {
+                    let target = target.clone();
+                    async move { axum::response::Redirect::temporary(&target) }
+                }),
+            );
+            axum::serve(listener, app)
+                .await
+                .unwrap();
+        });
+        let upstream = HlsUpstream::new(
+            &format!("http://{addr}/master.m3u8"),
+            HashMap::from([("Authorization".to_string(), "Bearer x".to_string())]),
+        )
+        .unwrap();
+        let target = upstream
+            .master_url()
+            .clone();
+        let (text, url) = upstream
+            .get_text(&target, PLAYLIST_MAX_BYTES)
+            .await
+            .unwrap();
+        assert_eq!(text, "#EXTM3U\n");
+        assert_eq!(url.port(), Some(target_addr.port()));
+        assert!(!saw_authorization.load(Ordering::SeqCst));
+    }
+
+    /// A playlist cannot redirect the server to a metadata endpoint.
+    #[tokio::test]
+    async fn a_redirect_to_a_metadata_address_is_refused() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let addr = listener
+            .local_addr()
+            .unwrap();
+        tokio::spawn(async move {
+            let app = axum::Router::new().route(
+                "/master.m3u8",
+                axum::routing::get(|| async {
+                    axum::response::Redirect::temporary(
+                        "http://169.254.169.254/latest/meta-data",
+                    )
+                }),
+            );
+            axum::serve(listener, app)
+                .await
+                .unwrap();
+        });
+        let upstream =
+            HlsUpstream::new(&format!("http://{addr}/master.m3u8"), HashMap::new())
+                .unwrap();
+        let target = upstream
+            .master_url()
+            .clone();
+        let error = upstream
+            .get_text(&target, PLAYLIST_MAX_BYTES)
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("not allowed"),
+            "{error}"
+        );
     }
 
     /// A burst of misses shares one upstream read, and a failure is cached
