@@ -1899,7 +1899,7 @@ async fn cached_segment(
 }
 
 #[derive(serde::Deserialize)]
-struct SubtitleSegmentQuery {
+pub struct SubtitleSegmentQuery {
     #[serde(alias = "PlaySessionId")]
     play_session_id: Option<String>,
     #[serde(alias = "Sub")]
