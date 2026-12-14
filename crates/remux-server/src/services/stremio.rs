@@ -152,12 +152,14 @@ impl StremioService {
         &self,
         media_type: sdks::stremio::MediaType,
         id: impl Into<String>,
+        timeout: std::time::Duration,
     ) -> Result<Vec<sdks::stremio::Stream>> {
         Ok(self
             .client
             .execute(self.ep(sdks::stremio::StreamEndpoint {
                 kind: media_type,
                 id: id.into(),
+                timeout: Some(timeout),
             }))
             .await?
             .streams)

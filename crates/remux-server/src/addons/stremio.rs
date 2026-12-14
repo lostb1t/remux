@@ -909,11 +909,14 @@ impl StreamAddon for StremioAddon {
     async fn get_streams(
         &self,
         media: &db::Media,
-        _ctx: &AppContext,
+        ctx: &AppContext,
         id_prefixes: Option<&[String]>,
     ) -> Result<Vec<crate::stream::StreamInfo>> {
         let svc = self.service()?;
-        stremio_streams(&svc, &self.manifest_url, media, id_prefixes).await
+        let timeout = db::Settings::get_config_or_default(&ctx.db)
+            .await
+            .stream_fetch_timeout();
+        stremio_streams(&svc, &self.manifest_url, media, id_prefixes, timeout).await
     }
 }
 
@@ -2163,6 +2166,7 @@ async fn stremio_streams(
     manifest_url: &StremioManifestUrl,
     media: &db::Media,
     id_prefixes: Option<&[String]>,
+    timeout: std::time::Duration,
 ) -> Result<Vec<crate::stream::StreamInfo>> {
     let gp_ext = media
         .grandparent
@@ -2192,7 +2196,7 @@ async fn stremio_streams(
     let mut answered_id = String::new();
     for id in ids_to_try {
         match svc
-            .get_streams(media_type.clone(), id.clone())
+            .get_streams(media_type.clone(), id.clone(), timeout)
             .await
         {
             Ok(s) => {
@@ -2492,6 +2496,8 @@ fn debug_unusable_streams(
 
 #[cfg(test)]
 mod tests {
+    const STREAM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
     use super::*;
 
     #[test]
@@ -3203,9 +3209,10 @@ mod tests {
         });
         media.grandparent = Some(Arc::new(grandparent));
 
-        let streams = stremio_streams(&svc, &manifest_url, &media, None)
-            .await
-            .unwrap();
+        let streams =
+            stremio_streams(&svc, &manifest_url, &media, None, STREAM_TIMEOUT)
+                .await
+                .unwrap();
 
         assert_eq!(streams.len(), 1);
         assert_eq!(
@@ -3217,6 +3224,99 @@ mod tests {
         assert_eq!(streams[0].service_cached, Some(true));
         captured.assert();
         reconstructed.assert_hits(0);
+    }
+
+    fn slow_stream_server(delay: std::time::Duration) -> httpmock::MockServer {
+        let server = httpmock::MockServer::start();
+        server.mock(|when, then| {
+            when.path("/stream/movie/tt1375666.json");
+            then.status(200)
+                .delay(delay)
+                .json_body(serde_json::json!({"streams": [{"url": "https://example.com/1.mp4"}]}));
+        });
+        server
+    }
+
+    fn imdb_movie() -> db::Media {
+        db::Media {
+            kind: db::MediaKind::Movie,
+            external_ids: db::ExternalIds {
+                imdb: Some(
+                    db::NonEmptyString::try_new("tt1375666".to_string()).unwrap(),
+                ),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    // An addon that answers after the shared client's 30 s limit is read
+    // when the configured stream timeout is longer.
+    #[tokio::test]
+    async fn a_longer_stream_timeout_waits_for_a_slow_addon() {
+        let server = slow_stream_server(std::time::Duration::from_secs(32));
+        let svc =
+            stremio_service::StremioService::from_url(&server.base_url()).unwrap();
+        let manifest_url = StremioManifestUrl::try_new(server.base_url()).unwrap();
+
+        let streams = stremio_streams(
+            &svc,
+            &manifest_url,
+            &imdb_movie(),
+            None,
+            std::time::Duration::from_secs(45),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(streams.len(), 1);
+    }
+
+    // A shorter one gives up on it sooner.
+    #[tokio::test]
+    async fn a_shorter_stream_timeout_gives_up_on_a_slow_addon() {
+        let server = slow_stream_server(std::time::Duration::from_secs(3));
+        let svc =
+            stremio_service::StremioService::from_url(&server.base_url()).unwrap();
+        let manifest_url = StremioManifestUrl::try_new(server.base_url()).unwrap();
+
+        let started = Instant::now();
+        let result = stremio_streams(
+            &svc,
+            &manifest_url,
+            &imdb_movie(),
+            None,
+            std::time::Duration::from_secs(1),
+        )
+        .await;
+
+        assert!(result.is_err());
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+    }
+
+    #[test]
+    fn stream_fetch_timeout_defaults_to_30_seconds() {
+        let cfg = sdks::remux::ServerConfiguration::default();
+        assert_eq!(
+            cfg.stream_fetch_timeout(),
+            std::time::Duration::from_secs(30)
+        );
+        let cfg = sdks::remux::ServerConfiguration {
+            stream_fetch_timeout_secs: Some(90),
+            ..Default::default()
+        };
+        assert_eq!(
+            cfg.stream_fetch_timeout(),
+            std::time::Duration::from_secs(90)
+        );
+        let cfg = sdks::remux::ServerConfiguration {
+            stream_fetch_timeout_secs: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(
+            cfg.stream_fetch_timeout(),
+            std::time::Duration::from_secs(1)
+        );
     }
 
     #[tokio::test]
@@ -3246,9 +3346,10 @@ mod tests {
         });
         media.grandparent = Some(Arc::new(grandparent));
 
-        let streams = stremio_streams(&svc, &manifest_url, &media, None)
-            .await
-            .unwrap();
+        let streams =
+            stremio_streams(&svc, &manifest_url, &media, None, STREAM_TIMEOUT)
+                .await
+                .unwrap();
 
         assert_eq!(streams.len(), 1);
         reconstructed.assert();
@@ -3744,9 +3845,10 @@ mod tests {
         episode
             .external_ids
             .merge(&found.external_ids, false);
-        let streams = stremio_streams(&svc, &manifest_url, &episode, None)
-            .await
-            .unwrap();
+        let streams =
+            stremio_streams(&svc, &manifest_url, &episode, None, STREAM_TIMEOUT)
+                .await
+                .unwrap();
         assert_eq!(streams.len(), 1);
         whistleblower.assert();
     }

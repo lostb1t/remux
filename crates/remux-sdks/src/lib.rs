@@ -306,6 +306,12 @@ pub trait Endpoint {
         None
     }
 
+    /// Time limit for this request, in place of the shared client's default.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn timeout(&self) -> Option<Duration> {
+        None
+    }
+
     /// Whether and how long to cache *this* response. `None` skips caching.
     /// Defaults to `cache_options().ttl`. Override in [`Cached`] for one-off logic.
     fn should_cache(&self, _response: &Self::Output) -> Option<Duration> {
@@ -607,6 +613,10 @@ impl<A: Auth + Clone> RestClient<A> {
         let mut req = SHARED_HTTP_CLIENT
             .request(endpoint.method(), url.clone())
             .headers(endpoint.headers());
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(timeout) = endpoint.timeout() {
+            req = req.timeout(timeout);
+        }
         req = self
             .auth
             .apply(req);
@@ -770,6 +780,12 @@ impl<EP: Endpoint> Cached<EP> {
 impl<EP: Endpoint> Endpoint for Cached<EP> {
     type Output = EP::Output;
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn timeout(&self) -> Option<Duration> {
+        self.endpoint
+            .timeout()
+    }
+
     fn method(&self) -> Method {
         self.endpoint
             .method()
@@ -823,6 +839,12 @@ pub struct WithExtraQuery<EP: Endpoint> {
 
 impl<EP: Endpoint> Endpoint for WithExtraQuery<EP> {
     type Output = EP::Output;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn timeout(&self) -> Option<Duration> {
+        self.endpoint
+            .timeout()
+    }
 
     fn path(&self) -> String {
         self.endpoint

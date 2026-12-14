@@ -1143,6 +1143,9 @@ impl Episode {
 pub struct StreamEndpoint {
     pub kind: MediaType,
     pub id: String,
+    /// How long to wait for the addon's reply. `None` keeps the shared
+    /// client's default.
+    pub timeout: Option<std::time::Duration>,
 }
 
 impl Endpoint for StreamEndpoint {
@@ -1150,6 +1153,11 @@ impl Endpoint for StreamEndpoint {
 
     fn path(&self) -> String {
         format!("/stream/{}/{}.json", self.kind, self.id)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn timeout(&self) -> Option<std::time::Duration> {
+        self.timeout
     }
 
     fn headers(&self) -> http::HeaderMap {

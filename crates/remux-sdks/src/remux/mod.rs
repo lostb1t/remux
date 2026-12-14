@@ -770,6 +770,10 @@ pub struct ServerConfiguration {
     /// before treating it as failed and moving on (default: 5).
     #[default(Some(5_i64))]
     pub addon_fetch_timeout_secs: Option<i64>,
+    /// Max time (seconds) to wait for a single addon's stream list before
+    /// treating it as failed (default: 30). Read it through
+    /// [`ServerConfiguration::stream_fetch_timeout`].
+    pub stream_fetch_timeout_secs: Option<i64>,
     /// How long (seconds) an addon's stream list for an item is reused
     /// before the addon is asked again (default: 60). Read it through
     /// [`ServerConfiguration::stream_ttl_secs`], which keeps it in bounds.
@@ -1172,6 +1176,19 @@ impl ServerConfiguration {
         std::time::Duration::from_secs(
             self.addon_fetch_timeout_secs
                 .unwrap_or(5)
+                .max(1) as u64,
+        )
+    }
+
+    /// Default for `stream_fetch_timeout_secs`.
+    pub const DEFAULT_STREAM_FETCH_TIMEOUT_SECS: i64 = 30;
+
+    /// Cap on a single addon's stream request, from
+    /// `stream_fetch_timeout_secs` (default 30 s, at least 1 s).
+    pub fn stream_fetch_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(
+            self.stream_fetch_timeout_secs
+                .unwrap_or(Self::DEFAULT_STREAM_FETCH_TIMEOUT_SECS)
                 .max(1) as u64,
         )
     }

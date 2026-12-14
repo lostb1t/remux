@@ -25,6 +25,7 @@ pub fn ServerSettingsCard(app_state: AppState) -> Element {
     let mut catalog_max_items = use_signal(|| 100_i64);
     let mut meta_concurrency = use_signal(|| 20_i64);
     let mut addon_fetch_timeout_secs = use_signal(|| 5_i64);
+    let mut stream_fetch_timeout_secs = use_signal(|| 30_i64);
     let mut stream_ttl_secs =
         use_signal(|| ServerConfiguration::DEFAULT_STREAM_TTL_SECS);
     let mut series_cast_limit =
@@ -76,6 +77,12 @@ pub fn ServerSettingsCard(app_state: AppState) -> Element {
                     addon_fetch_timeout_secs.set(
                         cfg.addon_fetch_timeout_secs
                             .unwrap_or(5),
+                    );
+                    stream_fetch_timeout_secs.set(
+                        cfg.stream_fetch_timeout_secs
+                            .unwrap_or(
+                                ServerConfiguration::DEFAULT_STREAM_FETCH_TIMEOUT_SECS,
+                            ),
                     );
                     stream_ttl_secs.set(cfg.stream_ttl_secs());
                     series_cast_limit.set(
@@ -138,6 +145,7 @@ pub fn ServerSettingsCard(app_state: AppState) -> Element {
         let max = *catalog_max_items.peek();
         let concurrency = *meta_concurrency.peek();
         let addon_timeout = *addon_fetch_timeout_secs.peek();
+        let stream_timeout = *stream_fetch_timeout_secs.peek();
         let stream_ttl = *stream_ttl_secs.peek();
         let cast_limit = *series_cast_limit.peek();
         let filter_dr = *filter_digital_release.peek();
@@ -163,6 +171,7 @@ pub fn ServerSettingsCard(app_state: AppState) -> Element {
         cfg.catalog_max_items = Some(max);
         cfg.meta_concurrency = concurrency;
         cfg.addon_fetch_timeout_secs = Some(addon_timeout);
+        cfg.stream_fetch_timeout_secs = Some(stream_timeout);
         cfg.stream_ttl_secs = Some(stream_ttl);
         cfg.series_cast_limit = Some(cast_limit.max(0));
         cfg.filter_by_digital_release_date = filter_dr;
@@ -332,6 +341,26 @@ pub fn ServerSettingsCard(app_state: AppState) -> Element {
                             }
                             p { class: "field-hint",
                                 "Max time to wait for a single metadata addon's response before treating it as failed and moving on. Lower values keep a slow or unreachable addon from stalling a refresh; higher values give slow addons more room to respond. Default: 5."
+                            }
+                        }
+
+                        div { class: "field",
+                            label { class: "field-label", r#for: "s-stream-timeout", "Stream Fetch Timeout (seconds)" }
+                            input {
+                                id: "s-stream-timeout",
+                                r#type: "number",
+                                class: "field-input",
+                                min: "1",
+                                max: "300",
+                                value: "{stream_fetch_timeout_secs}",
+                                oninput: move |e| {
+                                    if let Ok(n) = e.value().parse::<i64>() {
+                                        stream_fetch_timeout_secs.set(n);
+                                    }
+                                },
+                            }
+                            p { class: "field-hint",
+                                "Max time to wait for a single addon's stream list. An addon that is slower than this returns no streams. Raise it if a slow addon is cut off before it answers. Default: 30."
                             }
                         }
 
