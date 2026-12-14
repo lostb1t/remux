@@ -1731,6 +1731,7 @@ pub struct MediaFilter {
     pub genre_ids: Option<Vec<Uuid>>,
     pub studio_ids: Option<Vec<Uuid>>,
     pub person_ids: Option<Vec<Uuid>>,
+    pub person_types: Option<Vec<RelationRole>>,
     pub years: Option<Vec<i64>>,
     pub official_ratings: Option<Vec<String>>,
     pub max_parental_rating: Option<i32>,
@@ -5888,7 +5889,13 @@ impl Media {
             }
 
             if let Some(person_ids) = &filter.person_ids {
-                push_related_to_any(qb, person_ids);
+                push_related_to_any_with_roles(
+                    qb,
+                    person_ids,
+                    filter
+                        .person_types
+                        .as_deref(),
+                );
             }
 
             // GetItemsQuery.tags: item must have ANY of these tags
@@ -8019,6 +8026,43 @@ impl Media {
                     .collect()
             });
 
+        let person_types: Option<Vec<RelationRole>> = filter
+            .person_types
+            .as_ref()
+            .and_then(|types| {
+                let raw: Vec<&str> = types
+                    .iter()
+                    .flat_map(|s| s.split(','))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if raw.is_empty() {
+                    return None;
+                }
+                let mut roles = Vec::new();
+                for token in raw {
+                    let mapped = match token
+                        .to_ascii_lowercase()
+                        .as_str()
+                    {
+                        "actor" | "gueststar" | "guest_star" => {
+                            Some(RelationRole::Actor)
+                        }
+                        "director" => Some(RelationRole::Director),
+                        "writer" => Some(RelationRole::Writer),
+                        "producer" => Some(RelationRole::Producer),
+                        "creator" => Some(RelationRole::Creator),
+                        _ => None,
+                    };
+                    if let Some(role) = mapped {
+                        if !roles.contains(&role) {
+                            roles.push(role);
+                        }
+                    }
+                }
+                Some(roles)
+            });
+
         // Build user-state filter from is_favorite + filters[] items
         let item_filters = filter
             .filters
@@ -8165,6 +8209,7 @@ impl Media {
                 genre_ids,
                 studio_ids,
                 person_ids,
+                person_types,
                 years: filter
                     .years
                     .clone(),
@@ -10798,15 +10843,38 @@ fn push_related_to_any<'a>(
     qb: &mut sqlx::QueryBuilder<'a, sqlx::Sqlite>,
     right_ids: &'a [Uuid],
 ) {
+    push_related_to_any_with_roles(qb, right_ids, None);
+}
+
+fn push_related_to_any_with_roles<'a>(
+    qb: &mut sqlx::QueryBuilder<'a, sqlx::Sqlite>,
+    right_ids: &'a [Uuid],
+    roles: Option<&'a [RelationRole]>,
+) {
     if right_ids.is_empty() {
         return;
+    }
+    if let Some(roles) = roles {
+        if roles.is_empty() {
+            qb.push(" AND 1 = 0");
+            return;
+        }
     }
     qb.push(" AND media.id IN (SELECT mr.left_media_id FROM media_relations mr WHERE mr.right_media_id IN (");
     let mut sep = qb.separated(", ");
     for id in right_ids {
         sep.push_bind(id);
     }
-    qb.push("))");
+    qb.push(")");
+    if let Some(roles) = roles {
+        qb.push(" AND mr.role IN (");
+        let mut sep = qb.separated(", ");
+        for role in roles {
+            sep.push_bind(role.to_string());
+        }
+        qb.push(")");
+    }
+    qb.push(")");
 }
 
 /// Opens a SQL subquery selecting the channels whose IPTV group is in the
@@ -23590,6 +23658,108 @@ mod stremio_release_info_year_tests {
             distinct_ids.len(),
             2,
             "Distinct same-provider IDs must not be folded even with matching title+year"
+        );
+    }
+}
+
+#[cfg(test)]
+mod api_parity_media_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn person_types_filter_restricts_media_relations_role() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+
+        let mut person = Media {
+            title: "Multi Role Person".into(),
+            kind: MediaKind::Person,
+            ..Default::default()
+        };
+        person
+            .save(db)
+            .await
+            .unwrap();
+
+        let mut directed = Media {
+            title: "Directed Film".into(),
+            kind: MediaKind::Movie,
+            external_ids: ExternalIds {
+                tmdb: Some(91001),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        directed
+            .save(db)
+            .await
+            .unwrap();
+
+        let mut acted = Media {
+            title: "Acted Film".into(),
+            kind: MediaKind::Movie,
+            external_ids: ExternalIds {
+                tmdb: Some(91002),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        acted
+            .save(db)
+            .await
+            .unwrap();
+
+        MediaRelation::upsert(
+            db,
+            &[
+                MediaRelation {
+                    left_media_id: directed.id,
+                    right_media_id: person.id,
+                    role: Some(RelationRole::Director),
+                    ..Default::default()
+                },
+                MediaRelation {
+                    left_media_id: acted.id,
+                    right_media_id: person.id,
+                    role: Some(RelationRole::Actor),
+                    ..Default::default()
+                },
+            ],
+        )
+        .await
+        .unwrap();
+
+        let query = api::GetItemsQuery {
+            include_item_types: Some(vec![api::MediaType::Movie]),
+            person_ids: Some(vec![
+                person
+                    .id
+                    .to_string(),
+            ]),
+            person_types: Some(vec!["Director".to_string()]),
+            ..Default::default()
+        };
+        let res = Media::get_by_jellyfin_filter(
+            db, &query, true, None, None, None, None, None,
+        )
+        .await
+        .unwrap();
+        let titles: Vec<&str> = res
+            .records
+            .iter()
+            .map(|m| {
+                m.title
+                    .as_str()
+            })
+            .collect();
+        assert_eq!(
+            titles,
+            vec!["Directed Film"],
+            "PersonTypes=Director should exclude titles where the person only has Actor role"
         );
     }
 }
