@@ -712,6 +712,12 @@ async fn create_hls_session(
             session.segment_container = Some(segment_container);
             session.input_is_hls = resolved_media.probes_as_hls();
             session.source_video_bit_depth = source_video_bit_depth;
+            session.max_width = q
+                .max_width
+                .map(|v| v as u32);
+            session.max_height = q
+                .max_height
+                .map(|v| v as u32);
         }
         if !state
             .ctx
@@ -1886,6 +1892,9 @@ async fn hls_segment_inner(
                 let subtitle_track = s.subtitle_track;
                 let burn_subtitle = s.burn_subtitle;
                 let video_bitrate = s.video_bitrate;
+                // The VOD playlist's segment URLs carry no size: keep the
+                // session's, unless this request names one itself.
+                let (max_width, max_height) = (s.max_width, s.max_height);
                 drop(s);
 
                 // Kill running FFmpeg and clean up stale segments (params
@@ -1939,10 +1948,12 @@ async fn hls_segment_inner(
                     start_time_ticks: Some(start_time_ticks),
                     max_width: q
                         .max_width
-                        .map(|v| v as u32),
+                        .map(|v| v as u32)
+                        .or(max_width),
                     max_height: q
                         .max_height
-                        .map(|v| v as u32),
+                        .map(|v| v as u32)
+                        .or(max_height),
                     video_bitrate,
                     audio_bitrate: q
                         .audio_bit_rate
@@ -2037,10 +2048,18 @@ async fn hls_segment_inner(
                 }
 
                 let start_secs = (start_time_ticks / 10_000_000) as u32;
+                let resolution = match (params.max_width, params.max_height) {
+                    (Some(w), Some(h)) => format!("{w}x{h}"),
+                    (Some(w), None) => format!("{w}w"),
+                    (None, Some(h)) => format!("{h}h"),
+                    _ => "native".to_string(),
+                };
                 info!(
                     play_session_id = %play_session_id,
                     requested_idx,
                     start_secs,
+                    resolution,
+                    video_bitrate = ?params.video_bitrate,
                     "▶ Playback started (transcode)"
                 );
                 // Start it here rather than in a detached task: the state
@@ -2473,6 +2492,51 @@ mod tests {
         drop(session);
         ctx.sessions
             .stop_transcode("hls-selection")
+            .await;
+    }
+
+    /// The transcoding URL's size limit is kept on the session: the VOD
+    /// playlist's segment URLs carry only the play session id, and the
+    /// transcode starts on the first segment request (and again on a seek),
+    /// so a 1080p TV was sent the 4K source's size.
+    #[tokio::test]
+    async fn hls_session_keeps_the_transcode_size_limit() {
+        use http::header::HeaderValue;
+
+        use crate::integration_test::{
+            auth_header_with_token, authenticated_server, seed_probe_fallback,
+        };
+
+        let (server, guard, token) = authenticated_server().await;
+        let ctx = &guard.0;
+        let fixture = seed_probe_fallback(ctx, &token, "hls-size", "hevc").await;
+        let owner = &fixture.owner;
+
+        server
+            .get(&format!(
+                "/videos/{}/master.m3u8?PlaySessionId=hls-size&VideoCodec=h264&MaxWidth=1920&MaxHeight=1080",
+                owner.id
+            ))
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth_header_with_token(&token)).unwrap(),
+            )
+            .await
+            .assert_status_ok();
+
+        let session = ctx
+            .sessions
+            .get_transcode("hls-size")
+            .expect("HLS session");
+        let stored = {
+            let session = session
+                .read()
+                .await;
+            (session.max_width, session.max_height)
+        };
+        assert_eq!(stored, (Some(1920), Some(1080)));
+        ctx.sessions
+            .stop_transcode("hls-size")
             .await;
     }
 
