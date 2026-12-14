@@ -1899,6 +1899,12 @@ pub async fn refresh_item(
         .context_not_found("Parent item not found")?;
     }
 
+    let wants_meta_refresh =
+        q.metadata_refresh_mode == api::MetadataRefreshMode::FullRefresh;
+    let wants_image_refresh = q.image_refresh_mode
+        == api::ImageRefreshMode::FullRefresh
+        || q.replace_all_images;
+
     // new files
     if q.metadata_refresh_mode == api::MetadataRefreshMode::Default {
         // Invalidate the stream cache. The next request that hits this item
@@ -1916,13 +1922,43 @@ pub async fn refresh_item(
         if matches!(media.kind, db::MediaKind::Movie | db::MediaKind::Episode) {
             warm_providers_cache(&state.ctx, &media);
         }
-    } else if q.metadata_refresh_mode == api::MetadataRefreshMode::FullRefresh {
-        let force_refresh = q.replace_all_metadata;
-        state
+    }
+    if wants_meta_refresh || wants_image_refresh {
+        let force_refresh = wants_meta_refresh && q.replace_all_metadata;
+        let target_id = media.id;
+        let id_map = state
             .ctx
             .addons
             .process_meta_batch(vec![media], &state.ctx, force_refresh, None)
             .await?;
+        if wants_image_refresh {
+            let final_id = id_map
+                .get(&target_id)
+                .copied()
+                .unwrap_or(target_id);
+            let mut ids = vec![final_id];
+            if q.recursive {
+                let child_ids: Vec<Uuid> = sqlx::query_scalar(
+                    "SELECT id FROM media WHERE parent_id = ? OR grandparent_id = ?",
+                )
+                .bind(final_id)
+                .bind(final_id)
+                .fetch_all(
+                    &state
+                        .ctx
+                        .db,
+                )
+                .await?;
+                ids.extend(child_ids);
+            }
+            db::MediaImage::rotate_remote_ids(
+                &state
+                    .ctx
+                    .db,
+                &ids,
+            )
+            .await?;
+        }
     }
 
     state
@@ -12626,5 +12662,54 @@ mod remote_search_date_tests {
             "a stub has no date added, got {}",
             date_of("Heat Wave")
         );
+    }
+
+    #[tokio::test]
+    async fn refresh_item_replace_all_images_rotates_remote_image_tags() {
+        let (server, guard, token) = authenticated_server().await;
+        let ctx = &guard.0;
+        let auth = HeaderValue::from_str(&auth_header_with_token(&token)).unwrap();
+        let movie = seed_movie(ctx).await;
+        db::MediaImage::sync_from_media(
+            &ctx.db,
+            movie.id,
+            &db::MediaImages {
+                primary: vec![db::MediaImage {
+                    id: uuid::Uuid::new_v4(),
+                    media_id: uuid::Uuid::nil(),
+                    image_type: db::ImageKind::Primary.to_string(),
+                    image_index: 0,
+                    path: "https://tmdb.org/poster.jpg".into(),
+                    width: None,
+                    height: None,
+                }],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let id_before = db::MediaImage::get_for_media(&ctx.db, &movie.id)
+            .await
+            .unwrap()
+            .get(db::ImageKind::Primary)
+            .unwrap()
+            .id;
+
+        server
+            .post(&format!("/items/{}/refresh", movie.id))
+            .add_header(http::header::AUTHORIZATION, auth)
+            .add_query_param("ReplaceAllImages", "true")
+            .await
+            .assert_status(http::StatusCode::NO_CONTENT);
+
+        let after = db::MediaImage::get_for_media(&ctx.db, &movie.id)
+            .await
+            .unwrap();
+        let img_after = after
+            .get(db::ImageKind::Primary)
+            .unwrap();
+        assert_eq!(img_after.path, "https://tmdb.org/poster.jpg");
+        assert_ne!(img_after.id, id_before);
     }
 }
