@@ -95,6 +95,67 @@ fn takes_json_body(func: &ItemFn) -> bool {
         })
 }
 
+/// First `Json<T>` found in a type, looking through `Result`, `Vec`, tuples etc.
+fn find_json_inner(ty: &Type) -> Option<Type> {
+    match ty {
+        Type::Path(tp) => {
+            let seg = tp
+                .path
+                .segments
+                .last()?;
+            let PathArguments::AngleBracketed(args) = &seg.arguments else {
+                return None;
+            };
+            let inner = args
+                .args
+                .iter()
+                .find_map(|a| match a {
+                    GenericArgument::Type(t) => Some(t),
+                    _ => None,
+                });
+            if seg.ident == "Json" {
+                return inner.cloned();
+            }
+            args.args
+                .iter()
+                .find_map(|a| match a {
+                    GenericArgument::Type(t) => find_json_inner(t),
+                    _ => None,
+                })
+        }
+        Type::Tuple(t) => t
+            .elems
+            .iter()
+            .find_map(find_json_inner),
+        _ => None,
+    }
+}
+
+/// Type of the handler's `Json<T>` request body extractor, if any.
+fn json_body_type(func: &ItemFn) -> Option<Type> {
+    func.sig
+        .inputs
+        .iter()
+        .find_map(|arg| match arg {
+            syn::FnArg::Typed(pt) => find_json_inner(&pt.ty).filter(|_| {
+                matches!(&*pt.ty, Type::Path(tp)
+                if tp.path.segments.last().is_some_and(|s| s.ident == "Json"))
+            }),
+            _ => None,
+        })
+}
+
+/// Type of the `Json<T>` in an explicit return type, if any.
+fn json_response_type(func: &ItemFn) -> Option<Type> {
+    match &func
+        .sig
+        .output
+    {
+        syn::ReturnType::Type(_, ty) => find_json_inner(ty),
+        _ => None,
+    }
+}
+
 /// Emit the `RouteDoc` inventory entry that feeds the generated OpenAPI spec.
 fn route_doc(
     methods: &[String],
@@ -107,6 +168,22 @@ fn route_doc(
         .to_string();
     let docs = doc_string(func);
     let body = takes_json_body(func);
+    let schema_fn = |ty: Option<Type>| match ty {
+        Some(ty) => quote! {
+            ::core::option::Option::Some(
+                (|g: &mut ::schemars::SchemaGenerator| {
+                    #[allow(unused_imports)]
+                    use crate::openapi::probe::{SchemaMissing as _, SchemaPresent as _};
+                    (&crate::openapi::probe::Probe::<#ty>(::core::marker::PhantomData))
+                        .schema(g)
+                })
+                    as crate::openapi::SchemaFn
+            )
+        },
+        None => quote! { ::core::option::Option::None },
+    };
+    let body_schema = schema_fn(json_body_type(func));
+    let response_schema = schema_fn(json_response_type(func));
     quote! {
         ::inventory::submit! {
             crate::openapi::RouteDoc {
@@ -116,6 +193,8 @@ fn route_doc(
                 module: ::core::module_path!(),
                 docs: #docs,
                 json_body: #body,
+                body_schema: #body_schema,
+                response_schema: #response_schema,
             }
         }
     }
