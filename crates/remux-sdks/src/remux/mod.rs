@@ -9138,6 +9138,33 @@ pub struct ItemsLatestQuery {
     pub group_items: Option<bool>,
 }
 
+impl From<ItemsLatestQuery> for GetItemsQuery {
+    fn from(q: ItemsLatestQuery) -> Self {
+        let filters = q
+            .is_played
+            .map(|played| {
+                vec![if played {
+                    ItemFilter::IsPlayed
+                } else {
+                    ItemFilter::IsUnplayed
+                }]
+            });
+        Self {
+            user_id: q.user_id,
+            parent_id: q.parent_id,
+            fields: q.fields,
+            include_item_types: q.include_item_types,
+            enable_images: q.enable_images,
+            image_type_limit: q.image_type_limit,
+            enable_image_types: q.enable_image_types,
+            enable_user_data: q.enable_user_data,
+            limit: q.limit,
+            filters,
+            ..Default::default()
+        }
+    }
+}
+
 /// Recently added items. Unlike the other list endpoints the response is a bare array.
 #[derive(Debug, Clone, Default)]
 pub struct GetItemsLatest(pub ItemsLatestQuery);
@@ -9277,6 +9304,29 @@ pub struct NextUpQuery {
     pub enable_rewatching: Option<bool>,
 }
 
+impl From<NextUpQuery> for GetItemsQuery {
+    fn from(q: NextUpQuery) -> Self {
+        Self {
+            user_id: q.user_id,
+            start_index: q.start_index,
+            limit: q.limit,
+            fields: q.fields,
+            series_id: q.series_id,
+            parent_id: q.parent_id,
+            disable_first_episode: q.disable_first_episode,
+            enable_images: q.enable_images,
+            image_type_limit: q.image_type_limit,
+            enable_image_types: q.enable_image_types,
+            enable_user_data: q.enable_user_data,
+            next_up_date_cutoff: q.next_up_date_cutoff,
+            enable_total_record_count: q.enable_total_record_count,
+            enable_resumable: q.enable_resumable,
+            enable_rewatching: q.enable_rewatching,
+            ..Default::default()
+        }
+    }
+}
+
 /// Query of `GET /Users/{userId}/Items/Resume` and `/UserItems/Resume`.
 #[query]
 #[derive(Debug, Clone, Default, Serialize)]
@@ -9350,6 +9400,34 @@ pub struct ResumeItemsQuery {
     pub ids: Option<Vec<Uuid>>,
 }
 
+impl From<ResumeItemsQuery> for GetItemsQuery {
+    fn from(q: ResumeItemsQuery) -> Self {
+        Self {
+            user_id: q.user_id,
+            start_index: q.start_index,
+            limit: q.limit,
+            search_term: q.search_term,
+            parent_id: q.parent_id,
+            series_id: q.series_id,
+            fields: q.fields,
+            media_types: q.media_types,
+            enable_user_data: q.enable_user_data,
+            image_type_limit: q.image_type_limit,
+            enable_image_types: q.enable_image_types,
+            exclude_item_types: q.exclude_item_types,
+            include_item_types: q.include_item_types,
+            enable_total_record_count: q.enable_total_record_count,
+            enable_images: q.enable_images,
+            recursive: q
+                .recursive
+                .unwrap_or(false),
+            is_favorite: q.is_favorite,
+            ids: q.ids,
+            ..Default::default()
+        }
+    }
+}
+
 /// Query of `GET /Shows/{id}/Seasons`.
 #[query]
 #[derive(Debug, Clone, Default, Serialize)]
@@ -9364,8 +9442,6 @@ pub struct SeasonsQuery {
         skip_serializing_if = "Option::is_none"
     )]
     pub fields: Option<Vec<ItemFields>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub is_special_season: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub adjacent_to: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -9401,6 +9477,25 @@ pub struct SeasonsQuery {
     pub sort_order: Option<Vec<SortOrder>>,
 }
 
+impl From<SeasonsQuery> for GetItemsQuery {
+    fn from(q: SeasonsQuery) -> Self {
+        Self {
+            user_id: q.user_id,
+            fields: q.fields,
+            adjacent_to: q.adjacent_to,
+            enable_images: q.enable_images,
+            image_type_limit: q.image_type_limit,
+            enable_image_types: q.enable_image_types,
+            enable_user_data: q.enable_user_data,
+            start_index: q.start_index,
+            limit: q.limit,
+            sort_by: q.sort_by,
+            sort_order: q.sort_order,
+            ..Default::default()
+        }
+    }
+}
+
 /// Query of `GET /Shows/{id}/Episodes`.
 #[query]
 #[derive(Debug, Clone, Default, Serialize)]
@@ -9421,8 +9516,6 @@ pub struct EpisodesQuery {
     pub season_id: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_index_number: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub is_missing: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub adjacent_to: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -9460,6 +9553,30 @@ pub struct EpisodesQuery {
     pub sort_order: Option<Vec<SortOrder>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enable_total_record_count: Option<bool>,
+}
+
+impl From<EpisodesQuery> for GetItemsQuery {
+    fn from(q: EpisodesQuery) -> Self {
+        Self {
+            user_id: q.user_id,
+            fields: q.fields,
+            season: q.season,
+            season_id: q.season_id,
+            parent_index_number: q.parent_index_number,
+            adjacent_to: q.adjacent_to,
+            start_item_id: q.start_item_id,
+            start_index: q.start_index,
+            limit: q.limit,
+            enable_images: q.enable_images,
+            image_type_limit: q.image_type_limit,
+            enable_image_types: q.enable_image_types,
+            enable_user_data: q.enable_user_data,
+            sort_by: q.sort_by,
+            sort_order: q.sort_order,
+            enable_total_record_count: q.enable_total_record_count,
+            ..Default::default()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -10068,6 +10185,79 @@ mod tests {
 
         // Internal constructions are not limited.
         assert_eq!(GetItemsQuery::default().limit, None);
+    }
+
+    #[test]
+    fn endpoint_queries_convert_into_get_items_query() {
+        let uid = Uuid::new_v4();
+        let pid = Uuid::new_v4();
+        let sid = Uuid::new_v4();
+
+        let latest_played = GetItemsQuery::from(ItemsLatestQuery {
+            user_id: Some(uid),
+            parent_id: Some(pid),
+            is_played: Some(true),
+            limit: None,
+            ..Default::default()
+        });
+        assert_eq!(latest_played.user_id, Some(uid));
+        assert_eq!(latest_played.parent_id, Some(pid));
+        assert_eq!(latest_played.filters, Some(vec![ItemFilter::IsPlayed]));
+        assert_eq!(latest_played.limit, None);
+
+        let latest_unplayed = GetItemsQuery::from(ItemsLatestQuery {
+            is_played: Some(false),
+            limit: Some(12),
+            ..Default::default()
+        });
+        assert_eq!(latest_unplayed.filters, Some(vec![ItemFilter::IsUnplayed]));
+        assert_eq!(latest_unplayed.limit, Some(12));
+
+        let next_up = GetItemsQuery::from(NextUpQuery {
+            series_id: Some(sid),
+            disable_first_episode: Some(true),
+            enable_resumable: Some(false),
+            enable_rewatching: Some(true),
+            ..Default::default()
+        });
+        assert_eq!(next_up.series_id, Some(sid));
+        assert_eq!(next_up.disable_first_episode, Some(true));
+        assert_eq!(next_up.enable_resumable, Some(false));
+        assert_eq!(next_up.enable_rewatching, Some(true));
+        assert_eq!(next_up.limit, None);
+
+        let resume = GetItemsQuery::from(ResumeItemsQuery {
+            is_favorite: Some(true),
+            recursive: None,
+            limit: None,
+            ..Default::default()
+        });
+        assert_eq!(resume.is_favorite, Some(true));
+        assert!(!resume.recursive);
+        assert_eq!(resume.limit, None);
+
+        let seasons = GetItemsQuery::from(SeasonsQuery {
+            adjacent_to: Some("season-1".into()),
+            limit: Some(5),
+            ..Default::default()
+        });
+        assert_eq!(
+            seasons
+                .adjacent_to
+                .as_deref(),
+            Some("season-1")
+        );
+        assert_eq!(seasons.limit, Some(5));
+
+        let episodes = GetItemsQuery::from(EpisodesQuery {
+            season_id: Some(pid),
+            season: Some(2),
+            limit: Some(250),
+            ..Default::default()
+        });
+        assert_eq!(episodes.season_id, Some(pid));
+        assert_eq!(episodes.season, Some(2));
+        assert_eq!(episodes.limit, Some(250));
     }
 
     #[test]

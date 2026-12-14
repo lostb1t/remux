@@ -1617,31 +1617,10 @@ pub async fn items_flat(
     Query(latest): Query<api::ItemsLatestQuery>,
 ) -> Result<impl IntoResponse> {
     let explicit_played = latest.is_played;
-    let filters = explicit_played.map(|played| {
-        vec![if played {
-            api::ItemFilter::IsPlayed
-        } else {
-            api::ItemFilter::IsUnplayed
-        }]
-    });
-    let mut q = api::GetItemsQuery {
-        user_id: latest.user_id,
-        parent_id: latest.parent_id,
-        fields: latest.fields,
-        include_item_types: latest.include_item_types,
-        enable_images: latest.enable_images,
-        image_type_limit: latest.image_type_limit,
-        enable_image_types: latest.enable_image_types,
-        enable_user_data: latest.enable_user_data,
-        // Jellyfin's GetLatestMedia defaults Limit to 20 when omitted.
-        limit: Some(
-            latest
-                .limit
-                .unwrap_or(20),
-        ),
-        filters,
-        ..Default::default()
-    };
+    let mut q = api::GetItemsQuery::from(latest);
+    // Jellyfin's GetLatestMedia defaults Limit to 20 when omitted.
+    q.limit
+        .get_or_insert(20);
     let client = session
         .device
         .jellyfin_client();

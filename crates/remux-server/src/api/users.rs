@@ -2031,38 +2031,18 @@ async fn resume_items(
     device: &auth::Device,
     resume_q: api::ResumeItemsQuery,
 ) -> Result<Json<serde_json::Value>> {
-    let mut q = api::GetItemsQuery {
-        user_id: resume_q.user_id,
-        start_index: resume_q.start_index,
-        limit: resume_q.limit,
-        search_term: resume_q.search_term,
-        parent_id: resume_q.parent_id,
-        series_id: resume_q.series_id,
-        fields: resume_q.fields,
-        media_types: resume_q.media_types,
-        enable_user_data: resume_q.enable_user_data,
-        image_type_limit: resume_q.image_type_limit,
-        enable_image_types: resume_q.enable_image_types,
-        exclude_item_types: resume_q.exclude_item_types,
-        include_item_types: resume_q.include_item_types,
-        enable_total_record_count: resume_q.enable_total_record_count,
-        enable_images: resume_q.enable_images,
-        recursive: resume_q
-            .recursive
-            .unwrap_or(false),
-        is_favorite: resume_q.is_favorite,
-        ids: resume_q.ids,
-        filters: Some(vec![api::ItemFilter::IsResumable]),
-        sort_by: Some(vec![api::ItemSortBy::DatePlayed]),
-        sort_order: Some(vec![api::SortOrder::Descending]),
-        ..Default::default()
-    };
+    let mut q = api::GetItemsQuery::from(resume_q);
+    q.filters = Some(vec![api::ItemFilter::IsResumable]);
     let limit = *q
         .limit
         .get_or_insert(50);
     let start = q
         .start_index
         .unwrap_or(0);
+    q.sort_by
+        .get_or_insert(vec![api::ItemSortBy::DatePlayed]);
+    q.sort_order
+        .get_or_insert(vec![api::SortOrder::Descending]);
     let config = db::Settings::get_config_or_default(
         &state
             .ctx

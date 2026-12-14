@@ -481,6 +481,22 @@ pub struct PlaylistItemsQuery {
     pub enable_image_types: Option<Vec<String>>,
 }
 
+impl From<PlaylistItemsQuery> for api::GetItemsQuery {
+    fn from(q: PlaylistItemsQuery) -> Self {
+        Self {
+            start_index: q.start_index,
+            limit: q.limit,
+            include_item_types: q.include_item_types,
+            fields: q.fields,
+            enable_user_data: q.enable_user_data,
+            enable_images: q.enable_images,
+            image_type_limit: q.image_type_limit,
+            enable_image_types: q.enable_image_types,
+            ..Default::default()
+        }
+    }
+}
+
 #[get("/playlists/{id}/items")]
 pub async fn get_playlist_items(
     State(state): State<AppState>,
@@ -502,31 +518,19 @@ pub async fn get_playlist_items(
     require_playlist_read(&media, &user)?;
 
     if let Some(watchlist) = WatchlistPlaylist::of(&media) {
+        let fields = q
+            .fields
+            .clone();
+        let start_index = q
+            .start_index
+            .unwrap_or(0);
         let (items, total) = watchlist
-            .items(
-                &state,
-                &user,
-                &session.device,
-                api::GetItemsQuery {
-                    start_index: q.start_index,
-                    limit: q.limit,
-                    include_item_types: q.include_item_types,
-                    fields: q
-                        .fields
-                        .clone(),
-                    enable_user_data: q.enable_user_data,
-                    enable_images: q.enable_images,
-                    image_type_limit: q.image_type_limit,
-                    enable_image_types: q.enable_image_types,
-                    ..Default::default()
-                },
-                false,
-            )
+            .items(&state, &user, &session.device, q.into(), false)
             .await?;
         return Ok(Json(serde_json::json!({
-            "Items": super::items::serialize_item_list(&items, q.fields.as_deref()),
+            "Items": super::items::serialize_item_list(&items, fields.as_deref()),
             "TotalRecordCount": total,
-            "StartIndex": q.start_index.unwrap_or(0),
+            "StartIndex": start_index,
         })));
     }
 

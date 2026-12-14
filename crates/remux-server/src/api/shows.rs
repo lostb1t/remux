@@ -39,28 +39,13 @@ pub async fn shows_seasons(
     ResolvedItem(item): ResolvedItem,
     Query(sq): Query<api::SeasonsQuery>,
 ) -> Result<impl IntoResponse> {
-    let q = api::GetItemsQuery {
-        user_id: sq.user_id,
-        parent_id: Some(item.id),
-        include_item_types: Some(vec![api::MediaType::Season]),
-        fields: sq.fields,
-        adjacent_to: sq.adjacent_to,
-        enable_images: sq.enable_images,
-        image_type_limit: sq.image_type_limit,
-        enable_image_types: sq.enable_image_types,
-        enable_user_data: sq.enable_user_data,
-        start_index: sq.start_index,
-        limit: sq.limit,
-        sort_by: Some(
-            sq.sort_by
-                .unwrap_or_else(|| vec![api::ItemSortBy::IndexNumber]),
-        ),
-        sort_order: Some(
-            sq.sort_order
-                .unwrap_or_else(|| vec![api::SortOrder::Ascending]),
-        ),
-        ..Default::default()
-    };
+    let mut q = api::GetItemsQuery::from(sq);
+    q.parent_id = Some(item.id);
+    q.include_item_types = Some(vec![api::MediaType::Season]);
+    q.sort_by
+        .get_or_insert_with(|| vec![api::ItemSortBy::IndexNumber]);
+    q.sort_order
+        .get_or_insert_with(|| vec![api::SortOrder::Ascending]);
     let items = get_items(state.clone(), &user, &session.device, q.clone(), true)
         .await?
         .with_permissions()
@@ -87,55 +72,30 @@ pub async fn shows_episodes(
     ResolvedItem(item): ResolvedItem,
     Query(eq): Query<api::EpisodesQuery>,
 ) -> Result<impl IntoResponse> {
+    let mut q = api::GetItemsQuery::from(eq);
     // Filter episodes directly so seasons without release dates (notably specials)
     // do not disappear during a season-item lookup.
-    let parent_index_number = if eq
-        .season_id
+    if q.season_id
         .is_none()
     {
-        eq.parent_index_number
-            .or(eq.season)
-    } else {
-        eq.parent_index_number
-    };
-    let mut q = api::GetItemsQuery {
-        user_id: eq.user_id,
-        fields: eq.fields,
-        season: eq.season,
-        season_id: eq.season_id,
-        parent_index_number,
-        adjacent_to: eq.adjacent_to,
-        start_item_id: eq.start_item_id,
-        start_index: eq.start_index,
-        limit: eq.limit,
-        enable_images: eq.enable_images,
-        image_type_limit: eq.image_type_limit,
-        enable_image_types: eq.enable_image_types,
-        enable_user_data: eq.enable_user_data,
-        enable_total_record_count: eq.enable_total_record_count,
+        q.parent_index_number = q
+            .parent_index_number
+            .or(q.season);
         // Some Jellyfin clients accidentally pass the season ID as the show ID in the path.
         // If season_id is given, it's sufficient on its own (maps to parent_id in get_items),
         // so skip setting series_id to avoid filtering by the wrong ID.
-        series_id: eq
-            .season_id
-            .is_none()
-            .then_some(item.id),
-        include_item_types: Some(vec![api::MediaType::Episode]),
-        sort_by: Some(
-            eq.sort_by
-                .unwrap_or_else(|| {
-                    vec![
-                        api::ItemSortBy::ParentIndexNumber,
-                        api::ItemSortBy::IndexNumber,
-                    ]
-                }),
-        ),
-        sort_order: Some(
-            eq.sort_order
-                .unwrap_or_else(|| vec![api::SortOrder::Ascending]),
-        ),
-        ..Default::default()
-    };
+        q.series_id = Some(item.id);
+    }
+    q.include_item_types = Some(vec![api::MediaType::Episode]);
+    q.sort_by
+        .get_or_insert_with(|| {
+            vec![
+                api::ItemSortBy::ParentIndexNumber,
+                api::ItemSortBy::IndexNumber,
+            ]
+        });
+    q.sort_order
+        .get_or_insert_with(|| vec![api::SortOrder::Ascending]);
     if let Some(start_id) = q
         .start_item_id
         .take()
@@ -197,24 +157,7 @@ pub async fn shows_nextup(
     auth::TargetUser(user): auth::TargetUser,
     Query(nq): Query<api::NextUpQuery>,
 ) -> Result<impl IntoResponse> {
-    let q = api::GetItemsQuery {
-        user_id: nq.user_id,
-        start_index: nq.start_index,
-        limit: nq.limit,
-        fields: nq.fields,
-        series_id: nq.series_id,
-        parent_id: nq.parent_id,
-        disable_first_episode: nq.disable_first_episode,
-        enable_images: nq.enable_images,
-        image_type_limit: nq.image_type_limit,
-        enable_image_types: nq.enable_image_types,
-        enable_user_data: nq.enable_user_data,
-        next_up_date_cutoff: nq.next_up_date_cutoff,
-        enable_total_record_count: nq.enable_total_record_count,
-        enable_resumable: nq.enable_resumable,
-        enable_rewatching: nq.enable_rewatching,
-        ..Default::default()
-    };
+    let q = api::GetItemsQuery::from(nq);
     // Home-screen call: no seriesId — return one next-up episode per in-progress series.
     // When the unified setting is on, this feed is folded into Continue
     // Watching instead — but only for this seriesId-less aggregate call; a
