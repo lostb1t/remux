@@ -503,6 +503,109 @@ pub(crate) fn rewrite_subtitle_playlist_window(
     out
 }
 
+/// One segment of the video playlist as served, for aligning a subtitle
+/// rendition to it.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct VideoTimelineEntry {
+    pub sequence: u64,
+    pub duration: f64,
+    /// First PTS of the segment, 90 kHz, on the same clock as the subtitle
+    /// `X-TIMESTAMP-MAP`.
+    pub pts: i64,
+}
+
+/// Align a subtitle media playlist to the video timeline.
+///
+/// `first_subtitle_map` is the MPEGTS anchor of the playlist's first segment;
+/// later segments advance by their EXTINF duration (a subtitle playlist is
+/// contiguous in the caption timeline). Each subtitle segment is placed on
+/// the video segment whose PTS range contains its anchor, then the served
+/// playlist is renumbered into the video's sequence space with the video's
+/// durations, so hls.js matches subtitle fragments to the video fragments it
+/// plays. Video segments without a caption segment stay in the playlist as
+/// empty entries, keeping positions contiguous. `segment_uri` gets the video
+/// sequence and, when there is one, the upstream subtitle sequence.
+///
+/// `None` when there is nothing to align (no map, no segments): the caller
+/// then serves the rendition as before.
+pub(crate) fn align_subtitle_playlist(
+    subtitle_playlist: &str,
+    first_subtitle_map: Option<u64>,
+    video: &[VideoTimelineEntry],
+    segment_uri: impl Fn(u64, Option<u64>) -> String,
+) -> Option<String> {
+    let segments = subtitle_segments(subtitle_playlist);
+    let first_map = first_subtitle_map?;
+    if segments.is_empty() || video.is_empty() {
+        return None;
+    }
+    let mut maps = Vec::with_capacity(segments.len());
+    let mut map = i64::try_from(first_map).ok()?;
+    for segment in &segments {
+        maps.push(map);
+        map = map.saturating_add((segment.duration * 90_000.0) as i64);
+    }
+    let mut assigned: Vec<Option<u64>> = vec![None; video.len()];
+    let mut cursor = 0usize;
+    for (position, entry) in video
+        .iter()
+        .enumerate()
+    {
+        let start = entry.pts;
+        let end = video
+            .get(position + 1)
+            .map_or_else(
+                || start.saturating_add((entry.duration * 90_000.0) as i64),
+                |next| next.pts,
+            );
+        while cursor < segments.len()
+            && maps[cursor]
+                .saturating_add((segments[cursor].duration * 90_000.0) as i64)
+                <= start
+        {
+            cursor += 1;
+        }
+        if cursor < segments.len() && maps[cursor] < end {
+            assigned[position] = Some(segments[cursor].sequence);
+            cursor += 1;
+        }
+    }
+    let first = assigned
+        .iter()
+        .position(|entry| entry.is_some())?;
+    let last = assigned
+        .iter()
+        .rposition(|entry| entry.is_some())?;
+    let target_duration = video[first..=last]
+        .iter()
+        .map(|entry| {
+            entry
+                .duration
+                .ceil() as u64
+        })
+        .max()
+        .unwrap_or(6);
+    let mut out = String::new();
+    out.push_str("#EXTM3U\n#EXT-X-VERSION:3\n");
+    out.push_str(&format!("#EXT-X-TARGETDURATION:{target_duration}\n"));
+    out.push_str(&format!(
+        "#EXT-X-MEDIA-SEQUENCE:{}\n",
+        video[first].sequence
+    ));
+    for (position, assigned) in assigned
+        .iter()
+        .enumerate()
+        .take(last + 1)
+        .skip(first)
+    {
+        let entry = &video[position];
+        out.push_str(&format!("#EXTINF:{:.3},\n", entry.duration));
+        out.push_str(&segment_uri(entry.sequence, *assigned));
+        out.push('\n');
+    }
+    Some(out)
+}
+
 /// Whether a subtitle media playlist can be forwarded segment by segment.
 ///
 /// Refused rather than proxied wrongly:
@@ -603,6 +706,42 @@ pub(crate) fn rewrite_timestamp_map(
     out
 }
 
+/// A WebVTT segment whose `X-TIMESTAMP-MAP` is anchored at `mpegts`, keeping
+/// the upstream `LOCAL`.
+///
+/// hls.js computes a cue's video time as
+/// `(cue.start - LOCAL) + (MPEGTS - initPTS)/90000`, so the map must name the
+/// video PTS at the segment's local zero. When the upstream rendition and the
+/// video playlist disagree on that PTS, anchoring it to the matching video
+/// segment is what puts cues back on the video timeline. A missing map is
+/// added after `WEBVTT`.
+pub(crate) fn anchor_timestamp_map(vtt: &str, mpegts: u64) -> String {
+    let has_map = vtt
+        .lines()
+        .any(|line| clean_line(line).starts_with("X-TIMESTAMP-MAP="));
+    let mut out = String::with_capacity(vtt.len() + 64);
+    for (position, line) in vtt
+        .lines()
+        .enumerate()
+    {
+        let trimmed = clean_line(line);
+        if let Some(map) = trimmed.strip_prefix("X-TIMESTAMP-MAP=") {
+            let (_, local) = parse_timestamp_map(map);
+            let local = local.unwrap_or_else(|| "00:00:00.000".to_string());
+            out.push_str(&format!("X-TIMESTAMP-MAP=MPEGTS:{mpegts},LOCAL:{local}\n"));
+        } else {
+            out.push_str(line);
+            out.push('\n');
+            if position == 0 && trimmed.eq_ignore_ascii_case("WEBVTT") && !has_map {
+                out.push_str(&format!(
+                    "X-TIMESTAMP-MAP=MPEGTS:{mpegts},LOCAL:00:00:00.000\n"
+                ));
+            }
+        }
+    }
+    out
+}
+
 /// The `MPEGTS` and `LOCAL` of an `X-TIMESTAMP-MAP` value, which is a
 /// `KEY:value` list (`MPEGTS:900000,LOCAL:00:00:00.000`) rather than the
 /// `KEY=value` attribute grammar.
@@ -624,6 +763,15 @@ pub(crate) fn parse_timestamp_map(value: &str) -> (Option<u64>, Option<String>) 
         }
     }
     (mpegts, local)
+}
+
+/// The `MPEGTS` anchor of a WebVTT segment's `X-TIMESTAMP-MAP`, if any.
+pub(crate) fn timestamp_map_mpegts(vtt: &str) -> Option<u64> {
+    vtt.lines()
+        .find_map(|line| {
+            let map = clean_line(line).strip_prefix("X-TIMESTAMP-MAP=")?;
+            parse_timestamp_map(map).0
+        })
 }
 
 /// The start of the first cue, in seconds, if the segment has one.
@@ -661,13 +809,15 @@ fn parse_vtt_time(value: &str) -> Option<f64> {
 }
 
 /// One segment of a subtitle media playlist.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct SubtitleSegment {
     /// `#EXT-X-MEDIA-SEQUENCE` plus the segment's position: stable while the
     /// playlist slides, unlike the position alone.
     pub sequence: u64,
     /// The URI as the playlist writes it (not resolved).
     pub uri: String,
+    /// `#EXTINF` duration in seconds (0 when the playlist omits it).
+    pub duration: f64,
     /// How many `#EXT-X-DISCONTINUITY` tags precede it. The same URI can
     /// appear in two timelines, so a cache entry is scoped by this too.
     pub discontinuity: u64,
@@ -678,6 +828,7 @@ pub(crate) fn subtitle_segments(playlist: &str) -> Vec<SubtitleSegment> {
     let mut media_sequence = 0u64;
     let mut position = 0u64;
     let mut discontinuity = 0u64;
+    let mut duration = 0.0;
     let mut segments = Vec::new();
     for line in playlist.lines() {
         let line = clean_line(line);
@@ -688,10 +839,22 @@ pub(crate) fn subtitle_segments(playlist: &str) -> Vec<SubtitleSegment> {
                 .unwrap_or(0);
         } else if line.starts_with("#EXT-X-DISCONTINUITY") {
             discontinuity = discontinuity.saturating_add(1);
+        } else if let Some(value) = line.strip_prefix("#EXTINF:") {
+            duration = value
+                .split(',')
+                .next()
+                .and_then(|duration| {
+                    duration
+                        .trim()
+                        .parse()
+                        .ok()
+                })
+                .unwrap_or(0.0);
         } else if !line.is_empty() && !line.starts_with('#') {
             segments.push(SubtitleSegment {
                 sequence: media_sequence.saturating_add(position),
                 uri: line.to_string(),
+                duration,
                 discontinuity,
             });
             position = position.saturating_add(1);
@@ -1187,6 +1350,112 @@ mod tests {
     }
 
     #[test]
+    fn a_rendition_is_renumbered_into_the_video_timeline() {
+        let video = vec![
+            VideoTimelineEntry {
+                sequence: 10,
+                duration: 6.0,
+                pts: 9_000_000,
+            },
+            VideoTimelineEntry {
+                sequence: 11,
+                duration: 6.0,
+                pts: 9_540_000,
+            },
+            VideoTimelineEntry {
+                sequence: 12,
+                duration: 6.0,
+                pts: 10_080_000,
+            },
+        ];
+        // Two caption segments, 4 s each: their anchors land in video 10 and
+        // 12, leaving 11 without captions but in the playlist.
+        let subs = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:0\n\
+            #EXTINF:7.000,\na.vtt\n#EXTINF:4.000,\nb.vtt\n";
+        let out = align_subtitle_playlist(
+            subs,
+            Some(9_500_000),
+            &video,
+            |video, subtitle| {
+                format!(
+                    "segment/{video}.vtt?sub={}",
+                    subtitle.map_or("none".to_string(), |s| s.to_string())
+                )
+            },
+        )
+        .unwrap();
+        assert!(out.contains("#EXT-X-MEDIA-SEQUENCE:10"), "{out}");
+        assert!(
+            out.contains("#EXTINF:6.000,\nsegment/10.vtt?sub=0"),
+            "{out}"
+        );
+        assert!(
+            out.contains("#EXTINF:6.000,\nsegment/11.vtt?sub=none"),
+            "{out}"
+        );
+        assert!(
+            out.contains("#EXTINF:6.000,\nsegment/12.vtt?sub=1"),
+            "{out}"
+        );
+    }
+
+    /// A caption session that started later than the video is a few seconds
+    /// ahead; it is placed on the video sequence its map really belongs to,
+    /// and that sequence's PTS is what the segment's map is anchored on.
+    #[test]
+    fn a_subtitle_ahead_of_the_video_is_placed_on_the_video_sequence() {
+        let video = vec![
+            VideoTimelineEntry {
+                sequence: 100,
+                duration: 6.0,
+                pts: 40_000_000,
+            },
+            VideoTimelineEntry {
+                sequence: 101,
+                duration: 6.0,
+                pts: 40_540_000,
+            },
+            VideoTimelineEntry {
+                sequence: 102,
+                duration: 6.0,
+                pts: 41_080_000,
+            },
+        ];
+        let subs = "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:0\n\
+            #EXTINF:4.000,\na.vtt\n#EXTINF:4.000,\nb.vtt\n";
+        // ~10 s ahead of video 100's PTS.
+        let out = align_subtitle_playlist(
+            subs,
+            Some(40_900_000),
+            &video,
+            |video, subtitle| format!("{video}:{}", subtitle.unwrap()),
+        )
+        .unwrap();
+        assert!(out.contains("#EXT-X-MEDIA-SEQUENCE:101"), "{out}");
+        assert!(out.contains("101:0"), "{out}");
+        assert!(
+            anchor_timestamp_map("WEBVTT\n", 40_540_000).contains("MPEGTS:40540000")
+        );
+    }
+
+    #[test]
+    fn a_map_is_anchored_on_the_video_pts_and_keeps_local() {
+        let vtt = "WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:1000,LOCAL:00:00:04.000\n\n\
+            00:00:04.000 --> 00:00:05.000\nhi\n";
+        let out = anchor_timestamp_map(vtt, 9_000_000);
+        assert!(
+            out.contains("X-TIMESTAMP-MAP=MPEGTS:9000000,LOCAL:00:00:04.000"),
+            "{out}"
+        );
+        let out =
+            anchor_timestamp_map("WEBVTT\n\n00:00:00.500 --> 00:00:01.000\nhi\n", 900);
+        assert!(
+            out.contains("X-TIMESTAMP-MAP=MPEGTS:900,LOCAL:00:00:00.000"),
+            "{out}"
+        );
+    }
+
+    #[test]
     fn a_bom_does_not_turn_a_tag_into_a_segment() {
         let playlist =
             "\u{feff}#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:1\n#EXTINF:4.000,\nseg1.vtt\n";
@@ -1196,6 +1465,7 @@ mod tests {
             vec![SubtitleSegment {
                 sequence: 1,
                 uri: "seg1.vtt".to_string(),
+                duration: 4.0,
                 discontinuity: 0,
             }]
         );
@@ -1283,11 +1553,13 @@ mod tests {
                 SubtitleSegment {
                     sequence: 12,
                     uri: "seg12.vtt".to_string(),
+                    duration: 4.0,
                     discontinuity: 0,
                 },
                 SubtitleSegment {
                     sequence: 13,
                     uri: "seg13.vtt?token=x".to_string(),
+                    duration: 4.0,
                     discontinuity: 0,
                 },
             ]
