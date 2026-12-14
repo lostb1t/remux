@@ -286,6 +286,137 @@ pub fn rewrite_master(
     Some(rewritten)
 }
 
+/// What a live (or VOD) upstream media playlist says about its segment window.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MediaPlaylist {
+    pub target_duration: f64,
+    pub media_sequence: u64,
+    pub endlist: bool,
+    pub is_event: bool,
+    /// `EXTINF` durations, in window order.
+    pub durations: Vec<f64>,
+}
+
+impl MediaPlaylist {
+    /// Start of segment `index` relative to the first segment ever seen,
+    /// given that the window starts at `window_start`.
+    pub fn cumulative_starts(&self, window_start: f64) -> Vec<f64> {
+        let mut starts = Vec::with_capacity(
+            self.durations
+                .len(),
+        );
+        let mut at = window_start;
+        for duration in &self.durations {
+            starts.push(at);
+            at += duration;
+        }
+        starts
+    }
+}
+
+/// Parse an HLS media playlist (segments, not a master). Returns `None` for a
+/// master playlist or anything that isn't an HLS playlist.
+pub fn parse_media_playlist(body: &str) -> Option<MediaPlaylist> {
+    if !body.starts_with("#EXTM3U") {
+        return None;
+    }
+    let mut target_duration = 0.0f64;
+    let mut media_sequence = 0u64;
+    let mut endlist = false;
+    let mut is_event = false;
+    let mut durations = Vec::new();
+    for line in body.lines() {
+        let line = line.trim();
+        if let Some(value) = line.strip_prefix("#EXT-X-TARGETDURATION:") {
+            target_duration = value
+                .trim()
+                .parse()
+                .unwrap_or(0.0);
+        } else if let Some(value) = line.strip_prefix("#EXT-X-MEDIA-SEQUENCE:") {
+            media_sequence = value
+                .trim()
+                .parse()
+                .unwrap_or(0);
+        } else if let Some(value) = line.strip_prefix("#EXTINF:") {
+            let duration = value
+                .split(',')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .parse()
+                .unwrap_or(0.0);
+            durations.push(duration);
+        } else if line == "#EXT-X-ENDLIST" {
+            endlist = true;
+        } else if line == "#EXT-X-PLAYLIST-TYPE:EVENT" {
+            is_event = true;
+        } else if line.starts_with("#EXT-X-STREAM-INF:") {
+            return None;
+        }
+    }
+    if durations.is_empty() {
+        return None;
+    }
+    Some(MediaPlaylist {
+        target_duration,
+        media_sequence,
+        endlist,
+        is_event,
+        durations,
+    })
+}
+
+/// The subtitle rendition playlist mirroring an upstream media playlist:
+/// same media sequence and durations (so the receiver's subtitle selection
+/// follows the video window), each entry pointing at a remux VTT segment.
+pub fn rendition_playlist(playlist: &MediaPlaylist, play_session_id: &str) -> String {
+    let target = playlist
+        .durations
+        .iter()
+        .copied()
+        .fold(playlist.target_duration, f64::max)
+        .ceil()
+        .max(1.0) as u32;
+    let mut out = format!(
+        "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:{target}\n#EXT-X-MEDIA-SEQUENCE:{}\n",
+        playlist.media_sequence
+    );
+    if playlist.is_event && !playlist.endlist {
+        out.push_str("#EXT-X-PLAYLIST-TYPE:EVENT\n");
+    }
+    for (index, duration) in playlist
+        .durations
+        .iter()
+        .enumerate()
+    {
+        let msn = playlist.media_sequence + index as u64;
+        out.push_str(&format!(
+            "#EXTINF:{duration:.6},\nseg_{msn:08}.vtt?PlaySessionId={play_session_id}\n"
+        ));
+    }
+    if playlist.endlist {
+        out.push_str("#EXT-X-ENDLIST\n");
+    }
+    out
+}
+
+/// The first variant URI of a master playlist, resolved against `base`:
+/// the variant whose live window the rendition playlist mirrors.
+pub fn first_variant(body: &str, base: &Url) -> Option<Url> {
+    let mut expect_uri = false;
+    for line in body.lines() {
+        let line = line.trim();
+        if line.starts_with("#EXT-X-STREAM-INF:") {
+            expect_uri = true;
+        } else if expect_uri && !line.starts_with('#') && !line.is_empty() {
+            return base
+                .join(line)
+                .ok();
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -389,6 +520,44 @@ https://cdn.example/360p.m3u8?key=1\n";
         assert!(
             out.contains("1080p/variant.m3u8")
                 || out.contains("https://origin.example/a/b/1080p/variant.m3u8")
+        );
+    }
+
+    const MEDIA: &str = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:10\n#EXT-X-MEDIA-SEQUENCE:42\n#EXTINF:9.5,\nseg_042.ts\n#EXTINF:10.0,\nseg_043.ts\n";
+
+    #[test]
+    fn parses_a_live_media_playlist() {
+        let playlist = parse_media_playlist(MEDIA).unwrap();
+        assert_eq!(playlist.media_sequence, 42);
+        assert_eq!(playlist.durations, vec![9.5, 10.0]);
+        assert!(!playlist.endlist);
+        assert_eq!(playlist.cumulative_starts(100.0), vec![100.0, 109.5]);
+    }
+
+    #[test]
+    fn mirrors_the_upstream_window_in_the_rendition_playlist() {
+        let playlist = parse_media_playlist(MEDIA).unwrap();
+        let out = rendition_playlist(&playlist, "psid");
+        assert!(out.contains("#EXT-X-TARGETDURATION:10"), "{out}");
+        assert!(out.contains("#EXT-X-MEDIA-SEQUENCE:42"), "{out}");
+        assert!(
+            out.contains("#EXTINF:9.500000,\nseg_00000042.vtt?PlaySessionId=psid"),
+            "{out}"
+        );
+        assert!(!out.contains("#EXT-X-ENDLIST"), "{out}");
+    }
+
+    #[test]
+    fn a_master_is_not_a_media_playlist() {
+        assert!(parse_media_playlist(MASTER).is_none());
+    }
+
+    #[test]
+    fn finds_the_first_variant() {
+        let url = first_variant(MASTER, &base()).unwrap();
+        assert_eq!(
+            url.as_str(),
+            "https://origin.example/a/b/1080p/variant.m3u8"
         );
     }
 }

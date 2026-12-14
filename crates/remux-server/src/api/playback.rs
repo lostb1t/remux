@@ -1930,17 +1930,24 @@ async fn serve_rendition_master(
     )
     .await
     .ok()??;
-    let runtime_ticks = media
-        .runtime
-        .or(item.runtime)
-        .filter(|&seconds| seconds > 0)
-        .map(|seconds| seconds * 10_000_000)
-        .or_else(|| {
-            media
-                .probe_data
-                .as_ref()
-                .and_then(|probe| probe.run_time_ticks)
-        })?;
+    let is_live = item.is_live();
+    let runtime_ticks = if is_live {
+        // A live rendition mirrors the upstream window; the static VOD
+        // playlist math needs a runtime only for non-live sources.
+        1
+    } else {
+        media
+            .runtime
+            .or(item.runtime)
+            .filter(|&seconds| seconds > 0)
+            .map(|seconds| seconds * 10_000_000)
+            .or_else(|| {
+                media
+                    .probe_data
+                    .as_ref()
+                    .and_then(|probe| probe.run_time_ticks)
+            })?
+    };
     let client_profile = match device_id {
         Some(device_id) => db::auth::Device::get_by_id(
             &state
@@ -1967,7 +1974,7 @@ async fn serve_rendition_master(
             .map(|_| api::SubtitleDeliveryMethod::Hls),
         ..Default::default()
     };
-    let (renditions, default_index, probe, _attempted) =
+    let (mut renditions, default_index, probe, _attempted) =
         crate::api::hls::subtitle_renditions_for(
             state,
             media,
@@ -1976,12 +1983,25 @@ async fn serve_rendition_master(
             media.id,
             &hls_q,
             false,
-            item.is_live(),
+            // The upstream rendition playlist mirrors the live window, so
+            // the live exclusion of the transcode plan does not apply here;
+            // the rendition sources are filtered below instead.
+            false,
             runtime_ticks,
             client_profile.as_ref(),
             encoding_opts,
         )
         .await;
+    if is_live {
+        // Extraction never completes on an endless live input: only
+        // externally served tracks can back a live rendition.
+        renditions.retain(|rendition| {
+            matches!(
+                rendition.source,
+                crate::playback::session::SubtitleRenditionSource::External(_)
+            )
+        });
+    }
     if renditions.is_empty() {
         return None;
     }
@@ -2016,6 +2036,17 @@ async fn serve_rendition_master(
                 default_stream_index: default_index,
                 probe,
                 runtime_ticks,
+                is_live,
+                variant_url: tokio::sync::Mutex::new(
+                    crate::playback::hls_playlist::first_variant(&body, &final_url),
+                ),
+                request_headers: match descriptor {
+                    crate::stream::StreamDescriptor::Http {
+                        request_headers, ..
+                    } => request_headers.clone(),
+                    _ => Default::default(),
+                },
+                live_timeline: Default::default(),
             },
             std::time::Duration::from_secs(12 * 60 * 60),
         );

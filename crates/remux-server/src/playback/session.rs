@@ -253,6 +253,99 @@ pub struct UpstreamRenditionSession {
     /// Probe snapshot embedded renditions extract from.
     pub probe: Option<Arc<crate::api::MediaSourceInfo>>,
     pub runtime_ticks: i64,
+    /// True when the source is a live channel: the rendition playlist
+    /// mirrors the upstream live window instead of a static VOD timeline.
+    pub is_live: bool,
+    /// First variant of the upstream master, whose window the live
+    /// rendition playlist mirrors (resolved at master rewrite time).
+    pub variant_url: tokio::sync::Mutex<Option<url::Url>>,
+    /// Request headers of the upstream source, forwarded when the live
+    /// variant playlist is re-fetched.
+    pub request_headers: std::collections::HashMap<String, String>,
+    /// Running timeline of that variant playlist, advanced on every fetch.
+    pub live_timeline: tokio::sync::Mutex<LiveTimeline>,
+}
+
+/// Running timeline of an upstream live playlist, kept per rendition session
+/// so subtitle windows stay aligned while the playlist window slides.
+///
+/// The first window is anchored at `media_sequence × target duration` (the
+/// stream's elapsed time is not in the playlist), and every later fetch moves
+/// the anchor by the actual durations of the segments that scrolled out. So
+/// differences between segments are exact, while the initial anchor carries
+/// the playlist's own approximation error.
+#[derive(Default)]
+pub struct LiveTimeline {
+    /// Absolute start (seconds) of the current window's first segment.
+    window_start: f64,
+    /// Media sequence the current window starts at.
+    media_sequence: Option<u64>,
+    /// Durations of the last playlist seen, in window order.
+    durations: Vec<f64>,
+    /// Windows already emitted, by media sequence (bounded history).
+    windows: std::collections::HashMap<u64, (f64, f64)>,
+}
+
+impl LiveTimeline {
+    /// Advance with a freshly fetched upstream playlist and return the
+    /// windows of its segments as `(media sequence, start, end)`.
+    pub fn update(
+        &mut self,
+        playlist: &crate::playback::hls_playlist::MediaPlaylist,
+    ) -> Vec<(u64, f64, f64)> {
+        let msn = playlist.media_sequence;
+        match self.media_sequence {
+            Some(previous) if msn > previous => {
+                let dropped = (msn - previous) as usize;
+                for index in 0..dropped {
+                    self.window_start += self
+                        .durations
+                        .get(index)
+                        .copied()
+                        .unwrap_or(playlist.target_duration);
+                }
+            }
+            Some(previous) if msn < previous => {
+                // Playlist restarted or its window was reset: re-anchor.
+                self.window_start = msn as f64 * playlist.target_duration;
+            }
+            None => self.window_start = msn as f64 * playlist.target_duration,
+            _ => {}
+        }
+        self.media_sequence = Some(msn);
+        self.durations = playlist
+            .durations
+            .clone();
+        let starts = playlist.cumulative_starts(self.window_start);
+        let mut windows = Vec::with_capacity(starts.len());
+        for (index, start) in starts
+            .iter()
+            .enumerate()
+        {
+            let end = start + playlist.durations[index];
+            let segment = msn + index as u64;
+            self.windows
+                .insert(segment, (*start, end));
+            windows.push((segment, *start, end));
+        }
+        // Bound the history: a receiver only asks for recent segments.
+        if self
+            .windows
+            .len()
+            > 600
+        {
+            let oldest = msn.saturating_sub(4);
+            self.windows
+                .retain(|&segment, _| segment >= oldest);
+        }
+        windows
+    }
+
+    pub fn window(&self, segment: u64) -> Option<(f64, f64)> {
+        self.windows
+            .get(&segment)
+            .copied()
+    }
 }
 
 pub struct TranscodeSession {
