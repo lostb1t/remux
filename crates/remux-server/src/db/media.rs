@@ -1874,9 +1874,10 @@ static STREAM_FETCHES: LazyLock<
 });
 
 /// The addons whose latest stream fetch for an item returned nothing or
-/// failed: item id → addon ids. They are asked again sooner than the stream
-/// TTL (see `stale_stream_addons`), so a release that appears after an empty
-/// answer isn't hidden for a whole TTL.
+/// failed: item id → addon ids. An empty answer is asked again sooner than the
+/// stream TTL (see `stale_stream_addons`), so a release that appears after it
+/// isn't hidden for a whole TTL. A failed fetch isn't stamped at all, so the
+/// next request asks again.
 static EMPTY_STREAM_FETCHES: LazyLock<moka::sync::Cache<Uuid, Arc<HashSet<Uuid>>>> =
     LazyLock::new(|| {
         moka::sync::Cache::builder()
@@ -1898,6 +1899,19 @@ static FAILED_STREAM_FETCHES: LazyLock<
         .time_to_live(std::time::Duration::from_secs(
             KEEP_FAILED_STREAMS_SECS as u64,
         ))
+        .build()
+});
+
+/// When each addon's latest failed stream fetch for an item ended: item id →
+/// addon id → time. A failed fetch isn't stamped in [`STREAM_FETCHES`], so the
+/// next request asks the addon again; this only lets the requests that were
+/// already waiting on that fetch take its answer instead of each asking again.
+static FAILED_STREAM_ATTEMPTS: LazyLock<
+    moka::sync::Cache<Uuid, Arc<HashMap<Uuid, NaiveDateTime>>>,
+> = LazyLock::new(|| {
+    moka::sync::Cache::builder()
+        .max_capacity(100_000)
+        .time_to_live(std::time::Duration::from_secs(60 * 60))
         .build()
 });
 
@@ -8640,6 +8654,35 @@ impl Media {
         }
     }
 
+    /// When each addon's latest failed stream fetch for item `media_id` ended
+    /// (see [`FAILED_STREAM_ATTEMPTS`]).
+    pub fn stream_addons_failed_at(
+        media_id: Uuid,
+    ) -> Arc<HashMap<Uuid, NaiveDateTime>> {
+        FAILED_STREAM_ATTEMPTS
+            .get(&media_id)
+            .unwrap_or_default()
+    }
+
+    /// Records that the stream fetches of `failed` for item `media_id` ended
+    /// in a failure at `at`. Callers hold the item's stream lock.
+    pub fn record_failed_stream_attempts(
+        media_id: Uuid,
+        failed: &[Uuid],
+        at: NaiveDateTime,
+    ) {
+        if failed.is_empty() {
+            return;
+        }
+        let mut attempts = (*Self::stream_addons_failed_at(media_id)).clone();
+        attempts.extend(
+            failed
+                .iter()
+                .map(|addon| (*addon, at)),
+        );
+        FAILED_STREAM_ATTEMPTS.insert(media_id, Arc::new(attempts));
+    }
+
     /// Forgets every recorded stream fetch, so the next request for any item
     /// asks its addons again whatever the stream TTL. Stored rows are then
     /// served by each addon's newest rows, as after a restart.
@@ -8647,6 +8690,7 @@ impl Media {
         STREAM_FETCHES.invalidate_all();
         EMPTY_STREAM_FETCHES.invalidate_all();
         FAILED_STREAM_FETCHES.invalidate_all();
+        FAILED_STREAM_ATTEMPTS.invalidate_all();
     }
 
     /// Forgets that `addon` fetched streams for item `media_id`, so the next
@@ -8672,6 +8716,7 @@ impl Media {
         STREAM_FETCHES.invalidate(&media_id);
         EMPTY_STREAM_FETCHES.invalidate(&media_id);
         FAILED_STREAM_FETCHES.invalidate(&media_id);
+        FAILED_STREAM_ATTEMPTS.invalidate(&media_id);
         Ok(())
     }
 
