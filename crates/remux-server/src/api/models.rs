@@ -602,8 +602,8 @@ fn db_media_to_item_inner(
             .clone()
             .map(|d| d.and_utc()),
         production_year: media
-            .released_at
-            .map(|d| d.year() as i64),
+            .effective_release_year()
+            .map(|y| y as i64),
         community_rating: community_rating(&media).map(|r| (r * 10.0).round() / 10.0),
         critic_rating: media
             .rating_critic
@@ -1633,5 +1633,38 @@ mod programme_mark_tests {
             (Some(2), Some(5), Some(true))
         );
         assert_eq!(programme(&[]).is_series, None);
+    }
+}
+
+#[cfg(test)]
+mod stremio_release_info_year_tests {
+    use super::*;
+
+    #[test]
+    fn stremio_release_info_year_sets_production_year_without_fake_premiere_date() {
+        let meta: remux_sdks::stremio::Meta =
+            serde_json::from_value(serde_json::json!({
+                "id": "tt1234567",
+                "type": "movie",
+                "name": "Year Only Film",
+                "releaseInfo": "2022"
+            }))
+            .unwrap();
+        let media = db::Media::try_from(meta).unwrap();
+        let item = db_media_to_item(media, false, &db::Translations::none());
+        assert_eq!(item.production_year, Some(2022));
+        assert_eq!(item.premiere_date, None);
+
+        let junk_meta: remux_sdks::stremio::Meta =
+            serde_json::from_value(serde_json::json!({
+                "id": "tt7654321",
+                "type": "movie",
+                "name": "TBA Film",
+                "releaseInfo": "TBA"
+            }))
+            .unwrap();
+        let junk_media = db::Media::try_from(junk_meta).unwrap();
+        let junk_item = db_media_to_item(junk_media, false, &db::Translations::none());
+        assert_eq!(junk_item.production_year, None);
     }
 }
