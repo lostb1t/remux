@@ -22,6 +22,7 @@ use uuid::Uuid;
 )]
 #[serde(rename_all = "lowercase")]
 #[strum(serialize_all = "lowercase")]
+#[derive(::schemars::JsonSchema)]
 pub enum MediaType {
     Movie,
     Series,
@@ -590,6 +591,7 @@ fn read_trailers(
 )]
 #[serde(rename_all = "PascalCase")]
 #[strum(serialize_all = "lowercase")]
+#[derive(::schemars::JsonSchema)]
 pub enum Status {
     Upcoming,
     Planned,

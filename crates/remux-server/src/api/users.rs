@@ -150,7 +150,7 @@ pub async fn user_configuration_legacy(
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
-#[derive(Deserialize)]
+#[derive(::schemars::JsonSchema, Deserialize)]
 pub struct DisplayPrefQuery {
     client: String,
 }
@@ -455,7 +455,7 @@ pub async fn authenticate_with_quickconnect(
     build_auth_response(&state, device, user).await
 }
 
-#[get("/users")]
+#[get("/users", response = Vec<crate::api::UserDto>)]
 pub async fn users(
     State(state): State<AppState>,
     _session: auth::AuthSession,
@@ -486,7 +486,7 @@ pub async fn users(
     ))
 }
 
-#[get("/users/me")]
+#[get("/users/me", response = crate::api::UserDto)]
 pub async fn users_me(
     State(state): State<AppState>,
     session: auth::AuthSession,
@@ -1524,7 +1524,7 @@ pub async fn users_public() -> Result<impl IntoResponse> {
     Ok(Json::<Vec<api::UserDto>>(vec![]).into_response())
 }
 
-#[get("/users/{user_id}")]
+#[get("/users/{user_id}", response = crate::api::UserDto)]
 pub async fn users_get_by_id(
     State(state): State<AppState>,
     session: auth::AuthSession,
@@ -1582,7 +1582,7 @@ pub async fn users_get_by_id(
     .into_response())
 }
 
-#[get("/users/{user_id}/items/{id}")]
+#[get("/users/{user_id}/items/{id}", response = crate::api::BaseItemDto)]
 pub async fn users_items_get(
     State(state): State<AppState>,
     session: auth::AuthSession,
@@ -1602,7 +1602,7 @@ pub async fn users_items_get(
     .await
 }
 
-#[get("/users/{user_id}/items")]
+#[get("/users/{user_id}/items", response = crate::api::BaseItemDtoQueryResult)]
 pub async fn users_items(
     State(state): State<AppState>,
     session: auth::AuthSession,
@@ -1612,7 +1612,7 @@ pub async fn users_items(
     items(State(state), session, target, Query(q)).await
 }
 
-#[get("/users/{user_id}/items/latest")]
+#[get("/users/{user_id}/items/latest", response = Vec<crate::api::BaseItemDto>)]
 pub async fn users_items_latest(
     State(state): State<AppState>,
     session: auth::AuthSession,
@@ -1867,7 +1867,7 @@ async fn normalize_ordered_views(
     Ok(())
 }
 
-#[get("/userviews")]
+#[get("/userviews", response = crate::api::BaseItemDtoQueryResult)]
 pub async fn userviews(
     State(state): State<AppState>,
     session: auth::AuthSession,
@@ -2015,7 +2015,7 @@ pub async fn userviews_groupingoptions(
     Ok(Json(items))
 }
 
-#[get("/users/{user_id}/views")]
+#[get("/users/{user_id}/views", response = crate::api::BaseItemDtoQueryResult)]
 pub async fn users_views(
     State(state): State<AppState>,
     session: auth::AuthSession,
@@ -2195,7 +2195,7 @@ async fn resume_items(
     })))
 }
 
-#[get("/users/{user_id}/items/resume")]
+#[get("/users/{user_id}/items/resume", response = crate::api::BaseItemDtoQueryResult)]
 pub async fn users_items_resume(
     State(state): State<AppState>,
     session: auth::AuthSession,
@@ -2318,7 +2318,7 @@ async fn serve_avatar_for(
 
 // --- GET (no auth required — matches Jellyfin behaviour) ---
 
-#[derive(Deserialize)]
+#[derive(::schemars::JsonSchema, Deserialize)]
 pub struct UserImageQuery {
     #[serde(rename = "userId", alias = "user_id")]
     user_id: Option<Uuid>,

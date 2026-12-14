@@ -16,6 +16,7 @@ use std::{fmt, str::FromStr};
     Hash,
     serde_with::SerializeDisplay,
     serde_with::DeserializeFromStr,
+    ::schemars::JsonSchema,
 )]
 pub struct MetadataLanguage(String);
 
