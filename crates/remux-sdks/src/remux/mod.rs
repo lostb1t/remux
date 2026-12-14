@@ -4125,6 +4125,7 @@ pub struct MediaStream {
     #[serde(default)]
     pub index: i64,
     pub is_anamorphic: Option<bool>,
+    #[serde(rename = "IsAVC", alias = "IsAvc")]
     pub is_avc: Option<bool>,
     /// Always sent: Jellyfin 12 clients' models require it.
     #[serde(default)]
@@ -5264,6 +5265,7 @@ pub struct BaseItemDto {
     #[serde(default)]
     pub genre_items: Vec<NameIdPair>,
     pub parent_logo_item_id: Option<Uuid>,
+    pub parent_logo_image_tag: Option<String>,
     pub parent_backdrop_item_id: Option<Uuid>,
     pub parent_backdrop_image_tags: Option<Vec<String>>,
     pub local_trailer_count: Option<i64>,
@@ -12104,5 +12106,18 @@ mod tests {
             url.query(),
             Some(format!("Static=true&MediaSourceId={}&ApiKey=secret", id(8)).as_str())
         );
+    }
+
+    #[test]
+    fn media_stream_is_avc_serializes_with_jellyfin_casing() {
+        let stream = MediaStream {
+            is_avc: Some(true),
+            ..Default::default()
+        };
+        let value = serde_json::to_value(&stream).unwrap();
+        assert_eq!(value.get("IsAVC"), Some(&serde_json::json!(true)));
+        let parsed: MediaStream =
+            serde_json::from_value(serde_json::json!({ "IsAVC": true })).unwrap();
+        assert_eq!(parsed.is_avc, Some(true));
     }
 }
