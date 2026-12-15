@@ -1747,6 +1747,20 @@ fn variant_playlist_entries(playlist: &str) -> Vec<(u64, f64, String)> {
     entries
 }
 
+/// The first field of ffprobe's CSV output (`csv=p=0` terminates the
+/// single field with a comma, e.g. `"13486.739000,"`), parsed as a PTS
+/// in seconds. The trailing comma must go or the parse always fails.
+fn first_packet_pts(output: &str) -> Option<f64> {
+    output
+        .lines()
+        .next()?
+        .trim()
+        .trim_end_matches(',')
+        .trim()
+        .parse()
+        .ok()
+}
+
 /// The first video PTS of a segment, in seconds.
 async fn probe_first_video_pts(path: &std::path::Path) -> Option<f64> {
     let output = tokio::time::timeout(
@@ -1777,12 +1791,7 @@ async fn probe_first_video_pts(path: &std::path::Path) -> Option<f64> {
     {
         return None;
     }
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .next()?
-        .trim()
-        .parse()
-        .ok()
+    first_packet_pts(&String::from_utf8_lossy(&output.stdout))
 }
 
 /// The video playlist's segments with their PTS, so a subtitle rendition can
@@ -1827,10 +1836,11 @@ async fn video_timeline(
         if tokio::fs::metadata(&path)
             .await
             .is_ok()
+            && let Some(pts) = probe_first_video_pts(&path).await
         {
-            anchor = probe_first_video_pts(&path)
-                .await
-                .map(|pts| (starts[position], pts));
+            // Newest first; a segment still being written may not probe
+            // yet, in which case an older one anchors just as well.
+            anchor = Some((starts[position], pts));
             break;
         }
     }
@@ -4679,6 +4689,19 @@ mod tests {
     use super::SegmentContainer::{Fmp4, Ts};
     use crate::playback::codec::CodecTarget;
     use remux_sdks::remux::VideoContainer;
+
+    /// ffprobe's `csv=p=0` output ends the single field with a comma
+    /// (`"13486.739000,"`); parsing it verbatim always fails, which
+    /// silently disabled live subtitle alignment (`video_timeline`
+    /// returning `None` for every segment).
+    #[test]
+    fn first_packet_pts_parses_ffprobe_csv_output() {
+        assert_eq!(super::first_packet_pts("13486.739000,\n"), Some(13486.739));
+        assert_eq!(super::first_packet_pts("13486.739000\n"), Some(13486.739));
+        assert_eq!(super::first_packet_pts("  12.5, \n"), Some(12.5));
+        assert_eq!(super::first_packet_pts(""), None);
+        assert_eq!(super::first_packet_pts("N/A,\n"), None);
+    }
 
     /// A recorded title starts ffmpeg on its first segment request, and moves
     /// it only when the client jumps outside what the current run has buffered.
