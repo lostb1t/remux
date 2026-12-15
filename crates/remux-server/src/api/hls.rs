@@ -1794,10 +1794,48 @@ async fn probe_first_video_pts(path: &std::path::Path) -> Option<f64> {
     first_packet_pts(&String::from_utf8_lossy(&output.stdout))
 }
 
+/// Extends a cached video timeline with segments appended since it was
+/// built, deriving their PTS from the last cached entry forward. Entries
+/// the playlist's sliding window has dropped are trimmed. `None` when the
+/// playlist has jumped past the cache (a gap no extension can bridge):
+/// the caller recomputes from a fresh probe instead.
+fn extend_video_timeline(
+    cached: &[crate::playback::hls_master::VideoTimelineEntry],
+    entries: &[(u64, f64, String)],
+) -> Option<Vec<crate::playback::hls_master::VideoTimelineEntry>> {
+    use crate::playback::hls_master::VideoTimelineEntry;
+    let last = cached.last()?;
+    let first = entries.first()?;
+    if first.0 > last.sequence + 1 {
+        return None;
+    }
+    let mut out: Vec<_> = cached
+        .iter()
+        .filter(|entry| entry.sequence >= first.0)
+        .cloned()
+        .collect();
+    let mut pts = last.pts + (last.duration * 90_000.0).round() as i64;
+    for (sequence, duration, _) in entries
+        .iter()
+        .filter(|entry| entry.0 > last.sequence)
+    {
+        out.push(VideoTimelineEntry {
+            sequence: *sequence,
+            duration: *duration,
+            pts,
+        });
+        pts += (*duration * 90_000.0).round() as i64;
+    }
+    Some(out)
+}
+
 /// The video playlist's segments with their PTS, so a subtitle rendition can
 /// be renumbered into the same timeline. One existing segment is probed (the
 /// newest, so a sliding window never loses the anchor) and every other PTS is
-/// derived from the playlist's own EXTINF durations.
+/// derived from the playlist's own EXTINF durations. A cached timeline is
+/// extended in place as the playlist grows instead of freezing at the
+/// segments that existed when it was built — a frozen timeline starves
+/// the aligned subtitle playlist, then disengages it mid-session.
 async fn video_timeline(
     state: &AppState,
     play_session_id: &str,
@@ -1811,7 +1849,44 @@ async fn video_timeline(
         .store
         .get::<Vec<hls_master::VideoTimelineEntry>>(key.clone())
     {
-        return Some(cached);
+        // Extend with whatever the playlist has grown since: the cached
+        // snapshot alone would freeze the aligned subtitle playlist at
+        // the segments that existed at first probe. Only a gap (the
+        // playlist jumped past the cache) falls through to a re-probe.
+        let playlist_path = output_dir.join("main.m3u8");
+        if let Ok(playlist) = tokio::fs::read_to_string(&playlist_path).await {
+            let entries = variant_playlist_entries(&playlist);
+            match extend_video_timeline(&cached, &entries) {
+                Some(extended) => {
+                    let timeline = std::sync::Arc::new(extended);
+                    state
+                        .ctx
+                        .store
+                        .save_with_weight(
+                            key,
+                            (*timeline).clone(),
+                            (std::mem::size_of::<hls_master::VideoTimelineEntry>()
+                                * timeline.len()) as u32,
+                            VIDEO_TIMELINE_TTL,
+                        );
+                    return Some(timeline);
+                }
+                None => {
+                    let gap = entries
+                        .first()
+                        .is_some_and(|first| {
+                            cached
+                                .last()
+                                .is_some_and(|last| first.0 > last.sequence + 1)
+                        });
+                    if !gap {
+                        return Some(cached);
+                    }
+                }
+            }
+        } else {
+            return Some(cached);
+        }
     }
     let playlist = tokio::fs::read_to_string(output_dir.join("main.m3u8"))
         .await
@@ -1961,22 +2036,28 @@ async fn upstream_subtitle_playlist_proxy(
         )
         .await
         {
-            let first_map =
-                match crate::playback::hls_master::subtitle_segments(&playlist.0)
-                    .into_iter()
-                    .next()
+            // The playlist's first segment may already have scrolled out
+            // of the upstream's retention by the time it is fetched;
+            // walk forward a few segments and back the map out by the
+            // skipped EXTINF durations instead of giving up alignment.
+            let mut first_map = None;
+            let mut elapsed = 0i64;
+            for segment in crate::playback::hls_master::subtitle_segments(&playlist.0)
+                .iter()
+                .take(5)
+            {
+                if let Some(body) =
+                    cached_segment(state, &source, segment, &playlist.1).await
+                    && let Some(mpegts) =
+                        crate::playback::hls_master::timestamp_map_mpegts(
+                            &String::from_utf8_lossy(&body),
+                        )
                 {
-                    Some(segment) => {
-                        cached_segment(state, &source, &segment, &playlist.1)
-                            .await
-                            .and_then(|body| {
-                                crate::playback::hls_master::timestamp_map_mpegts(
-                                    &String::from_utf8_lossy(&body),
-                                )
-                            })
-                    }
-                    None => None,
-                };
+                    first_map = Some((mpegts as i64 - elapsed).max(0) as u64);
+                    break;
+                }
+                elapsed += (segment.duration * 90_000.0) as i64;
+            }
             crate::playback::hls_master::align_subtitle_playlist(
                 &playlist.0,
                 first_map,
@@ -2001,29 +2082,64 @@ async fn upstream_subtitle_playlist_proxy(
     } else {
         None
     };
+    // Once a session has been served the aligned (video-sequence)
+    // numbering, never switch it back to upstream numbering mid-session:
+    // the sequence jump and path-semantics collision strand hls.js
+    // subtitle fragments. Serve the last aligned playlist instead while
+    // alignment is momentarily unavailable (cold timeline, upstream
+    // churn); the segment route still resolves its Sub sequences
+    // against the current upstream playlist.
+    let aligned_key = format!("aligned-subs-playlist:{play_session_id}:{index}");
     let playlist = match aligned {
-        Some(aligned) => aligned,
+        Some(aligned) => {
+            state
+                .ctx
+                .store
+                .save_with_weight(
+                    aligned_key,
+                    aligned.clone(),
+                    aligned.len() as u32,
+                    std::time::Duration::from_secs(3600),
+                );
+            aligned
+        }
+        None if source.is_live => {
+            match state
+                .ctx
+                .store
+                .get::<String>(aligned_key)
+            {
+                Some(last_aligned) => return Ok(Some((*last_aligned).clone())),
+                None => {
+                    // No video timeline to align to (or a recorded rendition): cut a
+                    // live one to a recent window and keep upstream sequence numbers,
+                    // so X-TIMESTAMP-MAP keeps its meaning.
+                    let segment_uri = |sequence: u64| {
+                        format!(
+                            "segment/{sequence}.vtt?PlaySessionId={encoded_session}&Sub={sequence}"
+                        )
+                    };
+                    crate::playback::hls_master::rewrite_subtitle_playlist_window(
+                        &playlist.0,
+                        crate::playback::hls_master::LIVE_SUBTITLE_WINDOW_SECS,
+                        segment_uri,
+                    )
+                }
+            }
+        }
         None => {
-            // No video timeline to align to (or a recorded rendition): cut a
-            // live one to a recent window and keep upstream sequence numbers,
-            // so X-TIMESTAMP-MAP keeps its meaning.
+            // Recorded rendition (live sessions without any aligned
+            // playlist yet take the arm above): keep upstream sequence
+            // numbers, so X-TIMESTAMP-MAP keeps its meaning.
             let segment_uri = |sequence: u64| {
                 format!(
                     "segment/{sequence}.vtt?PlaySessionId={encoded_session}&Sub={sequence}"
                 )
             };
-            if source.is_live {
-                crate::playback::hls_master::rewrite_subtitle_playlist_window(
-                    &playlist.0,
-                    crate::playback::hls_master::LIVE_SUBTITLE_WINDOW_SECS,
-                    segment_uri,
-                )
-            } else {
-                crate::playback::hls_master::rewrite_subtitle_playlist(
-                    &playlist.0,
-                    segment_uri,
-                )
-            }
+            crate::playback::hls_master::rewrite_subtitle_playlist(
+                &playlist.0,
+                segment_uri,
+            )
         }
     };
     Ok(Some(playlist))
@@ -4739,6 +4855,56 @@ mod tests {
         assert_eq!(super::first_packet_pts("  12.5, \n"), Some(12.5));
         assert_eq!(super::first_packet_pts(""), None);
         assert_eq!(super::first_packet_pts("N/A,\n"), None);
+    }
+
+    /// A cached timeline must grow with the playlist: returning the
+    /// snapshot taken at first probe froze the aligned subtitle
+    /// playlist at the first video fragments, starved it, then
+    /// disengaged alignment mid-session (sequence renumbering).
+    #[test]
+    fn cached_timeline_extends_as_the_playlist_grows() {
+        use crate::playback::hls_master::VideoTimelineEntry;
+        let entry = |sequence: u64, duration: f64, pts: i64| VideoTimelineEntry {
+            sequence,
+            duration,
+            pts,
+        };
+        let cached = vec![entry(0, 6.0, 900_000), entry(1, 6.0, 1_440_000)];
+        let grown: Vec<(u64, f64, String)> = [(0, 6.0), (1, 6.0), (2, 5.0), (3, 7.0)]
+            .iter()
+            .map(|(seq, dur)| (*seq, *dur, format!("segment_{seq:05}.ts")))
+            .collect();
+        let extended = super::extend_video_timeline(&cached, &grown).unwrap();
+        assert_eq!(
+            extended
+                .iter()
+                .map(|e| (e.sequence, e.pts))
+                .collect::<Vec<_>>(),
+            vec![
+                (0, 900_000),
+                (1, 1_440_000),
+                (2, 1_980_000),
+                (3, 1_980_000 + 450_000)
+            ]
+        );
+        // A sliding window trims entries it has dropped, keeping PTS.
+        let windowed: Vec<(u64, f64, String)> = [(2, 5.0), (3, 7.0), (4, 6.0)]
+            .iter()
+            .map(|(seq, dur)| (*seq, *dur, format!("segment_{seq:05}.ts")))
+            .collect();
+        let extended = super::extend_video_timeline(&cached, &windowed).unwrap();
+        assert_eq!(
+            extended
+                .iter()
+                .map(|e| e.sequence)
+                .collect::<Vec<_>>(),
+            vec![2, 3, 4]
+        );
+        assert_eq!(extended[0].pts, 1_980_000);
+        // A jump past the cache cannot be bridged by extension.
+        let jumped: Vec<(u64, f64, String)> =
+            vec![(9, 6.0, "segment_00009.ts".to_string())];
+        assert!(super::extend_video_timeline(&cached, &jumped).is_none());
     }
 
     /// A recorded title starts ffmpeg on its first segment request, and moves
