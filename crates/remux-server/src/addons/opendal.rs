@@ -777,7 +777,7 @@ impl SubtitleAddon for OpendalAddon {
                         .path
                         .clone(),
                     url: Some(self.descriptor_for(&f.path)),
-                    lang,
+                    lang: lang.map(str::to_string),
                     is_forced,
                     is_hi,
                     filename: Some(f.name),
@@ -1267,12 +1267,12 @@ fn movie_title_from_stem(
 ///
 /// For `Breaking.Bad.S01E01.en.forced` returns `("Breaking.Bad.S01E01", Some("en"), true, false)`.
 /// Scans right-to-left: known flags first, then a 2–3-letter lang code, remainder is the base.
-fn split_subtitle_stem(stem: &str) -> (String, Option<String>, bool, bool) {
+fn split_subtitle_stem(stem: &str) -> (&str, Option<&str>, bool, bool) {
     let parts: Vec<&str> = stem
         .split('.')
         .collect();
     if parts.is_empty() {
-        return (stem.to_string(), None, false, false);
+        return (stem, None, false, false);
     }
     let mut suffix_start = parts.len();
     let mut is_forced = false;
@@ -1305,7 +1305,7 @@ fn split_subtitle_stem(stem: &str) -> (String, Option<String>, bool, bool) {
                 .all(|c| c.is_ascii_alphabetic())
         {
             suffix_start -= 1;
-            Some(part.to_string())
+            Some(part)
         } else {
             None
         }
@@ -1313,7 +1313,14 @@ fn split_subtitle_stem(stem: &str) -> (String, Option<String>, bool, bool) {
         None
     };
 
-    (parts[..suffix_start].join("."), lang, is_forced, is_hi)
+    // parts are exactly stem split on '.', so rejoining the kept prefix is
+    // the same as slicing stem at the computed length.
+    let base_len = parts[..suffix_start]
+        .iter()
+        .map(|p| p.len())
+        .sum::<usize>()
+        + suffix_start.saturating_sub(1);
+    (&stem[..base_len], lang, is_forced, is_hi)
 }
 
 /// Stable key of a local music artist; the id and `custom_stremio_id` derive
@@ -1385,7 +1392,6 @@ fn music_layout(
 /// linked to the video beside it. `dir` comes from the full stored path, so the
 /// same relative folder under two scan roots stays distinct.
 struct PendingSub {
-    dir: String,
     path: String,
     name: String,
 }
@@ -1400,10 +1406,10 @@ struct IndexedVideo {
 }
 
 /// The folder an entry sits in, as listed.
-fn parent_dir(entry_rel: &str) -> String {
+fn parent_dir(entry_rel: &str) -> &str {
     entry_rel
         .rsplit_once('/')
-        .map_or_else(String::new, |(dir, _)| dir.to_string())
+        .map_or("", |(dir, _)| dir)
 }
 
 async fn scan_addon(
@@ -1493,7 +1499,7 @@ async fn scan_addon(
     };
     let mut probe_jobs: Vec<ProbeJob> = Vec::new();
     let mut path_id_memo = PathIdMemo::default();
-    let mut videos: std::collections::HashMap<(String, String), IndexedVideo> =
+    let mut videos: std::collections::HashMap<String, std::collections::HashMap<String, IndexedVideo>> =
         Default::default();
     let mut pending_subs: Vec<PendingSub> = Vec::new();
 
@@ -1583,24 +1589,35 @@ async fn scan_addon(
                 )
             };
             let name = entry.name();
-            let ext = std::path::Path::new(name)
+            let ext_raw = std::path::Path::new(name)
                 .extension()
                 .and_then(|e| e.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
+                .unwrap_or("");
+            // Lowercase the extension on the stack: it is at most a few
+            // bytes, and this runs for every listed file.
+            let mut ext_buf = [0u8; 16];
+            let ext_owned;
+            let ext: &str = if ext_raw.len() <= ext_buf.len() && ext_raw.is_ascii() {
+                for (dst, src) in ext_buf.iter_mut().zip(ext_raw.bytes()) {
+                    *dst = src.to_ascii_lowercase();
+                }
+                std::str::from_utf8(&ext_buf[..ext_raw.len()]).unwrap_or(ext_raw)
+            } else {
+                ext_owned = ext_raw.to_lowercase();
+                &ext_owned
+            };
 
             // Subtitle files are linked to their video once the whole listing
             // has been seen, whatever order the two were listed in.
-            if SUBTITLE_EXTENSIONS.contains(&ext.as_str()) {
+            if SUBTITLE_EXTENSIONS.contains(&ext) {
                 pending_subs.push(PendingSub {
-                    dir: parent_dir(&path),
                     path,
                     name: name.to_string(),
                 });
                 continue;
             }
 
-            if !is_media_ext(ext.as_str()) {
+            if !is_media_ext(ext) {
                 continue;
             }
 
@@ -1893,8 +1910,11 @@ async fn scan_addon(
             };
 
             if let Some(imdb) = imdb_id.as_deref() {
-                videos.insert(
-                    (parent_dir(&path), stem.to_lowercase()),
+                videos
+                    .entry(parent_dir(&path).to_string())
+                    .or_default()
+                    .insert(
+                    stem.to_lowercase(),
                     IndexedVideo {
                         imdb_id: imdb.to_string(),
                         title: title.clone(),
@@ -2045,13 +2065,19 @@ async fn scan_addon(
     // Link each subtitle to the video beside it (same folder, same name up to
     // its language/flag suffixes), which has already been identified. Only a
     // subtitle with no such video falls back to identifying itself.
-    for PendingSub { dir, path, name } in pending_subs {
+    for PendingSub { path, name } in pending_subs {
         let stem = stem_without_ext(&name);
-        let (base_stem, _, _, _) = split_subtitle_stem(&stem);
+        let (base_stem, _, _, _) = split_subtitle_stem(stem);
         // The video next to it already has the ids: no second lookup.
+        let dir = parent_dir(&path);
         let sibling = videos
-            .get(&(dir.clone(), stem.to_lowercase()))
-            .or_else(|| videos.get(&(dir.clone(), base_stem.to_lowercase())));
+            .get(dir)
+            .and_then(|m| m.get(&stem.to_lowercase()))
+            .or_else(|| {
+                videos
+                    .get(dir)
+                    .and_then(|m| m.get(&base_stem.to_lowercase()))
+            });
         let jellyfin_ids = db::ExternalIds::from_path(&path);
         let parsed = HUNCH.run(&base_stem);
 
@@ -2068,7 +2094,7 @@ async fn scan_addon(
                 video
                     .title
                     .clone()
-                    .unwrap_or_else(|| base_stem.clone()),
+                    .unwrap_or_else(|| base_stem.to_string()),
             )
         } else {
             match media_kind {
@@ -2084,7 +2110,7 @@ async fn scan_addon(
                         .map(|y| y as i64);
                     let clean_title = parsed
                         .title()
-                        .unwrap_or(base_stem.as_str())
+                        .unwrap_or(base_stem)
                         .to_string();
                     let existing_imdb =
                         fetch_existing_imdb(ctx, addon.id, &path).await?;
@@ -2127,7 +2153,7 @@ async fn scan_addon(
                         .map(|y| y as i64);
                     let clean_title = parsed
                         .title()
-                        .unwrap_or(base_stem.as_str())
+                        .unwrap_or(base_stem)
                         .to_string();
                     let existing_imdb =
                         fetch_existing_imdb(ctx, addon.id, &path).await?;
