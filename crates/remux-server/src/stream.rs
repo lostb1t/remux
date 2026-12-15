@@ -553,6 +553,22 @@ const LISTED_SIZE_PRECISION_DIVISOR: u64 = 200;
 /// half a step, which exceeds 1/200 below 1 GiB.
 const LISTED_SIZE_ROUNDING_FLOOR: u64 = (1 << 30) / 200;
 
+/// Whether two sizes of what should be the same file differ by more than a
+/// listing's rounding can explain. Sizes under 1 MiB are placeholders, not
+/// video files, and count as unknown, as does a missing size.
+pub(crate) fn sizes_disagree(listed: Option<i64>, other: Option<i64>) -> bool {
+    const PLAUSIBLE: i64 = 1 << 20;
+    let (Some(a), Some(b)) = (
+        listed.filter(|&s| s >= PLAUSIBLE),
+        other.filter(|&s| s >= PLAUSIBLE),
+    ) else {
+        return false;
+    };
+    let tolerance = (a.max(b) as u64 / LISTED_SIZE_PRECISION_DIVISOR)
+        .max(LISTED_SIZE_ROUNDING_FLOOR);
+    a.abs_diff(b) > tolerance
+}
+
 impl StreamInfo {
     pub fn is_p2p(&self) -> bool {
         matches!(self.descriptor, StreamDescriptor::Torrent { .. })
