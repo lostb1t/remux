@@ -125,32 +125,38 @@ fn hint_item_types(q: &api::SearchHintsQuery) -> Option<Vec<api::MediaType>> {
 }
 
 fn item_to_hint(item: api::BaseItemDto) -> api::SearchHint {
-    let thumb_tag = item
+    let own_thumb = item
         .image_tags
         .as_ref()
         .and_then(|t| {
             t.thumb
                 .clone()
-        })
-        .or_else(|| {
-            item.parent_thumb_image_tag
-                .clone()
         });
-    let thumb_item_id = item.parent_thumb_item_id;
+    let (thumb_tag, thumb_item_id) = match own_thumb {
+        Some(tag) => (Some(tag), Some(item.id)),
+        None => (
+            item.parent_thumb_image_tag
+                .clone(),
+            item.parent_thumb_item_id,
+        ),
+    };
 
-    let backdrop_tag = item
+    let own_backdrop = item
         .backdrop_image_tags
         .first()
-        .cloned()
-        .or_else(|| {
+        .cloned();
+    let (backdrop_tag, backdrop_item_id) = match own_backdrop {
+        Some(tag) => (Some(tag), Some(item.id)),
+        None => (
             item.parent_backdrop_image_tags
                 .as_ref()
                 .and_then(|t| {
                     t.first()
                         .cloned()
-                })
-        });
-    let backdrop_item_id = item.parent_backdrop_item_id;
+                }),
+            item.parent_backdrop_item_id,
+        ),
+    };
 
     let primary_image_tag = item
         .image_tags
@@ -391,5 +397,61 @@ mod tests {
             names.sort();
             assert_eq!(names, expected, "{params:?}");
         }
+    }
+
+    #[test]
+    fn item_to_hint_uses_own_item_id_for_own_thumb_and_backdrop() {
+        let item_id = Uuid::new_v4();
+        let parent_id = Uuid::new_v4();
+        let mut dto = crate::api::BaseItemDto {
+            id: item_id,
+            name: Some("Own Images Item".into()),
+            type_: crate::api::MediaType::Movie,
+            image_tags: Some(crate::api::ImageTags {
+                thumb: Some("own-thumb".into()),
+                ..Default::default()
+            }),
+            backdrop_image_tags: vec!["own-backdrop".into()],
+            parent_thumb_item_id: Some(parent_id),
+            parent_thumb_image_tag: Some("parent-thumb".into()),
+            parent_backdrop_item_id: Some(parent_id),
+            parent_backdrop_image_tags: Some(vec!["parent-backdrop".into()]),
+            ..Default::default()
+        };
+        let hint_own = super::item_to_hint(dto.clone());
+        assert_eq!(
+            hint_own
+                .thumb_image_tag
+                .as_deref(),
+            Some("own-thumb")
+        );
+        assert_eq!(hint_own.thumb_image_item_id, Some(item_id));
+        assert_eq!(
+            hint_own
+                .backdrop_image_tag
+                .as_deref(),
+            Some("own-backdrop")
+        );
+        assert_eq!(hint_own.backdrop_image_item_id, Some(item_id));
+
+        // Falls back to parent item id when own image tags are absent.
+        dto.image_tags = None;
+        dto.backdrop_image_tags
+            .clear();
+        let hint_parent = super::item_to_hint(dto);
+        assert_eq!(
+            hint_parent
+                .thumb_image_tag
+                .as_deref(),
+            Some("parent-thumb")
+        );
+        assert_eq!(hint_parent.thumb_image_item_id, Some(parent_id));
+        assert_eq!(
+            hint_parent
+                .backdrop_image_tag
+                .as_deref(),
+            Some("parent-backdrop")
+        );
+        assert_eq!(hint_parent.backdrop_image_item_id, Some(parent_id));
     }
 }
