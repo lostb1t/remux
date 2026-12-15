@@ -1760,7 +1760,7 @@ where
     // final error (see `is_rejected_master_playlist`).
     let mut primary_error: Option<anyhow::Error> = None;
 
-    for (stream, url_opt) in all_to_try {
+    for (mut stream, url_opt) in all_to_try {
         let is_retry = stream.id != primary.id;
         let url = match url_opt {
             Some(u) => u,
@@ -1886,6 +1886,7 @@ where
                     {
                         warn!(id = %stream2.id, error = %e, "failed to save probe data");
                     }
+                    cache_local_video_hash(&db2, &mut stream).await;
                 }
                 if is_retry {
                     info!(
@@ -1920,6 +1921,36 @@ where
         None => anyhow!(failed),
     })
     .context_internal("stream probe failed — no usable streams found")
+}
+
+async fn cache_local_video_hash(db: &sqlx::SqlitePool, stream: &mut db::Media) {
+    let Some(info) = stream
+        .stream_info
+        .as_mut()
+    else {
+        return;
+    };
+    if info
+        .video_hash
+        .is_some()
+    {
+        return;
+    }
+    let crate::stream::StreamDescriptor::Local(path) = &info.descriptor else {
+        return;
+    };
+    let path = path.clone();
+    let Ok(Ok(Some(hash))) = tokio::task::spawn_blocking(move || {
+        crate::stream::compute_opensubtitles_hash(&path)
+    })
+    .await
+    else {
+        return;
+    };
+    info.video_hash = Some(hash);
+    if let Err(e) = db::Media::save_stream_info(db, &stream.id, info).await {
+        warn!(id = %stream.id, error = %e, "failed to save local video_hash");
+    }
 }
 
 #[cfg(test)]
@@ -3427,6 +3458,73 @@ mod redact_tests {
         assert!(
             !err.contains("s3cret") && !err.contains("secret-path"),
             "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cache_local_video_hash_computes_once_persists_and_skips_reread() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir
+            .path()
+            .join("movie.mkv");
+        let mut data = vec![0u8; 131_072];
+        data[0..8].copy_from_slice(&1u64.to_le_bytes());
+        data[131_064..131_072].copy_from_slice(&2u64.to_le_bytes());
+        std::fs::write(&file_path, &data).unwrap();
+
+        let mut source = crate::integration_test::insert_test_source(ctx).await;
+        source.stream_info = Some(crate::stream::StreamInfo {
+            descriptor: crate::stream::StreamDescriptor::Local(file_path.clone()),
+            size: Some(131_072),
+            ..Default::default()
+        });
+        source
+            .save(&ctx.db)
+            .await
+            .unwrap();
+
+        super::cache_local_video_hash(&ctx.db, &mut source).await;
+        let expected = Some("0000000000020003".to_string());
+        assert_eq!(
+            source
+                .stream_info
+                .as_ref()
+                .and_then(|s| s
+                    .video_hash
+                    .clone()),
+            expected
+        );
+
+        let persisted = crate::db::Media::get_by_id(&ctx.db, &source.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            persisted
+                .stream_info
+                .as_ref()
+                .and_then(|s| s
+                    .video_hash
+                    .clone()),
+            expected
+        );
+
+        // Remove the file on disk: a second call must keep the cached hash without re-reading.
+        std::fs::remove_file(&file_path).unwrap();
+        super::cache_local_video_hash(&ctx.db, &mut source).await;
+        assert_eq!(
+            source
+                .stream_info
+                .as_ref()
+                .and_then(|s| s
+                    .video_hash
+                    .clone()),
+            expected
         );
     }
 }

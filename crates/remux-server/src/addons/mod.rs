@@ -1221,6 +1221,7 @@ pub struct SubtitleInfo {
 pub struct SubtitleQuery {
     pub filename: Option<String>,
     pub video_size: Option<i64>,
+    pub video_hash: Option<String>,
 }
 
 impl SubtitleQuery {
@@ -1229,12 +1230,15 @@ impl SubtitleQuery {
             return String::new();
         }
         format!(
-            ":{}:{}",
+            ":{}:{}:{}",
             self.filename
                 .as_deref()
                 .unwrap_or(""),
             self.video_size
-                .map_or(String::new(), |size| size.to_string())
+                .map_or(String::new(), |size| size.to_string()),
+            self.video_hash
+                .as_deref()
+                .unwrap_or("")
         )
     }
 }
@@ -6591,21 +6595,26 @@ mod tests {
 
     #[test]
     fn subtitle_query_cache_suffix_keeps_default_keys_and_separates_releases() {
-        let release = |filename: &str, size| SubtitleQuery {
+        let release = |filename: &str, size, hash: Option<&str>| SubtitleQuery {
             filename: Some(filename.into()),
             video_size: size,
+            video_hash: hash.map(String::from),
         };
         assert_eq!(SubtitleQuery::default().cache_suffix(), "");
         assert_ne!(
-            release("a.mkv", Some(1)).cache_suffix(),
-            release("b.mkv", Some(1)).cache_suffix()
+            release("a.mkv", Some(1), None).cache_suffix(),
+            release("b.mkv", Some(1), None).cache_suffix()
         );
         assert_ne!(
-            release("a.mkv", Some(1)).cache_suffix(),
-            release("a.mkv", Some(2)).cache_suffix()
+            release("a.mkv", Some(1), None).cache_suffix(),
+            release("a.mkv", Some(2), None).cache_suffix()
         );
         assert_ne!(
-            release("a.mkv", None).cache_suffix(),
+            release("a.mkv", Some(1), Some("0123456789abcdef")).cache_suffix(),
+            release("a.mkv", Some(1), None).cache_suffix()
+        );
+        assert_ne!(
+            release("a.mkv", None, None).cache_suffix(),
             SubtitleQuery::default().cache_suffix()
         );
     }
