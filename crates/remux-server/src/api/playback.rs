@@ -855,6 +855,7 @@ async fn items_playbackinfo_inner(
             );
         }
 
+        let mut local_routes: Vec<SidecarSubtitleRoute> = Vec::new();
         let external_subtitles = match sidecar_start {
             Some(start) => {
                 let sidecars = local_sidecars(
@@ -867,7 +868,7 @@ async fn items_playbackinfo_inner(
                                 .as_deref()
                         }),
                 );
-                push_local_sidecars(
+                local_routes = push_local_sidecars(
                     &mut source,
                     start,
                     &sidecars,
@@ -1049,6 +1050,11 @@ async fn items_playbackinfo_inner(
             );
         }
         let routes = inject_sidecar_subtitles(&mut source, sidecars);
+        // Local sidecars were pushed above (before the decision), so
+        // their routes join the saved set: the subtitle endpoint and
+        // the HLS rendition snapshot both resolve externals through
+        // it, and it must cover every advertised external track.
+        let routes = [local_routes, routes].concat();
         let subtitle_source_id = source.id;
 
         apply_subtitle_delivery(
@@ -1061,6 +1067,10 @@ async fn items_playbackinfo_inner(
             &cfg.device_profile,
             cfg.subtitle_mode,
             allow_subtitle_extraction,
+            cfg.encoding_cfg
+                .enable_hls_subtitle_renditions
+                .unwrap_or(true),
+            cfg.is_live,
         );
 
         source.transcoding_reasons = transcode_reasons;
@@ -1168,11 +1178,13 @@ async fn items_playbackinfo_inner(
         .subtitle_languages
         .clone()
         .unwrap_or_default();
+    let mut appended_routes: Vec<Vec<SidecarSubtitleRoute>> =
+        Vec::with_capacity(media_sources.len());
     for (source, extras) in media_sources
         .iter_mut()
         .zip(&source_extras)
     {
-        append_external_subtitles(
+        appended_routes.push(append_external_subtitles(
             std::slice::from_mut(source),
             Some(extras.first_free),
             &extras.external_subtitles,
@@ -1184,7 +1196,7 @@ async fn items_playbackinfo_inner(
                 .access_token
                 .expose(),
             subtitle_dedup,
-        );
+        ));
     }
 
     // Re-resolve defaults after external subtitles were injected so language
@@ -1201,6 +1213,48 @@ async fn items_playbackinfo_inner(
             saved_subtitle,
             &saved_languages,
         );
+    }
+
+    // Appended add-on externals were marked with sidecar delivery when
+    // appended (`apply_subtitle_delivery` ran before they existed);
+    // advertise `Hls` for them under the same conditions it uses for
+    // streams it could see, so the advertised method and the
+    // negotiated transcoding URL method agree.
+    if !cfg.is_live
+        && cfg
+            .encoding_cfg
+            .enable_hls_subtitle_renditions
+            .unwrap_or(true)
+        && crate::device_profile::profile_declares_subtitle_codec(
+            device_profile.as_ref(),
+            &crate::device_profile::SubtitleCodec::WebVtt,
+            Some(api::SubtitleDeliveryMethod::Hls),
+        )
+    {
+        for source in &mut media_sources {
+            if !source
+                .transcoding_sub_protocol
+                .eq_ignore_ascii_case("hls")
+            {
+                continue;
+            }
+            for stream in &mut source.media_streams {
+                let image_path = crate::conversions::path_looks_like_image_subtitle(
+                    stream
+                        .path
+                        .as_deref()
+                        .unwrap_or(""),
+                );
+                if stream.is_external
+                    && matches!(stream.type_, api::MediaStreamType::Subtitle)
+                    && stream.is_text_subtitle_stream
+                    && !image_path
+                {
+                    stream.delivery_method = Some(api::SubtitleDeliveryMethod::Hls);
+                    stream.delivery_url = None;
+                }
+            }
+        }
     }
 
     // Only the source that will actually play gets a background extraction.
@@ -1275,11 +1329,16 @@ async fn items_playbackinfo_inner(
         media_sources[0].e_tag = id;
     }
 
-    for (source, extras) in media_sources
+    for ((source, extras), appended) in media_sources
         .iter()
         .zip(source_extras)
+        .zip(appended_routes)
     {
-        let (delivery_source_id, routes) = extras.subtitle_routes;
+        let (delivery_source_id, mut routes) = extras.subtitle_routes;
+        // Appended add-on externals join the saved routes too, so
+        // every advertised external track resolves through the one
+        // persisted set (subtitle endpoint and HLS renditions).
+        routes.extend(appended);
         // Subtitle URLs carry this id and no PlaySessionId, so the device's
         // selection must be findable under it, refreshed for this answer.
         StreamService::save_device_selection(
@@ -1312,8 +1371,25 @@ async fn items_playbackinfo_inner(
                 .id,
             id,
             delivery_source_id,
-            routes,
+            routes.clone(),
         );
+        // HLS session creation resolves the effective stream id (the
+        // group candidate actually probed), which for group sources
+        // is neither of the keys above — save under it too, or
+        // rendition creation misses these routes entirely.
+        if extras.effective_stream_id != delivery_source_id
+            && extras.effective_stream_id != source.id
+        {
+            save_sidecar_subtitle_routes(
+                &state.ctx,
+                &session
+                    .device
+                    .id,
+                id,
+                extras.effective_stream_id,
+                routes,
+            );
+        }
     }
 
     // Live TV: apply stream flags on top of whatever the probe/transcoding decided.
@@ -1802,6 +1878,188 @@ fn progressive_output_dimensions(
     (Some(out_w), Some(out_h))
 }
 
+/// Serve a DirectPlay HLS master through remux with subtitle renditions
+/// injected. The upstream master is fetched without the client's `Range`,
+/// every URI is absolutized against the final upstream URL (variants and
+/// segments keep resolving on the upstream host), and the rendition snapshot
+/// is kept under the PlaySessionId capability for the rendition routes.
+///
+/// `None` means "keep the existing behaviour": not an HLS master, no
+/// rendition plan, or any upstream failure.
+#[allow(clippy::too_many_arguments)]
+async fn serve_rendition_master(
+    state: &AppState,
+    item_id: Uuid,
+    media: &db::Media,
+    si: &crate::stream::StreamInfo,
+    descriptor: &crate::stream::StreamDescriptor,
+    q: &api::VideoStreamQuery,
+    playback_id: Option<&str>,
+    device_id: Option<&str>,
+    encoding_opts: &api::EncodingOptions,
+) -> Option<Response<Body>> {
+    if !encoding_opts
+        .enable_hls_subtitle_renditions
+        .unwrap_or(true)
+    {
+        return None;
+    }
+    let is_hls = si
+        .passthrough_hls_url()
+        .is_some()
+        || media.probes_as_hls()
+        || descriptor
+            .as_http_url()
+            .is_some_and(|url| {
+                url::Url::parse(url).is_ok_and(|parsed| {
+                    parsed
+                        .path()
+                        .to_ascii_lowercase()
+                        .ends_with(".m3u8")
+                })
+            });
+    if !is_hls {
+        return None;
+    }
+    let psid = playback_id?;
+    let item = db::Media::get_by_id(
+        &state
+            .ctx
+            .db,
+        &item_id,
+    )
+    .await
+    .ok()??;
+    let is_live = item.is_live();
+    let runtime_ticks = if is_live {
+        // A live rendition mirrors the upstream window; the static VOD
+        // playlist math needs a runtime only for non-live sources.
+        1
+    } else {
+        media
+            .runtime
+            .or(item.runtime)
+            .filter(|&seconds| seconds > 0)
+            .map(|seconds| seconds * 10_000_000)
+            .or_else(|| {
+                media
+                    .probe_data
+                    .as_ref()
+                    .and_then(|probe| probe.run_time_ticks)
+            })?
+    };
+    let client_profile = match device_id {
+        Some(device_id) => db::auth::Device::get_by_id(
+            &state
+                .ctx
+                .db,
+            device_id,
+        )
+        .await
+        .ok()
+        .flatten()
+        .and_then(|device| device.parsed_device_profile()),
+        None => None,
+    };
+    let hls_q = api::HlsVideoQuery {
+        play_session_id: Some(psid.to_string()),
+        media_source_id: Some(media.id),
+        subtitle_stream_index: q
+            .subtitle_stream_index
+            .map(|index| index as i32),
+        subtitle_method: q
+            .subtitle_method
+            .as_deref()
+            .filter(|method| method.eq_ignore_ascii_case("hls"))
+            .map(|_| api::SubtitleDeliveryMethod::Hls),
+        ..Default::default()
+    };
+    let (mut renditions, default_index, probe, _attempted) =
+        crate::api::hls::subtitle_renditions_for(
+            state,
+            media,
+            device_id.unwrap_or_default(),
+            item_id,
+            media.id,
+            &hls_q,
+            false,
+            // The upstream rendition playlist mirrors the live window, so
+            // the live exclusion of the transcode plan does not apply here;
+            // the rendition sources are filtered below instead.
+            false,
+            runtime_ticks,
+            client_profile.as_ref(),
+            encoding_opts,
+        )
+        .await;
+    if is_live {
+        // Extraction never completes on an endless live input: only
+        // externally served tracks can back a live rendition.
+        renditions.retain(|rendition| {
+            matches!(
+                rendition.source,
+                crate::playback::session::SubtitleRenditionSource::External(_)
+            )
+        });
+    }
+    if renditions.is_empty() {
+        return None;
+    }
+    let media_lines =
+        crate::playback::engine::subtitle_media_lines(&renditions, default_index, psid);
+    let media_lines: Vec<String> = media_lines
+        .lines()
+        .map(str::to_string)
+        .collect();
+    let (body, final_url) = descriptor
+        .fetch_playlist_text()
+        .await
+        .ok()?;
+    let rewritten =
+        crate::playback::hls_playlist::rewrite_master(&body, &final_url, &media_lines)?;
+    state
+        .ctx
+        .store
+        .save(
+            crate::store_keys::upstream_renditions(psid),
+            crate::playback::session::UpstreamRenditionSession {
+                item_id,
+                media_source_id: media.id,
+                input_url: descriptor.server_input(
+                    media.id,
+                    state
+                        .ctx
+                        .config
+                        .port,
+                ),
+                renditions,
+                default_stream_index: default_index,
+                probe,
+                runtime_ticks,
+                is_live,
+                variant_url: tokio::sync::Mutex::new(
+                    crate::playback::hls_playlist::first_variant(&body, &final_url),
+                ),
+                request_headers: match descriptor {
+                    crate::stream::StreamDescriptor::Http {
+                        request_headers, ..
+                    } => request_headers.clone(),
+                    _ => Default::default(),
+                },
+                live_timeline: Default::default(),
+            },
+            std::time::Duration::from_secs(12 * 60 * 60),
+        );
+    Some(
+        Response::builder()
+            .status(StatusCode::OK)
+            .header("Content-Type", "application/vnd.apple.mpegurl")
+            .header("Cache-Control", "no-cache, no-store")
+            .body(Body::from(rewritten))
+            .unwrap(),
+    )
+}
+
 async fn videos_stream_inner(
     headers: headers::HeaderMap,
     state: AppState,
@@ -2013,6 +2271,29 @@ async fn videos_stream_inner(
         || resolved_codecs.direct_play_only
     {
         record_served(ServedPlayback::Direct);
+        // A DirectPlay HLS master comes through here too (the client asks
+        // this endpoint for it). When subtitle renditions are planned, serve
+        // a rewritten master with them injected so an AirPlay receiver can
+        // select the subtitles itself; any failure falls through to the
+        // existing redirect/proxy behaviour below.
+        if !download
+            && let Some(response) = serve_rendition_master(
+                &state,
+                id,
+                &media,
+                &si,
+                &descriptor,
+                &q,
+                playback_id.as_deref(),
+                q.device_id
+                    .as_deref()
+                    .or(device_id.as_deref()),
+                &encoding_opts,
+            )
+            .await
+        {
+            return Ok(response.into_response());
+        }
         // A live HLS playlist is only played statically when the client plays
         // it itself (`ProbeOrigin::Passthrough`), or when it probed as HLS and
         // the client can reach it, whatever its URL says. Proxied, its
@@ -5685,6 +5966,99 @@ mod tests {
                 && transcoding_url.contains("VideoCodec=copy"),
             "{source}"
         );
+    }
+
+    /// A master playlist's `EXT-X-MEDIA` subtitle renditions are not streams
+    /// ffprobe reports, so the probe reads them from the playlist and
+    /// PlaybackInfo advertises each as a Jellyfin HLS subtitle stream.
+    #[tokio::test]
+    async fn hls_master_subtitle_renditions_are_advertised() {
+        let (server, guard, token) = authenticated_server().await;
+        // A loopback host stands in for the IPTV relay: internal, so the
+        // client cannot open the master itself.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let addr = listener
+            .local_addr()
+            .unwrap();
+        tokio::spawn(async move {
+            let app = axum::Router::new().fallback(|| async {
+                "#EXTM3U\n\
+                 #EXT-X-VERSION:3\n\
+                 #EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"English\",DEFAULT=YES,AUTOSELECT=YES,FORCED=NO,LANGUAGE=\"en\",URI=\"http://captiond:9192/hls/12147/subs.m3u8?token=s3cret\"\n\
+                 #EXT-X-STREAM-INF:BANDWIDTH=5000000,SUBTITLES=\"subs\"\n\
+                 http://captiond:9192/hls/12147/video.m3u8?token=s3cret\n"
+            });
+            axum::serve(listener, app)
+                .await
+                .unwrap();
+        });
+        let mut media = crate::integration_test::insert_test_source_with_container(
+            &guard.0,
+            crate::db::MediaKind::TvChannel,
+            VideoContainer::Other("hls".to_string()),
+        )
+        .await;
+        media.stream_info = Some(crate::stream::StreamInfo {
+            descriptor: crate::stream::StreamDescriptor::http(format!(
+                "http://{addr}/channel/master.m3u8?token=s3cret"
+            )),
+            ..Default::default()
+        });
+        media
+            .save(
+                &guard
+                    .0
+                    .db,
+            )
+            .await
+            .unwrap();
+
+        let body = playback_info(&server, &token, media.id, web_client_profile()).await;
+        let streams = body["MediaSources"][0]["MediaStreams"]
+            .as_array()
+            .unwrap();
+        let subtitle = streams
+            .iter()
+            .find(|stream| stream["Type"] == "Subtitle")
+            .unwrap_or_else(|| panic!("no subtitle stream in {streams:?}"));
+        assert_eq!(subtitle["DeliveryMethod"], "Hls", "{subtitle}");
+        assert_eq!(subtitle["Codec"], "vtt", "{subtitle}");
+        assert_eq!(subtitle["Language"], "en", "{subtitle}");
+        assert_eq!(subtitle["IsDefault"], true, "{subtitle}");
+        assert_eq!(subtitle["IsForced"], false, "{subtitle}");
+        assert_eq!(subtitle["Title"], "English", "{subtitle}");
+        // The token-bearing rendition URI is server-side only.
+        assert!(
+            subtitle["DeliveryUrl"].is_null(),
+            "the upstream URI must not be advertised: {subtitle}"
+        );
+        assert!(
+            !body
+                .to_string()
+                .contains("s3cret"),
+            "the source token must not reach the client: {body}"
+        );
+        // Nor is it stored with the probe data: the rendition URI stays in
+        // the in-memory master cache.
+        let stored = crate::db::Media::get_by_id(
+            &guard
+                .0
+                .db,
+            &media.id,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let stored = serde_json::to_string(
+            stored
+                .probe_data
+                .as_ref()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(!stored.contains("s3cret"), "token stored: {stored}");
     }
 
     /// The same profile still direct plays a source it lists.

@@ -17,16 +17,20 @@ use uuid::Uuid;
 use remux_sdks::remux::{AudioCodec, HardwareAccelerationType};
 
 use crate::{
-    AppState, IntoApiError, OptionExt, api, common,
-    common::{TickUnit, ToRunTimeTicks},
+    AppState, IntoApiError, OptionExt, ResultExt, api, common,
+    common::{HideConsole, TickUnit, ToRunTimeTicks},
     db,
     db::auth,
     playback::{
         codec::CodecTarget,
         decision::{PlaybackPermissions, audio_is_passthrough, selected_audio_stream},
         engine::InputTrack,
+        hls_upstream::HlsUpstream,
         hw_accel,
-        session::{SegmentContainer, TranscodeSession, TranscodeState},
+        session::{
+            SegmentContainer, SubtitleRendition, SubtitleRenditionSource,
+            TranscodeSession, TranscodeState,
+        },
     },
     playback_session::{FfmpegTrack, ServedPlayback, TRANSCODE_CREATE_LOCKS},
 };
@@ -35,6 +39,43 @@ enum HlsSessionResult {
     Transcode(Arc<tokio::sync::RwLock<TranscodeSession>>, String),
     /// The request needs processing the server or user policy disallows.
     Forbidden(&'static str),
+}
+
+/// Whether `index` names a subtitle stream delivered as an HLS rendition
+/// (`SubtitleDeliveryMethod.Hls`). Such a stream is fetched by the player from
+/// the manifest, never mapped into ffmpeg, so it can never be burned in.
+fn is_hls_subtitle(probe: Option<&api::MediaSourceInfo>, index: Option<i32>) -> bool {
+    let (Some(probe), Some(index)) = (probe, index) else {
+        return false;
+    };
+    probe
+        .media_streams
+        .iter()
+        .any(|s| {
+            s.index == i64::from(index)
+                && s.type_ == api::MediaStreamType::Subtitle
+                && s.delivery_method == Some(api::SubtitleDeliveryMethod::Hls)
+        })
+}
+
+/// The selected audio track's ordinal among the input's audio streams.
+///
+/// ffmpeg resolves `-map 0:{index}` against the streams it opens, and an HLS
+/// master's subtitle rendition is a stream of its own (before the variant's
+/// video and audio), so a probe's absolute index can name the wrong stream -
+/// two video maps and no audio was the result. `0:a:{ordinal}` is scoped by
+/// type and cannot drift that way.
+fn audio_stream_ordinal(
+    probe: Option<&api::MediaSourceInfo>,
+    selected: Option<&api::MediaStream>,
+) -> Option<u32> {
+    let selected = selected?;
+    let ordinal = probe?
+        .media_streams
+        .iter()
+        .filter(|s| s.type_ == api::MediaStreamType::Audio)
+        .position(|s| s.index == selected.index)?;
+    u32::try_from(ordinal).ok()
 }
 
 /// Shared session setup: look up or create the transcode session for an HLS
@@ -146,6 +187,26 @@ async fn create_hls_session(
     let video_codec = crate::playback::codec::CodecTarget::from(resolved_codecs.video);
     let audio_codec = resolved_codecs.audio;
     let burn_subtitle = resolved_codecs.burn_subtitle;
+    // Subtitle rendition triggers, evaluated once here so both the
+    // reuse path (selection update / rebuild) and session creation
+    // agree. The device profile stored at PlaybackInfo time is the
+    // same one `create_hls_session` reads again below.
+    let client_profile_early = auth
+        .device
+        .parsed_device_profile();
+    let subtitle_method_hls =
+        q.subtitle_method == Some(api::SubtitleDeliveryMethod::Hls);
+    let profile_hls = crate::device_profile::profile_declares_subtitle_codec(
+        client_profile_early.as_ref(),
+        &crate::device_profile::SubtitleCodec::WebVtt,
+        Some(api::SubtitleDeliveryMethod::Hls),
+    );
+    let rendition_selected = q
+        .subtitle_stream_index
+        .filter(|&index| index >= 0);
+    let renditions_enabled = encoding_opts_hls
+        .enable_hls_subtitle_renditions
+        .unwrap_or(true);
     let segment_length = q
         .segment_length
         .unwrap_or(6) as u32;
@@ -181,11 +242,59 @@ async fn create_hls_session(
             .map(|v| v as i32),
     )
     .await;
+    // A session created before renditions were wanted has none to
+    // offer. Build them in place instead of restarting ffmpeg for
+    // them: renditions are sliced from the source tracks, entirely
+    // independent of the A/V run, so gaining them mid-session costs
+    // one media lookup, not a rebuffer. The attempted marker keeps
+    // a legitimately-empty result from being rebuilt per refetch.
+    if let Some(existing) = state
+        .ctx
+        .sessions
+        .get_transcode(&play_session_id)
+    {
+        let gain = {
+            let existing_read = existing
+                .read()
+                .await;
+            subtitle_rendition_plan(
+                subtitle_method_hls,
+                profile_hls,
+                rendition_selected,
+                burn_subtitle,
+                existing_read.is_live,
+                renditions_enabled,
+            )
+            .is_some()
+                && !existing_read.subtitle_renditions_attempted
+        };
+        if gain {
+            gain_subtitle_renditions_in_place(
+                state,
+                &existing,
+                &auth,
+                id,
+                q,
+                burn_subtitle,
+                client_profile_early.as_ref(),
+                &encoding_opts_hls,
+            )
+            .await;
+        }
+    }
     let session = if let Some(existing) = state
         .ctx
         .sessions
         .get_transcode(&play_session_id)
     {
+        update_subtitle_rendition_selection(
+            &existing,
+            subtitle_method_hls || profile_hls,
+            rendition_selected,
+            q.subtitle_stream_index,
+            renditions_enabled,
+        )
+        .await;
         existing
     } else {
         // Fetch media info to get the stream URL. Follow the stream
@@ -410,6 +519,16 @@ async fn create_hls_session(
             s.codec
                 .clone()
         });
+        // An HLS subtitle rendition is delivered by the manifest, not mapped
+        // into the transcode: burning it in would ask ffmpeg for an input
+        // stream this session never opens (and kill the whole live transcode).
+        let burn_subtitle = burn_subtitle
+            && !is_hls_subtitle(
+                resolved_media
+                    .probe_data
+                    .as_ref(),
+                q.subtitle_stream_index,
+            );
         let source_video_stream = resolved_media
             .probe_data
             .as_ref()
@@ -421,10 +540,9 @@ async fn create_hls_session(
                     .clone()
             });
         // The HLS request carries no device profile, but the one the client
-        // reported at PlaybackInfo time is stored on its device.
-        let client_profile = auth
-            .device
-            .parsed_device_profile();
+        // reported at PlaybackInfo time is stored on its device (parsed
+        // once, above, for the rendition trigger).
+        let client_profile = &client_profile_early;
         // The container PlaybackInfo chose travels on the URL, as in
         // Jellyfin; a URL without one gets the same choice from the profile.
         let segment_container = q
@@ -663,6 +781,23 @@ async fn create_hls_session(
                 hw => Some(hw.to_string()),
             }
         };
+        let (rendition_list, rendition_default, rendition_probe, rendition_attempted) =
+            subtitle_renditions_for(
+                state,
+                &resolved_media,
+                &auth
+                    .device
+                    .id,
+                id,
+                media_source_id,
+                q,
+                burn_subtitle,
+                is_live,
+                runtime_ticks,
+                client_profile_early.as_ref(),
+                &encoding_opts_hls,
+            )
+            .await;
         let session = TranscodeSession::new(
             play_session_id.clone(),
             auth.user
@@ -709,6 +844,16 @@ async fn create_hls_session(
             session.source_audio_index = source_audio.map(|s| s.index as i32);
             session.audio_track = audio_track;
             session.subtitle_track = subtitle_track;
+            session.subtitle_renditions = rendition_list;
+            session.subtitle_rendition_default = rendition_default;
+            session.subtitle_probe = rendition_probe;
+            session.subtitle_renditions_attempted = rendition_attempted;
+            session.source_audio_ordinal = audio_stream_ordinal(
+                resolved_media
+                    .probe_data
+                    .as_ref(),
+                source_audio,
+            );
             session.segment_container = Some(segment_container);
             session.input_is_hls = resolved_media.probes_as_hls();
             session.source_video_bit_depth = source_video_bit_depth;
@@ -765,6 +910,19 @@ async fn create_hls_session(
             audio_channels,
             audio_track,
             subtitle_track,
+            audio_stream_index: q
+                .audio_stream_index
+                .map(|v| v as i32)
+                .filter(|&v| v >= 0),
+            audio_stream_ordinal: audio_stream_ordinal(
+                resolved_media
+                    .probe_data
+                    .as_ref(),
+                source_audio,
+            ),
+            subtitle_stream_index: q
+                .subtitle_stream_index
+                .map(|v| v as i32),
             burn_subtitle,
             subtitle_width: None,
             subtitle_height: None,
@@ -947,11 +1105,66 @@ pub async fn master_hls_video(
                 .into_response());
         }
     };
-    let session_read = session
-        .read()
-        .await;
-    let master_playlist =
-        crate::playback::engine::generate_master_playlist(&session_read);
+    // The request's selected subtitle, not the session's construction-time
+    // field: a client switching tracks under the same PlaySessionId must get
+    // DEFAULT on the track it just asked for.
+    let selected_subtitle = q
+        .subtitle_stream_index
+        .map(i64::from);
+    let (media_source_id, play_session_id, mut master_playlist) = {
+        let session_read = session
+            .read()
+            .await;
+        (
+            session_read.media_source_id,
+            session_read
+                .id
+                .clone(),
+            crate::playback::engine::generate_master_playlist(&session_read),
+        )
+    };
+    // A source that is itself an HLS master can carry subtitle renditions
+    // ffprobe never reports. The probe stored only their metadata (never
+    // their token-bearing URIs), so the master is read again here and the
+    // resolved routes are snapshotted under this session: a later rendition
+    // request serves exactly what this master advertised, even if the
+    // provider has reordered its playlist since.
+    if let Ok(Some(source)) = db::Media::get_by_id(
+        &state
+            .ctx
+            .db,
+        &media_source_id,
+    )
+    .await
+    {
+        if let Some(snapshot) = source_subtitle_routes(&state, &source).await {
+            let advertised: Vec<_> = snapshot
+                .routes
+                .iter()
+                .map(RenditionRoute::advertised)
+                .collect();
+            let encoded_session =
+                crate::playback::hls_master::encode_uri_component(&play_session_id);
+            master_playlist = crate::playback::hls_master::add_subtitle_renditions(
+                &master_playlist,
+                &advertised,
+                selected_subtitle,
+                |index| {
+                    format!(
+                        "subs/upstream/{index}/subtitles.m3u8?PlaySessionId={encoded_session}"
+                    )
+                },
+            );
+            state
+                .ctx
+                .store
+                .save(
+                    rendition_snapshot_key(&play_session_id, media_source_id),
+                    snapshot,
+                    RENDITION_SNAPSHOT_TTL,
+                );
+        }
+    }
     Ok(Response::builder()
         .status(StatusCode::OK)
         .header("Content-Type", "application/vnd.apple.mpegurl")
@@ -960,9 +1173,1091 @@ pub async fn master_hls_video(
         .unwrap())
 }
 
+/// A rendition advertised in the session master, with the upstream URI the
+/// client's later requests are served from. The URI carries the source's
+/// token, so the snapshot lives in the in-memory store, never in probe data.
+#[derive(Clone)]
+struct RenditionRoute {
+    index: i64,
+    rendition: crate::playback::hls_master::SubtitleRendition,
+    url: url::Url,
+}
+
+impl std::fmt::Debug for RenditionRoute {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RenditionRoute")
+            .field("index", &self.index)
+            .field(
+                "name",
+                &self
+                    .rendition
+                    .name,
+            )
+            .field(
+                "language",
+                &self
+                    .rendition
+                    .language,
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+impl RenditionRoute {
+    fn advertised(&self) -> crate::playback::hls_master::AdvertisedRendition {
+        crate::playback::hls_master::AdvertisedRendition {
+            index: self.index,
+            rendition: crate::playback::hls_master::SubtitleRendition {
+                uri: self
+                    .url
+                    .to_string(),
+                ..self
+                    .rendition
+                    .clone()
+            },
+        }
+    }
+}
+
+/// What a session's master advertised: the master it was read from (with the
+/// request headers only that origin may receive) and one route per rendition.
+#[derive(Clone)]
+struct RenditionSnapshot {
+    master: url::Url,
+    request_headers: std::collections::HashMap<String, String>,
+    routes: Vec<RenditionRoute>,
+}
+
+impl std::fmt::Debug for RenditionSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RenditionSnapshot")
+            .field(
+                "master",
+                &crate::playback::probe::redact_url(
+                    self.master
+                        .as_str(),
+                ),
+            )
+            .field("routes", &self.routes)
+            .finish_non_exhaustive()
+    }
+}
+
+/// How long a snapshot is trusted. A master can rotate its token or change
+/// its renditions, so this is short; the key also carries the media source,
+/// and a failed upstream read drops the snapshot instead of pinning it.
+const RENDITION_SNAPSHOT_TTL: std::time::Duration =
+    std::time::Duration::from_secs(60 * 60);
+
+fn rendition_snapshot_key(play_session_id: &str, media_source_id: Uuid) -> String {
+    format!("hls-subtitle-routes:{play_session_id}:{media_source_id}")
+}
+
+/// The source's HLS subtitle streams, in the order the probe appended them.
+fn hls_subtitle_streams(source: &db::Media) -> Vec<&api::MediaStream> {
+    let mut streams: Vec<&api::MediaStream> = source
+        .probe_data
+        .iter()
+        .flat_map(|probe| {
+            probe
+                .media_streams
+                .iter()
+        })
+        .filter(|s| {
+            s.type_ == api::MediaStreamType::Subtitle
+                && s.delivery_method == Some(api::SubtitleDeliveryMethod::Hls)
+        })
+        .collect();
+    streams.sort_by_key(|s| s.index);
+    streams
+}
+
+/// The HTTP URL of `source`'s stream and the request headers it needs.
+fn source_http(
+    source: &db::Media,
+) -> Option<(&str, &std::collections::HashMap<String, String>)> {
+    match source
+        .stream_info
+        .as_ref()
+        .map(|si| &si.descriptor)
+    {
+        Some(crate::stream::StreamDescriptor::Http {
+            url,
+            request_headers,
+            ..
+        }) => Some((url, request_headers)),
+        _ => None,
+    }
+}
+
+/// Read `source`'s master and pair each advertised HLS subtitle stream with
+/// its rendition by identity (name, then unique language), never by position:
+/// a provider may reorder or drop `EXT-X-MEDIA` entries between the probe and
+/// this read. Ambiguous or missing matches are skipped, and a master with
+/// fewer renditions than streams is reported rather than mispaired.
+async fn source_subtitle_routes(
+    state: &AppState,
+    source: &db::Media,
+) -> Option<RenditionSnapshot> {
+    use crate::playback::{
+        hls_master,
+        hls_upstream::{self, HlsUpstream},
+    };
+    let streams = hls_subtitle_streams(source);
+    if streams.is_empty() {
+        return None;
+    }
+    let (url, request_headers) = source_http(source)?;
+    let upstream = HlsUpstream::new(url, request_headers.clone())?;
+    let master = hls_upstream::master_playlist(
+        &state
+            .ctx
+            .store,
+        source.id,
+        &upstream,
+    )
+    .await?;
+    if master
+        .renditions
+        .len()
+        < streams.len()
+    {
+        debug!(
+            id = %source.id,
+            streams = streams.len(),
+            renditions = master.renditions.len(),
+            "HLS master has fewer renditions than the probe advertised"
+        );
+    }
+    let routes: Vec<RenditionRoute> = streams
+        .iter()
+        .filter_map(|stream| {
+            let rendition = match_rendition(&master.renditions, stream)?;
+            let url = hls_master::resolve_uri(&master.url, &rendition.uri)?;
+            Some(RenditionRoute {
+                index: stream.index,
+                rendition: rendition.clone(),
+                url,
+            })
+        })
+        .collect();
+    (!routes.is_empty()).then(|| RenditionSnapshot {
+        master: master.url,
+        request_headers: request_headers.clone(),
+        routes,
+    })
+}
+
+/// Where one advertised rendition is served from, for the session that
+/// advertised it.
+struct RenditionSource {
+    url: url::Url,
+    upstream: HlsUpstream,
+    segment_container: SegmentContainer,
+    /// A live rendition is served as a bounded window (see
+    /// `hls_master::LIVE_SUBTITLE_WINDOW_SECS`) and aligned to the video
+    /// playlist; a recorded one in full.
+    is_live: bool,
+    /// Where the video transcode writes its playlist and segments, for the
+    /// PTS timeline a rendition is aligned against.
+    output_dir: std::path::PathBuf,
+    /// The transcode's start offset: a seek restarts it, and the PTS timeline
+    /// cached for the previous run no longer applies.
+    start_time_secs: u32,
+}
+
+/// Resolve the upstream playlist of rendition `index` for
+/// `play_session_id`.
+///
+/// The snapshot the master wrote is authoritative and needs no database read:
+/// it holds the exact URI that was advertised, so a provider reordering its
+/// `EXT-X-MEDIA` entries cannot make this serve another track. Without one
+/// (the server restarted mid-session) the master is read again and the
+/// rendition matched by name or language, never by position.
+async fn subtitle_rendition_source(
+    state: &AppState,
+    index: i64,
+    play_session_id: &str,
+) -> Result<RenditionSource> {
+    use crate::playback::{hls_master, hls_upstream};
+    let session = state
+        .ctx
+        .sessions
+        .get_transcode(play_session_id)
+        .context_not_found("transcode session not found")?;
+    let (media_source_id, segment_container, is_live, output_dir, start_time_secs) = {
+        let session = session
+            .read()
+            .await;
+        (
+            session.media_source_id,
+            session.segment_container(),
+            session.is_live,
+            session
+                .output_dir
+                .clone(),
+            session.start_time_secs,
+        )
+    };
+    if let Some(snapshot) = state
+        .ctx
+        .store
+        .get::<RenditionSnapshot>(rendition_snapshot_key(
+            play_session_id,
+            media_source_id,
+        ))
+        && let Some(route) = snapshot
+            .routes
+            .iter()
+            .find(|route| route.index == index)
+    {
+        let upstream = HlsUpstream::new(
+            snapshot
+                .master
+                .as_str(),
+            snapshot
+                .request_headers
+                .clone(),
+        )
+        .ok_or_else(|| {
+            anyhow::anyhow!("invalid stream URL")
+                .context_bad_gateway("invalid stream URL")
+        })?;
+        return Ok(RenditionSource {
+            url: route
+                .url
+                .clone(),
+            upstream,
+            segment_container,
+            is_live,
+            output_dir,
+            start_time_secs,
+        });
+    }
+    let source = db::Media::get_by_id(
+        &state
+            .ctx
+            .db,
+        &media_source_id,
+    )
+    .await?
+    .context_not_found("media source not found")?;
+    let (url, request_headers) =
+        source_http(&source).context_not_found("subtitle rendition not found")?;
+    let upstream = HlsUpstream::new(url, request_headers.clone()).ok_or_else(|| {
+        anyhow::anyhow!("invalid stream URL").context_bad_gateway("invalid stream URL")
+    })?;
+    let stream = source
+        .probe_data
+        .iter()
+        .flat_map(|probe| {
+            probe
+                .media_streams
+                .iter()
+        })
+        .find(|s| {
+            s.index == index
+                && s.type_ == api::MediaStreamType::Subtitle
+                && s.delivery_method == Some(api::SubtitleDeliveryMethod::Hls)
+        })
+        .context_not_found("subtitle rendition not found")?;
+    let master = hls_upstream::master_playlist(
+        &state
+            .ctx
+            .store,
+        source.id,
+        &upstream,
+    )
+    .await
+    .ok_or_else(|| {
+        anyhow::anyhow!("subtitle master unavailable")
+            .context_bad_gateway("subtitle master unavailable")
+    })?;
+    let rendition = match_rendition(&master.renditions, stream)
+        .context_not_found("subtitle rendition not found")?;
+    let url = hls_master::resolve_uri(&master.url, &rendition.uri)
+        .context_not_found("subtitle rendition URI is invalid")?;
+    debug!(
+        id = %source.id,
+        index,
+        "resolved HLS subtitle rendition by attributes"
+    );
+    Ok(RenditionSource {
+        url,
+        upstream,
+        segment_container,
+        is_live,
+        output_dir,
+        start_time_secs,
+    })
+}
+
+/// Whether two language tags name the same language: both are folded to
+/// two-letter ISO 639-1 when possible (`en`/`eng`, `fre`/`fra`), and compared
+/// case-insensitively otherwise.
+fn languages_match(a: &str, b: &str) -> bool {
+    let key = |value: &str| {
+        remux_sdks::remux::lang_to_two_letter(crate::playback::probe::normalize_lang(
+            value,
+        ))
+    };
+    match (key(a), key(b)) {
+        (Some(a), Some(b)) => a == b,
+        _ => a.eq_ignore_ascii_case(b),
+    }
+}
+
+/// The rendition matching `stream`'s advertised attributes: its title (the
+/// upstream `NAME`) first, else its language when exactly one rendition has
+/// it. `None` rather than a guess when the match is ambiguous.
+fn match_rendition<'a>(
+    renditions: &'a [crate::playback::hls_master::SubtitleRendition],
+    stream: &api::MediaStream,
+) -> Option<&'a crate::playback::hls_master::SubtitleRendition> {
+    if let Some(title) = stream
+        .title
+        .as_deref()
+    {
+        let named: Vec<_> = renditions
+            .iter()
+            .filter(|rendition| {
+                rendition
+                    .name
+                    .as_deref()
+                    == Some(title)
+            })
+            .collect();
+        if let [only] = named.as_slice() {
+            return Some(*only);
+        }
+    }
+    let language = stream
+        .language
+        .as_deref()?;
+    let same_language: Vec<_> = renditions
+        .iter()
+        .filter(|rendition| {
+            rendition
+                .language
+                .as_deref()
+                .is_some_and(|rendition| languages_match(rendition, language))
+        })
+        .collect();
+    match same_language.as_slice() {
+        [only] => Some(*only),
+        _ => None,
+    }
+}
+
+/// Forget everything derived from a session's master, so the next request
+/// re-reads it (a rotated token or a reordered rendition list).
+async fn invalidate_rendition_caches(state: &AppState, play_session_id: &str) {
+    let Some(session) = state
+        .ctx
+        .sessions
+        .get_transcode(play_session_id)
+    else {
+        return;
+    };
+    let media_source_id = session
+        .read()
+        .await
+        .media_source_id;
+    // The snapshot holds the rendition URIs the playlist cache is keyed by;
+    // a negatively cached playlist for one of them would otherwise keep
+    // failing for its whole TTL even after the master was re-read.
+    if let Some(snapshot) = state
+        .ctx
+        .store
+        .get::<RenditionSnapshot>(rendition_snapshot_key(
+            play_session_id,
+            media_source_id,
+        ))
+    {
+        for route in &snapshot.routes {
+            state
+                .ctx
+                .store
+                .delete(format!("hls-subtitle-playlist:{}", route.url));
+        }
+    }
+    for key in state
+        .ctx
+        .store
+        .scan_keys(&format!("hls-subtitle-routes:{play_session_id}:"))
+    {
+        state
+            .ctx
+            .store
+            .delete(key);
+    }
+    for key in state
+        .ctx
+        .store
+        .scan_keys(&format!("hls-master:{media_source_id}:"))
+    {
+        state
+            .ctx
+            .store
+            .delete(key);
+    }
+}
+
+/// The upstream rendition playlist (text, final URL), cached for a few
+/// seconds and single-flighted by upstream URL: every player of a channel
+/// polls it, and a burst of segment requests must not open a burst of
+/// upstream reads.
+async fn rendition_playlist(
+    state: &AppState,
+    source: &RenditionSource,
+) -> Result<std::sync::Arc<(String, url::Url)>> {
+    use crate::playback::{hls_upstream, probe};
+    let key = format!("hls-subtitle-playlist:{}", source.url);
+    hls_upstream::cached(
+        &state
+            .ctx
+            .store,
+        key,
+        hls_upstream::PLAYLIST_TTL,
+        |playlist: &(String, url::Url)| {
+            playlist
+                .0
+                .len() as u32
+        },
+        || async {
+            match source
+                .upstream
+                .get_text(&source.url, hls_upstream::PLAYLIST_MAX_BYTES)
+                .await
+            {
+                Ok(playlist) => Some(playlist),
+                Err(error) => {
+                    debug!(
+                        error = %probe::redact_urls_in(&error.to_string()),
+                        "subtitle rendition unavailable"
+                    );
+                    None
+                }
+            }
+        },
+    )
+    .await
+    .ok_or_else(|| {
+        anyhow::anyhow!("subtitle rendition unavailable")
+            .context_bad_gateway("subtitle rendition unavailable")
+    })
+}
+
+/// [`rendition_playlist`], retrying once from a freshly read master after a
+/// failure: a rotated token or a reordered playlist is fixed that way, while
+/// a dead upstream still answers 502.
+async fn rendition_playlist_with_retry(
+    state: &AppState,
+    index: i64,
+    play_session_id: &str,
+) -> Result<(RenditionSource, std::sync::Arc<(String, url::Url)>)> {
+    let source = subtitle_rendition_source(state, index, play_session_id).await?;
+    match rendition_playlist(state, &source).await {
+        Ok(playlist) => Ok((source, playlist)),
+        Err(first) => {
+            debug!(
+                index,
+                "subtitle rendition failed, re-reading the master once"
+            );
+            invalidate_rendition_caches(state, play_session_id).await;
+            let source =
+                subtitle_rendition_source(state, index, play_session_id).await?;
+            match rendition_playlist(state, &source).await {
+                Ok(playlist) => Ok((source, playlist)),
+                Err(_) => Err(first),
+            }
+        }
+    }
+}
+
+/// Refuse a rendition whose segments are not plain WebVTT before advertising
+/// or proxying them (see `hls_master::subtitle_playlist_is_proxyable`).
+fn require_proxyable_playlist(playlist: &str) -> Result<()> {
+    if crate::playback::hls_master::subtitle_playlist_is_proxyable(playlist) {
+        Ok(())
+    } else {
+        Err(anyhow::anyhow!("subtitle rendition is not plain WebVTT")
+            .context_not_found("subtitle rendition is not plain WebVTT"))
+    }
+}
+
+/// A cache key for one segment: the resolved URI and its discontinuity scope,
+/// not the session that asked, so sessions reading the same upstream share
+/// the entry.
+fn segment_cache_key(url: &url::Url, discontinuity: u64) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    url.as_str()
+        .hash(&mut hasher);
+    discontinuity.hash(&mut hasher);
+    format!("hls-subtitle-segment:{:016x}", hasher.finish())
+}
+
+/// How long the video PTS timeline is reused: the playlist grows every few
+/// seconds, the relation between its positions and PTS does not.
+const VIDEO_TIMELINE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+fn video_timeline_key(play_session_id: &str, start_time_secs: u32) -> String {
+    // A seek restarts the video transcode at another start offset: the PTS
+    // relation cached for the old run would misplace every cue.
+    format!("hls-video-timeline:{play_session_id}:{start_time_secs}")
+}
+
+/// The segments of a variant playlist as `(media sequence + position,
+/// EXTINF seconds, URI)`.
+fn variant_playlist_entries(playlist: &str) -> Vec<(u64, f64, String)> {
+    let mut media_sequence = 0u64;
+    let mut position = 0u64;
+    let mut duration = 0.0;
+    let mut entries = Vec::new();
+    for line in playlist.lines() {
+        let line = line
+            .trim_start_matches('\u{feff}')
+            .trim();
+        if let Some(value) = line.strip_prefix("#EXT-X-MEDIA-SEQUENCE:") {
+            media_sequence = value
+                .trim()
+                .parse()
+                .unwrap_or(0);
+        } else if let Some(value) = line.strip_prefix("#EXTINF:") {
+            duration = value
+                .split(',')
+                .next()
+                .and_then(|duration| {
+                    duration
+                        .trim()
+                        .parse()
+                        .ok()
+                })
+                .unwrap_or(0.0);
+        } else if !line.is_empty() && !line.starts_with('#') {
+            entries.push((
+                media_sequence.saturating_add(position),
+                duration,
+                line.to_string(),
+            ));
+            position = position.saturating_add(1);
+        }
+    }
+    entries
+}
+
+/// The first field of ffprobe's CSV output (`csv=p=0` terminates the
+/// single field with a comma, e.g. `"13486.739000,"`), parsed as a PTS
+/// in seconds. The trailing comma must go or the parse always fails.
+fn first_packet_pts(output: &str) -> Option<f64> {
+    output
+        .lines()
+        .next()?
+        .trim()
+        .trim_end_matches(',')
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// The first video PTS of a segment, in seconds.
+async fn probe_first_video_pts(path: &std::path::Path) -> Option<f64> {
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio::process::Command::new(crate::tools::ffprobe())
+            .hide_console()
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "packet=pts_time",
+                "-of",
+                "csv=p=0",
+                "-read_intervals",
+                "%+#1",
+            ])
+            .arg(path)
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !output
+        .status
+        .success()
+    {
+        return None;
+    }
+    first_packet_pts(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// Extends a cached video timeline with segments appended since it was
+/// built, deriving their PTS from the last cached entry forward. Entries
+/// the playlist's sliding window has dropped are trimmed. `None` when the
+/// playlist has jumped past the cache (a gap no extension can bridge):
+/// the caller recomputes from a fresh probe instead.
+fn extend_video_timeline(
+    cached: &[crate::playback::hls_master::VideoTimelineEntry],
+    entries: &[(u64, f64, String)],
+) -> Option<Vec<crate::playback::hls_master::VideoTimelineEntry>> {
+    use crate::playback::hls_master::VideoTimelineEntry;
+    let last = cached.last()?;
+    let first = entries.first()?;
+    if first.0 > last.sequence + 1 {
+        return None;
+    }
+    let mut out: Vec<_> = cached
+        .iter()
+        .filter(|entry| entry.sequence >= first.0)
+        .cloned()
+        .collect();
+    let mut pts = last.pts + (last.duration * 90_000.0).round() as i64;
+    for (sequence, duration, _) in entries
+        .iter()
+        .filter(|entry| entry.0 > last.sequence)
+    {
+        out.push(VideoTimelineEntry {
+            sequence: *sequence,
+            duration: *duration,
+            pts,
+        });
+        pts += (*duration * 90_000.0).round() as i64;
+    }
+    Some(out)
+}
+
+/// The video playlist's segments with their PTS, so a subtitle rendition can
+/// be renumbered into the same timeline. One existing segment is probed (the
+/// newest, so a sliding window never loses the anchor) and every other PTS is
+/// derived from the playlist's own EXTINF durations. A cached timeline is
+/// extended in place as the playlist grows instead of freezing at the
+/// segments that existed when it was built — a frozen timeline starves
+/// the aligned subtitle playlist, then disengages it mid-session.
+async fn video_timeline(
+    state: &AppState,
+    play_session_id: &str,
+    start_time_secs: u32,
+    output_dir: &std::path::Path,
+) -> Option<std::sync::Arc<Vec<crate::playback::hls_master::VideoTimelineEntry>>> {
+    use crate::playback::hls_master;
+    let key = video_timeline_key(play_session_id, start_time_secs);
+    if let Some(cached) = state
+        .ctx
+        .store
+        .get::<Vec<hls_master::VideoTimelineEntry>>(key.clone())
+    {
+        // Extend with whatever the playlist has grown since: the cached
+        // snapshot alone would freeze the aligned subtitle playlist at
+        // the segments that existed at first probe. Only a gap (the
+        // playlist jumped past the cache) falls through to a re-probe.
+        let playlist_path = output_dir.join("main.m3u8");
+        if let Ok(playlist) = tokio::fs::read_to_string(&playlist_path).await {
+            let entries = variant_playlist_entries(&playlist);
+            match extend_video_timeline(&cached, &entries) {
+                Some(extended) => {
+                    let timeline = std::sync::Arc::new(extended);
+                    state
+                        .ctx
+                        .store
+                        .save_with_weight(
+                            key,
+                            (*timeline).clone(),
+                            (std::mem::size_of::<hls_master::VideoTimelineEntry>()
+                                * timeline.len()) as u32,
+                            VIDEO_TIMELINE_TTL,
+                        );
+                    return Some(timeline);
+                }
+                None => {
+                    let gap = entries
+                        .first()
+                        .is_some_and(|first| {
+                            cached
+                                .last()
+                                .is_some_and(|last| first.0 > last.sequence + 1)
+                        });
+                    if !gap {
+                        return Some(cached);
+                    }
+                }
+            }
+        } else {
+            return Some(cached);
+        }
+    }
+    let playlist = tokio::fs::read_to_string(output_dir.join("main.m3u8"))
+        .await
+        .ok()?;
+    let entries = variant_playlist_entries(&playlist);
+    if entries.is_empty() {
+        return None;
+    }
+    let mut starts = Vec::with_capacity(entries.len());
+    let mut elapsed = 0.0;
+    for (_, duration, _) in &entries {
+        starts.push(elapsed);
+        elapsed += *duration;
+    }
+    let mut anchor = None;
+    for (position, (_, _, uri)) in entries
+        .iter()
+        .enumerate()
+        .rev()
+    {
+        let path = output_dir.join(uri);
+        if tokio::fs::metadata(&path)
+            .await
+            .is_ok()
+            && let Some(pts) = probe_first_video_pts(&path).await
+        {
+            // Newest first; a segment still being written may not probe
+            // yet, in which case an older one anchors just as well.
+            anchor = Some((starts[position], pts));
+            break;
+        }
+    }
+    let (anchor_start, anchor_pts) = anchor?;
+    let timeline: Vec<_> = entries
+        .iter()
+        .enumerate()
+        .map(
+            |(position, (sequence, duration, _))| hls_master::VideoTimelineEntry {
+                sequence: *sequence,
+                duration: *duration,
+                pts: ((anchor_pts + (starts[position] - anchor_start)) * 90_000.0)
+                    .round() as i64,
+            },
+        )
+        .collect();
+    let timeline = std::sync::Arc::new(timeline);
+    state
+        .ctx
+        .store
+        .save_with_weight(
+            key,
+            (*timeline).clone(),
+            (std::mem::size_of::<hls_master::VideoTimelineEntry>() * timeline.len())
+                as u32,
+            VIDEO_TIMELINE_TTL,
+        );
+    Some(timeline)
+}
+
+/// One upstream subtitle segment, through the shared segment cache.
+async fn cached_segment(
+    state: &AppState,
+    source: &RenditionSource,
+    segment: &crate::playback::hls_master::SubtitleSegment,
+    playlist_url: &url::Url,
+) -> Option<std::sync::Arc<Vec<u8>>> {
+    use crate::playback::{hls_master, hls_upstream};
+    let url = hls_master::resolve_uri(playlist_url, &segment.uri)?;
+    let key = segment_cache_key(&url, segment.discontinuity);
+    hls_upstream::cached(
+        &state
+            .ctx
+            .store,
+        key,
+        hls_upstream::SEGMENT_TTL,
+        |body: &Vec<u8>| body.len() as u32,
+        || async {
+            match source
+                .upstream
+                .get(&url, hls_upstream::SEGMENT_MAX_BYTES)
+                .await
+            {
+                Ok(document) => Some(document.body),
+                Err(error) => {
+                    debug!(
+                        error = %crate::playback::probe::redact_urls_in(&error.to_string()),
+                        "subtitle segment unavailable"
+                    );
+                    None
+                }
+            }
+        },
+    )
+    .await
+}
+
+#[derive(serde::Deserialize)]
+pub struct SubtitleSegmentQuery {
+    #[serde(alias = "PlaySessionId")]
+    play_session_id: Option<String>,
+    /// Comma-separated upstream subtitle sequences falling in this slot:
+    /// an aligned slot shorter than the covered span merges several.
+    #[serde(alias = "Sub")]
+    sub: Option<String>,
+    /// `1` when the URI was written by the aligned playlist; the path number
+    /// is then a video sequence, whose PTS anchors the timestamp map.
+    #[serde(alias = "Aligned")]
+    aligned: Option<u8>,
+}
+
+/// The subtitle rendition playlist proxied from the source's HLS master,
+/// rewritten so its segments point back at this server (see
+/// `subtitle_rendition_segment`).
+///
+/// `None` means the session has no upstream rendition snapshot for this index
+/// (the generated-rendition route handles those): `PlaySessionId` is the
+/// bearer capability (a player fetching subtitles sends no auth header), and
+/// the session it names resolves the source.
+async fn upstream_subtitle_playlist_proxy(
+    state: &AppState,
+    index: i64,
+    play_session_id: &str,
+) -> Result<Option<String>> {
+    state
+        .ctx
+        .sessions
+        .ping(play_session_id);
+    let Ok((source, playlist)) =
+        rendition_playlist_with_retry(state, index, play_session_id).await
+    else {
+        return Ok(None);
+    };
+    require_proxyable_playlist(&playlist.0)?;
+    let encoded_session =
+        crate::playback::hls_master::encode_uri_component(play_session_id);
+    // A live rendition is renumbered into the video playlist's sequence
+    // space, so hls.js matches each subtitle fragment to the video fragment
+    // it is playing. The upstream rendition has its own timeline (it starts
+    // when the caption session does) and its X-TIMESTAMP-MAP can be a few
+    // seconds off; both are resolved against the video PTS timeline.
+    let aligned = if source.is_live {
+        if let Some(timeline) = video_timeline(
+            state,
+            play_session_id,
+            source.start_time_secs,
+            &source.output_dir,
+        )
+        .await
+        {
+            // The playlist's first segment may already have scrolled out
+            // of the upstream's retention by the time it is fetched;
+            // walk forward a few segments and back the map out by the
+            // skipped EXTINF durations instead of giving up alignment.
+            let mut first_map = None;
+            let mut elapsed = 0i64;
+            for segment in crate::playback::hls_master::subtitle_segments(&playlist.0)
+                .iter()
+                .take(5)
+            {
+                if let Some(body) =
+                    cached_segment(state, &source, segment, &playlist.1).await
+                    && let Some(mpegts) =
+                        crate::playback::hls_master::timestamp_map_mpegts(
+                            &String::from_utf8_lossy(&body),
+                        )
+                {
+                    first_map = Some((mpegts as i64 - elapsed).max(0) as u64);
+                    break;
+                }
+                elapsed += (segment.duration * 90_000.0) as i64;
+            }
+            crate::playback::hls_master::align_subtitle_playlist(
+                &playlist.0,
+                first_map,
+                timeline.as_slice(),
+                |video, subtitles| match subtitles {
+                    Some(subtitles) => format!(
+                        "segment/{video}.vtt?PlaySessionId={encoded_session}&Sub={}&Aligned=1",
+                        subtitles
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    ),
+                    None => format!(
+                        "segment/{video}.vtt?PlaySessionId={encoded_session}&Aligned=1"
+                    ),
+                },
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    // Once a session has been served the aligned (video-sequence)
+    // numbering, never switch it back to upstream numbering mid-session:
+    // the sequence jump and path-semantics collision strand hls.js
+    // subtitle fragments. Serve the last aligned playlist instead while
+    // alignment is momentarily unavailable (cold timeline, upstream
+    // churn); the segment route still resolves its Sub sequences
+    // against the current upstream playlist.
+    let aligned_key = format!("aligned-subs-playlist:{play_session_id}:{index}");
+    let playlist = match aligned {
+        Some(aligned) => {
+            state
+                .ctx
+                .store
+                .save_with_weight(
+                    aligned_key,
+                    aligned.clone(),
+                    aligned.len() as u32,
+                    std::time::Duration::from_secs(3600),
+                );
+            aligned
+        }
+        None if source.is_live => {
+            match state
+                .ctx
+                .store
+                .get::<String>(aligned_key)
+            {
+                Some(last_aligned) => return Ok(Some((*last_aligned).clone())),
+                None => {
+                    // No video timeline to align to (or a recorded rendition): cut a
+                    // live one to a recent window and keep upstream sequence numbers,
+                    // so X-TIMESTAMP-MAP keeps its meaning.
+                    let segment_uri = |sequence: u64| {
+                        format!(
+                            "segment/{sequence}.vtt?PlaySessionId={encoded_session}&Sub={sequence}"
+                        )
+                    };
+                    crate::playback::hls_master::rewrite_subtitle_playlist_window(
+                        &playlist.0,
+                        crate::playback::hls_master::LIVE_SUBTITLE_WINDOW_SECS,
+                        segment_uri,
+                    )
+                }
+            }
+        }
+        None => {
+            // Recorded rendition (live sessions without any aligned
+            // playlist yet take the arm above): keep upstream sequence
+            // numbers, so X-TIMESTAMP-MAP keeps its meaning.
+            let segment_uri = |sequence: u64| {
+                format!(
+                    "segment/{sequence}.vtt?PlaySessionId={encoded_session}&Sub={sequence}"
+                )
+            };
+            crate::playback::hls_master::rewrite_subtitle_playlist(
+                &playlist.0,
+                segment_uri,
+            )
+        }
+    };
+    Ok(Some(playlist))
+}
+
+/// One segment of a subtitle rendition.
+///
+/// `Sub` is the upstream segment sequence (always written by our playlist),
+/// comma-separated when several fall in this slot — their cues are merged
+/// onto the slot anchor. `Aligned=1` marks a URI whose path number is a
+/// video sequence: its PTS then anchors `X-TIMESTAMP-MAP`, so hls.js places
+/// the cues on the video timeline. Entries with no `Sub` are the aligned
+/// playlist's empty slots and answer a valid, cue-less WebVTT segment.
+#[get("/videos/{id}/subs/upstream/{index}/segment/{segment}")]
+pub async fn subtitle_rendition_segment(
+    State(state): State<AppState>,
+    Path((_id, index, segment)): Path<(Uuid, i64, String)>,
+    Query(q): Query<SubtitleSegmentQuery>,
+) -> Result<impl IntoResponse> {
+    use crate::playback::hls_master;
+    let play_session_id = q
+        .play_session_id
+        .as_deref()
+        .context_bad_request("PlaySessionId is required")?;
+    state
+        .ctx
+        .sessions
+        .ping(play_session_id);
+    let video_sequence: u64 = strip_segment_extension(&segment)
+        .parse()
+        .context_not_found("segment not found")?;
+    let (source, playlist) =
+        rendition_playlist_with_retry(&state, index, play_session_id).await?;
+    require_proxyable_playlist(&playlist.0)?;
+    let subtitle_sequences: Vec<u64> = q
+        .sub
+        .as_deref()
+        .map(|s| {
+            s.split(',')
+                .filter_map(|part| {
+                    part.trim()
+                        .parse()
+                        .ok()
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut bodies: Vec<String> = Vec::with_capacity(subtitle_sequences.len());
+    for subtitle_sequence in &subtitle_sequences {
+        let segment = hls_master::subtitle_segments(&playlist.0)
+            .into_iter()
+            .find(|segment| segment.sequence == *subtitle_sequence)
+            .context_not_found("segment not found")?;
+        let fetched = cached_segment(&state, &source, &segment, &playlist.1)
+            .await
+            .ok_or_else(|| {
+                anyhow::anyhow!("segment unavailable")
+                    .context_bad_gateway("segment unavailable")
+            })?;
+        bodies.push(String::from_utf8_lossy(&fetched).into_owned());
+    }
+    let body = if q.aligned == Some(1) {
+        match video_timeline(
+            &state,
+            play_session_id,
+            source.start_time_secs,
+            &source.output_dir,
+        )
+        .await
+        .and_then(|timeline| {
+            timeline
+                .iter()
+                .find(|entry| entry.sequence == video_sequence)
+                .map(|entry| entry.pts)
+        }) {
+            Some(pts) if pts >= 0 => {
+                if bodies.len() > 1 {
+                    // Several upstream segments fall in this video slot:
+                    // merge their cues onto the slot's anchor instead of
+                    // dropping all but one.
+                    hls_master::merge_anchored_segments(&bodies, pts as u64)
+                } else if let Some(text) = bodies.first() {
+                    hls_master::anchor_timestamp_map(text, pts as u64)
+                } else {
+                    hls_master::anchor_timestamp_map("WEBVTT\n\n", pts as u64)
+                }
+            }
+            _ => hls_master::rewrite_timestamp_map(
+                bodies
+                    .first()
+                    .map_or("WEBVTT\n\n", String::as_str),
+                source.segment_container,
+            ),
+        }
+    } else {
+        hls_master::rewrite_timestamp_map(
+            bodies
+                .first()
+                .map_or("WEBVTT\n\n", String::as_str),
+            source.segment_container,
+        )
+    };
+    Ok(Response::builder()
+        .status(StatusCode::OK)
+        .header("Content-Type", "text/vtt; charset=utf-8")
+        .header("Cache-Control", "no-cache")
+        .body(Body::from(body))
+        .unwrap())
+}
+
 /// Safari/iOS live TV endpoint: creates the transcode session and returns the
 /// variant playlist directly so the player gets segment URLs without a
 /// master→variant redirect.
+///
+/// Subtitle renditions are only advertised in the master (`master_hls_video`),
+/// so a player that uses this endpoint gets no `EXT-X-MEDIA` entries. That is
+/// the endpoint's point - a direct variant for players that cannot follow a
+/// master - and adding renditions would mean serving a master here instead.
 #[get("/videos/{id}/live.m3u8")]
 pub async fn live_hls_video(
     State(state): State<AppState>,
@@ -1240,6 +2535,527 @@ async fn restart_on_audio_switch(
         .stop_transcode(play_session_id)
         .await;
     true
+}
+
+/// Whether this session should carry HLS subtitle renditions, and
+/// which rendition (if any) it marks `DEFAULT=YES`. Following
+/// Jellyfin: renditions when the negotiated method is `Hls`
+/// (explicitly requested or declared by the device profile), with
+/// `DEFAULT` only then and only on the selected track. Remux's
+/// analogue of Jellyfin's per-profile `EnableSubtitlesInManifest`
+/// opt-in is the server-wide `enable_hls_subtitle_renditions`
+/// EncodingOptions flag (default on): with it, a subtitle the user
+/// selected in their client also triggers renditions, all
+/// `DEFAULT=NO`, so players that never asked simply don't select
+/// them. Never for live (rendition playlists are static VOD),
+/// never alongside burn-in (the track is already in the picture),
+/// never when disabled in EncodingOptions.
+fn subtitle_rendition_plan(
+    method_hls: bool,
+    profile_hls: bool,
+    selected: Option<i32>,
+    burn_subtitle: bool,
+    is_live: bool,
+    enabled: bool,
+) -> Option<Option<i32>> {
+    if burn_subtitle || is_live || !enabled {
+        return None;
+    }
+    if method_hls || profile_hls {
+        return Some(selected);
+    }
+    // Manifest-triggered (see the doc comment): a subtitle the user
+    // picked in their client is offered as a rendition too, but
+    // nothing is marked default — the player picks.
+    selected.map(|_| None)
+}
+
+/// Build renditions onto a live session that was created before
+/// they were wanted (no subtitle selected at creation, say). The
+/// snapshot is derived exactly like at creation — one media lookup
+/// by the session's resolved source id — but applied in place:
+/// renditions are sliced from the source tracks, independent of
+/// ffmpeg's run, so gaining them must not cost a restart/rebuffer.
+async fn gain_subtitle_renditions_in_place(
+    state: &AppState,
+    session: &Arc<tokio::sync::RwLock<TranscodeSession>>,
+    auth: &auth::AuthSession,
+    item_id: Uuid,
+    q: &api::HlsVideoQuery,
+    burn_subtitle: bool,
+    client_profile: Option<&remux_sdks::remux::DeviceProfile>,
+    encoding_opts: &api::EncodingOptions,
+) {
+    let (media_source_id, is_live, runtime_ticks) = {
+        let session_read = session
+            .read()
+            .await;
+        (
+            session_read.media_source_id,
+            session_read.is_live,
+            session_read.runtime_ticks,
+        )
+    };
+    let media = match db::Media::get_by_id(
+        &state
+            .ctx
+            .db,
+        &media_source_id,
+    )
+    .await
+    {
+        Ok(Some(media)) => media,
+        _ => {
+            // Nothing to build from; mark attempted so refetches
+            // don't hammer the DB for a session that cannot gain
+            // renditions this way.
+            session
+                .write()
+                .await
+                .subtitle_renditions_attempted = true;
+            return;
+        }
+    };
+    let (list, default, probe, attempted) = subtitle_renditions_for(
+        state,
+        &media,
+        &auth
+            .device
+            .id,
+        item_id,
+        media_source_id,
+        q,
+        burn_subtitle,
+        is_live,
+        runtime_ticks,
+        client_profile,
+        encoding_opts,
+    )
+    .await;
+    let mut session = session
+        .write()
+        .await;
+    if session
+        .subtitle_renditions
+        .is_empty()
+    {
+        session.subtitle_renditions = list;
+    }
+    if session
+        .subtitle_rendition_default
+        .is_none()
+    {
+        session.subtitle_rendition_default = default;
+    }
+    if session
+        .subtitle_probe
+        .is_none()
+    {
+        session.subtitle_probe = probe;
+    }
+    session.subtitle_renditions_attempted =
+        session.subtitle_renditions_attempted || attempted;
+}
+
+/// A selection change on a session that already carries renditions
+/// needs no transcode restart: renditions are sliced from the
+/// source tracks, not from ffmpeg's run. Only the stored selection
+/// (and with it the master's `DEFAULT` marking) moves.
+async fn update_subtitle_rendition_selection(
+    session: &Arc<tokio::sync::RwLock<TranscodeSession>>,
+    explicit_hls: bool,
+    selected: Option<i32>,
+    raw_index: Option<i32>,
+    renditions_enabled: bool,
+) {
+    // Fast path: most master refetches change no rendition state
+    // (no renditions yet, or an index-less refetch, which never
+    // clobbers the selection) — don't take the write lock for them.
+    {
+        let session_read = session
+            .read()
+            .await;
+        let nothing_to_do = session_read
+            .subtitle_renditions
+            .is_empty()
+            || (raw_index.is_none()
+                && renditions_enabled
+                && !session_read.burn_subtitle
+                && !session_read.is_live);
+        if nothing_to_do {
+            return;
+        }
+    }
+    let mut session = session
+        .write()
+        .await;
+    if !renditions_enabled {
+        // The operator kill-switch wins mid-session too: drop the
+        // renditions so the next master fetch stops advertising them.
+        session
+            .subtitle_renditions
+            .clear();
+        session.subtitle_rendition_default = None;
+        return;
+    }
+    if session
+        .subtitle_renditions
+        .is_empty()
+    {
+        return;
+    }
+    // Defensive: burn-in and live sessions never carry renditions
+    // (creation enforces it, and a burn change restarts above), but
+    // never let a selection update resurrect a DEFAULT on one.
+    if session.burn_subtitle || session.is_live {
+        session.subtitle_rendition_default = None;
+        return;
+    }
+    // A refetch that omits the index (clients rebuild URLs in
+    // various shapes) must not clobber an existing selection.
+    if raw_index.is_none() {
+        return;
+    }
+    session.subtitle_stream_index = raw_index;
+    session.subtitle_rendition_default = if explicit_hls { selected } else { None };
+}
+
+fn rendition_title(candidates: &[Option<&str>], fallback: String) -> String {
+    candidates
+        .iter()
+        .flatten()
+        .map(|value| value.trim())
+        .find(|value| !value.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or(fallback)
+}
+
+fn is_image_subtitle_filename(path: &str) -> bool {
+    crate::conversions::path_looks_like_image_subtitle(path)
+}
+
+/// The subtitle renditions a new session offers: every text track
+/// that can be sliced into WebVTT segments — embedded tracks via
+/// the extraction cache (only where extraction is allowed), add-on
+/// sidecar routes saved at PlaybackInfo time, and probe-present
+/// external tracks as a fallback. Image tracks are excluded
+/// (Jellyfin excludes them from renditions too; they burn or drop).
+/// Returns the renditions, the `DEFAULT` stream index, and the
+/// probe snapshot embedded renditions extract from.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn subtitle_renditions_for(
+    state: &AppState,
+    media: &db::Media,
+    device_id: &str,
+    item_id: Uuid,
+    media_source_id: Uuid,
+    q: &api::HlsVideoQuery,
+    burn_subtitle: bool,
+    is_live: bool,
+    runtime_ticks: i64,
+    client_profile: Option<&remux_sdks::remux::DeviceProfile>,
+    encoding_opts: &api::EncodingOptions,
+) -> (
+    Vec<Arc<SubtitleRendition>>,
+    Option<i32>,
+    Option<Arc<api::MediaSourceInfo>>,
+    bool,
+) {
+    // Rendition playlists are static VOD over the runtime (Jellyfin
+    // throws for runtime <= 0 the same way); without a runtime there
+    // is nothing to segment over — and no later rebuild can fix
+    // that for this session, so it counts as attempted.
+    if runtime_ticks <= 0 {
+        return (Vec::new(), None, None, true);
+    }
+    let selected = q
+        .subtitle_stream_index
+        .filter(|&index| index >= 0);
+    let method_hls = q.subtitle_method == Some(api::SubtitleDeliveryMethod::Hls);
+    let profile_hls = crate::device_profile::profile_declares_subtitle_codec(
+        client_profile,
+        &crate::device_profile::SubtitleCodec::WebVtt,
+        Some(api::SubtitleDeliveryMethod::Hls),
+    );
+    let Some(default_index) = subtitle_rendition_plan(
+        method_hls,
+        profile_hls,
+        selected,
+        burn_subtitle,
+        is_live,
+        encoding_opts
+            .enable_hls_subtitle_renditions
+            .unwrap_or(true),
+    ) else {
+        // No plan wanted renditions at creation: not attempted, so a
+        // later request that does want them may rebuild this session
+        // exactly once (see the rebuild gate in create_hls_session).
+        return (Vec::new(), None, None, false);
+    };
+
+    let probe = media
+        .probe_data
+        .as_ref();
+    let mut renditions: Vec<Arc<SubtitleRendition>> = Vec::new();
+    let mut seen: Vec<i32> = Vec::new();
+    let mut has_embedded = false;
+
+    // The extraction allowance is a DB lookup; only pay it when an
+    // embedded text track could actually use it.
+    let has_embedded_text = probe.is_some_and(|probe| {
+        probe
+            .media_streams
+            .iter()
+            .any(|stream| {
+                matches!(stream.type_, api::MediaStreamType::Subtitle)
+                    && !stream.is_external
+                    && stream.is_text_subtitle_stream()
+            })
+    });
+    let extraction_allowed = has_embedded_text
+        && media
+            .allows_subtitle_extraction(
+                &state
+                    .ctx
+                    .db,
+            )
+            .await;
+    if let (Some(probe), true) = (probe, extraction_allowed) {
+        for stream in &probe.media_streams {
+            if !matches!(stream.type_, api::MediaStreamType::Subtitle)
+                || stream.is_external
+                || !stream.is_text_subtitle_stream()
+            {
+                continue;
+            }
+            let stream_index = stream.index as i32;
+            if seen.contains(&stream_index) {
+                debug!(
+                    stream_index,
+                    "subtitle rendition skipped: duplicate stream index in snapshot"
+                );
+                continue;
+            }
+            seen.push(stream_index);
+            has_embedded = true;
+            renditions.push(Arc::new(SubtitleRendition {
+                stream_index,
+                language: stream
+                    .language
+                    .clone(),
+                title: rendition_title(
+                    &[
+                        stream
+                            .display_title
+                            .as_deref(),
+                        stream
+                            .title
+                            .as_deref(),
+                        stream
+                            .language
+                            .as_deref(),
+                    ],
+                    format!("Subtitle {}", stream.index),
+                ),
+                is_forced: stream.is_forced
+                    || api::MediaStream::title_marks_forced(
+                        stream
+                            .title
+                            .as_deref()
+                            .unwrap_or(""),
+                    ),
+                source: SubtitleRenditionSource::Embedded {
+                    stream_index: stream.index,
+                },
+                cues: tokio::sync::OnceCell::new(),
+                cues_failed_at: tokio::sync::Mutex::new(None),
+                cues_load_lock: tokio::sync::Mutex::new(()),
+            }));
+        }
+    }
+
+    // Add-on externals: the routes PlaybackInfo saved for this
+    // device/item/source name their advertised indices and fetch
+    // descriptors. Loaded here so rendition segments resolve cues
+    // without re-running PlaybackInfo's injection.
+    // PlaybackInfo persists routes under the delivery source id, the
+    // final advertised source id, and the effective stream id; the
+    // session resolved the effective id, the URL may carry the
+    // advertised one, and auto-play may have rewritten it to the
+    // item id. Try each key in that order — the first hit wins, and
+    // a saved empty set is authoritative for its key.
+    let mut route_candidates = vec![media_source_id, item_id];
+    if let Some(qid) = q.media_source_id {
+        route_candidates.push(qid);
+    }
+    let mut routes = None;
+    for candidate in route_candidates {
+        if let Some(found) = crate::api::subtitles::load_sidecar_subtitle_routes(
+            &state.ctx, device_id, item_id, candidate,
+        ) {
+            routes = Some(found);
+            break;
+        }
+    }
+    if let Some(routes) = &routes {
+        for route in routes.iter() {
+            let Some(descriptor) = &route
+                .subtitle
+                .url
+            else {
+                continue;
+            };
+            let filename = route
+                .subtitle
+                .filename
+                .as_deref()
+                .unwrap_or("");
+            if is_image_subtitle_filename(filename) {
+                continue;
+            }
+            let stream_index = route.index as i32;
+            if seen.contains(&stream_index) {
+                debug!(
+                    stream_index,
+                    "subtitle rendition skipped: duplicate stream index in snapshot"
+                );
+                continue;
+            }
+            seen.push(stream_index);
+            let stem = filename
+                .rsplit('/')
+                .next()
+                .and_then(|name| {
+                    name.rsplit_once('.')
+                        .map(|(stem, _)| stem)
+                })
+                .unwrap_or("");
+            renditions.push(Arc::new(SubtitleRendition {
+                stream_index,
+                language: route
+                    .subtitle
+                    .lang
+                    .clone(),
+                title: rendition_title(
+                    &[
+                        Some(stem),
+                        route
+                            .subtitle
+                            .lang
+                            .as_deref(),
+                    ],
+                    format!("Subtitle {stream_index}"),
+                ),
+                is_forced: route
+                    .subtitle
+                    .is_forced,
+                source: SubtitleRenditionSource::External(descriptor.clone()),
+                cues: tokio::sync::OnceCell::new(),
+                cues_failed_at: tokio::sync::Mutex::new(None),
+                cues_load_lock: tokio::sync::Mutex::new(()),
+            }));
+        }
+    } else if let Some(probe) = probe {
+        // No saved routes (no PlaybackInfo ran for this device):
+        // probe-present external tracks still qualify.
+        for stream in &probe.media_streams {
+            if !matches!(stream.type_, api::MediaStreamType::Subtitle)
+                || !stream.is_external
+                || !stream.is_text_subtitle_stream()
+            {
+                continue;
+            }
+            let Some(path) = &stream.path else {
+                continue;
+            };
+            let stream_index = stream.index as i32;
+            if seen.contains(&stream_index) {
+                debug!(
+                    stream_index,
+                    "subtitle rendition skipped: duplicate stream index in snapshot"
+                );
+                continue;
+            }
+            seen.push(stream_index);
+            // A stored probe path is server-trusted data, but a
+            // filesystem path only qualifies as a sidecar when its
+            // extension says text — the same vetting the local
+            // sidecar discovery applies. Remote URLs are sniffed by
+            // content at parse time instead.
+            let descriptor =
+                if path.starts_with("http://") || path.starts_with("https://") {
+                    crate::stream::StreamDescriptor::http(path.clone())
+                } else {
+                    let ext = path
+                        .rsplit('.')
+                        .next()
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if !matches!(
+                        ext.as_str(),
+                        "srt"
+                            | "vtt"
+                            | "webvtt"
+                            | "ass"
+                            | "ssa"
+                            | "ttml"
+                            | "subrip"
+                            | "tx3g"
+                            | "mov_text"
+                    ) {
+                        continue;
+                    }
+                    crate::stream::StreamDescriptor::Local(
+                        path.clone()
+                            .into(),
+                    )
+                };
+            renditions.push(Arc::new(SubtitleRendition {
+                stream_index,
+                language: stream
+                    .language
+                    .clone(),
+                title: rendition_title(
+                    &[
+                        stream
+                            .display_title
+                            .as_deref(),
+                        stream
+                            .title
+                            .as_deref(),
+                        stream
+                            .language
+                            .as_deref(),
+                    ],
+                    format!("Subtitle {}", stream.index),
+                ),
+                is_forced: stream.is_forced
+                    || api::MediaStream::title_marks_forced(
+                        stream
+                            .title
+                            .as_deref()
+                            .unwrap_or(""),
+                    ),
+                source: SubtitleRenditionSource::External(descriptor),
+                cues: tokio::sync::OnceCell::new(),
+                cues_failed_at: tokio::sync::Mutex::new(None),
+                cues_load_lock: tokio::sync::Mutex::new(()),
+            }));
+        }
+    }
+
+    if renditions.is_empty() {
+        return (Vec::new(), None, None, true);
+    }
+    let probe_arc = has_embedded
+        .then(|| {
+            media
+                .probe_data
+                .clone()
+                .map(Arc::new)
+        })
+        .flatten();
+    (renditions, default_index, probe_arc, true)
 }
 
 /// Stops the session's transcode when the burned-in subtitle differs from the
@@ -1533,6 +3349,893 @@ pub async fn hls1_segment(
 ) -> Result<impl IntoResponse> {
     let segment_id = strip_segment_extension(&segment_file);
     hls_segment_inner(state, segment_id, None, q, if_none_match(&headers)).await
+}
+
+fn not_found_response() -> Response<Body> {
+    Response::builder()
+        .status(StatusCode::NOT_FOUND)
+        .body(Body::from("not found"))
+        .unwrap()
+}
+
+/// The transcode session a subtitle rendition request belongs to,
+/// by the PlaySessionId capability in the query — same credential
+/// model as the segment routes, which also carry no auth.
+fn subtitle_session(
+    state: &AppState,
+    q: &api::HlsVideoQuery,
+) -> Option<(String, Arc<tokio::sync::RwLock<TranscodeSession>>)> {
+    let psid = q
+        .play_session_id
+        .as_ref()?;
+    state
+        .ctx
+        .sessions
+        .get_transcode(psid)
+        .map(|session| (psid.clone(), session))
+}
+
+/// The rendition snapshot of a DirectPlay HLS session served through remux,
+/// by the same PlaySessionId capability (no transcode exists there).
+fn upstream_rendition_session(
+    state: &AppState,
+    q: &api::HlsVideoQuery,
+) -> Option<std::sync::Arc<crate::playback::session::UpstreamRenditionSession>> {
+    let psid = q
+        .play_session_id
+        .as_ref()?;
+    state
+        .ctx
+        .store
+        .get(crate::store_keys::upstream_renditions(psid))
+}
+
+/// HLS subtitle rendition playlist for one of the session's tracks
+/// (Jellyfin precedent: static 30s WebVTT segments over the whole
+/// runtime; see `engine::generate_subtitle_playlist`).
+#[get("/videos/{id}/subs/{ordinal}/subtitles.m3u8")]
+pub async fn hls_subtitle_playlist(
+    State(state): State<AppState>,
+    Path((_id, ordinal)): Path<(Uuid, usize)>,
+    Query(q): Query<api::HlsVideoQuery>,
+) -> Result<Response<Body>> {
+    let playlist = if let Some((psid, session)) = subtitle_session(&state, &q) {
+        state
+            .ctx
+            .sessions
+            .ping(&psid);
+        let session_read = session
+            .read()
+            .await;
+        crate::playback::engine::generate_subtitle_playlist(&session_read, ordinal)
+    } else if let Some(upstream) = upstream_rendition_session(&state, &q) {
+        let psid = q
+            .play_session_id
+            .as_deref()
+            .unwrap_or_default();
+        if upstream.is_live {
+            // A live rendition playlist mirrors the upstream window: the
+            // receiver follows the same media sequence as the video, and
+            // each VTT segment is sliced on request. An ordinal the session
+            // never advertised has no playlist; serving one would point at
+            // segments that all 404.
+            if ordinal
+                >= upstream
+                    .renditions
+                    .len()
+            {
+                None
+            } else {
+                match fetch_live_playlist(&upstream).await {
+                    Some(playlist) => {
+                        let mut timeline = upstream
+                            .live_timeline
+                            .lock()
+                            .await;
+                        timeline.update(&playlist);
+                        Some(crate::playback::hls_playlist::rendition_playlist(
+                            &playlist, psid,
+                        ))
+                    }
+                    None => None,
+                }
+            }
+        } else {
+            crate::playback::engine::generate_subtitle_playlist_for(
+                upstream.runtime_ticks,
+                upstream
+                    .renditions
+                    .len(),
+                ordinal,
+                psid,
+            )
+        }
+    } else {
+        None
+    };
+    match playlist {
+        Some(body) => Ok(Response::builder()
+            .status(StatusCode::OK)
+            .header("Content-Type", "application/vnd.apple.mpegurl")
+            .header("Cache-Control", "no-cache, no-store")
+            .body(Body::from(body))
+            .unwrap()),
+        None => Ok(not_found_response()),
+    }
+}
+
+/// The playlist of one rendition the source's HLS master advertised, proxied
+/// from upstream. Its own namespace (`subs/upstream/{index}`) keeps the
+/// upstream stream index disjoint from the generated rendition ordinal of
+/// `/subs/{ordinal}/...`.
+#[get("/videos/{id}/subs/upstream/{index}/subtitles.m3u8")]
+pub async fn hls_upstream_subtitle_playlist(
+    State(state): State<AppState>,
+    Path((_id, index)): Path<(Uuid, i64)>,
+    Query(q): Query<api::HlsVideoQuery>,
+) -> Result<Response<Body>> {
+    let Some(psid) = q
+        .play_session_id
+        .as_deref()
+    else {
+        return Ok(not_found_response());
+    };
+    match upstream_subtitle_playlist_proxy(&state, index, psid).await? {
+        Some(body) => Ok(Response::builder()
+            .status(StatusCode::OK)
+            .header("Content-Type", "application/vnd.apple.mpegurl")
+            .header("Cache-Control", "no-cache, no-store")
+            .body(Body::from(body))
+            .unwrap()),
+        None => Ok(not_found_response()),
+    }
+}
+
+/// One WebVTT rendition segment: the cues overlapping this
+/// segment's window of the source timeline (see
+/// `conversions`/`api::subtitles::render_vtt_segment` for the
+/// slicing rules and timestamp-map semantics).
+#[get("/videos/{id}/subs/{ordinal}/{segment_file}")]
+pub async fn hls_subtitle_segment(
+    State(state): State<AppState>,
+    Path((_id, ordinal, segment_file)): Path<(Uuid, usize, String)>,
+    Query(q): Query<api::HlsVideoQuery>,
+) -> Result<Response<Body>> {
+    let Some((psid, session)) = subtitle_session(&state, &q) else {
+        return upstream_hls_subtitle_segment(&state, &q, ordinal, &segment_file).await;
+    };
+    state
+        .ctx
+        .sessions
+        .ping(&psid);
+    let Some(index) = parse_subtitle_segment_file(&segment_file) else {
+        return Ok(not_found_response());
+    };
+    // Clone everything the handler needs out of the session lock:
+    // cue loading and timestamp probing await, and must not hold it.
+    let (
+        rendition,
+        probe,
+        input_url,
+        item_id,
+        media_source_id,
+        runtime_ticks,
+        segment_length,
+        use_fmp4,
+        output_dir,
+        _start_time_secs,
+        offset_cache,
+        probe_lock,
+        playlist_cache,
+    ) = {
+        let session_read = session
+            .read()
+            .await;
+        let Some(rendition) = session_read
+            .subtitle_renditions
+            .get(ordinal)
+            .cloned()
+        else {
+            return Ok(not_found_response());
+        };
+        (
+            rendition,
+            session_read
+                .subtitle_probe
+                .clone(),
+            session_read
+                .input_url
+                .clone(),
+            session_read.item_id,
+            session_read.media_source_id,
+            session_read.runtime_ticks,
+            session_read.segment_length,
+            session_read.use_fmp4(),
+            session_read
+                .output_dir
+                .clone(),
+            session_read.start_time_secs,
+            session_read
+                .subtitle_offset_cache
+                .clone(),
+            session_read
+                .subtitle_probe_lock
+                .clone(),
+            session_read
+                .subtitle_playlist_cache
+                .clone(),
+        )
+    };
+    let Some((window_start_ticks, window_end_ticks)) =
+        crate::playback::engine::subtitle_segment_window(runtime_ticks, index)
+    else {
+        return Ok(not_found_response());
+    };
+    let cues = match load_rendition_cues(
+        &state,
+        &rendition,
+        probe.as_deref(),
+        &input_url,
+        item_id,
+        media_source_id,
+    )
+    .await
+    {
+        Ok(cues) => cues,
+        Err(error) => {
+            warn!(%error, item_id = %item_id, stream_index = rendition.stream_index, "subtitle rendition unavailable");
+            return Ok(not_found_response());
+        }
+    };
+    // A seek restart during the cue load above starts a new run
+    // under the same session; key the offset by the run that is
+    // current now, not the one snapshotted before the load.
+    let start_time_secs = session
+        .read()
+        .await
+        .start_time_secs;
+    let offset = rendition_timestamp_map_offset(
+        &offset_cache,
+        &probe_lock,
+        &playlist_cache,
+        &output_dir,
+        use_fmp4,
+        segment_length,
+        start_time_secs,
+        window_start_ticks,
+    )
+    .await;
+    let body = crate::api::subtitles::render_vtt_segment(
+        &cues,
+        window_start_ticks / 10_000,
+        window_end_ticks / 10_000,
+        offset,
+    );
+    Ok(Response::builder()
+        .status(StatusCode::OK)
+        .header("Content-Type", "text/vtt; charset=utf-8")
+        // Segment bytes can change across seek restarts (a new
+        // timestamp map under the same URL), like A/V segments: never
+        // let a cache pin a stale or fallback-offset segment.
+        .header("Cache-Control", "no-cache")
+        .body(Body::from(body))
+        .unwrap())
+}
+
+/// A rendition segment for a DirectPlay HLS session served through remux:
+/// no ffmpeg runs, so the timestamp anchor is the nominal window start plus
+/// the MPEG-TS mux delay (exact for fMP4 upstreams) instead of a probe of
+/// local segments.
+async fn upstream_hls_subtitle_segment(
+    state: &AppState,
+    q: &api::HlsVideoQuery,
+    ordinal: usize,
+    segment_file: &str,
+) -> Result<Response<Body>> {
+    let Some(upstream) = upstream_rendition_session(state, q) else {
+        return Ok(not_found_response());
+    };
+    let Some(rendition) = upstream
+        .renditions
+        .get(ordinal)
+        .cloned()
+    else {
+        return Ok(not_found_response());
+    };
+    let fmp4 = upstream
+        .probe
+        .as_ref()
+        .and_then(|probe| {
+            probe
+                .container
+                .as_ref()
+        })
+        .is_some_and(|container| {
+            matches!(
+                container,
+                api::VideoContainer::Mp4 | api::VideoContainer::M4v
+            )
+        });
+    // Window in milliseconds of the source timeline, and the matching
+    // MPEGTS anchor for the rendition's X-TIMESTAMP-MAP.
+    let (window_start_ms, window_end_ms, offset) = if upstream.is_live {
+        let Some(segment) = parse_live_subtitle_segment_file(segment_file) else {
+            return Ok(not_found_response());
+        };
+        let Some((start, end)) = live_segment_window(&upstream, segment).await else {
+            return Ok(not_found_response());
+        };
+        let start_ticks = (start * 10_000_000.0) as i64;
+        (
+            (start * 1000.0) as i64,
+            (end * 1000.0) as i64,
+            upstream_timestamp_map_offset(start_ticks, fmp4),
+        )
+    } else {
+        let Some(index) = parse_subtitle_segment_file(segment_file) else {
+            return Ok(not_found_response());
+        };
+        let Some((start_ticks, end_ticks)) =
+            crate::playback::engine::subtitle_segment_window(
+                upstream.runtime_ticks,
+                index,
+            )
+        else {
+            return Ok(not_found_response());
+        };
+        (
+            start_ticks / 10_000,
+            end_ticks / 10_000,
+            upstream_timestamp_map_offset(start_ticks, fmp4),
+        )
+    };
+    let cues = match load_rendition_cues(
+        state,
+        &rendition,
+        upstream
+            .probe
+            .as_deref(),
+        &upstream.input_url,
+        upstream.item_id,
+        upstream.media_source_id,
+    )
+    .await
+    {
+        Ok(cues) => cues,
+        Err(error) => {
+            warn!(%error, item_id = %upstream.item_id, stream_index = rendition.stream_index, "subtitle rendition unavailable");
+            return Ok(not_found_response());
+        }
+    };
+    let body = crate::api::subtitles::render_vtt_segment(
+        &cues,
+        window_start_ms,
+        window_end_ms,
+        offset,
+    );
+    Ok(Response::builder()
+        .status(StatusCode::OK)
+        .header("Content-Type", "text/vtt; charset=utf-8")
+        .header("Cache-Control", "no-cache")
+        .body(Body::from(body))
+        .unwrap())
+}
+
+/// MPEGTS anchor for an upstream rendition window, in 90 kHz ticks: the
+/// nominal window start plus the MPEG-TS mux delay ffmpeg-written sources
+/// carry (zero for fMP4, whose timestamps start at zero). Without a local
+/// ffmpeg run there is no segment to probe, so this stays approximate for
+/// TS upstreams.
+fn upstream_timestamp_map_offset(window_start_ticks: i64, fmp4: bool) -> i64 {
+    window_start_ticks * 9 / 1000 + if fmp4 { 0 } else { 133_200 }
+}
+
+/// Fetch and parse the first variant playlist of an upstream live master.
+async fn fetch_live_playlist(
+    upstream: &crate::playback::session::UpstreamRenditionSession,
+) -> Option<crate::playback::hls_playlist::MediaPlaylist> {
+    let url = upstream
+        .variant_url
+        .lock()
+        .await
+        .clone()?;
+    let descriptor = crate::stream::StreamDescriptor::Http {
+        url: url.to_string(),
+        request_headers: upstream
+            .request_headers
+            .clone(),
+        response_headers: Default::default(),
+    };
+    let (body, _) = descriptor
+        .fetch_playlist_text()
+        .await
+        .ok()?;
+    crate::playback::hls_playlist::parse_media_playlist(&body)
+}
+
+/// The window of a live upstream segment: from the timeline when the playlist
+/// request already recorded it, else after fetching the variant playlist.
+async fn live_segment_window(
+    upstream: &crate::playback::session::UpstreamRenditionSession,
+    segment: u64,
+) -> Option<(f64, f64)> {
+    if let Some(window) = upstream
+        .live_timeline
+        .lock()
+        .await
+        .window(segment)
+    {
+        return Some(window);
+    }
+    let playlist = fetch_live_playlist(upstream).await?;
+    let mut timeline = upstream
+        .live_timeline
+        .lock()
+        .await;
+    timeline.update(&playlist);
+    timeline.window(segment)
+}
+
+/// `seg_{:08}.vtt` for a live rendition, indexed by the upstream media
+/// sequence (no zero-padding strictness: the index is a running counter).
+fn parse_live_subtitle_segment_file(segment_file: &str) -> Option<u64> {
+    segment_file
+        .strip_prefix("seg_")?
+        .strip_suffix(".vtt")?
+        .parse()
+        .ok()
+}
+
+/// `seg_{:05}.vtt` as generated by `engine::generate_subtitle_playlist`,
+/// parsed strictly: the rendition routes take a client-supplied
+/// filename, unlike the A/V segment routes' lax handling.
+fn parse_subtitle_segment_file(segment_file: &str) -> Option<i64> {
+    let digits = segment_file
+        .strip_prefix("seg_")?
+        .strip_suffix(".vtt")?;
+    let index: i64 = digits
+        .parse()
+        .ok()?;
+    (index >= 0 && segment_file == format!("seg_{index:05}.vtt")).then_some(index)
+}
+
+fn external_cue_cache_key(descriptor: &crate::stream::StreamDescriptor) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    format!("{descriptor:?}").hash(&mut hasher);
+    format!("hls-subtitle-cues-ext:{:016x}", hasher.finish())
+}
+
+/// Load (once per session and track) and cache a rendition's cues:
+/// embedded tracks from the SRT extraction cache the subtitle
+/// endpoint already maintains, external tracks through the stream
+/// layer. Every attempt is time-bounded (extraction itself is
+/// single-flight and detached, so a timed-out wait here does not
+/// cancel it for other callers), size-capped before the bytes are
+/// read, and negatively cached for 30s so a dead upstream is not
+/// re-fetched once per segment request.
+async fn load_rendition_cues(
+    state: &AppState,
+    rendition: &SubtitleRendition,
+    probe: Option<&api::MediaSourceInfo>,
+    input_url: &str,
+    item_id: Uuid,
+    media_source_id: Uuid,
+) -> anyhow::Result<Arc<Vec<crate::conversions::SubtitleCue>>> {
+    const MAX_CUE_BYTES: u64 = 16 * 1024 * 1024;
+    if let Some(cues) = rendition
+        .cues
+        .get()
+    {
+        return Ok(cues.clone());
+    }
+    // One load attempt at a time per rendition: concurrent segment
+    // requests for the same track wait for the first attempt's
+    // outcome instead of stampeding the upstream (embedded
+    // extraction is single-flight downstream already; external
+    // fetches are not).
+    let _load_guard = rendition
+        .cues_load_lock
+        .lock()
+        .await;
+    if let Some(cues) = rendition
+        .cues
+        .get()
+    {
+        return Ok(cues.clone());
+    }
+    {
+        let failed_at = rendition
+            .cues_failed_at
+            .lock()
+            .await;
+        if let Some(at) = *failed_at
+            && at.elapsed() < std::time::Duration::from_secs(30)
+        {
+            anyhow::bail!("subtitle rendition load failed recently");
+        }
+    }
+    let attempt = async {
+        // Parsed cues are shared across sessions through the app
+        // store (the same weighted cache the sidecar routes use):
+        // embedded keyed by cache-file identity (path, len, mtime —
+        // a re-extraction changes the stamp), externals by a hash
+        // of their descriptor with a shorter TTL (upstream bytes
+        // can change or expire). The per-session OnceCell above
+        // still wins within this session.
+        match &rendition.source {
+            SubtitleRenditionSource::Embedded { stream_index } => {
+                let probe = probe.ok_or_else(|| {
+                    anyhow::anyhow!("rendition without a probe snapshot")
+                })?;
+                let path = tokio::time::timeout(
+                    std::time::Duration::from_secs(60),
+                    crate::api::subtitles::ensure_subtitle_cached(
+                        &state
+                            .ctx
+                            .config
+                            .data_dir,
+                        input_url,
+                        probe,
+                        item_id,
+                        media_source_id,
+                        *stream_index,
+                        api::SubtitleCodec::Srt,
+                    ),
+                )
+                .await
+                .map_err(|_| anyhow::anyhow!("subtitle extraction timed out"))??;
+                let meta = tokio::fs::metadata(&path)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("stat subtitle cache: {e}"))?;
+                if meta.len() > MAX_CUE_BYTES {
+                    anyhow::bail!("cached subtitle exceeds 16 MiB");
+                }
+                let mtime_nanos = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| {
+                        t.duration_since(std::time::UNIX_EPOCH)
+                            .ok()
+                    })
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let key = format!(
+                    "hls-subtitle-cues:{}:{}:{mtime_nanos}",
+                    path.display(),
+                    meta.len()
+                );
+                if let Some(cached) = state
+                    .ctx
+                    .store
+                    .get::<Vec<crate::conversions::SubtitleCue>>(&key)
+                {
+                    return Ok(cached);
+                }
+                let bytes = tokio::fs::read(&path)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("read subtitle cache: {e}"))?;
+                let cues = Arc::new(crate::api::subtitles::parse_subtitle_cues(&bytes));
+                state
+                    .ctx
+                    .store
+                    .save_arc_with_weight(
+                        key,
+                        cues.clone(),
+                        (meta.len() as u32).max(1024),
+                        std::time::Duration::from_secs(6 * 60 * 60),
+                    );
+                Ok(cues)
+            }
+            SubtitleRenditionSource::External(descriptor) => {
+                let key = external_cue_cache_key(descriptor);
+                if let Some(cached) = state
+                    .ctx
+                    .store
+                    .get::<Vec<crate::conversions::SubtitleCue>>(&key)
+                {
+                    return Ok(cached);
+                }
+                let bytes = tokio::time::timeout(
+                    std::time::Duration::from_secs(30),
+                    crate::api::subtitles::fetch_external_subtitle_bytes_limited(
+                        state,
+                        descriptor,
+                        MAX_CUE_BYTES as usize,
+                    ),
+                )
+                .await
+                .map_err(|_| anyhow::anyhow!("external subtitle fetch timed out"))??;
+                let cues = Arc::new(crate::api::subtitles::parse_subtitle_cues(&bytes));
+                state
+                    .ctx
+                    .store
+                    .save_arc_with_weight(
+                        key,
+                        cues.clone(),
+                        (bytes.len() as u32).max(1024),
+                        std::time::Duration::from_secs(3600),
+                    );
+                Ok(cues)
+            }
+        }
+    };
+    match attempt.await {
+        Ok(cues) => {
+            // A concurrent caller may have populated the cell first;
+            // either Arc is the same parse of the same bytes.
+            let _ = rendition
+                .cues
+                .set(cues.clone());
+            Ok(rendition
+                .cues
+                .get()
+                .cloned()
+                .unwrap_or(cues))
+        }
+        Err(error) => {
+            let mut failed_at = rendition
+                .cues_failed_at
+                .lock()
+                .await;
+            *failed_at = Some(std::time::Instant::now());
+            Err(error)
+        }
+    }
+}
+
+/// The `MPEGTS` timestamp-map value for a rendition segment
+/// covering `window_start_ticks`: the video PTS at the window
+/// start, so window-local cue times (see `render_vtt_segment`)
+/// land on the frames they belong to. Anchored on ffmpeg's own
+/// playlist in the output dir, whose EXTINF durations are the
+/// *actual* segment durations — the nominal segment grid is only
+/// exact for re-encoded video (forced keyframes), while copied
+/// video cuts on source keyframes and drifts from the grid
+/// without bound. The entry at or before the window gives its
+/// actual start on the source timeline (nominal run start plus
+/// cumulative actual durations); the landing-keyframe delta at
+/// a seek remains as error, bounded by one GOP. Probes are
+/// single-flight per session and cached per (run start, window);
+/// the parsed ffmpeg playlist is cached by file stamp. Failures
+/// fall back (uncached) to the nominal grid plus the container
+/// mux delay (fMP4 rebases to 0 via `-start_at_zero`; TS uses the
+/// measured ~1.48s delay, 133200 ticks at 90kHz, for zero-start
+/// sources — Jellyfin's fixed 900000 would land cues ~8.5s late).
+async fn rendition_timestamp_map_offset(
+    cache: &Arc<std::sync::Mutex<std::collections::HashMap<(i64, i64), i64>>>,
+    probe_lock: &Arc<tokio::sync::Mutex<()>>,
+    playlist_cache: &Arc<std::sync::Mutex<Option<(u64, u64, Vec<(i64, i64)>)>>>,
+    output_dir: &std::path::Path,
+    use_fmp4: bool,
+    segment_length: u32,
+    start_time_secs: u32,
+    window_start_ticks: i64,
+) -> i64 {
+    let seglen_ms = i64::from(segment_length) * 1_000;
+    let window_start_ms = window_start_ticks / 10_000;
+    let fallback = window_start_ticks * 9 / 1000 + if use_fmp4 { 0 } else { 133_200 };
+    if segment_length == 0 {
+        return fallback;
+    }
+    let seglen_ticks = i64::from(segment_length) * 10_000_000;
+    let video_index = window_start_ticks / seglen_ticks;
+    let key = (i64::from(start_time_secs), window_start_ticks);
+    if let Ok(map) = cache.lock() {
+        if let Some(offset) = map.get(&key) {
+            return *offset;
+        }
+    }
+    // One probe at a time per session: a player touching several
+    // rendition tracks for the same window would otherwise spawn a
+    // ffprobe per track. Uncontended in steady state (one probe
+    // per 30s window, cached thereafter).
+    let _probe_guard = probe_lock
+        .lock()
+        .await;
+    if let Ok(map) = cache.lock() {
+        if let Some(offset) = map.get(&key) {
+            return *offset;
+        }
+    }
+    // The entry at or before the window's video segment gives its
+    // actual start; before the run's first segment, extrapolate
+    // nominally backwards from the first entry. The parsed entries
+    // are cached by the playlist file's (len, mtime) stamp — the
+    // file only grows within a run, so a changed stamp is the
+    // invalidation signal.
+    let playlist_path = output_dir.join("main.m3u8");
+    let stamp = tokio::fs::metadata(&playlist_path)
+        .await
+        .ok()
+        .and_then(|meta| {
+            meta.modified()
+                .ok()
+                .and_then(|modified| {
+                    modified
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .ok()
+                })
+                .map(|d| (meta.len(), d.as_nanos() as u64))
+        });
+    let entries = {
+        let cached = stamp.and_then(|(len, mtime)| {
+            playlist_cache
+                .lock()
+                .ok()
+                .and_then(|guard| {
+                    guard
+                        .as_ref()
+                        .filter(|(l, t, _)| *l == len && *t == mtime)
+                        .map(|(_, _, entries)| entries.clone())
+                })
+        });
+        match cached {
+            Some(entries) => entries,
+            None => {
+                let text = tokio::fs::read_to_string(&playlist_path)
+                    .await
+                    .unwrap_or_default();
+                let parsed = parse_ffmpeg_segment_durations(&text);
+                if let (Ok(mut guard), Some((len, mtime))) =
+                    (playlist_cache.lock(), stamp)
+                {
+                    *guard = Some((len, mtime, parsed.clone()));
+                }
+                parsed
+            }
+        }
+    };
+    let Some(&first_index) = entries
+        .first()
+        .map(|(index, _)| index)
+    else {
+        return fallback;
+    };
+    let nominal_first_ms = first_index * seglen_ms;
+    let (entry_index, entry_cum_ms) = entries
+        .iter()
+        .rev()
+        .find(|(index, _)| *index <= video_index)
+        .or_else(|| entries.first())
+        .copied()
+        .unwrap_or((video_index, 0));
+    let entry_actual_start_ms = nominal_first_ms + entry_cum_ms;
+    let ext = if use_fmp4 { "m4s" } else { "ts" };
+    let segment_path = output_dir.join(format!("segment_{entry_index:05}.{ext}"));
+    // Fast path: a segment that already exists with content can be
+    // probed immediately (its first packet is at the file start);
+    // only pay the stability wait when it hasn't appeared yet.
+    let ready =
+        matches!(
+            tokio::fs::metadata(&segment_path).await,
+            Ok(meta) if meta.len() > 0
+        ) || wait_for_file_ready(&segment_path, std::time::Duration::from_secs(3))
+            .await;
+    if !ready {
+        return fallback;
+    }
+    let input = if use_fmp4 {
+        let init_path = output_dir.join("init.mp4");
+        if tokio::fs::metadata(&init_path)
+            .await
+            .is_err()
+        {
+            return fallback;
+        }
+        // The concat protocol breaks on a `|` or `:` in the data
+        // dir; output dirs are server-generated under it, and a
+        // probe failure just falls back to the constant above.
+        format!("concat:{}|{}", init_path.display(), segment_path.display())
+    } else {
+        segment_path
+            .to_string_lossy()
+            .into_owned()
+    };
+    let probed = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio::process::Command::new(crate::tools::ffprobe())
+            .hide_console()
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "packet=pts_time",
+                "-of",
+                "csv=p=0",
+                "-read_intervals",
+                "%+#1",
+            ])
+            .arg(&input)
+            .output(),
+    )
+    .await;
+    let Ok(Ok(output)) = probed else {
+        return fallback;
+    };
+    if !output
+        .status
+        .success()
+    {
+        return fallback;
+    }
+    let Some(first_pts_secs) = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .next()
+        .and_then(|line| {
+            line.trim()
+                .parse::<f64>()
+                .ok()
+        })
+    else {
+        return fallback;
+    };
+    let first_pts_ticks = (first_pts_secs * 90_000.0).round() as i64;
+    // PTS at the window start = the entry segment's first PTS
+    // shifted by the distance from its actual start to the window
+    // start along the source timeline (ms → 90kHz ticks). A seek
+    // landing before the nominal start cannot be expressed as a
+    // negative MPEGTS offset; clamp and let the player's
+    // segment-discontinuity handling absorb the rest.
+    let offset =
+        (first_pts_ticks + (window_start_ms - entry_actual_start_ms) * 90).max(0);
+    if let Ok(mut map) = cache.lock() {
+        map.insert(key, offset);
+    }
+    offset
+}
+
+/// Cumulative actual starts (ms, relative to the first segment's
+/// actual start) per segment index, from ffmpeg's own playlist in
+/// the session output dir. Durations are the EXTINF values ffmpeg
+/// actually wrote — keyframe-snapped for copied video — so these
+/// are the starts the video frames really have, unlike the nominal
+/// segment grid the generated variant playlist advertises.
+fn parse_ffmpeg_segment_durations(playlist: &str) -> Vec<(i64, i64)> {
+    let mut entries = Vec::new();
+    let mut cumulative_ms: i64 = 0;
+    let mut pending_dur_ms: Option<i64> = None;
+    for line in playlist.lines() {
+        let line = line.trim();
+        if let Some(extinf) = line.strip_prefix("#EXTINF:") {
+            pending_dur_ms = extinf
+                .split(',')
+                .next()
+                .and_then(|value| {
+                    value
+                        .trim()
+                        .parse::<f64>()
+                        .ok()
+                })
+                .map(|secs| (secs * 1000.0).round() as i64);
+        } else if !line.is_empty() && !line.starts_with('#') {
+            let name = line
+                .rsplit('/')
+                .next()
+                .unwrap_or(line)
+                .split('?')
+                .next()
+                .unwrap_or(line);
+            let index = name
+                .strip_prefix("segment_")
+                .and_then(|rest| {
+                    rest.split('.')
+                        .next()
+                })
+                .and_then(|digits| {
+                    digits
+                        .parse::<i64>()
+                        .ok()
+                });
+            if let (Some(dur), Some(index)) = (pending_dur_ms.take(), index) {
+                entries.push((index, cumulative_ms));
+                cumulative_ms += dur;
+            }
+        }
+    }
+    entries
 }
 
 fn strip_segment_extension(filename: &str) -> String {
@@ -1888,8 +4591,11 @@ async fn hls_segment_inner(
                     .audio_codec
                     .clone();
                 let audio_track = s.audio_track;
+                let audio_stream_index = s.audio_stream_index;
+                let audio_stream_ordinal = s.source_audio_ordinal;
                 let audio_channels = s.audio_channels;
                 let subtitle_track = s.subtitle_track;
+                let subtitle_stream_index = s.subtitle_stream_index;
                 let burn_subtitle = s.burn_subtitle;
                 let video_bitrate = s.video_bitrate;
                 // The VOD playlist's segment URLs carry no size: keep the
@@ -1961,6 +4667,9 @@ async fn hls_segment_inner(
                     audio_channels,
                     audio_track,
                     subtitle_track,
+                    audio_stream_index,
+                    audio_stream_ordinal,
+                    subtitle_stream_index,
                     burn_subtitle,
                     subtitle_width: None,
                     subtitle_height: None,
@@ -2135,6 +4844,69 @@ mod tests {
     use crate::playback::codec::CodecTarget;
     use remux_sdks::remux::VideoContainer;
 
+    /// ffprobe's `csv=p=0` output ends the single field with a comma
+    /// (`"13486.739000,"`); parsing it verbatim always fails, which
+    /// silently disabled live subtitle alignment (`video_timeline`
+    /// returning `None` for every segment).
+    #[test]
+    fn first_packet_pts_parses_ffprobe_csv_output() {
+        assert_eq!(super::first_packet_pts("13486.739000,\n"), Some(13486.739));
+        assert_eq!(super::first_packet_pts("13486.739000\n"), Some(13486.739));
+        assert_eq!(super::first_packet_pts("  12.5, \n"), Some(12.5));
+        assert_eq!(super::first_packet_pts(""), None);
+        assert_eq!(super::first_packet_pts("N/A,\n"), None);
+    }
+
+    /// A cached timeline must grow with the playlist: returning the
+    /// snapshot taken at first probe froze the aligned subtitle
+    /// playlist at the first video fragments, starved it, then
+    /// disengaged alignment mid-session (sequence renumbering).
+    #[test]
+    fn cached_timeline_extends_as_the_playlist_grows() {
+        use crate::playback::hls_master::VideoTimelineEntry;
+        let entry = |sequence: u64, duration: f64, pts: i64| VideoTimelineEntry {
+            sequence,
+            duration,
+            pts,
+        };
+        let cached = vec![entry(0, 6.0, 900_000), entry(1, 6.0, 1_440_000)];
+        let grown: Vec<(u64, f64, String)> = [(0, 6.0), (1, 6.0), (2, 5.0), (3, 7.0)]
+            .iter()
+            .map(|(seq, dur)| (*seq, *dur, format!("segment_{seq:05}.ts")))
+            .collect();
+        let extended = super::extend_video_timeline(&cached, &grown).unwrap();
+        assert_eq!(
+            extended
+                .iter()
+                .map(|e| (e.sequence, e.pts))
+                .collect::<Vec<_>>(),
+            vec![
+                (0, 900_000),
+                (1, 1_440_000),
+                (2, 1_980_000),
+                (3, 1_980_000 + 450_000)
+            ]
+        );
+        // A sliding window trims entries it has dropped, keeping PTS.
+        let windowed: Vec<(u64, f64, String)> = [(2, 5.0), (3, 7.0), (4, 6.0)]
+            .iter()
+            .map(|(seq, dur)| (*seq, *dur, format!("segment_{seq:05}.ts")))
+            .collect();
+        let extended = super::extend_video_timeline(&cached, &windowed).unwrap();
+        assert_eq!(
+            extended
+                .iter()
+                .map(|e| e.sequence)
+                .collect::<Vec<_>>(),
+            vec![2, 3, 4]
+        );
+        assert_eq!(extended[0].pts, 1_980_000);
+        // A jump past the cache cannot be bridged by extension.
+        let jumped: Vec<(u64, f64, String)> =
+            vec![(9, 6.0, "segment_00009.ts".to_string())];
+        assert!(super::extend_video_timeline(&cached, &jumped).is_none());
+    }
+
     /// A recorded title starts ffmpeg on its first segment request, and moves
     /// it only when the client jumps outside what the current run has buffered.
     #[test]
@@ -2231,6 +5003,51 @@ mod tests {
         // A client that asked for an encode still gets its subtitle burned in.
         assert!(super::burn_subtitle_requested("h264", true));
         assert!(!super::burn_subtitle_requested("h264", false));
+    }
+
+    #[test]
+    fn subtitle_rendition_plan_matches_jellyfin_trigger_semantics() {
+        // Explicit Hls method: renditions on, selected track is DEFAULT.
+        assert_eq!(
+            super::subtitle_rendition_plan(true, false, Some(2), false, false, true),
+            Some(Some(2))
+        );
+        // Profile-declared Hls is the same method negotiated earlier.
+        assert_eq!(
+            super::subtitle_rendition_plan(false, true, Some(2), false, false, true),
+            Some(Some(2))
+        );
+        // Manifest-triggered (a subtitle picked, no Hls method): renditions
+        // on, but nothing is DEFAULT — the player picks.
+        assert_eq!(
+            super::subtitle_rendition_plan(false, false, Some(2), false, false, true),
+            Some(None)
+        );
+        // Nothing picked and no Hls method: no renditions.
+        assert_eq!(
+            super::subtitle_rendition_plan(false, false, None, false, false, true),
+            None
+        );
+        // The -1 "off" sentinel is filtered by callers before the
+        // plan, so it reads as no selection here.
+        assert_eq!(
+            super::subtitle_rendition_plan(false, false, None, false, false, true),
+            None
+        );
+        // Live and burned-in sessions never carry renditions, and the
+        // operator kill-switch wins over every trigger.
+        assert_eq!(
+            super::subtitle_rendition_plan(true, true, Some(2), false, true, true),
+            None
+        );
+        assert_eq!(
+            super::subtitle_rendition_plan(true, true, Some(2), true, false, true),
+            None
+        );
+        assert_eq!(
+            super::subtitle_rendition_plan(true, true, Some(2), false, false, false),
+            None
+        );
     }
 
     #[test]
@@ -2540,6 +5357,321 @@ mod tests {
             .await;
     }
 
+    /// An HLS source can carry subtitle renditions ffprobe never reports. The
+    /// master we serve must still advertise them, through our own routes, and
+    /// the token-bearing upstream URI must not reach the client. Our rendition
+    /// and segment routes forward the upstream playlists, keeping the token
+    /// when a relative segment URI has to inherit it from its playlist, and
+    /// serve what the master advertised even after the provider reorders its
+    /// rendition list.
+    #[tokio::test]
+    async fn master_advertises_the_sources_hls_subtitle_renditions() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        use axum::{extract::Query, response::IntoResponse};
+        use http::{StatusCode, header::HeaderValue};
+
+        use crate::integration_test::{auth_header_with_token, authenticated_server};
+        use remux_sdks::remux::{MediaStream, MediaStreamType};
+
+        let (server, guard, token) = authenticated_server().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let addr = listener
+            .local_addr()
+            .unwrap();
+        let reordered = Arc::new(AtomicBool::new(false));
+        let master = {
+            let reordered = reordered.clone();
+            move || {
+                // After the "reorder", the labels are swapped too: matching
+                // by attributes alone would then pick the wrong URL, so only
+                // the snapshot can still serve English under index 2.
+                let (english_name, french_name) = if reordered.load(Ordering::SeqCst) {
+                    ("Français", "English")
+                } else {
+                    ("English", "Français")
+                };
+                let english = format!(
+                    "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"{english_name}\",DEFAULT=YES,AUTOSELECT=YES,FORCED=NO,LANGUAGE=\"en\",URI=\"http://{addr}/hls/12147/subs-en.m3u8?token=s3cret\"\n"
+                );
+                let french = format!(
+                    "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"{french_name}\",DEFAULT=NO,AUTOSELECT=YES,FORCED=NO,LANGUAGE=\"fr\",URI=\"http://{addr}/hls/12147/subs-fr.m3u8?token=s3cret\"\n"
+                );
+                let renditions = if reordered.load(Ordering::SeqCst) {
+                    format!("{french}{english}")
+                } else {
+                    format!("{english}{french}")
+                };
+                format!(
+                    "#EXTM3U\n#EXT-X-VERSION:3\n{renditions}\
+                     #EXT-X-STREAM-INF:BANDWIDTH=5000000,SUBTITLES=\"subs\"\n\
+                     http://{addr}/hls/12147/video.m3u8?token=s3cret\n"
+                )
+            }
+        };
+        let playlist = |prefix: &'static str, sequence: u64| {
+            move || async move {
+                // A relative segment URI: the token lives on the playlist URL
+                // and must be inherited when resolving.
+                format!(
+                    "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n\
+                     #EXT-X-MEDIA-SEQUENCE:{sequence}\n#EXTINF:4.000,\n\
+                     {prefix}{sequence}.vtt\n#EXT-X-ENDLIST\n"
+                )
+            }
+        };
+        let segment = |name: &'static str| {
+            move |Query(q): Query<std::collections::HashMap<String, String>>| async move {
+                if q.get("token")
+                    .map(String::as_str)
+                    == Some("s3cret")
+                {
+                    format!("WEBVTT\n\n00:00:00.000 --> 00:00:01.000\n{name}\n")
+                        .into_response()
+                } else {
+                    (StatusCode::NOT_FOUND, "no token").into_response()
+                }
+            }
+        };
+        tokio::spawn(async move {
+            let app = axum::Router::new()
+                .route(
+                    "/channel/master.m3u8",
+                    axum::routing::get(move || {
+                        let master = master();
+                        async move { master }
+                    }),
+                )
+                .route(
+                    "/hls/12147/subs-en.m3u8",
+                    axum::routing::get(playlist("seg-en", 5)),
+                )
+                .route(
+                    "/hls/12147/subs-fr.m3u8",
+                    axum::routing::get(playlist("seg-fr", 7)),
+                )
+                .route(
+                    "/hls/12147/seg-en5.vtt",
+                    axum::routing::get(segment("hello")),
+                )
+                .route(
+                    "/hls/12147/seg-fr7.vtt",
+                    axum::routing::get(segment("bonjour")),
+                );
+            axum::serve(listener, app)
+                .await
+                .unwrap();
+        });
+        let mut media = crate::integration_test::insert_test_source_with_container(
+            &guard.0,
+            crate::db::MediaKind::TvChannel,
+            remux_sdks::remux::VideoContainer::Other("hls".to_string()),
+        )
+        .await;
+        media.stream_info = Some(crate::stream::StreamInfo {
+            descriptor: crate::stream::StreamDescriptor::http(format!(
+                "http://{addr}/channel/master.m3u8?token=s3cret"
+            )),
+            ..Default::default()
+        });
+        for (index, language, title) in [(2, "en", "English"), (3, "fr", "Français")] {
+            media
+                .probe_data
+                .as_mut()
+                .unwrap()
+                .media_streams
+                .push(MediaStream {
+                    type_: MediaStreamType::Subtitle,
+                    index,
+                    codec: Some("vtt".to_string()),
+                    language: Some(language.to_string()),
+                    title: Some(title.to_string()),
+                    is_external: true,
+                    delivery_method: Some(
+                        remux_sdks::remux::SubtitleDeliveryMethod::Hls,
+                    ),
+                    ..Default::default()
+                });
+        }
+        media
+            .save(
+                &guard
+                    .0
+                    .db,
+            )
+            .await
+            .unwrap();
+
+        // French is the selected track, so it alone is DEFAULT (and therefore
+        // AUTOSELECT); English stays listed but is never auto-enabled.
+        let response = server
+            .get(&format!(
+                "/videos/{}/master.m3u8?PlaySessionId=hls-subtitle-rendition&SubtitleStreamIndex=3",
+                media.id
+            ))
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth_header_with_token(&token)).unwrap(),
+            )
+            .await;
+        response.assert_status_ok();
+        let playlist = response.text();
+        assert!(
+            playlist.contains(
+                "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"English\",DEFAULT=NO,AUTOSELECT=NO,FORCED=NO,LANGUAGE=\"en\",URI=\"subs/upstream/2/subtitles.m3u8?PlaySessionId=hls-subtitle-rendition\""
+            ),
+            "{playlist}"
+        );
+        assert!(
+            playlist.contains(
+                "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"Français\",DEFAULT=YES,AUTOSELECT=YES,FORCED=NO,LANGUAGE=\"fr\",URI=\"subs/upstream/3/subtitles.m3u8?PlaySessionId=hls-subtitle-rendition\""
+            ),
+            "{playlist}"
+        );
+        assert!(playlist.contains(",SUBTITLES=\"subs\""), "{playlist}");
+        assert!(!playlist.contains("s3cret"), "{playlist}");
+
+        // Switching tracks under the same session id moves DEFAULT with the
+        // request, not with the session's construction-time field.
+        let response = server
+            .get(&format!(
+                "/videos/{}/master.m3u8?PlaySessionId=hls-subtitle-rendition&SubtitleStreamIndex=2",
+                media.id
+            ))
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth_header_with_token(&token)).unwrap(),
+            )
+            .await;
+        response.assert_status_ok();
+        let switched = response.text();
+        assert!(
+            switched.contains("NAME=\"English\",DEFAULT=YES,AUTOSELECT=YES"),
+            "{switched}"
+        );
+        assert!(
+            switched.contains("NAME=\"Français\",DEFAULT=NO,AUTOSELECT=NO"),
+            "{switched}"
+        );
+
+        // The provider reorders its renditions and the cached master is
+        // dropped: the snapshot still serves English under index 2.
+        reordered.store(true, Ordering::SeqCst);
+        crate::playback::hls_upstream::clear_master_cache(
+            &guard
+                .0
+                .store,
+        );
+        // The video transcode has died; the rendition routes only need the
+        // session's identity and the upstream, never ffmpeg.
+        guard
+            .0
+            .sessions
+            .get_transcode("hls-subtitle-rendition")
+            .expect("HLS session")
+            .write()
+            .await
+            .state =
+            crate::playback::session::TranscodeState::Error("down".to_string());
+
+        // The rendition playlist the client fetches next: its segments point
+        // back at us by media sequence.
+        let response = server
+            .get(&format!(
+                "/videos/{}/subs/upstream/2/subtitles.m3u8?PlaySessionId=hls-subtitle-rendition",
+                media.id
+            ))
+            .await;
+        response.assert_status_ok();
+        let rendition = response.text();
+        let segment_uri = rendition
+            .lines()
+            .find(|line| {
+                !line.starts_with('#')
+                    && !line
+                        .trim()
+                        .is_empty()
+            })
+            .unwrap_or_else(|| panic!("no segment in {rendition}"));
+        assert!(
+            segment_uri.contains("PlaySessionId=hls-subtitle-rendition"),
+            "{rendition}"
+        );
+        let response = server
+            .get(&format!(
+                "/videos/{}/subs/upstream/3/subtitles.m3u8?PlaySessionId=hls-subtitle-rendition",
+                media.id
+            ))
+            .await;
+        response.assert_status_ok();
+        assert!(
+            response
+                .text()
+                .contains("Sub=7"),
+            "the French rendition must stay French"
+        );
+
+        // And the segment itself, forwarded with the token the relative URI
+        // inherited from the upstream playlist.
+        let response = server
+            .get(&format!(
+                "/videos/{}/subs/upstream/2/{segment_uri}",
+                media.id
+            ))
+            .await;
+        response.assert_status_ok();
+        assert_eq!(response.header("content-type"), "text/vtt; charset=utf-8");
+        assert!(
+            response
+                .text()
+                .contains("hello")
+        );
+
+        // Negative paths: no session, unknown session, unknown rendition,
+        // unknown segment. The generated route no longer falls back to the
+        // upstream proxy, so an unknown ordinal is simply not found.
+        server
+            .get(&format!("/videos/{}/subs/2/subtitles.m3u8", media.id))
+            .expect_failure()
+            .await
+            .assert_status(StatusCode::NOT_FOUND);
+        server
+            .get(&format!(
+                "/videos/{}/subs/2/subtitles.m3u8?PlaySessionId=unknown",
+                media.id
+            ))
+            .expect_failure()
+            .await
+            .assert_status(StatusCode::NOT_FOUND);
+        server
+            .get(&format!(
+                "/videos/{}/subs/99/subtitles.m3u8?PlaySessionId=hls-subtitle-rendition",
+                media.id
+            ))
+            .expect_failure()
+            .await
+            .assert_status(StatusCode::NOT_FOUND);
+        server
+            .get(&format!(
+                "/videos/{}/subs/upstream/2/segment/99.vtt?PlaySessionId=hls-subtitle-rendition&Sub=99",
+                media.id
+            ))
+            .expect_failure()
+            .await
+            .assert_status(StatusCode::NOT_FOUND);
+
+        guard
+            .0
+            .sessions
+            .stop_transcode("hls-subtitle-rendition")
+            .await;
+    }
+
     /// An episode whose metadata runtime ran past its file listed segments
     /// ffmpeg never wrote, and playback stalled short of the end. A probe far
     /// off the runtime (RemuxDB's record of another file) must not cut it short.
@@ -2585,6 +5717,425 @@ mod tests {
                 "{psid}"
             );
         }
+        ctx.sessions
+            .stop_all()
+            .await;
+    }
+
+    /// Renditions end to end: a selected embedded text track appears in
+    /// the master as `EXT-X-MEDIA:TYPE=SUBTITLES`, its playlist covers
+    /// the runtime in 30s segments, and segments serve the cues
+    /// overlapping their window rebased to window-local times.
+    #[tokio::test]
+    async fn hls_subtitle_renditions_are_served_for_a_selected_track() {
+        use http::header::HeaderValue;
+
+        use crate::integration_test::{auth_header_with_token, authenticated_server};
+        use crate::{api, db};
+
+        let ffmpeg = crate::tools::ffmpeg();
+        if std::process::Command::new(&ffmpeg)
+            .arg("-version")
+            .output()
+            .is_err()
+            || std::process::Command::new(crate::tools::ffprobe())
+                .arg("-version")
+                .output()
+                .is_err()
+        {
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let srt_path = dir
+            .path()
+            .join("subs.srt");
+        std::fs::write(
+            &srt_path,
+            "1\n00:00:01,000 --> 00:00:02,000\nHello rendition\n\n\
+             2\n00:00:35,000 --> 00:00:36,000\nSecond window\n\n\
+             3\n00:01:00,000 --> 00:01:01,000\nLast window\n",
+        )
+        .unwrap();
+        let fixture = dir
+            .path()
+            .join("movie.mkv");
+        let status = std::process::Command::new(&ffmpeg)
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=duration=65:size=64x64:rate=5",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=65",
+                "-i",
+            ])
+            .arg(&srt_path)
+            .args([
+                "-map",
+                "0:v",
+                "-map",
+                "1:a",
+                "-map",
+                "2:s",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-g",
+                "50",
+                "-c:a",
+                "aac",
+                "-c:s",
+                "srt",
+                "-metadata:s:s:0",
+                "language=eng",
+            ])
+            .arg(&fixture)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let (server, guard, token) = authenticated_server().await;
+        let ctx = &guard.0;
+        let auth = HeaderValue::from_str(&auth_header_with_token(&token)).unwrap();
+        // Embedded renditions extract through the subtitle cache, which
+        // is gated on the owning addon's opt-in (see
+        // `Media::allows_subtitle_extraction`).
+        let addon_id = {
+            use crate::addons::addon::Addon;
+            use remux_sdks::{remux::AddonPresetRef, stremio::ResourceType};
+            use uuid::Uuid;
+            let now_addon = chrono::Utc::now().naive_utc();
+            let addon = Addon {
+                id: Uuid::new_v4(),
+                name: "extraction-test-addon".to_string(),
+                preset: AddonPresetRef {
+                    kind: "opendal-local".to_string(),
+                    config: serde_json::json!({}).into(),
+                },
+                resources: vec![ResourceType::Stream],
+                types: None,
+                enabled: true,
+                priority: 0,
+                system: false,
+                is_default: false,
+                http_redirect_stream: false,
+                subtitle_extraction: true,
+                probe_on_scan: false,
+                service_filter: vec![],
+                created_at: now_addon,
+                updated_at: now_addon,
+            };
+            addon
+                .insert(&ctx.db)
+                .await
+                .unwrap();
+            addon.id
+        };
+        let now = chrono::Utc::now().naive_utc();
+        let mut media = db::Media {
+            title: "Rendition fixture".to_string(),
+            kind: db::MediaKind::Stream,
+            runtime: Some(65),
+            stream_info: Some(crate::stream::StreamInfo {
+                descriptor: crate::stream::StreamDescriptor::Local(fixture.clone()),
+                filename: Some("movie.mkv".to_string()),
+                addon_id: Some(addon_id),
+                ..Default::default()
+            }),
+            probe_data: Some(api::MediaSourceInfo {
+                container: Some(api::VideoContainer::Mkv),
+                run_time_ticks: Some(65 * 10_000_000),
+                media_streams: vec![
+                    api::MediaStream {
+                        codec: Some("h264".to_string()),
+                        type_: api::MediaStreamType::Video,
+                        index: 0,
+                        width: Some(64),
+                        height: Some(64),
+                        ..Default::default()
+                    },
+                    api::MediaStream {
+                        codec: Some("aac".to_string()),
+                        type_: api::MediaStreamType::Audio,
+                        index: 1,
+                        ..Default::default()
+                    },
+                    api::MediaStream {
+                        codec: Some("subrip".to_string()),
+                        type_: api::MediaStreamType::Subtitle,
+                        index: 2,
+                        language: Some("eng".to_string()),
+                        title: Some("English".to_string()),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }),
+            created_at: now,
+            updated_at: now,
+            ..Default::default()
+        };
+        media
+            .save(&ctx.db)
+            .await
+            .unwrap();
+
+        // With an explicit Hls method the master advertises the rendition,
+        // defaulted to the selected track.
+        let psid = "hls-subs-rendition";
+        let master = server
+            .get(&format!(
+                "/videos/{}/master.m3u8?PlaySessionId={psid}&SubtitleMethod=Hls&SubtitleStreamIndex=2&VideoCodec=copy&AudioCodec=copy",
+                media.id
+            ))
+            .add_header(http::header::AUTHORIZATION, auth.clone())
+            .await;
+        master.assert_status_ok();
+        let master = master.text();
+        assert!(
+            master.contains("#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"English\",DEFAULT=YES,FORCED=NO,AUTOSELECT=YES,URI=\"subs/0/subtitles.m3u8?PlaySessionId=hls-subs-rendition\",LANGUAGE=\"eng\""),
+            "master: {master}"
+        );
+        assert!(master.contains(",SUBTITLES=\"subs\""), "master: {master}");
+
+        // Start the A/V transcode on its first segment, as a player would.
+        server
+            .get(&format!(
+                "/videos/{}/segment_00000.ts?PlaySessionId={psid}&runtimeTicks=0&actualSegmentLengthTicks=60000000",
+                media.id
+            ))
+            .add_header(http::header::AUTHORIZATION, auth.clone())
+            .await
+            .assert_status_ok();
+
+        // The rendition playlist covers 65s in 30s + 30s + 5s segments.
+        let playlist = server
+            .get(&format!(
+                "/videos/{}/subs/0/subtitles.m3u8?PlaySessionId={psid}",
+                media.id
+            ))
+            .add_header(http::header::AUTHORIZATION, auth.clone())
+            .await;
+        playlist.assert_status_ok();
+        let playlist = playlist.text();
+        assert!(playlist.contains("seg_00000.vtt"), "{playlist}");
+        assert!(
+            playlist.contains("#EXTINF:5.000000,\nseg_00002.vtt"),
+            "{playlist}"
+        );
+
+        macro_rules! fetch_segment {
+            ($name:literal) => {
+                server
+                    .get(&format!(
+                        "/videos/{}/subs/0/{}?PlaySessionId={psid}",
+                        media.id, $name
+                    ))
+                    .add_header(http::header::AUTHORIZATION, auth.clone())
+                    .await
+            };
+        }
+        let seg0 = fetch_segment!("seg_00000.vtt");
+        seg0.assert_status_ok();
+        let seg0 = seg0.text();
+        assert!(seg0.contains("X-TIMESTAMP-MAP=MPEGTS:"), "{seg0}");
+        assert!(seg0.contains(",LOCAL:00:00:00.000"), "{seg0}");
+        assert!(
+            seg0.contains("00:00:01.000 --> 00:00:02.000\nHello rendition"),
+            "{seg0}"
+        );
+        assert!(!seg0.contains("Second window"), "{seg0}");
+
+        let seg1 = fetch_segment!("seg_00001.vtt");
+        seg1.assert_status_ok();
+        let seg1 = seg1.text();
+        assert!(
+            seg1.contains("00:00:05.000 --> 00:00:06.000\nSecond window"),
+            "{seg1}"
+        );
+        // Both segments come from the same ffmpeg run, so their probed
+        // timestamp-map offsets must agree (and be the TS mux delay,
+        // not Jellyfin's legacy 900000 or a clamped zero).
+        let map_offset = |text: &str| -> i64 {
+            text.lines()
+                .find_map(|line| {
+                    line.strip_prefix("X-TIMESTAMP-MAP=MPEGTS:")
+                        .and_then(|rest| {
+                            rest.split(',')
+                                .next()
+                        })
+                        .and_then(|value| {
+                            value
+                                .parse()
+                                .ok()
+                        })
+                })
+                .expect("timestamp map header")
+        };
+        // Segment-local cues: each segment's map anchors its window
+        // start, so consecutive windows' maps differ by exactly the
+        // window length (within probe rounding), whatever the
+        // keyframe snapping did to the video segment grid.
+        let drift = map_offset(&seg1) - map_offset(&seg0);
+        assert!(
+            (drift - 30 * 90_000).abs() <= 90_000,
+            "map drift {drift}: seg0={seg0} seg1={seg1}"
+        );
+        assert!(map_offset(&seg0) > 0, "seg0: {seg0}");
+        assert!(!seg1.contains("Last window"), "{seg1}");
+
+        let seg2 = fetch_segment!("seg_00002.vtt");
+        seg2.assert_status_ok();
+        assert!(
+            seg2.text()
+                .contains("Last window")
+        );
+
+        for name in ["seg_00003.vtt", "bogus.vtt"] {
+            server
+                .get(&format!(
+                    "/videos/{}/subs/0/{name}?PlaySessionId={psid}",
+                    media.id
+                ))
+                .add_header(http::header::AUTHORIZATION, auth.clone())
+                .expect_failure()
+                .await
+                .assert_status(http::StatusCode::NOT_FOUND);
+        }
+
+        // Without a selected subtitle or an Hls method the master (a fresh
+        // session) carries no renditions.
+        let plain = server
+            .get(&format!(
+                "/videos/{}/master.m3u8?PlaySessionId=hls-subs-plain&VideoCodec=copy&AudioCodec=copy",
+                media.id
+            ))
+            .add_header(http::header::AUTHORIZATION, auth.clone())
+            .await;
+        plain.assert_status_ok();
+        assert!(
+            !plain
+                .text()
+                .contains("EXT-X-MEDIA")
+        );
+
+        // That plain session was created without a trigger, so rendition
+        // building was never attempted for it: a refetch that now asks
+        // for renditions gains them in place, without recreating the
+        // session (renditions are independent of the ffmpeg run).
+        let created_at = ctx
+            .sessions
+            .get_transcode("hls-subs-plain")
+            .expect("plain session")
+            .read()
+            .await
+            .created_at;
+        let refetch = server
+            .get(&format!(
+                "/videos/{}/master.m3u8?PlaySessionId=hls-subs-plain&SubtitleMethod=Hls&SubtitleStreamIndex=2&VideoCodec=copy&AudioCodec=copy",
+                media.id
+            ))
+            .add_header(http::header::AUTHORIZATION, auth.clone())
+            .await;
+        refetch.assert_status_ok();
+        assert!(
+            refetch
+                .text()
+                .contains("EXT-X-MEDIA:TYPE=SUBTITLES"),
+            "refetch with a trigger gains renditions in place"
+        );
+        let rebuilt_at = ctx
+            .sessions
+            .get_transcode("hls-subs-plain")
+            .expect("plain session after refetch")
+            .read()
+            .await
+            .created_at;
+        assert_eq!(
+            rebuilt_at, created_at,
+            "renditions gained in place, session not recreated"
+        );
+        // A further refetch is stable: building was attempted now.
+        server
+            .get(&format!(
+                "/videos/{}/master.m3u8?PlaySessionId=hls-subs-plain&SubtitleMethod=Hls&SubtitleStreamIndex=2&VideoCodec=copy&AudioCodec=copy",
+                media.id
+            ))
+            .add_header(http::header::AUTHORIZATION, auth.clone())
+            .await
+            .assert_status_ok();
+        assert_eq!(
+            ctx.sessions
+                .get_transcode("hls-subs-plain")
+                .expect("plain session after second refetch")
+                .read()
+                .await
+                .created_at,
+            rebuilt_at
+        );
+
+        // The thrash case proper: a session created *with* a trigger but
+        // where renditions legitimately come out empty (extraction not
+        // allowed for this source — no opt-in add-on) must not be
+        // recreated on refetch, however many times the master is asked.
+        let mut gated = media.clone();
+        gated.id = uuid::Uuid::new_v4();
+        gated
+            .stream_info
+            .as_mut()
+            .expect("stream info")
+            .addon_id = None;
+        gated
+            .save(&ctx.db)
+            .await
+            .unwrap();
+        let gated_master = server
+            .get(&format!(
+                "/videos/{}/master.m3u8?PlaySessionId=hls-subs-gated&SubtitleMethod=Hls&SubtitleStreamIndex=2&VideoCodec=copy&AudioCodec=copy",
+                gated.id
+            ))
+            .add_header(http::header::AUTHORIZATION, auth.clone())
+            .await;
+        gated_master.assert_status_ok();
+        assert!(
+            !gated_master
+                .text()
+                .contains("EXT-X-MEDIA"),
+            "extraction-gated source offers no embedded renditions"
+        );
+        let gated_created_at = ctx
+            .sessions
+            .get_transcode("hls-subs-gated")
+            .expect("gated session")
+            .read()
+            .await
+            .created_at;
+        server
+            .get(&format!(
+                "/videos/{}/master.m3u8?PlaySessionId=hls-subs-gated&SubtitleMethod=Hls&SubtitleStreamIndex=2&VideoCodec=copy&AudioCodec=copy",
+                gated.id
+            ))
+            .add_header(http::header::AUTHORIZATION, auth.clone())
+            .await
+            .assert_status_ok();
+        assert_eq!(
+            ctx.sessions
+                .get_transcode("hls-subs-gated")
+                .expect("gated session after refetch")
+                .read()
+                .await
+                .created_at,
+            gated_created_at,
+            "attempted-but-empty must not rebuild on refetch"
+        );
+
         ctx.sessions
             .stop_all()
             .await;
@@ -3103,6 +6654,108 @@ mod tests {
             super::hls_audio_channels(&"aac".into(), Some(6), Some(2)),
             Some(2)
         );
+    }
+
+    #[test]
+    fn rendition_matching_normalizes_languages_and_refuses_ambiguity() {
+        use crate::playback::hls_master::SubtitleRendition;
+        use remux_sdks::remux::{MediaStream, MediaStreamType};
+        let rendition = |name: &str, language: &str| SubtitleRendition {
+            group_id: Some("subs".to_string()),
+            name: Some(name.to_string()),
+            language: Some(language.to_string()),
+            is_default: false,
+            is_forced: false,
+            uri: "x.m3u8".to_string(),
+        };
+        let renditions = vec![
+            rendition("English", "eng"),
+            rendition("French", "fre"),
+            rendition("French (forced)", "fra"),
+        ];
+        let stream = |language: &str, title: Option<&str>| MediaStream {
+            type_: MediaStreamType::Subtitle,
+            language: Some(language.to_string()),
+            title: title.map(str::to_string),
+            ..Default::default()
+        };
+        // "fre" is normalised to "fra" on both sides.
+        assert_eq!(
+            super::match_rendition(&renditions, &stream("en", None))
+                .unwrap()
+                .name
+                .as_deref(),
+            Some("English")
+        );
+        // Two French renditions: a language alone is ambiguous.
+        assert!(super::match_rendition(&renditions, &stream("fr", None)).is_none());
+        // A title disambiguates.
+        assert_eq!(
+            super::match_rendition(&renditions, &stream("fr", Some("French (forced)")))
+                .unwrap()
+                .name
+                .as_deref(),
+            Some("French (forced)")
+        );
+    }
+
+    #[test]
+    fn an_hls_rendition_is_never_a_burn_candidate() {
+        use remux_sdks::remux::{
+            MediaSourceInfo, MediaStream, MediaStreamType, SubtitleDeliveryMethod,
+        };
+        let probe = MediaSourceInfo {
+            media_streams: vec![
+                MediaStream {
+                    type_: MediaStreamType::Subtitle,
+                    index: 2,
+                    delivery_method: Some(SubtitleDeliveryMethod::Hls),
+                    ..Default::default()
+                },
+                MediaStream {
+                    type_: MediaStreamType::Subtitle,
+                    index: 3,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(super::is_hls_subtitle(Some(&probe), Some(2)));
+        assert!(!super::is_hls_subtitle(Some(&probe), Some(3)));
+        assert!(!super::is_hls_subtitle(Some(&probe), None));
+        assert!(!super::is_hls_subtitle(None, Some(2)));
+    }
+
+    #[test]
+    fn audio_ordinal_counts_only_audio_streams() {
+        use remux_sdks::remux::{MediaSourceInfo, MediaStream, MediaStreamType};
+        let stream = |type_: MediaStreamType, index: i64| MediaStream {
+            type_,
+            index,
+            ..Default::default()
+        };
+        let probe = MediaSourceInfo {
+            media_streams: vec![
+                stream(MediaStreamType::Subtitle, 0),
+                stream(MediaStreamType::Video, 1),
+                stream(MediaStreamType::Audio, 2),
+                stream(MediaStreamType::Audio, 3),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            super::audio_stream_ordinal(Some(&probe), Some(&probe.media_streams[2])),
+            Some(0)
+        );
+        assert_eq!(
+            super::audio_stream_ordinal(Some(&probe), Some(&probe.media_streams[3])),
+            Some(1)
+        );
+        assert_eq!(
+            super::audio_stream_ordinal(None, Some(&probe.media_streams[2])),
+            None
+        );
+        assert_eq!(super::audio_stream_ordinal(Some(&probe), None), None);
     }
 
     #[test]

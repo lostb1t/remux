@@ -12,8 +12,8 @@ use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 use crate::{
-    AppState, OptionExt, api, common::HideConsole, db, db::auth,
-    playback::engine::ffmpeg_http_input_args,
+    AppState, OptionExt, api, common::HideConsole, conversions::SubtitleCue, db,
+    db::auth, playback::engine::ffmpeg_http_input_args,
 };
 
 /// The cache storage codec for a requested text subtitle format: ASS/SSA requests
@@ -657,7 +657,7 @@ async fn extract_subtitles_to_cache(
 /// of a possibly-remote file — and that extraction runs in its own detached
 /// task (see `SUBTITLE_EXTRACTION_INFLIGHT`), so a caller giving up and
 /// disconnecting doesn't kill it for everyone else waiting on it too.
-async fn ensure_subtitle_cached(
+pub(crate) async fn ensure_subtitle_cached(
     data_dir: &std::path::Path,
     input_url: &str,
     probe: &api::MediaSourceInfo,
@@ -1141,9 +1141,22 @@ pub async fn attachment_stream(
 /// A refused/corrupt upstream response (flaky subtitle CDN) is treated as
 /// "subtitle unavailable", not a server error: the caller logs it and answers
 /// 404 to the client instead of aborting the request with a 500.
-async fn fetch_external_subtitle_bytes(
+pub(crate) async fn fetch_external_subtitle_bytes(
     state: &AppState,
     descriptor: &crate::stream::StreamDescriptor,
+) -> anyhow::Result<axum::body::Bytes> {
+    fetch_external_subtitle_bytes_limited(state, descriptor, usize::MAX).await
+}
+
+/// As [`fetch_external_subtitle_bytes`], but the body read stops at
+/// `limit` bytes with an error instead of buffering unboundedly —
+/// for callers (HLS rendition cue loading) that fetch on behalf of
+/// an unauthenticated playback path and must bound memory before
+/// the bytes arrive, not after.
+pub(crate) async fn fetch_external_subtitle_bytes_limited(
+    state: &AppState,
+    descriptor: &crate::stream::StreamDescriptor,
+    limit: usize,
 ) -> anyhow::Result<axum::body::Bytes> {
     let resp = match descriptor {
         crate::stream::StreamDescriptor::Opendal { addon_id, .. } => {
@@ -1174,7 +1187,7 @@ async fn fetch_external_subtitle_bytes(
     {
         return Err(anyhow!("upstream subtitle status {}", resp.status()));
     }
-    axum::body::to_bytes(resp.into_body(), usize::MAX)
+    axum::body::to_bytes(resp.into_body(), limit)
         .await
         .map_err(|e| anyhow!("read subtitle bytes: {e}"))
 }
@@ -1183,6 +1196,22 @@ fn external_subtitle_response(
     bytes: axum::body::Bytes,
     output_format: &str,
 ) -> Response<Body> {
+    // Image subtitle bitstreams are binary: never run them through
+    // the lossy UTF-8 text conversion below.
+    if matches!(
+        output_format
+            .to_ascii_lowercase()
+            .as_str(),
+        "sup" | "pgssub" | "pgs"
+    ) {
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header("Content-Type", "application/octet-stream")
+            .header("Cache-Control", "public, max-age=3600")
+            .header("Access-Control-Allow-Origin", "*")
+            .body(Body::from(bytes))
+            .unwrap();
+    }
     let body = String::from_utf8_lossy(&bytes).into_owned();
     let (converted, content_type) = match output_format {
         "vtt" | "webvtt" => (
@@ -1204,10 +1233,339 @@ fn external_subtitle_response(
         .unwrap()
 }
 
+/// Parse a subtitle track's bytes into cues, sniffing WebVTT, SRT and
+/// ASS. Embedded tracks reach here as SRT from the extraction cache;
+/// external tracks arrive in whatever format their provider serves.
+/// An unrecognised or empty track yields no cues (an empty rendition
+/// segment, not an error — the player skips it).
+pub(crate) fn parse_subtitle_cues(bytes: &[u8]) -> Vec<SubtitleCue> {
+    let text = String::from_utf8_lossy(bytes);
+    let text = text.trim_start_matches('\u{FEFF}');
+    // ASS detection is anchored to line starts: a cue's text can
+    // contain "[Events]" or "Dialogue:" without being an ASS file.
+    let looks_ass = text
+        .lines()
+        .any(|line| {
+            line.trim_start()
+                .starts_with("[Events]")
+        })
+        && text
+            .lines()
+            .any(|line| {
+                line.trim_start()
+                    .starts_with("Dialogue:")
+            });
+    let mut cues = if text
+        .trim_start()
+        .starts_with("WEBVTT")
+    {
+        parse_timed_blocks(text)
+    } else if looks_ass {
+        parse_ass_cues(text)
+    } else {
+        parse_timed_blocks(text)
+    };
+    cues.sort_by_key(|cue| cue.start_ms);
+    cues.retain(|cue| cue.end_ms > cue.start_ms);
+    // A pathological multi-megabyte track must not retain unbounded
+    // parsed cues per session; real tracks are ~10³ cues.
+    cues.truncate(200_000);
+    cues
+}
+
+/// SRT and WebVTT share the block shape (optional index/identifier
+/// line, `start --> end` timing line, text lines). SRT timestamps use
+/// a comma before milliseconds, WebVTT a dot; both are accepted here.
+/// Cue settings (WebVTT `position:`/`align:`) are dropped: players
+/// reposition from settings inconsistently, and the whole-file VTT
+/// delivery (`srt_to_vtt`) drops them the same way.
+fn parse_timed_blocks(text: &str) -> Vec<SubtitleCue> {
+    let normalized = text
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    let mut cues = Vec::new();
+    for block in normalized.split("\n\n") {
+        let lines: Vec<&str> = block
+            .lines()
+            .collect();
+        let Some(at) = lines
+            .iter()
+            .position(|line| line.contains("-->"))
+        else {
+            continue;
+        };
+        let mut timing = lines[at].splitn(2, "-->");
+        let (Some(start), Some(rest)) = (timing.next(), timing.next()) else {
+            continue;
+        };
+        let end_token = rest
+            .split_whitespace()
+            .next()
+            .unwrap_or("");
+        let (Some(start_ms), Some(end_ms)) = (
+            parse_timestamp_ms(start.trim()),
+            parse_timestamp_ms(end_token),
+        ) else {
+            continue;
+        };
+        let text = lines[at + 1..]
+            .join("\n")
+            .trim_end_matches('\n')
+            .to_string();
+        if text.is_empty() {
+            continue;
+        }
+        cues.push(SubtitleCue {
+            start_ms,
+            end_ms,
+            text,
+        });
+    }
+    cues
+}
+
+/// `HH:MM:SS,mmm` / `HH:MM:SS.mmm` / `MM:SS.mmm` (and ASS centiseconds
+/// are normalised by the caller) to milliseconds.
+fn parse_timestamp_ms(value: &str) -> Option<i64> {
+    let (whole, frac) = value.split_once([',', '.'])?;
+    let mut parts = whole.split(':');
+    let first: i64 = parts
+        .next()?
+        .parse()
+        .ok()?;
+    // Two-part form is MM:SS, three-part is HH:MM:SS.
+    let (hours, minutes, seconds) = match (parts.next(), parts.next()) {
+        (Some(minutes), None) => (
+            0,
+            first,
+            minutes
+                .parse::<i64>()
+                .ok()?,
+        ),
+        (Some(minutes), Some(seconds)) => (
+            first,
+            minutes
+                .parse::<i64>()
+                .ok()?,
+            seconds
+                .parse::<i64>()
+                .ok()?,
+        ),
+        _ => return None,
+    };
+    if parts
+        .next()
+        .is_some()
+        || minutes > 59
+        || seconds > 59
+        || hours < 0
+        || minutes < 0
+        || seconds < 0
+        || hours > 100_000
+    {
+        return None;
+    }
+    // Fractional seconds beyond millisecond precision (some muxers
+    // emit 4 digits) truncate rather than drop the cue.
+    let (frac_digits, frac_scale) = match frac.len() {
+        1 => (frac, 100),
+        2 => (frac, 10),
+        // `get`, not indexing: a multibyte char in the fraction must
+        // reject the cue, not panic on a char boundary.
+        _ => (
+            frac.get(..3)
+                .unwrap_or(frac),
+            1,
+        ),
+    };
+    let frac_value: i64 = frac_digits
+        .parse()
+        .ok()?;
+    if frac_value < 0 {
+        return None;
+    }
+    let frac_ms: i64 = frac_value * frac_scale;
+    ((hours.checked_mul(60)? + minutes).checked_mul(60)? + seconds)
+        .checked_mul(1000)?
+        .checked_add(frac_ms)
+}
+
+/// Minimal ASS `Dialogue:` parsing for external tracks served as ASS:
+/// enough to land cues on the timeline with their text. Override
+/// blocks are dropped except italic/bold/underline toggles, which
+/// map to the HTML-ish tags WebVTT accepts; `\N` becomes a newline.
+fn parse_ass_cues(text: &str) -> Vec<SubtitleCue> {
+    // Canonical ASS Dialogue layout; a Format line overrides it.
+    let (mut start_col, mut end_col, mut text_col, mut ncols) =
+        (1usize, 2usize, 9usize, 10usize);
+    let mut cues = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(format) = line.strip_prefix("Format:") {
+            let names: Vec<&str> = format
+                .split(',')
+                .map(str::trim)
+                .collect();
+            let find = |name: &str| {
+                names
+                    .iter()
+                    .position(|n| n.eq_ignore_ascii_case(name))
+            };
+            if let (Some(s), Some(e), Some(t)) =
+                (find("Start"), find("End"), find("Text"))
+            {
+                start_col = s;
+                end_col = e;
+                text_col = t;
+                ncols = names.len();
+            }
+        } else if let Some(dialogue) = line.strip_prefix("Dialogue:") {
+            // Text is the last column and may contain commas.
+            let fields: Vec<&str> = dialogue
+                .splitn(ncols.max(text_col + 1), ',')
+                .collect();
+            let (Some(start), Some(end), Some(raw_text)) = (
+                fields.get(start_col),
+                fields.get(end_col),
+                fields.get(text_col),
+            ) else {
+                continue;
+            };
+            let (Some(start_ms), Some(end_ms)) = (
+                parse_timestamp_ms(start.trim()),
+                parse_timestamp_ms(end.trim()),
+            ) else {
+                continue;
+            };
+            let text = clean_ass_text(raw_text);
+            if text.is_empty() {
+                continue;
+            }
+            cues.push(SubtitleCue {
+                start_ms,
+                end_ms,
+                text,
+            });
+        }
+    }
+    cues
+}
+
+fn clean_ass_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw
+        .chars()
+        .peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '{' => {
+                // Override block: keep only style toggles, drop the rest.
+                let mut block = String::new();
+                for inner in chars.by_ref() {
+                    if inner == '}' {
+                        break;
+                    }
+                    block.push(inner);
+                }
+                match block.trim() {
+                    "\\i1" => out.push_str("<i>"),
+                    "\\i0" => out.push_str("</i>"),
+                    "\\b1" => out.push_str("<b>"),
+                    "\\b0" => out.push_str("</b>"),
+                    "\\u1" => out.push_str("<u>"),
+                    "\\u0" => out.push_str("</u>"),
+                    _ => {}
+                }
+            }
+            '\\' if chars.peek() == Some(&'N') || chars.peek() == Some(&'n') => {
+                chars.next();
+                out.push('\n');
+            }
+            _ => out.push(c),
+        }
+    }
+    // `\N\N` would emit a blank line, which ends the WebVTT cue
+    // block early and strands the rest as a timing-less block.
+    let cleaned = out.trim();
+    let mut collapsed = String::with_capacity(cleaned.len());
+    let mut prev_newline = false;
+    for c in cleaned.chars() {
+        if c == '\n' {
+            if prev_newline {
+                continue;
+            }
+            prev_newline = true;
+        } else {
+            prev_newline = false;
+        }
+        collapsed.push(c);
+    }
+    collapsed
+}
+
+/// Render one WebVTT rendition segment: the cues overlapping
+/// `[window_start_ms, window_end_ms)`, rebased to window-local
+/// times, under an `X-TIMESTAMP-MAP` header whose MPEGTS value is
+/// the video PTS at the window start (computed by the caller from
+/// the actual segment files). Local times are what make seek
+/// restarts expressible: after a seek the output timeline rebases
+/// to the seek point, and an absolute cue time would need a
+/// negative map. A cue straddling a boundary appears in both
+/// segments (clamped at the window start in the later one), which
+/// the player resolves by its own cue bookkeeping.
+pub(crate) fn render_vtt_segment(
+    cues: &[SubtitleCue],
+    window_start_ms: i64,
+    window_end_ms: i64,
+    timestamp_map_mpegts: i64,
+) -> String {
+    let mut out = String::from("WEBVTT\n");
+    out.push_str(&format!(
+        "X-TIMESTAMP-MAP=MPEGTS:{timestamp_map_mpegts},LOCAL:00:00:00.000\n\n"
+    ));
+    // Cues are sorted by start (ends need not be monotonic, so no
+    // binary search on ends): stop at the first cue starting past
+    // the window; a track is ~10³ cues, so the scan is trivial.
+    for cue in cues {
+        if cue.start_ms >= window_end_ms {
+            break;
+        }
+        if cue.end_ms <= window_start_ms {
+            continue;
+        }
+        // Cue times are rebased to the window start (segment-local):
+        // `timestamp_map_mpegts` is the video PTS at the window
+        // start, so a cue displays at map + local time. Local times
+        // are what make seek restarts expressible at all — after an
+        // fMP4 seek the output timeline rebases to the seek point,
+        // and an absolute cue time would need a negative map.
+        out.push_str(&format_timestamp_ms(
+            (cue.start_ms - window_start_ms).max(0),
+        ));
+        out.push_str(" --> ");
+        out.push_str(&format_timestamp_ms((cue.end_ms - window_start_ms).max(0)));
+        out.push('\n');
+        out.push_str(&cue.text);
+        out.push_str("\n\n");
+    }
+    out
+}
+
+fn format_timestamp_ms(ms: i64) -> String {
+    let ms = ms.max(0);
+    format!(
+        "{:02}:{:02}:{:02}.{:03}",
+        ms / 3_600_000,
+        (ms / 60_000) % 60,
+        (ms / 1_000) % 60,
+        ms % 1_000
+    )
+}
+
 #[derive(Clone)]
 pub(crate) struct SidecarSubtitleRoute {
-    index: i64,
-    subtitle: crate::addons::SubtitleInfo,
+    pub(crate) index: i64,
+    pub(crate) subtitle: crate::addons::SubtitleInfo,
 }
 
 fn sidecar_subtitle_routes_key(
@@ -1288,7 +1646,8 @@ pub(crate) fn push_local_sidecars(
     sidecars: &[crate::addons::SubtitleInfo],
     item_id: Uuid,
     api_key: &str,
-) {
+) -> Vec<SidecarSubtitleRoute> {
+    let mut routes = Vec::with_capacity(sidecars.len());
     for (offset, sub) in sidecars
         .iter()
         .enumerate()
@@ -1321,7 +1680,12 @@ pub(crate) fn push_local_sidecars(
         source
             .media_streams
             .push(stream);
+        routes.push(SidecarSubtitleRoute {
+            index,
+            subtitle: sub.clone(),
+        });
     }
+    routes
 }
 
 /// Serves `stream_index` when it falls in the source's sidecar block. Needs
@@ -1424,9 +1788,9 @@ pub(crate) fn save_sidecar_subtitle_routes(
     media_source_id: Uuid,
     routes: Vec<SidecarSubtitleRoute>,
 ) {
-    if routes.is_empty() {
-        return;
-    }
+    // An empty save is a clear, not a no-op: a re-probe that stops
+    // offering externals must not leave the previous answer's
+    // routes shadowing the streams now at those indices.
     ctx.store
         .save(
             sidecar_subtitle_routes_key(device_id, item_id, media_source_id),
@@ -1435,7 +1799,7 @@ pub(crate) fn save_sidecar_subtitle_routes(
         );
 }
 
-fn load_sidecar_subtitle_routes(
+pub(crate) fn load_sidecar_subtitle_routes(
     ctx: &crate::AppContext,
     device_id: &str,
     item_id: Uuid,
@@ -1729,6 +2093,12 @@ async fn subtitles_stream_inner(
                             &device_profile,
                             subtitle_mode,
                             allow_subtitle_extraction,
+                            // This probe clone only recomputes delivery
+                            // numbering for the subtitle endpoint; its
+                            // transcoding_sub_protocol is unset, so the
+                            // Hls branch stays inert here either way.
+                            true,
+                            false,
                         );
                         probe
                     });
@@ -2087,7 +2457,8 @@ pub(crate) fn append_external_subtitles(
     item_id: Uuid,
     api_key: &str,
     dedup: SubtitleDedupSettings,
-) {
+) -> Vec<SidecarSubtitleRoute> {
+    let mut appended_routes = Vec::new();
     for source in media_sources.iter_mut() {
         if !has_real_probe_data(source) {
             continue;
@@ -2130,8 +2501,13 @@ pub(crate) fn append_external_subtitles(
             source
                 .media_streams
                 .push(stream);
+            appended_routes.push(SidecarSubtitleRoute {
+                index: idx,
+                subtitle: sub.clone(),
+            });
         }
     }
+    appended_routes
 }
 
 fn has_real_probe_data(source: &api::MediaSourceInfo) -> bool {
@@ -3824,5 +4200,118 @@ mod tests {
             .assert_status(StatusCode::NO_CONTENT);
 
         assert_extraction_stopped(conn, extraction, media.id).await;
+    }
+
+    #[test]
+    fn cues_parse_from_srt_with_indices_and_multiline_text() {
+        let cues = parse_subtitle_cues(
+            b"1\n00:00:01,000 --> 00:00:02,500\nHello\nworld\n\n2\n00:00:03,000 --> 00:00:03,500\nNext\n",
+        );
+        assert_eq!(
+            cues,
+            vec![
+                SubtitleCue {
+                    start_ms: 1000,
+                    end_ms: 2500,
+                    text: "Hello\nworld".into(),
+                },
+                SubtitleCue {
+                    start_ms: 3000,
+                    end_ms: 3500,
+                    text: "Next".into(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn cues_parse_from_webvtt_with_identifier_and_settings() {
+        let cues = parse_subtitle_cues(
+            b"WEBVTT - some header\n\ncue-1\n00:01.000 --> 00:02.000 position:50%,align:center\nHi\n\n00:00:03.250 --> 00:00:04.000\nThere\n",
+        );
+        assert_eq!(cues.len(), 2);
+        assert_eq!(cues[0].start_ms, 1000);
+        assert_eq!(cues[0].text, "Hi");
+        assert_eq!(cues[1].start_ms, 3250);
+    }
+
+    #[test]
+    fn cues_parse_from_ass_dialogue_with_commas_and_styles() {
+        let ass = "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+Dialogue: 0,0:00:01.00,0:00:02.50,Default,,0,0,0,,{\\i1}Hello, there{\\i0}\\Nsecond line\n";
+        let cues = parse_subtitle_cues(ass.as_bytes());
+        assert_eq!(
+            cues,
+            vec![SubtitleCue {
+                start_ms: 1000,
+                end_ms: 2500,
+                text: "<i>Hello, there</i>\nsecond line".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn cues_drop_negative_or_overflowing_timestamps_and_sort() {
+        let cues = parse_subtitle_cues(
+            b"1\n00:00:05,000 --> 00:00:06,000\nlater\n\n\
+              2\n-01:00:01,000 --> 00:00:02,000\ngarbage\n\n\
+              3\n00:00:01,0000 --> 00:00:02,5000\nfour digit fraction\n\n\
+              4\n00:00:03,000 --> 00:00:03,000\nzero duration\n",
+        );
+        assert_eq!(
+            cues,
+            vec![
+                SubtitleCue {
+                    start_ms: 1000,
+                    end_ms: 2500,
+                    text: "four digit fraction".into(),
+                },
+                SubtitleCue {
+                    start_ms: 5000,
+                    end_ms: 6000,
+                    text: "later".into(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn vtt_segment_keeps_absolute_times_and_the_timestamp_map() {
+        let cues = vec![
+            SubtitleCue {
+                start_ms: 1_000,
+                end_ms: 2_000,
+                text: "before".into(),
+            },
+            SubtitleCue {
+                start_ms: 29_000,
+                end_ms: 31_000,
+                text: "straddling".into(),
+            },
+            SubtitleCue {
+                start_ms: 45_000,
+                end_ms: 46_000,
+                text: "inside".into(),
+            },
+            SubtitleCue {
+                start_ms: 60_000,
+                end_ms: 61_000,
+                text: "at end".into(),
+            },
+        ];
+        let segment = render_vtt_segment(&cues, 30_000, 60_000, 133_200);
+        // Cue times are window-local: the straddling cue clamps to
+        // the window start, the inside cue rebases by 30s.
+        assert_eq!(
+            segment,
+            "WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:133200,LOCAL:00:00:00.000\n\n\
+             00:00:00.000 --> 00:00:01.000\nstraddling\n\n\
+             00:00:15.000 --> 00:00:16.000\ninside\n\n"
+        );
+        // A window with no cues is a header-only segment, still valid.
+        assert_eq!(
+            render_vtt_segment(&cues, 120_000, 150_000, 0),
+            "WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:0,LOCAL:00:00:00.000\n\n"
+        );
     }
 }

@@ -697,6 +697,13 @@ pub struct TranscodeParams {
     pub audio_track: Option<InputTrack>,
     /// The subtitle to burn in, from the probe.
     pub subtitle_track: Option<InputTrack>,
+    pub audio_stream_index: Option<i32>,
+    /// The audio track's ordinal among the input's audio streams. `-map`
+    /// specs are resolved by ffmpeg against the streams it actually opens,
+    /// where an HLS master's subtitle rendition is a stream of its own and
+    /// shifts absolute indexes; the type-scoped `0:a:{ordinal}` does not.
+    pub audio_stream_ordinal: Option<u32>,
+    pub subtitle_stream_index: Option<i32>,
     pub burn_subtitle: bool,
     /// Native dimensions of the subtitle bitmap (PGS canvas size), used to
     /// scale the subtitle to match the output video resolution.
@@ -763,6 +770,9 @@ impl Default for TranscodeParams {
             audio_channels: None,
             audio_track: None,
             subtitle_track: None,
+            audio_stream_index: None,
+            audio_stream_ordinal: None,
+            subtitle_stream_index: None,
             burn_subtitle: false,
             subtitle_width: None,
             subtitle_height: None,
@@ -1056,6 +1066,17 @@ fn add_hls_extension_compat_args(
     }
 }
 
+/// The `-map` spec of the selected audio track: type-scoped when its ordinal
+/// among the audio streams is known, else the absolute probe index as before.
+/// See `TranscodeParams::audio_stream_ordinal`.
+fn audio_map_specifier(params: &TranscodeParams) -> Option<String> {
+    let index = params.audio_stream_index?;
+    Some(match params.audio_stream_ordinal {
+        Some(ordinal) => format!("0:a:{ordinal}"),
+        None => format!("0:{index}"),
+    })
+}
+
 /// Build the ffmpeg CLI args for an HLS transcode.
 pub(crate) fn build_hls_args(params: &TranscodeParams) -> Vec<String> {
     let accel = params
@@ -1305,6 +1326,8 @@ pub(crate) fn build_hls_args(params: &TranscodeParams) -> Vec<String> {
             args.extend(["-map".into(), "[v]".into()]);
             if let Some(audio) = params.audio_track {
                 args.extend(["-map".into(), audio.to_string()]);
+            } else if let Some(audio) = audio_map_specifier(params) {
+                args.extend(["-map".into(), audio]);
             } else {
                 args.extend(["-map".into(), "0:a?".into()]);
             }
@@ -1385,6 +1408,8 @@ pub(crate) fn build_hls_args(params: &TranscodeParams) -> Vec<String> {
                 "-map".into(),
                 audio.to_string(),
             ]);
+        } else if let Some(audio) = audio_map_specifier(params) {
+            args.extend(["-map".into(), "0:v:0?".into(), "-map".into(), audio]);
         } else {
             // ffmpeg picks the streams itself; keep it from picking a
             // subtitle the output can't carry, as Jellyfin does without
@@ -1695,6 +1720,15 @@ pub async fn start_transcode(
                     .start_time_ticks
                     .map(|t| (t / 10_000_000) as u32)
                     .unwrap_or(0);
+                // A new ffmpeg run rewrites timestamps from its own
+                // start; offsets probed from the previous run's
+                // segments must not survive into this one.
+                if let Ok(mut cache) = s
+                    .subtitle_offset_cache
+                    .lock()
+                {
+                    cache.clear();
+                }
                 s.kill_tx = Some(kill_tx);
                 spawn_buffer_monitor(
                     s.output_dir
@@ -2719,6 +2753,165 @@ fn output_resolution(session: &TranscodeSession) -> Option<(i64, i64)> {
     Some((even(w), even(h)))
 }
 
+/// Segment duration of HLS subtitle rendition playlists, in
+/// seconds. Jellyfin hardcodes 30s for its subtitle renditions,
+/// independent of the video segment length: players sync cues by
+/// `X-TIMESTAMP-MAP`, not by segment boundaries, and 30s windows
+/// keep rendition segment requests rare (one fetch per half
+/// minute of playback, served by slicing cached cues).
+pub(crate) const SUBTITLE_SEGMENT_LENGTH_SECS: i64 = 30;
+
+/// One `#EXT-X-MEDIA:TYPE=SUBTITLES` line per rendition the session
+/// carries, in rendition order. Empty when the session has none
+/// (live, burn-in, no selected text track, or renditions disabled).
+fn subtitle_rendition_media_lines(session: &TranscodeSession) -> String {
+    subtitle_media_lines(
+        &session.subtitle_renditions,
+        session.subtitle_rendition_default,
+        &session.id,
+    )
+}
+
+/// One `#EXT-X-MEDIA:TYPE=SUBTITLES` line per rendition, in rendition order,
+/// for a subtitle group served at `subs/{ordinal}/...` under
+/// `play_session_id`. Shared by locally transcoded sessions and by the
+/// upstream master rewrite of a DirectPlay HLS session.
+pub fn subtitle_media_lines(
+    renditions: &[std::sync::Arc<crate::playback::session::SubtitleRendition>],
+    default_stream_index: Option<i32>,
+    play_session_id: &str,
+) -> String {
+    let mut out = String::new();
+    let play_session_id =
+        crate::playback::hls_master::encode_uri_component(play_session_id);
+    // NAMEs must be unique within the group (HLS spec); two tracks
+    // can share a display title after sanitisation.
+    let mut seen_names: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    for (ordinal, rendition) in renditions
+        .iter()
+        .enumerate()
+    {
+        let default = default_stream_index == Some(rendition.stream_index);
+        let language = rendition
+            .language
+            .as_deref()
+            .map(sanitize_hls_attr_value)
+            .filter(|value| !value.is_empty())
+            .map(|value| format!(",LANGUAGE=\"{value}\""))
+            .unwrap_or_default();
+        let name = sanitize_hls_attr_value(&rendition.title);
+        let mut name = if name.is_empty() {
+            format!("Subtitle {}", ordinal + 1)
+        } else {
+            name
+        };
+        if !seen_names.insert(name.clone()) {
+            let mut suffix = 2;
+            while !seen_names.insert(format!("{name} ({suffix})")) {
+                suffix += 1;
+            }
+            name = format!("{name} ({suffix})");
+        }
+        out.push_str(&format!(
+            "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"{name}\",DEFAULT={},FORCED={},AUTOSELECT={},URI=\"subs/{ordinal}/subtitles.m3u8?PlaySessionId={}\"{language}\n",
+            if default { "YES" } else { "NO" },
+            if rendition.is_forced { "YES" } else { "NO" },
+            // Only the default rendition may be auto-enabled: a non-default
+            // track in another language must not switch itself on.
+            if default { "YES" } else { "NO" },
+            play_session_id,
+        ));
+    }
+    out
+}
+
+/// An HLS quoted-string value with its quote-breaking characters
+/// removed. Track titles and languages come from probes and add-on
+/// metadata, neither of which is trusted near a playlist the player
+/// parses strictly.
+fn sanitize_hls_attr_value(value: &str) -> String {
+    value
+        .chars()
+        .map(|c| if c == '"' || c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// The `[start, end)` tick window of subtitle rendition segment
+/// `index` for a title of `runtime_ticks`, or `None` past the end.
+pub(crate) fn subtitle_segment_window(
+    runtime_ticks: i64,
+    index: i64,
+) -> Option<(i64, i64)> {
+    let segment_ticks = SUBTITLE_SEGMENT_LENGTH_SECS * 10_000_000;
+    if runtime_ticks <= 0 || index < 0 || segment_ticks <= 0 {
+        return None;
+    }
+    let start = index.checked_mul(segment_ticks)?;
+    if start >= runtime_ticks {
+        return None;
+    }
+    Some((start, (start + segment_ticks).min(runtime_ticks)))
+}
+
+/// The media playlist for one subtitle rendition: static VOD
+/// segments of `SUBTITLE_SEGMENT_LENGTH_SECS` over the session's
+/// runtime, mirroring Jellyfin's `GetSubtitlePlaylist`. Segment
+/// *n* is served by slicing the track's cues over its window (see
+/// `api::hls`); the numbering is purely positional.
+pub fn generate_subtitle_playlist(
+    session: &TranscodeSession,
+    ordinal: usize,
+) -> Option<String> {
+    generate_subtitle_playlist_for(
+        session.runtime_ticks,
+        session
+            .subtitle_renditions
+            .len(),
+        ordinal,
+        &session.id,
+    )
+}
+
+/// Static VOD WebVTT rendition playlist over `runtime_ticks`, independent of
+/// any running transcode: the shape Jellyfin serves, shared by locally
+/// transcoded sessions and by upstream HLS master rewrites.
+pub fn generate_subtitle_playlist_for(
+    runtime_ticks: i64,
+    rendition_count: usize,
+    ordinal: usize,
+    play_session_id: &str,
+) -> Option<String> {
+    if ordinal >= rendition_count {
+        return None;
+    }
+    // The session id lands in a URI query, so it must be percent-encoded: a
+    // raw `&`, `"` or newline would corrupt the playlist.
+    let play_session_id =
+        crate::playback::hls_master::encode_uri_component(play_session_id);
+    let segment_ticks = SUBTITLE_SEGMENT_LENGTH_SECS * 10_000_000;
+    if runtime_ticks <= 0 || segment_ticks <= 0 {
+        return None;
+    }
+    let total = runtime_ticks.div_euclid(segment_ticks)
+        + i64::from(runtime_ticks.rem_euclid(segment_ticks) != 0);
+    let mut buf = format!(
+        "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:{SUBTITLE_SEGMENT_LENGTH_SECS}\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n"
+    );
+    for index in 0..total {
+        let (start, end) = subtitle_segment_window(runtime_ticks, index)?;
+        let _ = start;
+        let duration_secs = (end - start) as f64 / 10_000_000.0;
+        buf.push_str(&format!(
+            "#EXTINF:{duration_secs:.6},\nseg_{index:05}.vtt?PlaySessionId={play_session_id}\n"
+        ));
+    }
+    buf.push_str("#EXT-X-ENDLIST\n");
+    Some(buf)
+}
+
 pub fn generate_master_playlist(session: &TranscodeSession) -> String {
     use remux_sdks::remux::VideoRangeType;
 
@@ -2865,16 +3058,25 @@ pub fn generate_master_playlist(session: &TranscodeSession) -> String {
         "generating master HLS playlist"
     );
 
+    let subtitle_media = subtitle_rendition_media_lines(session);
+    let subtitles_attr = if subtitle_media.is_empty() {
+        ""
+    } else {
+        ",SUBTITLES=\"subs\""
+    };
     format!(
         "#EXTM3U\n\
          #EXT-X-VERSION:6\n\
          #EXT-X-INDEPENDENT-SEGMENTS\n\
-         #EXT-X-STREAM-INF:BANDWIDTH=2000000,AVERAGE-BANDWIDTH=2000000,CODECS=\"{codecs}\"{video_range}{resolution}{frame_rate}\n\
+         {subtitle_media}\
+         #EXT-X-STREAM-INF:BANDWIDTH=2000000,AVERAGE-BANDWIDTH=2000000,CODECS=\"{codecs}\"{video_range}{resolution}{frame_rate}{subtitles_attr}\n\
          main.m3u8?PlaySessionId={play_session_id}\n",
         codecs = codecs,
         video_range = video_range_attr,
         resolution = resolution_attr,
         frame_rate = frame_rate_attr,
+        subtitles_attr = subtitles_attr,
+        subtitle_media = subtitle_media,
         play_session_id = play_session_id,
     )
 }
@@ -3781,10 +3983,20 @@ mod tests {
             source_audio_index: None,
             audio_track: None,
             subtitle_track: None,
+            source_audio_ordinal: None,
             segment_container: None,
             input_is_hls: false,
             subtitle_stream_index: None,
             burn_subtitle: false,
+            subtitle_renditions: Vec::new(),
+            subtitle_rendition_default: None,
+            subtitle_probe: None,
+            subtitle_renditions_attempted: false,
+            subtitle_offset_cache: Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
+            subtitle_probe_lock: Arc::new(tokio::sync::Mutex::new(())),
+            subtitle_playlist_cache: Arc::new(std::sync::Mutex::new(None)),
             segment_length: 6,
             transcode_reasons: TranscodeReasons::default(),
             kill_tx: None,
@@ -3955,6 +4167,137 @@ mod tests {
     }
 
     #[test]
+    fn master_playlist_advertises_subtitle_renditions() {
+        use crate::playback::session::{SubtitleRendition, SubtitleRenditionSource};
+
+        let mut session = hevc_session("copy", None);
+        let playlist = generate_master_playlist(&session);
+        assert!(!playlist.contains("EXT-X-MEDIA"), "playlist: {playlist}");
+        assert!(!playlist.contains("SUBTITLES="), "playlist: {playlist}");
+
+        session.subtitle_renditions = vec![
+            Arc::new(SubtitleRendition {
+                stream_index: 2,
+                language: Some("eng".into()),
+                title: "English \"SDH\"".into(),
+                is_forced: false,
+                source: SubtitleRenditionSource::Embedded { stream_index: 2 },
+                cues: tokio::sync::OnceCell::new(),
+                cues_failed_at: tokio::sync::Mutex::new(None),
+                cues_load_lock: tokio::sync::Mutex::new(()),
+            }),
+            Arc::new(SubtitleRendition {
+                stream_index: 3,
+                language: Some("spa".into()),
+                title: "Español".into(),
+                is_forced: true,
+                source: SubtitleRenditionSource::Embedded { stream_index: 3 },
+                cues: tokio::sync::OnceCell::new(),
+                cues_failed_at: tokio::sync::Mutex::new(None),
+                cues_load_lock: tokio::sync::Mutex::new(()),
+            }),
+        ];
+        session.subtitle_rendition_default = Some(2);
+        let playlist = generate_master_playlist(&session);
+        assert!(
+            playlist.contains(
+                "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"English  SDH\",DEFAULT=YES,FORCED=NO,AUTOSELECT=YES,URI=\"subs/0/subtitles.m3u8?PlaySessionId=play-session\",LANGUAGE=\"eng\""
+            ),
+            "playlist: {playlist}"
+        );
+        // A non-default rendition must not be auto-enabled.
+        assert!(
+            playlist.contains("DEFAULT=NO,FORCED=YES,AUTOSELECT=NO,URI=\"subs/1/subtitles.m3u8?PlaySessionId=play-session\",LANGUAGE=\"spa\""),
+            "playlist: {playlist}"
+        );
+        assert!(
+            playlist
+                .contains(",SUBTITLES=\"subs\"\nmain.m3u8?PlaySessionId=play-session"),
+            "playlist: {playlist}"
+        );
+    }
+
+    #[test]
+    fn play_session_id_is_percent_encoded_in_subtitle_uris() {
+        let mut session = hevc_session("copy", None);
+        session.id = "ps&id\"x".into();
+        session.runtime_ticks = 10i64
+            .to_ticks(TickUnit::Seconds)
+            .unwrap();
+        session.subtitle_renditions =
+            vec![Arc::new(crate::playback::session::SubtitleRendition {
+                stream_index: 2,
+                language: Some("eng".into()),
+                title: "English".into(),
+                is_forced: false,
+                source: crate::playback::session::SubtitleRenditionSource::Embedded {
+                    stream_index: 2,
+                },
+                cues: tokio::sync::OnceCell::new(),
+                cues_failed_at: tokio::sync::Mutex::new(None),
+                cues_load_lock: tokio::sync::Mutex::new(()),
+            })];
+        session.subtitle_rendition_default = Some(2);
+        let master = generate_master_playlist(&session);
+        assert!(
+            master.contains("subtitles.m3u8?PlaySessionId=ps%26id%22x"),
+            "master: {master}"
+        );
+        let playlist = generate_subtitle_playlist(&session, 0).unwrap();
+        assert!(
+            playlist.contains("seg_00000.vtt?PlaySessionId=ps%26id%22x"),
+            "playlist: {playlist}"
+        );
+    }
+
+    #[test]
+    fn subtitle_playlist_covers_the_runtime_in_thirty_second_segments() {
+        let mut session = hevc_session("copy", None);
+        session.runtime_ticks = 125i64
+            .to_ticks(TickUnit::Seconds)
+            .unwrap();
+        session.subtitle_renditions =
+            vec![Arc::new(crate::playback::session::SubtitleRendition {
+                stream_index: 2,
+                language: Some("eng".into()),
+                title: "English".into(),
+                is_forced: false,
+                source: crate::playback::session::SubtitleRenditionSource::Embedded {
+                    stream_index: 2,
+                },
+                cues: tokio::sync::OnceCell::new(),
+                cues_failed_at: tokio::sync::Mutex::new(None),
+                cues_load_lock: tokio::sync::Mutex::new(()),
+            })];
+        let playlist = generate_subtitle_playlist(&session, 0).unwrap();
+        assert!(playlist.starts_with("#EXTM3U\n#EXT-X-VERSION:3\n"));
+        assert_eq!(
+            playlist
+                .matches("#EXTINF:")
+                .count(),
+            5
+        );
+        assert!(
+            playlist.contains(
+                "#EXTINF:5.000000,\nseg_00004.vtt?PlaySessionId=play-session"
+            )
+        );
+        assert!(playlist.ends_with("#EXT-X-ENDLIST\n"));
+        assert_eq!(generate_subtitle_playlist(&session, 1), None);
+
+        assert_eq!(
+            subtitle_segment_window(125 * 10_000_000, 0),
+            Some((0, 300_000_000))
+        );
+        assert_eq!(
+            subtitle_segment_window(125 * 10_000_000, 4),
+            Some((1_200_000_000, 1_250_000_000))
+        );
+        assert_eq!(subtitle_segment_window(125 * 10_000_000, 5), None);
+        assert_eq!(subtitle_segment_window(0, 0), None);
+    }
+
+    #[test]
     fn master_playlist_names_copied_flac_and_transcoded_truehd() {
         let mut session = hevc_session("copy", None);
         session.audio_codec = "copy".into();
@@ -4054,10 +4397,20 @@ mod tests {
             source_audio_index: None,
             audio_track: None,
             subtitle_track: None,
+            source_audio_ordinal: None,
             segment_container: None,
             input_is_hls: false,
             subtitle_stream_index: None,
             burn_subtitle: false,
+            subtitle_renditions: Vec::new(),
+            subtitle_rendition_default: None,
+            subtitle_probe: None,
+            subtitle_renditions_attempted: false,
+            subtitle_offset_cache: Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
+            subtitle_probe_lock: Arc::new(tokio::sync::Mutex::new(())),
+            subtitle_playlist_cache: Arc::new(std::sync::Mutex::new(None)),
             segment_length: 6,
             transcode_reasons: TranscodeReasons::default(),
             kill_tx: None,
@@ -4136,6 +4489,35 @@ mod tests {
 
         assert!(args_contains(&args, "-vf"));
         assert_eq!(mapped_streams(&args), ["0:v:0?", "0:a:1"]);
+    }
+
+    /// An HLS master's subtitle rendition is an input stream of its own, so
+    /// the probe's absolute audio index can name video. The type-scoped spec
+    /// from the audio ordinal cannot.
+    #[test]
+    fn hls_audio_map_is_type_scoped_when_the_ordinal_is_known() {
+        let args = build_hls_args(&TranscodeParams {
+            video_codec: "libx264".into(),
+            audio_stream_index: Some(1),
+            audio_stream_ordinal: Some(0),
+            ..default_hls(PathBuf::from("/tmp/test_vf_audio_ordinal"))
+        });
+        assert_eq!(mapped_streams(&args), ["0:v:0?", "0:a:0"]);
+    }
+
+    /// A subtitle delivered as an HLS rendition is not an input stream to map
+    /// (or burn), even when it is the selected one.
+    #[test]
+    fn a_selected_hls_subtitle_never_becomes_a_map() {
+        let args = build_hls_args(&TranscodeParams {
+            video_codec: "libx264".into(),
+            audio_stream_index: Some(1),
+            audio_stream_ordinal: Some(0),
+            subtitle_stream_index: Some(2),
+            burn_subtitle: false,
+            ..default_hls(PathBuf::from("/tmp/test_hls_subtitle_map"))
+        });
+        assert_eq!(mapped_streams(&args), ["0:v:0?", "0:a:0"]);
     }
 
     #[test]
