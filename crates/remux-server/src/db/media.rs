@@ -6624,7 +6624,7 @@ impl Media {
                              ('actor', 'director', 'writer', 'producer', 'creator'))",
                         );
                     }
-                    g_qb.push(" ORDER BY mr.left_media_id, mr.weight");
+                    g_qb.push(" ORDER BY mr.left_media_id, CASE WHEN mr.role = 'actor' THEN 0 ELSE 1 END, mr.weight");
                     rows.extend(
                         g_qb.build()
                             .fetch_all(db)
@@ -23915,6 +23915,95 @@ mod stremio_release_info_year_tests {
             distinct_ids.len(),
             2,
             "Distinct same-provider IDs must not be folded even with matching title+year"
+        );
+    }
+
+    #[tokio::test]
+    async fn people_orders_actors_before_crew() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+
+        let mut movie = Media {
+            title: "Cast Before Crew Film".into(),
+            kind: MediaKind::Movie,
+            external_ids: ExternalIds {
+                tmdb: Some(92001),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        movie
+            .save(db)
+            .await
+            .unwrap();
+
+        let mut director = Media {
+            title: "Director First Weight".into(),
+            kind: MediaKind::Person,
+            ..Default::default()
+        };
+        director
+            .save(db)
+            .await
+            .unwrap();
+
+        let mut actor = Media {
+            title: "Actor Second Weight".into(),
+            kind: MediaKind::Person,
+            ..Default::default()
+        };
+        actor
+            .save(db)
+            .await
+            .unwrap();
+
+        MediaRelation::upsert(
+            db,
+            &[
+                MediaRelation {
+                    left_media_id: movie.id,
+                    right_media_id: director.id,
+                    role: Some(RelationRole::Director),
+                    weight: Some(0),
+                    ..Default::default()
+                },
+                MediaRelation {
+                    left_media_id: movie.id,
+                    right_media_id: actor.id,
+                    role: Some(RelationRole::Actor),
+                    weight: Some(1),
+                    ..Default::default()
+                },
+            ],
+        )
+        .await
+        .unwrap();
+
+        let query = api::GetItemsQuery {
+            ids: Some(vec![movie.id]),
+            fields: Some(vec![api::ItemFields::People]),
+            ..Default::default()
+        };
+        let res = Media::get_by_jellyfin_filter(
+            db, &query, true, None, None, None, None, None,
+        )
+        .await
+        .unwrap();
+        let ids: Vec<Uuid> = res.records[0]
+            .relations
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|(_, m)| m.id)
+            .collect();
+        assert_eq!(
+            ids,
+            vec![actor.id, director.id],
+            "Actors must appear before crew even when crew has lower weight"
         );
     }
 }
