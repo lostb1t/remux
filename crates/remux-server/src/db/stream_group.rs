@@ -11,6 +11,7 @@ use uuid::Uuid;
 
 use crate::{
     api::MediaStreamType,
+    common,
     db::{Media, Settings, StreamGroupData},
     stream::StreamInfo,
 };
@@ -811,7 +812,7 @@ fn release_name_audio_languages(info: &StreamInfo) -> Vec<String> {
                 .is_empty()
         })
     {
-        let parsed = hunch::hunch(line);
+        let parsed = common::hunch().run(line);
         let names = parsed.languages();
         // hunch can miss a "MULTi" that sits right after the year
         // ("Film.2020.MULTi.FRENCH..." → only "French"); without the marker
@@ -891,7 +892,7 @@ pub(crate) fn detect_stream_quality(
 
     let (best_raw, best) = candidates
         .iter()
-        .map(|s| (*s, hunch::hunch(s)))
+        .map(|s| (*s, common::hunch().run(s)))
         .max_by_key(|(_, p)| {
             (p.screen_size()
                 .is_some() as u8)

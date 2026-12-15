@@ -13,6 +13,13 @@ use std::sync::{Arc, OnceLock};
 
 use crate::sdks;
 use nutype::nutype;
+
+/// One shared Hunch pipeline for the process. Constructing it compiles every
+/// rule regex, so it must never be built per file, stream or request.
+pub(crate) fn hunch() -> &'static hunch::Pipeline {
+    static PIPELINE: OnceLock<hunch::Pipeline> = OnceLock::new();
+    PIPELINE.get_or_init(hunch::Pipeline::new)
+}
 use uuid::Uuid;
 
 /// An http(s) address with a host.

@@ -4,21 +4,12 @@ use chrono::Utc;
 use futures_util::TryStreamExt;
 use opendal::EntryMode;
 use regex::Regex;
-use std::{
-    pin::Pin,
-    sync::{Arc, LazyLock},
-    time::Duration,
-};
+use std::{pin::Pin, sync::Arc, time::Duration};
 use uuid::Uuid;
 
 use futures::Stream;
 use remux_sdks::stremio::MediaType as StremioMediaType;
 use tracing::{debug, info, warn};
-
-/// One Hunch pipeline for the whole process. Building it compiles every rule
-/// regex, so a fresh `hunch::hunch()` per file would redo that work thousands
-/// of times during a library scan.
-static HUNCH: LazyLock<hunch::Pipeline> = LazyLock::new(hunch::Pipeline::new);
 
 use super::{
     AddonCapabilities, AddonKind, AddonMetadata, AddonOption, AddonOptionType,
@@ -1216,7 +1207,7 @@ fn is_other_kind(media_kind: OpendalKind, name: &str) -> bool {
         .unwrap_or(name);
     match media_kind {
         OpendalKind::Episode => {
-            let parsed = HUNCH.run(stem);
+            let parsed = common::hunch().run(stem);
             parsed
                 .season()
                 .is_none()
@@ -1225,7 +1216,7 @@ fn is_other_kind(media_kind: OpendalKind, name: &str) -> bool {
                     .is_none()
         }
         OpendalKind::Movie => {
-            let parsed = HUNCH.run(stem);
+            let parsed = common::hunch().run(stem);
             parsed
                 .season()
                 .is_some()
@@ -1741,7 +1732,7 @@ async fn scan_addon(
                     } else {
                         stem.clone()
                     };
-                    let parsed = HUNCH.run(&clean_stem);
+                    let parsed = common::hunch().run(&clean_stem);
                     let title = parsed
                         .title()
                         .unwrap_or(clean_stem.as_str())
@@ -1749,7 +1740,7 @@ async fn scan_addon(
                     (Some(title), None, None, track_number, None, None)
                 }
                 OpendalKind::Episode => {
-                    let parsed = HUNCH.run(&stem);
+                    let parsed = common::hunch().run(&stem);
                     let season = parsed
                         .season()
                         .map(|s| s as i64);
@@ -1780,7 +1771,7 @@ async fn scan_addon(
                                 .split('/')
                                 .next()
                                 .unwrap_or(entry_rel);
-                            let dir_parsed = HUNCH.run(series_dir);
+                            let dir_parsed = common::hunch().run(series_dir);
                             let title = dir_parsed
                                 .title()
                                 .filter(|t| !t.is_empty())
@@ -1842,7 +1833,7 @@ async fn scan_addon(
                 }
                 _ => {
                     // movie
-                    let parsed = HUNCH.run(&stem);
+                    let parsed = common::hunch().run(&stem);
                     let year = parsed
                         .year()
                         .map(|y| y as i64);
@@ -2053,7 +2044,7 @@ async fn scan_addon(
             .get(&(dir.clone(), stem.to_lowercase()))
             .or_else(|| videos.get(&(dir.clone(), base_stem.to_lowercase())));
         let jellyfin_ids = db::ExternalIds::from_path(&path);
-        let parsed = HUNCH.run(&base_stem);
+        let parsed = common::hunch().run(&base_stem);
 
         let (imdb_id, season, episode, year, title_str) = if let Some(video) = sibling {
             (
