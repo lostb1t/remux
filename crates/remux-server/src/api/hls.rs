@@ -1912,8 +1912,10 @@ async fn cached_segment(
 pub struct SubtitleSegmentQuery {
     #[serde(alias = "PlaySessionId")]
     play_session_id: Option<String>,
+    /// Comma-separated upstream subtitle sequences falling in this slot:
+    /// an aligned slot shorter than the covered span merges several.
     #[serde(alias = "Sub")]
-    sub: Option<u64>,
+    sub: Option<String>,
     /// `1` when the URI was written by the aligned playlist; the path number
     /// is then a video sequence, whose PTS anchors the timestamp map.
     #[serde(alias = "Aligned")]
@@ -1979,9 +1981,14 @@ async fn upstream_subtitle_playlist_proxy(
                 &playlist.0,
                 first_map,
                 timeline.as_slice(),
-                |video, subtitle| match subtitle {
-                    Some(subtitle) => format!(
-                        "segment/{video}.vtt?PlaySessionId={encoded_session}&Sub={subtitle}&Aligned=1"
+                |video, subtitles| match subtitles {
+                    Some(subtitles) => format!(
+                        "segment/{video}.vtt?PlaySessionId={encoded_session}&Sub={}&Aligned=1",
+                        subtitles
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join(",")
                     ),
                     None => format!(
                         "segment/{video}.vtt?PlaySessionId={encoded_session}&Aligned=1"
@@ -2025,10 +2032,11 @@ async fn upstream_subtitle_playlist_proxy(
 /// One segment of a subtitle rendition.
 ///
 /// `Sub` is the upstream segment sequence (always written by our playlist),
-/// and `Aligned=1` marks a URI whose path number is a video sequence: its PTS
-/// then anchors `X-TIMESTAMP-MAP`, so hls.js places the cues on the video
-/// timeline. Entries with no `Sub` are the aligned playlist's empty slots and
-/// answer a valid, cue-less WebVTT segment.
+/// comma-separated when several fall in this slot — their cues are merged
+/// onto the slot anchor. `Aligned=1` marks a URI whose path number is a
+/// video sequence: its PTS then anchors `X-TIMESTAMP-MAP`, so hls.js places
+/// the cues on the video timeline. Entries with no `Sub` are the aligned
+/// playlist's empty slots and answer a valid, cue-less WebVTT segment.
 #[get("/videos/{id}/subs/upstream/{index}/segment/{segment}")]
 pub async fn subtitle_rendition_segment(
     State(state): State<AppState>,
@@ -2050,22 +2058,33 @@ pub async fn subtitle_rendition_segment(
     let (source, playlist) =
         rendition_playlist_with_retry(&state, index, play_session_id).await?;
     require_proxyable_playlist(&playlist.0)?;
-    let body = match q.sub {
-        Some(subtitle_sequence) => {
-            let segment = hls_master::subtitle_segments(&playlist.0)
-                .into_iter()
-                .find(|segment| segment.sequence == subtitle_sequence)
-                .context_not_found("segment not found")?;
-            cached_segment(&state, &source, &segment, &playlist.1)
-                .await
-                .ok_or_else(|| {
-                    anyhow::anyhow!("segment unavailable")
-                        .context_bad_gateway("segment unavailable")
-                })?
-        }
-        None => std::sync::Arc::new(b"WEBVTT\n\n".to_vec()),
-    };
-    let text = String::from_utf8_lossy(&body);
+    let subtitle_sequences: Vec<u64> = q
+        .sub
+        .as_deref()
+        .map(|s| {
+            s.split(',')
+                .filter_map(|part| {
+                    part.trim()
+                        .parse()
+                        .ok()
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut bodies: Vec<String> = Vec::with_capacity(subtitle_sequences.len());
+    for subtitle_sequence in &subtitle_sequences {
+        let segment = hls_master::subtitle_segments(&playlist.0)
+            .into_iter()
+            .find(|segment| segment.sequence == *subtitle_sequence)
+            .context_not_found("segment not found")?;
+        let fetched = cached_segment(&state, &source, &segment, &playlist.1)
+            .await
+            .ok_or_else(|| {
+                anyhow::anyhow!("segment unavailable")
+                    .context_bad_gateway("segment unavailable")
+            })?;
+        bodies.push(String::from_utf8_lossy(&fetched).into_owned());
+    }
     let body = if q.aligned == Some(1) {
         match video_timeline(
             &state,
@@ -2081,12 +2100,31 @@ pub async fn subtitle_rendition_segment(
                 .map(|entry| entry.pts)
         }) {
             Some(pts) if pts >= 0 => {
-                hls_master::anchor_timestamp_map(&text, pts as u64)
+                if bodies.len() > 1 {
+                    // Several upstream segments fall in this video slot:
+                    // merge their cues onto the slot's anchor instead of
+                    // dropping all but one.
+                    hls_master::merge_anchored_segments(&bodies, pts as u64)
+                } else if let Some(text) = bodies.first() {
+                    hls_master::anchor_timestamp_map(text, pts as u64)
+                } else {
+                    hls_master::anchor_timestamp_map("WEBVTT\n\n", pts as u64)
+                }
             }
-            _ => hls_master::rewrite_timestamp_map(&text, source.segment_container),
+            _ => hls_master::rewrite_timestamp_map(
+                bodies
+                    .first()
+                    .map_or("WEBVTT\n\n", String::as_str),
+                source.segment_container,
+            ),
         }
     } else {
-        hls_master::rewrite_timestamp_map(&text, source.segment_container)
+        hls_master::rewrite_timestamp_map(
+            bodies
+                .first()
+                .map_or("WEBVTT\n\n", String::as_str),
+            source.segment_container,
+        )
     };
     Ok(Response::builder()
         .status(StatusCode::OK)
