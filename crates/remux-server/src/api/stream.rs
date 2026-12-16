@@ -113,21 +113,29 @@ const LEAN_HEAD: usize = 64 * 1024;
 const LEAN_PATCHES_TTL: std::time::Duration =
     std::time::Duration::from_secs(6 * 60 * 60);
 
-/// The lean view's patches for stream `id`, worked out from its head on
-/// first use. A failed head read leaves the file as it is, uncached.
-async fn lean_patches(
+/// What the head of a torrent's Matroska file tells the stream proxy.
+#[derive(Default)]
+struct LeanView {
+    patches: Vec<crate::mkv_lean::Patch>,
+    /// Where the Cues start, for [`prefetch_cues`].
+    cues: Option<u64>,
+}
+
+/// The lean view of stream `id`, worked out from its head on first use. A
+/// failed head read leaves the file as it is, uncached.
+async fn lean_view(
     state: &AppState,
     id: Uuid,
     descriptor: &StreamDescriptor,
-) -> std::sync::Arc<Vec<crate::mkv_lean::Patch>> {
+) -> std::sync::Arc<LeanView> {
     use futures::StreamExt;
     let key = format!("mkv_lean:{id}");
-    if let Some(patches) = state
+    if let Some(view) = state
         .ctx
         .store
-        .get::<Vec<crate::mkv_lean::Patch>>(key.as_str())
+        .get::<LeanView>(key.as_str())
     {
-        return patches;
+        return view;
     }
     let head = async {
         let mut headers = axum::http::HeaderMap::new();
@@ -165,22 +173,134 @@ async fn lean_patches(
     };
     match head.await {
         Ok(head) => {
-            let patches = crate::mkv_lean::patches(&head);
-            if !patches.is_empty() {
-                tracing::debug!(%id, patches = patches.len(), "matroska lean view");
+            let view = LeanView {
+                patches: crate::mkv_lean::patches(&head),
+                cues: crate::mkv_lean::cues_offset(&head),
+            };
+            if !view
+                .patches
+                .is_empty()
+            {
+                tracing::debug!(%id, patches = view.patches.len(), "matroska lean view");
             }
-            let shared = std::sync::Arc::new(patches.clone());
             state
                 .ctx
                 .store
-                .save(key, patches, LEAN_PATCHES_TTL);
-            shared
+                .save(key.as_str(), view, LEAN_PATCHES_TTL);
+            state
+                .ctx
+                .store
+                .get::<LeanView>(key.as_str())
+                .unwrap_or_default()
         }
         Err(error) => {
             tracing::debug!(%id, "no matroska lean view: {error:#}");
             Default::default()
         }
     }
+}
+
+/// How long a transcoder reads before its stream's Cues are fetched: past
+/// the first segments, so the fetch does not compete with them.
+const CUES_PREFETCH_AFTER: std::time::Duration = std::time::Duration::from_secs(10);
+/// Cues larger than this are not prefetched; a two-hour film's are 1-2 MB.
+const CUES_PREFETCH_MAX: u64 = 32 << 20;
+
+fn cues_prefetch_key(id: Uuid) -> String {
+    format!("mkv_cues_prefetch:{id}")
+}
+
+/// Reads stream `id`'s Cues once, in the background, so the torrent has their
+/// piece before anyone seeks. ffmpeg reads the Cues on every input seek, and
+/// they sit at the end of the file, a piece playback from the start never
+/// fetches: the first seek waited for it, several seconds on a slow swarm.
+fn spawn_cues_prefetch(
+    state: AppState,
+    id: Uuid,
+    descriptor: StreamDescriptor,
+    at: u64,
+) {
+    let key = cues_prefetch_key(id);
+    if state
+        .ctx
+        .store
+        .get::<()>(key.as_str())
+        .is_some()
+    {
+        return;
+    }
+    state
+        .ctx
+        .store
+        .save(key, (), LEAN_PATCHES_TTL);
+    tokio::spawn(async move {
+        let started = std::time::Instant::now();
+        match prefetch_cues(&state, &descriptor, at).await {
+            Ok(bytes) => tracing::debug!(
+                %id,
+                bytes,
+                ms = started.elapsed().as_millis() as u64,
+                "matroska cues prefetched"
+            ),
+            Err(error) => {
+                tracing::debug!(%id, "matroska cues not prefetched: {error:#}")
+            }
+        }
+    });
+}
+
+async fn prefetch_cues(
+    state: &AppState,
+    descriptor: &StreamDescriptor,
+    at: u64,
+) -> anyhow::Result<u64> {
+    use futures::StreamExt;
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        axum::http::header::RANGE,
+        axum::http::HeaderValue::from_str(&format!("bytes={at}-"))?,
+    );
+    let response = descriptor
+        .clone()
+        .into_source()
+        .serve(state, &headers)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    anyhow::ensure!(
+        response.status() == axum::http::StatusCode::PARTIAL_CONTENT,
+        "cues read answered {}",
+        response.status()
+    );
+    let mut body = response
+        .into_body()
+        .into_data_stream();
+    let mut start = Vec::new();
+    let mut span = None;
+    let mut read = 0u64;
+    while let Some(chunk) = body
+        .next()
+        .await
+    {
+        let chunk = chunk?;
+        read += chunk.len() as u64;
+        if span.is_none() {
+            start.extend_from_slice(
+                &chunk[..chunk
+                    .len()
+                    .min(16)],
+            );
+            if start.len() >= 12 {
+                let found = crate::mkv_lean::cues_span(&start)
+                    .ok_or_else(|| anyhow::anyhow!("no Cues element at {at}"))?;
+                anyhow::ensure!(found <= CUES_PREFETCH_MAX, "Cues of {found} B");
+                span = Some(found);
+            }
+        }
+        if span.is_some_and(|span| read >= span) {
+            break;
+        }
+    }
+    Ok(read)
 }
 
 /// Serves a torrent stream with the lean view's patches laid over the body.
@@ -191,12 +311,27 @@ async fn serve_lean(
     headers: &axum::http::HeaderMap,
 ) -> Result<axum::response::Response> {
     use futures::StreamExt;
-    let patches = lean_patches(state, id, &descriptor).await;
+    let view = lean_view(state, id, &descriptor).await;
+    // Armed once per stream: the first transcoder to read for a while.
+    let mut cues = view
+        .cues
+        .filter(|_| {
+            state
+                .ctx
+                .store
+                .get::<()>(cues_prefetch_key(id))
+                .is_none()
+        });
+    let prefetch = cues.map(|_| (state.clone(), descriptor.clone()));
     let response = descriptor
         .into_source()
         .serve(state, headers)
         .await?;
-    if patches.is_empty() {
+    if view
+        .patches
+        .is_empty()
+        && cues.is_none()
+    {
         return Ok(response);
     }
     // Where the body starts in the file: a 206 says, a 200 is the whole file.
@@ -224,6 +359,8 @@ async fn serve_lean(
         return Ok(response);
     };
     let (parts, body) = response.into_parts();
+    let opened = std::time::Instant::now();
+    let mut prefetch = prefetch;
     let stream = async_stream::stream! {
         let mut offset = start;
         let mut body = body.into_data_stream();
@@ -232,10 +369,16 @@ async fn serve_lean(
                 yield chunk;
                 break;
             };
+            if opened.elapsed() >= CUES_PREFETCH_AFTER
+                && let Some(at) = cues.take()
+                && let Some((state, descriptor)) = prefetch.take()
+            {
+                spawn_cues_prefetch(state, id, descriptor, at);
+            }
             let len = chunk.len() as u64;
-            let chunk = if crate::mkv_lean::touches(&patches, offset, len) {
+            let chunk = if crate::mkv_lean::touches(&view.patches, offset, len) {
                 let mut patched = chunk.to_vec();
-                crate::mkv_lean::apply(&patches, offset, &mut patched);
+                crate::mkv_lean::apply(&view.patches, offset, &mut patched);
                 bytes::Bytes::from(patched)
             } else {
                 chunk

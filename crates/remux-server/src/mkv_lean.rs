@@ -21,6 +21,8 @@ const SEEK_ID: u32 = 0x53AB;
 const ATTACHMENTS: u32 = 0x1941_A469;
 const TAGS: u32 = 0x1254_C367;
 const CLUSTER: u32 = 0x1F43_B675;
+const CUES: u32 = 0x1C53_BB6B;
+const SEEK_POSITION: u32 = 0x53AC;
 const VOID: u8 = 0xEC;
 
 /// Top-level elements looked at before giving up on finding a cluster.
@@ -149,26 +151,9 @@ fn seek_entries(body: &[u8], targets: &[u32]) -> Vec<(usize, u64)> {
 /// may run far past it.
 pub(crate) fn patches(head: &[u8]) -> Vec<Patch> {
     let mut out = Vec::new();
-    let Some((EBML, size, header)) = element(head, 0) else {
+    let Some(mut at) = segment_data_start(head) else {
         return out;
     };
-    let Some(mut at) = usize::try_from(size)
-        .ok()
-        .and_then(|size| size.checked_add(header))
-    else {
-        return out;
-    };
-    // The segment's own size may be unknown; only its header matters.
-    let Some((SEGMENT, segment_header)) = vint(head, at, true)
-        .filter(|(id, _)| *id == u64::from(SEGMENT))
-        .and_then(|(_, id_len)| {
-            vint(head, at + id_len, false)
-                .map(|(_, size_len)| (SEGMENT, id_len + size_len))
-        })
-    else {
-        return out;
-    };
-    at += segment_header;
     for _ in 0..MAX_ELEMENTS {
         let Some((id, size, header)) = element(head, at) else {
             break;
@@ -203,6 +188,84 @@ pub(crate) fn patches(head: &[u8]) -> Vec<Patch> {
         at = next;
     }
     out
+}
+
+/// Where the Segment's children start: past the EBML header and the
+/// Segment's own header. Seek positions count from here.
+fn segment_data_start(head: &[u8]) -> Option<usize> {
+    let (EBML, size, header) = element(head, 0)? else {
+        return None;
+    };
+    let at = usize::try_from(size)
+        .ok()?
+        .checked_add(header)?;
+    // The segment's own size may be unknown; only its header matters.
+    let (id, id_len) = vint(head, at, true)?;
+    if id != u64::from(SEGMENT) {
+        return None;
+    }
+    let (_, size_len) = vint(head, at + id_len, false)?;
+    Some(at + id_len + size_len)
+}
+
+/// The SeekPosition of the Seek entry in a SeekHead body that points at
+/// `target`.
+fn seek_position(body: &[u8], target: u32) -> Option<u64> {
+    let (offset, span) = seek_entries(body, &[target])
+        .into_iter()
+        .next()?;
+    let entry = body.get(offset..offset + usize::try_from(span).ok()?)?;
+    let (_, _, header) = element(entry, 0)?;
+    let mut child = header;
+    while let Some((id, size, cheader)) = element(entry, child) {
+        let start = child + cheader;
+        let end = start.checked_add(usize::try_from(size).ok()?)?;
+        if id == SEEK_POSITION {
+            let raw = entry.get(start..end)?;
+            if raw.is_empty() || raw.len() > 8 {
+                return None;
+            }
+            return Some(
+                raw.iter()
+                    .fold(0u64, |acc, b| acc << 8 | u64::from(*b)),
+            );
+        }
+        child = end;
+    }
+    None
+}
+
+/// Where the Cues (the seek index) start in the file, from the SeekHead in
+/// the first bytes. ffmpeg reads them on every input seek, and muxers put
+/// them at the end of the file.
+pub(crate) fn cues_offset(head: &[u8]) -> Option<u64> {
+    let data = segment_data_start(head)?;
+    let mut at = data;
+    for _ in 0..MAX_ELEMENTS {
+        let (id, size, header) = element(head, at)?;
+        match id {
+            CLUSTER => return None,
+            SEEK_HEAD => {
+                let body = head.get(
+                    at + header
+                        ..(at + header).checked_add(usize::try_from(size).ok()?)?,
+                )?;
+                return seek_position(body, CUES)?.checked_add(data as u64);
+            }
+            _ => {}
+        }
+        at = at.checked_add(usize::try_from(header as u64 + size).ok()?)?;
+    }
+    None
+}
+
+/// The span of the Cues element whose first bytes are `start`, header
+/// included. `None` if `start` is not a Cues element.
+pub(crate) fn cues_span(start: &[u8]) -> Option<u64> {
+    match element(start, 0)? {
+        (CUES, size, header) => size.checked_add(header as u64),
+        _ => None,
+    }
 }
 
 /// Whether any patch overlaps `len` bytes at `offset`.
@@ -279,7 +342,6 @@ mod tests {
     const INFO: u32 = 0x1549_A966;
     const TRACKS: u32 = 0x1654_AE6B;
     const CHAPTERS: u32 = 0x1043_A770;
-    const CUES: u32 = 0x1C53_BB6B;
 
     /// A file laid out like the releases that prompted this: attachments in
     /// front of the first cluster, Tags and Cues reached through the SeekHead.
@@ -313,6 +375,44 @@ mod tests {
             at += header + size as usize;
         }
         out
+    }
+
+    #[test]
+    fn finds_the_cues_through_the_seek_head() {
+        let (file, _) = sample();
+        // Seek positions count from the Segment's data: past the EBML
+        // header and the 12-byte Segment header.
+        let data = el(EBML, &el(0x4282, b"matroska")).len() + 12;
+        assert_eq!(cues_offset(&file), Some(data as u64 + 0x1000));
+        // The lean view leaves the Cues entry alone, so it still finds them.
+        let mut lean = file.clone();
+        apply(&patches(&file), 0, &mut lean);
+        assert_eq!(cues_offset(&lean), cues_offset(&file));
+    }
+
+    #[test]
+    fn no_cues_without_a_seek_entry_for_them() {
+        let mut file = el(EBML, &el(0x4282, b"matroska"));
+        file.extend([
+            0x18, 0x53, 0x80, 0x67, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        ]);
+        let mut no_cues = file.clone();
+        no_cues.extend(el(SEEK_HEAD, &seek(INFO)));
+        assert_eq!(cues_offset(&no_cues), None);
+        // A cluster before any SeekHead ends the search.
+        file.extend(el(CLUSTER, &[0u8; 10]));
+        file.extend(el(SEEK_HEAD, &seek(CUES)));
+        assert_eq!(cues_offset(&file), None);
+        assert_eq!(cues_offset(b"\x00\x00\x00\x18ftypisom"), None);
+        assert_eq!(cues_offset(&[]), None);
+    }
+
+    #[test]
+    fn cues_span_reads_the_element_header() {
+        let cues = el(CUES, &vec![0u8; 300]);
+        assert_eq!(cues_span(&cues[..8]), Some(cues.len() as u64));
+        assert_eq!(cues_span(&el(CLUSTER, &[0u8; 10])), None);
+        assert_eq!(cues_span(&cues[..2]), None);
     }
 
     #[test]
