@@ -1705,11 +1705,20 @@ pub(crate) struct ProbeHedging {
 
 impl ProbeHedging {
     /// One probe at a time, each until it answers or times out.
-    #[cfg(test)]
     pub const SEQUENTIAL: Self = Self {
         delay: std::time::Duration::MAX,
         max_inflight: std::num::NonZeroUsize::MIN,
     };
+
+    /// An explicit pick is never hedged: the user chose that release, so a
+    /// slow swarm must not hand them another one.
+    pub fn for_request(specific_requested: bool) -> Self {
+        if specific_requested {
+            Self::SEQUENTIAL
+        } else {
+            Self::default()
+        }
+    }
 }
 
 /// When the next hedge may start; a delay too large to add means never.
@@ -1907,7 +1916,15 @@ where
                 continue;
             };
             *attempts += 1;
-            if stream.id != primary.id {
+            if as_hedge {
+                info!(
+                    waiting_on = %primary.id,
+                    next_id = %stream.id,
+                    next_url = %redact_url(&url),
+                    inflight = running.len(),
+                    "probe still running, probing next matching stream alongside"
+                );
+            } else if stream.id != primary.id {
                 info!(
                     failed_id = %primary.id,
                     next_id = %stream.id,
@@ -2955,6 +2972,75 @@ mod probe_tests {
                 .is_some()
         );
         assert_eq!(effective.id, primary_id);
+    }
+
+    /// A torrent of the primary's resolution starts alongside a primary that
+    /// has not answered by the hedge delay; the first usable probe wins and the
+    /// primary's ffprobe is told to stop.
+    #[tokio::test]
+    async fn hedged_torrent_probe_wins_and_cancels_the_slow_primary() {
+        let db = test_db().await;
+        let torrent = |filename: &str| {
+            let mut m = p2p_media();
+            m.id = uuid::Uuid::new_v4();
+            m.stream_info
+                .as_mut()
+                .unwrap()
+                .filename = Some(filename.to_string());
+            m
+        };
+        let primary = torrent("Movie.2024.1080p.WEB.mkv");
+        let hedge = torrent("Movie.2024.1080p.BluRay.mkv");
+        let hedge_id = hedge.id;
+        let all = vec![primary.clone(), hedge];
+
+        let primary_cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = primary_cancelled.clone();
+        let probe = move |url: String, _headers: Option<String>| {
+            if url != "primary" {
+                return video_probe();
+            }
+            let give_up =
+                std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while std::time::Instant::now() < give_up {
+                if probe_cancelled() {
+                    seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                    return Err(anyhow!("cancelled"));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(anyhow!("primary was never cancelled"))
+        };
+
+        let (_, effective, _) = probe_with_fallback_options(
+            primary,
+            Some("primary".to_string()),
+            30,
+            true,
+            1,
+            ProbeHedging {
+                delay: std::time::Duration::from_millis(50),
+                max_inflight: std::num::NonZeroUsize::new(2).unwrap(),
+            },
+            &all,
+            true,
+            false,
+            3000,
+            &db,
+            probe,
+        )
+        .await
+        .unwrap();
+        assert_eq!(effective.id, hedge_id, "the hedged probe answered first");
+
+        let give_up = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !primary_cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+            assert!(
+                std::time::Instant::now() < give_up,
+                "the primary's probe never saw its cancel flag"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
     }
 
     /// An empty probe is not a success: a source whose segments are gone would
