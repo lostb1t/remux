@@ -7213,8 +7213,8 @@ mod tests {
             .await
             .unwrap();
 
-        // The top release has no probe data and is not a video, so its probe
-        // fails; the second one is a real video.
+        // The top release is the one whose probe failed; the second one is
+        // the fallback PlaybackInfo answered with.
         let dir = tempfile::tempdir().unwrap();
         let mut streams = Vec::new();
         for (idx, name) in [
@@ -7264,36 +7264,33 @@ mod tests {
             streams.push(stream);
         }
 
-        let resp = server
-            .post(&format!("/items/{}/playbackinfo", movie.id))
-            .add_header(
-                http::header::AUTHORIZATION,
-                HeaderValue::from_str(&auth).unwrap(),
-            )
-            // A transcode whatever the probe reports about the release.
-            .json(&json!({ "EnableDirectPlay": false, "EnableDirectStream": false }))
-            .await;
-        resp.assert_status_ok();
-        let body: serde_json::Value = resp.json();
-        let source = &body["MediaSources"][0];
-        let url = source["TranscodingUrl"]
-            .as_str()
-            .or_else(|| source["DirectStreamUrl"].as_str())
-            .unwrap_or_else(|| {
-                panic!("no TranscodingUrl or DirectStreamUrl: {source}")
-            });
-        let source_id: uuid::Uuid = url
-            .split(['?', '&'])
-            .find_map(|kv| kv.strip_prefix("MediaSourceId="))
-            .and_then(|id| {
-                id.parse()
-                    .ok()
-            })
-            .unwrap_or_else(|| panic!("no MediaSourceId: {url}"));
-        assert_eq!(source_id, group.id, "the URL names the group: {url}");
-        let play_session_id = body["PlaySessionId"]
-            .as_str()
+        // Recorded the way PlaybackInfo records a fallback, without running
+        // ffprobe (CI has none): auto-play of the item, answered with a source
+        // whose URLs carry the group id.
+        let device = db::auth::Device::get_by_access_token(&ctx.db, &token)
+            .await
+            .unwrap()
             .unwrap();
+        let play_session_id = "group-fallback";
+        crate::services::stream_service::StreamService::new(
+            crate::services::stream_service::StreamServiceConfig {
+                ctx: ctx.clone(),
+                item_id: movie.id,
+                requested_id: None,
+                show_ungrouped: true,
+                stream_filter: None,
+                user_id: Some(device.user_id),
+            },
+        )
+        .save_selected_stream(
+            play_session_id,
+            &device.id,
+            false,
+            streams[0].id,
+            streams[1].id,
+            Some(group.id),
+        );
+        let source_id = group.id;
 
         // The URL as given, and as Android TV asks on auto-play: with the
         // item id as MediaSourceId.
