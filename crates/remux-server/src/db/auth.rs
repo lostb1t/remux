@@ -584,22 +584,9 @@ impl AuthSession {
         &self,
         db: &SqlitePool,
     ) -> Option<remux_sdks::remux::MetadataLanguage> {
-        let config = &self
-            .user
-            .configuration
-            .as_ref()?
-            .0;
-        config
-            .remux
-            .as_ref()?
-            .metadata_language
-            .as_ref()?;
-        let server = db::Settings::get_config_or_default(db).await;
-        config.metadata_language_override(
-            server
-                .preferred_metadata_language
-                .as_deref(),
-        )
+        self.user
+            .metadata_language(db)
+            .await
     }
     /// The language an admin's edit applies to: `requested` when given,
     /// otherwise their own metadata language. `None` means the server
@@ -632,14 +619,9 @@ impl AuthSession {
         db: &SqlitePool,
         media: impl IntoIterator<Item = &'a db::Media>,
     ) -> db::Translations {
-        db::Translations::load(
-            db,
-            self.metadata_language(db)
-                .await
-                .as_ref(),
-            media,
-        )
-        .await
+        self.user
+            .translations(db, media)
+            .await
     }
 }
 
@@ -647,10 +629,28 @@ impl AuthSession {
 impl FromRequestParts<AppState> for AuthSession {
     type Rejection = ApiError;
 
+    /// Resolved once per request: a handler that also takes [`TargetUser`]
+    /// extracts the session twice, and each resolve touches the device row.
     async fn from_request_parts(
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
+        if let Some(session) = parts
+            .extensions
+            .get::<AuthSession>()
+        {
+            return Ok(session.clone());
+        }
+        let session = Self::resolve(parts, state).await?;
+        parts
+            .extensions
+            .insert(session.clone());
+        Ok(session)
+    }
+}
+
+impl AuthSession {
+    async fn resolve(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
         let jfauth = JellyfinAuthHeader::from_request_parts(parts, state).await?;
         let token = jfauth
             .token
@@ -829,14 +829,21 @@ impl FromRequestParts<AppState> for TargetUser {
             .ok()
             .and_then(|axum::extract::Path(p)| p.get("user_id").and_then(|s| s.parse::<Uuid>().ok()))
             .or_else(|| {
+                // Query names match in any case, as in ASP.NET, plus the
+                // `user_id` spelling every `#[query]` struct accepts.
                 parts.uri.query()
-                    .and_then(|q| serde_urlencoded::from_str::<std::collections::HashMap<String, String>>(q).ok())
-                    .and_then(|m| {
-                        m.get("userId")
-                            .or_else(|| m.get("UserId"))
-                            .and_then(|s| s.parse::<Uuid>().ok())
+                    .and_then(|q| serde_urlencoded::from_str::<Vec<(String, String)>>(q).ok())
+                    .and_then(|pairs| {
+                        pairs.into_iter().find_map(|(k, v)| {
+                            k.replace('_', "")
+                                .eq_ignore_ascii_case("userid")
+                                .then(|| v.parse::<Uuid>().ok())
+                                .flatten()
+                        })
                     })
             })
+            // Jellyfin treats an empty GUID as no user named.
+            .filter(|id| !id.is_nil())
             .unwrap_or(session.user.id);
 
         if user_id
@@ -883,7 +890,7 @@ impl FromRequestParts<AppState> for AdminSession {
             .user
             .is_admin
         {
-            return Err(anyhow::anyhow!("forbidden").context_unauthorized("forbidden"));
+            return Err(anyhow::anyhow!("forbidden").context_forbidden("forbidden"));
         }
         Ok(AdminSession(session))
     }
@@ -1544,5 +1551,63 @@ mod tests {
                 .is_4k_capable,
             None
         );
+    }
+
+    #[tokio::test]
+    async fn admin_session_returns_403_for_non_admin_and_401_for_unauthenticated() {
+        use crate::integration_test::{auth_header_with_token, authenticated_server};
+        use http::{
+            StatusCode,
+            header::{AUTHORIZATION, HeaderValue},
+        };
+        use serde_json::json;
+
+        let (server, _guard, admin_token) = authenticated_server().await;
+        let admin_header = auth_header_with_token(&admin_token);
+
+        // Unauthenticated request to an AdminSession-guarded route must stay 401.
+        server
+            .get("/remux/logs")
+            .expect_failure()
+            .await
+            .assert_status(StatusCode::UNAUTHORIZED);
+
+        // Create a non-admin viewer and authenticate as them.
+        server
+            .post("/users/new")
+            .add_header(AUTHORIZATION, HeaderValue::from_str(&admin_header).unwrap())
+            .json(&json!({"Name": "viewer-403", "Password": "pw"}))
+            .await
+            .assert_status_ok();
+
+        let auth_resp = server
+            .post("/users/authenticatebyname")
+            .add_header(
+                AUTHORIZATION,
+                HeaderValue::from_static(
+                    r#"MediaBrowser Client="Test", Device="Test", DeviceId="viewer-403-dev", Version="1.0""#,
+                ),
+            )
+            .json(&json!({"Username": "viewer-403", "Pw": "pw"}))
+            .await;
+        auth_resp.assert_status_ok();
+        let viewer: remux_sdks::remux::AuthenticationInfo = auth_resp.json();
+        let viewer_header = auth_header_with_token(
+            viewer
+                .access_token
+                .as_deref()
+                .unwrap(),
+        );
+
+        // Authenticated non-admin must receive 403 Forbidden, not 401 Unauthorized.
+        server
+            .get("/remux/logs")
+            .add_header(
+                AUTHORIZATION,
+                HeaderValue::from_str(&viewer_header).unwrap(),
+            )
+            .expect_failure()
+            .await
+            .assert_status(StatusCode::FORBIDDEN);
     }
 }

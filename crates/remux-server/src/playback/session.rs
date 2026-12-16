@@ -266,6 +266,12 @@ pub struct TranscodeSession {
     pub source_frame_rate: Option<f32>,
     /// Target output video bitrate in bps (None for direct-copy or unknown).
     pub video_bitrate: Option<u32>,
+    /// The output size limit from the client's transcoding URL (`MaxWidth` /
+    /// `MaxHeight`). Kept on the session because the segment URLs of the VOD
+    /// playlist carry only the play session id, and every transcode that a
+    /// segment request starts (the first one, a seek, a resume) needs it.
+    pub max_width: Option<u32>,
+    pub max_height: Option<u32>,
     /// Hardware acceleration type used for this transcode, e.g. "VAAPI", "QSV".
     pub hardware_acceleration_type: Option<String>,
 }
@@ -343,6 +349,8 @@ impl TranscodeSession {
             source_video_height,
             source_frame_rate,
             video_bitrate,
+            max_width: None,
+            max_height: None,
             hardware_acceleration_type,
         }))
     }

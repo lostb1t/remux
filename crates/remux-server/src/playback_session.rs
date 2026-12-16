@@ -5,6 +5,7 @@ use tokio::task::JoinHandle;
 use tracing::{info, warn};
 use uuid::Uuid;
 
+pub use crate::playback::engine::ProgressiveProgress;
 use crate::{
     common, db,
     db::auth,
@@ -184,7 +185,7 @@ pub fn register_metrics(
 }
 
 /// What a stream endpoint actually served for a playback session.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum ServedPlayback {
     /// The source bytes, unchanged.
     Direct,
@@ -192,8 +193,32 @@ pub enum ServedPlayback {
     Ffmpeg {
         video: FfmpegTrack,
         audio: FfmpegTrack,
+        progress: Option<Arc<ProgressiveProgress>>,
     },
 }
+
+impl PartialEq for ServedPlayback {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Direct, Self::Direct) => true,
+            (
+                Self::Ffmpeg {
+                    video: v1,
+                    audio: a1,
+                    ..
+                },
+                Self::Ffmpeg {
+                    video: v2,
+                    audio: a2,
+                    ..
+                },
+            ) => v1 == v2 && a1 == a2,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for ServedPlayback {}
 
 impl ServedPlayback {
     /// Any FFmpeg output — remux included — is `Transcode` in Jellyfin's
@@ -671,7 +696,8 @@ impl PlaybackSessionManager {
             }
         }
 
-        // Persist position to DB (no watched-threshold check on progress).
+        // Persist the position. Like Jellyfin, a progress report past the
+        // played threshold marks the item played.
         let position_ticks = data
             .position_ticks
             .unwrap_or(ps.position_ticks);
@@ -706,12 +732,42 @@ impl PlaybackSessionManager {
                 audio_idx,
                 subtitle_idx,
                 release,
-                media.runtime,
+                Self::played_length_seconds(db, &media, release).await,
             )
             .await?;
         }
 
         Ok(())
+    }
+
+    /// The length a position is judged against: the probed length of the
+    /// release that played, when Remux has probed it, else the item's
+    /// metadata runtime. A release can be a different cut than the one the
+    /// metadata describes.
+    pub async fn played_length_seconds(
+        db: &sqlx::SqlitePool,
+        media: &db::Media,
+        release: Option<uuid::Uuid>,
+    ) -> Option<i64> {
+        let probed = |m: &db::Media| {
+            m.probe_data
+                .as_ref()
+                .filter(|p| !p.is_filename_guess())
+                .and_then(|p| p.run_time_ticks)
+                .map(|ticks| ticks / 10_000_000)
+                .filter(|secs| *secs > 0)
+        };
+        let release_length = match release.filter(|id| *id != media.id) {
+            Some(id) => db::Media::get_by_id(db, &id)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|r| probed(&r)),
+            None => None,
+        };
+        release_length
+            .or_else(|| probed(media))
+            .or(media.runtime)
     }
 
     /// Handle a `POST /sessions/playing/stopped` report.
@@ -727,6 +783,7 @@ impl PlaybackSessionManager {
         user: &db::User,
         psid: &str,
         data: &PlaybackInfo,
+        release: Option<uuid::Uuid>,
     ) -> anyhow::Result<bool> {
         // Wait out a transcode being created for this session, so the stop
         // finds it.
@@ -751,7 +808,8 @@ impl PlaybackSessionManager {
                     .map(|s| s.position_ticks)
             });
 
-        let played = Self::persist_stop(db, user, item_id, final_ticks).await?;
+        let played =
+            Self::persist_stop(db, user, item_id, final_ticks, release).await?;
 
         let position_source = if data
             .position_ticks
@@ -791,6 +849,7 @@ impl PlaybackSessionManager {
         user: &db::User,
         item_id: Option<uuid::Uuid>,
         final_ticks: Option<i64>,
+        release: Option<uuid::Uuid>,
     ) -> anyhow::Result<bool> {
         let Some(item_id) = item_id else {
             return Ok(false);
@@ -809,7 +868,7 @@ impl PlaybackSessionManager {
             None, // don't overwrite stream selections on stop
             None,
             None,
-            media.runtime, // Some(runtime) triggers watched-threshold check
+            Self::played_length_seconds(db, &media, release).await,
         )
         .await
     }
@@ -1548,6 +1607,7 @@ mod tests {
         let remux = ServedPlayback::Ffmpeg {
             video: FfmpegTrack::new(&"copy".into(), Some("hevc")),
             audio: FfmpegTrack::new(&"copy".into(), Some("eac3")),
+            progress: None,
         };
         assert_eq!(remux.play_method(), PlayMethod::Transcode);
         assert!(remux.video_copied());
@@ -1560,6 +1620,7 @@ mod tests {
         let remuxed = ServedPlayback::Ffmpeg {
             video: FfmpegTrack::new(&"copy".into(), Some("hevc")),
             audio: FfmpegTrack::new(&"aac".into(), Some("dts")),
+            progress: None,
         };
         for (id, reported, served) in [
             (
@@ -1644,6 +1705,7 @@ mod tests {
         ServedPlayback::Ffmpeg {
             video: FfmpegTrack::new(&"h264".into(), Some("hevc")),
             audio: FfmpegTrack::new(&"aac".into(), Some("dts")),
+            progress: None,
         }
     }
 

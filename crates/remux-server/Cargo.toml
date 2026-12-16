@@ -104,7 +104,6 @@ include_dir = { version = "0.7", optional = true }
 duration-str = "0.18.0"
 #reqwest-retry = "0.8.0"
 default2 = "1.0.2"
-serde_alias = "0.0.2"
 axum-anyhow = "0.10.3"
 moka = { version = "0.12.12", features = ["sync"] }
 #reqwest-tracing = "0.5.8"

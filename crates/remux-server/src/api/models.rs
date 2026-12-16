@@ -17,6 +17,17 @@ pub fn fields_include_people(fields: Option<&[ItemFields]>) -> bool {
     fields.is_some_and(|fields| fields.contains(&ItemFields::People))
 }
 
+/// `Some(true)` for a guide programme its guide marks with `mark` ("Live",
+/// "Repeat", "Premiere"), else `None`.
+fn program_mark(media: &db::Media, mark: &str) -> Option<bool> {
+    (media.kind == db::MediaKind::TvProgram
+        && media
+            .tags
+            .iter()
+            .any(|tag| tag.eq_ignore_ascii_case(mark)))
+    .then_some(true)
+}
+
 pub fn fields_include_tags(fields: Option<&[ItemFields]>) -> bool {
     fields.is_some_and(|fields| fields.contains(&ItemFields::Tags))
 }
@@ -289,6 +300,16 @@ fn folder_played_percentage(media: &db::Media) -> Option<f32> {
         .map(|p| p as f32)
 }
 
+/// Derive a series' or season's `Played` flag from its episode counts when
+/// both `played_percentage` and `unplayed_item_count` were populated.
+fn folder_is_played(media: &db::Media) -> Option<bool> {
+    folder_played_percentage(media).and_then(|_| {
+        media
+            .unplayed_item_count
+            .map(|u| u == 0)
+    })
+}
+
 pub fn db_state_to_dto(
     state: db::UserMediaState,
     media: &db::Media,
@@ -309,10 +330,12 @@ pub fn db_state_to_dto(
         .filter(|&r| r > 0)
         .map(|r| (position as f32 / r as f32 * 100.0).clamp(0.0, 100.0));
     UserItemDataDto {
-        played: state.play_count > 0
-            || state
-                .played_at
-                .is_some(),
+        played: folder_is_played(media).unwrap_or_else(|| {
+            state.play_count > 0
+                || state
+                    .played_at
+                    .is_some()
+        }),
         last_played_date: state
             .last_played_at
             .or(state.played_at)
@@ -335,6 +358,27 @@ pub fn db_state_to_dto(
         item_id: media.id,
         ..Default::default()
     }
+}
+
+/// A row's `UserData`, from the user state and folder counts
+/// `Media::get_by_filter` filled in.
+pub fn user_data_dto(media: &db::Media) -> UserItemDataDto {
+    media
+        .user_state
+        .clone()
+        .map(|s| db_state_to_dto(s, media))
+        .unwrap_or_else(|| UserItemDataDto {
+            played: folder_is_played(media).unwrap_or(false),
+            item_id: media
+                .id
+                .clone(),
+            key: media
+                .id
+                .to_string(),
+            unplayed_item_count: media.unplayed_item_count,
+            played_percentage: folder_played_percentage(media),
+            ..Default::default()
+        })
 }
 
 /// Stub sources for items without resolvable sources: two entries so
@@ -439,6 +483,18 @@ fn db_media_to_item_inner(
                     .and_utc()
                     .timestamp()
             ))
+        } else if matches!(media.kind, db::MediaKind::Movie | db::MediaKind::Series) {
+            // A movie or series the provider has no poster for gets a
+            // generated title card (see `api/images.rs`). Without a tag,
+            // clients that draw a frame from the video show the "No streams
+            // available" clip as its poster. The tag follows the title this
+            // reader sees, so each language's card is cached apart.
+            Some(crate::services::image::ImageService::title_card_tag(
+                &media.title,
+                media
+                    .released_at
+                    .map(|d| d.year()),
+            ))
         } else {
             None
         }
@@ -512,23 +568,7 @@ fn db_media_to_item_inner(
         season_id: (media.kind == db::MediaKind::Episode)
             .then(|| media.parent_id)
             .flatten(),
-        user_data: Some(
-            media
-                .user_state
-                .clone()
-                .map(|s| db_state_to_dto(s, &media))
-                .unwrap_or_else(|| UserItemDataDto {
-                    item_id: media
-                        .id
-                        .clone(),
-                    key: media
-                        .id
-                        .to_string(),
-                    unplayed_item_count: media.unplayed_item_count,
-                    played_percentage: folder_played_percentage(&media),
-                    ..Default::default()
-                }),
-        ),
+        user_data: Some(user_data_dto(&media)),
         media_type: match media.kind {
             db::MediaKind::Movie
             | db::MediaKind::Episode
@@ -547,8 +587,13 @@ fn db_media_to_item_inner(
         is_movie: (media.kind == db::MediaKind::Movie
             || matches!(media.program_kind, Some(db::ProgramKind::Movie)))
         .then_some(true),
-        is_series: matches!(media.program_kind, Some(db::ProgramKind::Series))
-            .then_some(true),
+        // Jellyfin also counts a programme with an episode number as a series.
+        is_series: (matches!(media.program_kind, Some(db::ProgramKind::Series))
+            || (media.kind == db::MediaKind::TvProgram
+                && media
+                    .idx
+                    .is_some()))
+        .then_some(true),
         is_news: media
             .program_kind
             .as_ref()
@@ -570,8 +615,8 @@ fn db_media_to_item_inner(
             .clone()
             .map(|d| d.and_utc()),
         production_year: media
-            .released_at
-            .map(|d| d.year() as i64),
+            .effective_release_year()
+            .map(|y| y as i64),
         community_rating: community_rating(&media).map(|r| (r * 10.0).round() / 10.0),
         critic_rating: media
             .rating_critic
@@ -631,11 +676,15 @@ fn db_media_to_item_inner(
                 d.and_utc()
                     .to_rfc3339()
             }),
+        // A channel is live; a guide programme as its guide marks it (the
+        // tags `iptv::save_marks` writes), sent only when true, as Jellyfin does.
         is_live: if media.kind == db::MediaKind::TvChannel {
             Some(true)
         } else {
-            None
+            program_mark(&media, "Live")
         },
+        is_repeat: program_mark(&media, "Repeat"),
+        is_premiere: program_mark(&media, "Premiere"),
         backdrop_image_tags: media_image_tag(&media, db::ImageKind::Backdrop)
             .map(|tag| vec![tag])
             .unwrap_or_default(),
@@ -1108,7 +1157,7 @@ fn db_media_to_item_inner(
                 .as_deref(),
             db::ImageKind::Primary,
         );
-        // The series item is where backdrop images live.
+        // The series item is where backdrop and logo images live.
         let series_uuid = if media.kind == db::MediaKind::Episode {
             media
                 .grandparent_id
@@ -1116,14 +1165,45 @@ fn db_media_to_item_inner(
         } else {
             media.parent_id // season's parent is the series
         };
+        let series_media = media
+            .grandparent
+            .as_deref()
+            .or_else(|| {
+                (media.kind == db::MediaKind::Season)
+                    .then(|| {
+                        media
+                            .parent
+                            .as_deref()
+                    })
+                    .flatten()
+            });
         item.parent_backdrop_item_id = series_uuid;
-        item.parent_backdrop_image_tags = parent_image_tag(
-            media
-                .grandparent
-                .as_deref(),
-            db::ImageKind::Backdrop,
-        )
-        .map(|b| vec![b]);
+        item.parent_backdrop_image_tags =
+            parent_image_tag(series_media, db::ImageKind::Backdrop).map(|b| vec![b]);
+
+        if let Some(logo_tag) = parent_image_tag(series_media, db::ImageKind::Logo) {
+            item.parent_logo_item_id = series_uuid;
+            item.parent_logo_image_tag = Some(logo_tag);
+        }
+
+        let season_primary = (media.kind == db::MediaKind::Episode)
+            .then(|| {
+                parent_image_tag(
+                    media
+                        .parent
+                        .as_deref(),
+                    db::ImageKind::Primary,
+                )
+            })
+            .flatten();
+        if let Some(tag) = season_primary {
+            item.parent_primary_image_item_id = media.parent_id;
+            item.parent_primary_image_tag = Some(tag);
+        } else if let Some(tag) = parent_image_tag(series_media, db::ImageKind::Primary)
+        {
+            item.parent_primary_image_item_id = series_uuid;
+            item.parent_primary_image_tag = Some(tag);
+        }
 
         // Thumb: prefer season (direct parent) when it has a thumb image;
         // fall back to series thumb/backdrop so the field is never empty.
@@ -1531,5 +1611,235 @@ mod channel_tag_tests {
         let mut movie = channel(Some("News"), &[]);
         movie.kind = db::MediaKind::Movie;
         assert!(tags(movie).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod programme_mark_tests {
+    use super::*;
+
+    fn programme(tags: &[&str]) -> BaseItemDto {
+        let media = db::Media {
+            kind: db::MediaKind::TvProgram,
+            title: "Home - Away".into(),
+            tags: tags
+                .iter()
+                .map(|t| t.to_string())
+                .collect(),
+            ..Default::default()
+        };
+        db_media_to_item(media, false, &db::Translations::none())
+    }
+
+    #[test]
+    fn a_programme_sends_its_guides_marks_as_jellyfin_does() {
+        let replay = programme(&["Repeat"]);
+        assert_eq!(
+            (replay.is_repeat, replay.is_live, replay.is_premiere),
+            (Some(true), None, None)
+        );
+        let live = programme(&["Live", "Premiere"]);
+        assert_eq!(
+            (live.is_repeat, live.is_live, live.is_premiere),
+            (None, Some(true), Some(true))
+        );
+        let unmarked = programme(&[]);
+        assert_eq!(
+            (unmarked.is_repeat, unmarked.is_live, unmarked.is_premiere),
+            (None, None, None)
+        );
+    }
+
+    #[test]
+    fn a_film_tagged_live_is_no_live_programme() {
+        let media = db::Media {
+            kind: db::MediaKind::Movie,
+            title: "Live".into(),
+            tags: vec!["Live".into()],
+            ..Default::default()
+        };
+        let item = db_media_to_item(media, false, &db::Translations::none());
+        assert_eq!(item.is_live, None);
+    }
+
+    #[test]
+    fn a_programme_with_an_episode_number_is_a_series() {
+        let media = db::Media {
+            kind: db::MediaKind::TvProgram,
+            title: "A Drama".into(),
+            parent_idx: Some(2),
+            idx: Some(5),
+            ..Default::default()
+        };
+        let item = db_media_to_item(media, false, &db::Translations::none());
+        assert_eq!(
+            (item.parent_index_number, item.index_number, item.is_series),
+            (Some(2), Some(5), Some(true))
+        );
+        assert_eq!(programme(&[]).is_series, None);
+    }
+}
+
+#[cfg(test)]
+mod stremio_release_info_year_tests {
+    use super::*;
+
+    #[test]
+    fn stremio_release_info_year_sets_production_year_without_fake_premiere_date() {
+        let meta: remux_sdks::stremio::Meta =
+            serde_json::from_value(serde_json::json!({
+                "id": "tt1234567",
+                "type": "movie",
+                "name": "Year Only Film",
+                "releaseInfo": "2022"
+            }))
+            .unwrap();
+        let media = db::Media::try_from(meta).unwrap();
+        let item = db_media_to_item(media, false, &db::Translations::none());
+        assert_eq!(item.production_year, Some(2022));
+        assert_eq!(item.premiere_date, None);
+
+        let junk_meta: remux_sdks::stremio::Meta =
+            serde_json::from_value(serde_json::json!({
+                "id": "tt7654321",
+                "type": "movie",
+                "name": "TBA Film",
+                "releaseInfo": "TBA"
+            }))
+            .unwrap();
+        let junk_media = db::Media::try_from(junk_meta).unwrap();
+        let junk_item = db_media_to_item(junk_media, false, &db::Translations::none());
+        assert_eq!(junk_item.production_year, None);
+    }
+}
+
+#[cfg(test)]
+mod api_parity_model_tests {
+    use super::*;
+
+    #[test]
+    fn folder_played_true_when_unplayed_count_is_zero_without_row_user_state() {
+        let season = db::Media {
+            kind: db::MediaKind::Season,
+            title: "Season 1".into(),
+            unplayed_item_count: Some(0),
+            played_percentage: Some(100.0),
+            user_state: None,
+            ..Default::default()
+        };
+        assert!(
+            user_data_dto(&season).played,
+            "Season with unplayed_item_count=0 and played_percentage=100.0 should report Played=true"
+        );
+
+        let series_with_zero_state = db::Media {
+            kind: db::MediaKind::Series,
+            title: "Series".into(),
+            unplayed_item_count: Some(0),
+            played_percentage: Some(100.0),
+            user_state: Some(db::UserMediaState {
+                play_count: 0,
+                played_at: None,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(
+            user_data_dto(&series_with_zero_state).played,
+            "Series with unplayed_item_count=0 and played_percentage=100.0 should report Played=true even with unplayed row state"
+        );
+    }
+
+    #[test]
+    fn episode_populates_parent_logo_and_parent_primary_image_fields() {
+        let series_id = uuid::Uuid::new_v4();
+        let season_id = uuid::Uuid::new_v4();
+        let logo_img_id = uuid::Uuid::new_v4();
+        let series_primary_id = uuid::Uuid::new_v4();
+        let season_primary_id = uuid::Uuid::new_v4();
+
+        let mut series = db::Media {
+            id: series_id,
+            kind: db::MediaKind::Series,
+            title: "Parent Show".into(),
+            ..Default::default()
+        };
+        series
+            .images
+            .logo
+            .push(db::MediaImage {
+                id: logo_img_id,
+                media_id: series_id,
+                image_type: db::ImageKind::Logo.to_string(),
+                image_index: 0,
+                path: "logo.png".into(),
+                width: None,
+                height: None,
+            });
+        series
+            .images
+            .primary
+            .push(db::MediaImage {
+                id: series_primary_id,
+                media_id: series_id,
+                image_type: db::ImageKind::Primary.to_string(),
+                image_index: 0,
+                path: "series-primary.png".into(),
+                width: None,
+                height: None,
+            });
+
+        let mut season = db::Media {
+            id: season_id,
+            kind: db::MediaKind::Season,
+            title: "Season 1".into(),
+            parent_id: Some(series_id),
+            grandparent_id: Some(series_id),
+            ..Default::default()
+        };
+        season
+            .images
+            .primary
+            .push(db::MediaImage {
+                id: season_primary_id,
+                media_id: season_id,
+                image_type: db::ImageKind::Primary.to_string(),
+                image_index: 0,
+                path: "season-primary.png".into(),
+                width: None,
+                height: None,
+            });
+
+        let episode = db::Media {
+            kind: db::MediaKind::Episode,
+            title: "Episode 1".into(),
+            parent_id: Some(season_id),
+            grandparent_id: Some(series_id),
+            parent: Some(std::sync::Arc::new(season)),
+            grandparent: Some(std::sync::Arc::new(series)),
+            ..Default::default()
+        };
+
+        let item = db_media_to_item(episode, false, &db::Translations::none());
+        assert_eq!(item.parent_logo_item_id, Some(series_id));
+        assert_eq!(
+            item.parent_logo_image_tag
+                .as_deref(),
+            Some(
+                logo_img_id
+                    .to_string()
+                    .as_str()
+            )
+        );
+        assert_eq!(item.parent_primary_image_item_id, Some(season_id));
+        assert_eq!(
+            item.parent_primary_image_tag
+                .as_deref(),
+            Some(
+                season_primary_id
+                    .to_string()
+                    .as_str()
+            )
+        );
     }
 }

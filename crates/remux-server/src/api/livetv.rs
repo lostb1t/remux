@@ -213,12 +213,12 @@ pub struct GetRecommendedQuery {
 #[get("/livetv/programs/recommended")]
 pub async fn livetv_programs_recommended(
     State(state): State<AppState>,
-    session: AuthSession,
+    _session: AuthSession,
+    TargetUser(user): TargetUser,
     Query(q): Query<GetRecommendedQuery>,
 ) -> Result<impl IntoResponse> {
     let now = Utc::now().naive_utc();
-    let policy = session
-        .user
+    let policy = user
         .policy
         .as_ref();
     let result = db::Media::get_by_filter(
@@ -236,11 +236,7 @@ pub async fn livetv_programs_recommended(
                     .unwrap_or(20),
             ),
             total_count: false,
-            user_id: Some(
-                session
-                    .user
-                    .id,
-            ),
+            user_id: Some(user.id),
             max_parental_rating: policy.and_then(|p| p.max_parental_rating),
             blocked_tags: policy
                 .map(|p| {
@@ -318,7 +314,8 @@ pub struct GetProgramsQuery {
 #[get("/livetv/programs")]
 pub async fn livetv_programs(
     State(state): State<AppState>,
-    session: AuthSession,
+    _session: AuthSession,
+    TargetUser(user): TargetUser,
     Query(q): Query<GetProgramsQuery>,
 ) -> Result<impl IntoResponse> {
     if q.library_series_id
@@ -358,8 +355,7 @@ pub async fn livetv_programs(
         program_kinds.push(db::ProgramKind::Sports);
     }
 
-    let policy = session
-        .user
+    let policy = user
         .policy
         .as_ref();
     let mut filter = db::MediaFilter {
@@ -388,11 +384,7 @@ pub async fn livetv_programs(
         // do not request an explicit order.
         sort_by: vec![api::ItemSortBy::StartDate],
         sort_order: vec![api::SortOrder::Ascending],
-        user_id: Some(
-            session
-                .user
-                .id,
-        ),
+        user_id: Some(user.id),
         max_parental_rating: policy.and_then(|p| p.max_parental_rating),
         blocked_tags: policy
             .map(|p| {

@@ -11,6 +11,7 @@ use uuid::Uuid;
 
 use crate::{
     api::MediaStreamType,
+    common,
     db::{Media, Settings, StreamGroupData},
     stream::StreamInfo,
 };
@@ -811,7 +812,7 @@ fn release_name_audio_languages(info: &StreamInfo) -> Vec<String> {
                 .is_empty()
         })
     {
-        let parsed = hunch::hunch(line);
+        let parsed = common::hunch().run(line);
         let names = parsed.languages();
         // hunch can miss a "MULTi" that sits right after the year
         // ("Film.2020.MULTi.FRENCH..." → only "French"); without the marker
@@ -891,7 +892,7 @@ pub(crate) fn detect_stream_quality(
 
     let (best_raw, best) = candidates
         .iter()
-        .map(|s| (*s, hunch::hunch(s)))
+        .map(|s| (*s, common::hunch().run(s)))
         .max_by_key(|(_, p)| {
             (p.screen_size()
                 .is_some() as u8)
@@ -919,15 +920,7 @@ pub(crate) fn detect_stream_quality(
     Some((resolution, source, codec))
 }
 
-/// Coarse pre-probe "how good does this look" weight — higher is better.
-/// Used only to choose probe attempt order before real technical specs are
-/// available. It must not be used to mutate the persisted addon source order.
-pub(crate) trait PreProbeQualityExt {
-    fn quality_weight(&self) -> (u8, u8);
-}
-
-/// Release-source weight — higher is better — shared by the pre-probe
-/// candidate ordering (`quality_weight`) and the post-probe capability rank
+/// Release-source weight — higher is better — used by the capability rank
 /// (`device_profile::capability_rank`), so "remux beats BluRay beats WEB-DL"
 /// means the same thing in both places.
 pub(crate) fn source_quality_weight(quality: &StreamQuality) -> u8 {
@@ -942,40 +935,12 @@ pub(crate) fn source_quality_weight(quality: &StreamQuality) -> u8 {
     }
 }
 
-fn resolution_weight(resolution: &StreamResolution) -> u8 {
-    match resolution {
-        StreamResolution::R2160p => 5,
-        StreamResolution::R1080p => 4,
-        StreamResolution::R720p => 3,
-        StreamResolution::R480p => 2,
-        StreamResolution::R360p => 1,
-        StreamResolution::Other => 0,
-    }
-}
-
-/// Same filename-derived source-quality weight as `quality_weight`, usable
-/// wherever only a `StreamInfo` (not a full `Media` row) is on hand — e.g.
+/// The filename-derived source-quality weight of a `StreamInfo`, e.g. for
 /// scoring an already-probed `MediaSourceInfo` in `device_profile.rs`.
 pub(crate) fn detect_source_quality_weight(info: Option<&StreamInfo>) -> u8 {
     info.and_then(detect_stream_quality)
         .map(|(_resolution, quality, _codec)| source_quality_weight(&quality))
         .unwrap_or(0)
-}
-
-impl PreProbeQualityExt for Media {
-    fn quality_weight(&self) -> (u8, u8) {
-        let Some((resolution, quality, _codec)) = self
-            .stream_info
-            .as_ref()
-            .and_then(detect_stream_quality)
-        else {
-            return (0, 0);
-        };
-        (
-            resolution_weight(&resolution),
-            source_quality_weight(&quality),
-        )
-    }
 }
 
 /// The release's resolution as a standard tag (`1080p`), tolerant of cropped
@@ -1832,7 +1797,7 @@ mod tests {
         );
     }
 
-    // --- detect_stream_quality / quality_weight (pre-probe ordering) ---
+    // --- detect_stream_quality ---
 
     #[test]
     fn detect_stream_quality_parses_resolution_and_quality_from_filename() {
@@ -1857,42 +1822,6 @@ mod tests {
             ..Default::default()
         };
         assert!(detect_stream_quality(&info).is_none());
-    }
-
-    fn stream_media(filename: Option<&str>) -> Media {
-        Media {
-            stream_info: filename.map(|f| info(f)),
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn quality_weight_ranks_2160p_above_1080p_above_720p() {
-        let m2160 = stream_media(Some(
-            "The Martian 2015 UHD BluRay 2160p HDR10 DoVi Atmos x265-GROUP.mkv",
-        ));
-        let m1080 = stream_media(Some("Movie.2024.1080p.WEBRip.mkv"));
-        let m720 = stream_media(Some("Movie.2024.720p.WEBRip.mkv"));
-        assert!(m2160.quality_weight() > m1080.quality_weight());
-        assert!(m1080.quality_weight() > m720.quality_weight());
-    }
-
-    #[test]
-    fn quality_weight_ranks_bluray_above_webdl_above_webrip() {
-        let bluray = stream_media(Some(
-            "The Martian 2015 Extended Cut UHD BluRay 1080p DD Atmos 5 1 DoVi HDR10 x265-SM737.mkv",
-        ));
-        let webdl = stream_media(Some("Movie.2024.1080p.WEB-DL.x264-GROUP.mkv"));
-        let webrip = stream_media(Some("Movie.2024.1080p.WEBRip.mkv"));
-        assert!(bluray.quality_weight() > webdl.quality_weight());
-        assert!(webdl.quality_weight() > webrip.quality_weight());
-    }
-
-    #[test]
-    fn quality_weight_of_unparseable_stream_is_worst_but_does_not_panic() {
-        let unknown = stream_media(None);
-        let known = stream_media(Some("Movie.2024.1080p.WEBRip.mkv"));
-        assert!(known.quality_weight() > unknown.quality_weight());
     }
 
     /// A group by resolution, with its own id so pools can be looked up.

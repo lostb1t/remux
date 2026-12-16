@@ -31,30 +31,7 @@ static malloc_conf: &u8 = &MALLOC_CONF[0];
 
 use anyhow::Result;
 use clap::Parser;
-use remux_server::{load_config_from_env, serve, setup_logging};
-use std::path::PathBuf;
-
-#[derive(Parser)]
-#[command(about = "Remux media server")]
-struct Cli {
-    #[arg(long, help = "Data directory")]
-    datadir: Option<PathBuf>,
-    #[arg(long, help = "Bind address")]
-    host: Option<std::net::IpAddr>,
-    #[arg(long, help = "HTTP port")]
-    port: Option<u16>,
-    #[arg(long, help = "SQLite database URL")]
-    database_url: Option<String>,
-    #[arg(long, help = "Path to ffmpeg binary")]
-    ffmpeg: Option<PathBuf>,
-    #[arg(long, help = "Path to ffprobe binary")]
-    ffprobe: Option<PathBuf>,
-    #[arg(
-        long,
-        help = "OTLP gRPC endpoint for tracing spans and metrics (e.g. http://jaeger:4317)"
-    )]
-    otlp_endpoint: Option<String>,
-}
+use remux_server::{cli::Cli, load_config_from_env, serve, setup_logging};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -63,39 +40,10 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
 
     // Bootstrap ffmpeg paths before Config loads (they're read as bare env vars).
-    remux_server::tools::set_paths(
-        cli.ffmpeg
-            .as_ref()
-            .map(|p| {
-                p.to_string_lossy()
-                    .into_owned()
-            }),
-        cli.ffprobe
-            .as_ref()
-            .map(|p| {
-                p.to_string_lossy()
-                    .into_owned()
-            }),
-    );
+    cli.set_tool_paths();
 
     let mut config = load_config_from_env()?;
-
-    // CLI args win over env.
-    if let Some(v) = cli.datadir {
-        config.data_dir = v;
-    }
-    if let Some(v) = cli.host {
-        config.host = v;
-    }
-    if let Some(v) = cli.port {
-        config.port = v;
-    }
-    if let Some(v) = cli.database_url {
-        config.database_url = Some(v);
-    }
-    if let Some(v) = cli.otlp_endpoint {
-        config.otlp_endpoint = Some(v);
-    }
+    cli.apply(&mut config);
 
     // Needs config loaded first — the OTLP endpoint (if any) lives there.
     let config = config.resolve();

@@ -19,7 +19,7 @@ use headers;
 use http::{Response, StatusCode};
 use remux_macros::{get, post, query};
 use remux_sdks::remux::VideoContainer;
-use std::io;
+use std::{io, sync::Arc};
 use tracing::{debug, error, info, trace, warn};
 use uuid::Uuid;
 
@@ -29,7 +29,7 @@ use crate::{
     db,
     db::auth,
     playback::{codec::CodecTarget, engine::InputTrack, hw_accel},
-    playback_session::{FfmpegTrack, ServedPlayback},
+    playback_session::{FfmpegTrack, ProgressiveProgress, ServedPlayback},
 };
 
 use crate::{
@@ -704,9 +704,20 @@ async fn items_playbackinfo_inner(
             service
                 .load(media, ranking, ranking_prefs)
                 .await?;
-            service
+            match service
                 .probe_candidates(ranking, ranking_prefs)
                 .await
+            {
+                Ok(probed) => Ok(probed),
+                Err(err) if !is_live => {
+                    warn!(%id, error = %err, "VOD stream probe failed; returning no-streams placeholder");
+                    Ok(crate::services::stream_service::ProbedStreams {
+                        results: Vec::new(),
+                        specific_requested: false,
+                    })
+                }
+                Err(err) => Err(err),
+            }
         },
         async {
             // `id` is the top-level Movie/Episode UUID even when the request
@@ -1551,19 +1562,7 @@ fn is_uncached_debrid(source: &db::Media) -> bool {
     source
         .stream_info
         .as_ref()
-        .is_some_and(|si| {
-            !si.descriptor
-                .is_local()
-                && !matches!(
-                    si.descriptor,
-                    crate::stream::StreamDescriptor::Opendal { .. }
-                )
-                && si.service_cached != Some(true)
-                && (si.service_cached == Some(false)
-                    || si
-                        .service_id
-                        .is_some())
-        })
+        .is_some_and(crate::stream::StreamInfo::is_uncached_debrid)
 }
 
 #[get("/videos/no-streams")]
@@ -1770,6 +1769,39 @@ fn can_serve_mkv_source_directly(
     }
 }
 
+/// Compute aspect-preserving, even output dimensions for a progressive stream.
+/// When video is stream-copied (or no downscale cap applies), returns the source dimensions.
+fn progressive_output_dimensions(
+    src_w: Option<i64>,
+    src_h: Option<i64>,
+    max_w: Option<i64>,
+    max_h: Option<i64>,
+    is_copy_video: bool,
+) -> (Option<i32>, Option<i32>) {
+    if is_copy_video {
+        return (src_w.map(|v| v as i32), src_h.map(|v| v as i32));
+    }
+    let (Some(sw), Some(sh)) = (src_w, src_h) else {
+        return (src_w.map(|v| v as i32), src_h.map(|v| v as i32));
+    };
+    if sw <= 0 || sh <= 0 {
+        return (Some(sw as i32), Some(sh as i32));
+    }
+    let mut scale = 1.0_f64;
+    if let Some(mw) = max_w.filter(|&v| v > 0) {
+        scale = scale.min(mw as f64 / sw as f64);
+    }
+    if let Some(mh) = max_h.filter(|&v| v > 0) {
+        scale = scale.min(mh as f64 / sh as f64);
+    }
+    if scale >= 1.0 {
+        return (Some(sw as i32), Some(sh as i32));
+    }
+    let out_w = (((sw as f64 * scale).round() as i64) & !1).max(2) as i32;
+    let out_h = (((sh as f64 * scale).round() as i64) & !1).max(2) as i32;
+    (Some(out_w), Some(out_h))
+}
+
 async fn videos_stream_inner(
     headers: headers::HeaderMap,
     state: AppState,
@@ -1938,7 +1970,8 @@ async fn videos_stream_inner(
                 .sessions
                 .get_by_device(
                     q.device_id
-                        .as_deref()?,
+                        .as_deref()
+                        .or(device_id.as_deref())?,
                 )
                 .filter(|session| session.item_id == id)
                 .map(|session| session.play_session_id)
@@ -2036,6 +2069,19 @@ async fn videos_stream_inner(
                 .context_not_found("addon does not support streams")?
                 .serve_stream(&descriptor, &headers)
                 .await?
+        } else if let crate::stream::StreamDescriptor::Http {
+            url,
+            request_headers,
+            response_headers,
+        } = descriptor
+        {
+            crate::stream::HttpSource {
+                url: url.clone(),
+                request_headers: request_headers.clone(),
+                response_headers: response_headers.clone(),
+            }
+            .serve_with_downloading_clip(&headers, !download)
+            .await?
         } else {
             descriptor
                 .clone()
@@ -2095,6 +2141,9 @@ async fn videos_stream_inner(
     let source_video_range_type = source_video_stream
         .as_ref()
         .and_then(|s| s.video_range_type);
+    let source_frame_rate = source_video_stream
+        .as_ref()
+        .and_then(|s| s.real_frame_rate);
     let source_audio_codec = source_audio.and_then(|s| {
         s.codec
             .clone()
@@ -2160,6 +2209,19 @@ async fn videos_stream_inner(
                 .context_not_found("addon does not support streams")?
                 .serve_stream(&descriptor, &headers)
                 .await?
+        } else if let crate::stream::StreamDescriptor::Http {
+            url,
+            request_headers,
+            response_headers,
+        } = descriptor
+        {
+            crate::stream::HttpSource {
+                url: url.clone(),
+                request_headers: request_headers.clone(),
+                response_headers: response_headers.clone(),
+            }
+            .serve_with_downloading_clip(&headers, !download)
+            .await?
         } else {
             descriptor
                 .clone()
@@ -2170,16 +2232,96 @@ async fn videos_stream_inner(
         return Ok(resp.into_response());
     }
 
-    record_served(ServedPlayback::Ffmpeg {
-        video: FfmpegTrack::new(&video_codec.clone(), source_video_codec.as_deref()),
-        audio: FfmpegTrack::new(&audio_codec.clone(), source_audio_codec.as_deref()),
-    });
+    // The engine transparently promotes copy+mp4 → matroska (no BSF needed for Matroska).
+    // Reflect that in both the progress metadata and Content-Type so players don't get confused.
+    let effective_container = if is_copy_video && container == "mp4" {
+        "mkv"
+    } else {
+        container.as_str()
+    };
 
     let accelerator = hw_accel::for_source(
         &encoding_opts,
         source_video_codec.as_deref(),
         source_video_stream.and_then(crate::playback::probe::stream_bit_depth),
     );
+    let effective_video_br = crate::playback::engine::effective_video_bitrate(
+        media
+            .probe_data
+            .as_ref()
+            .and_then(|p| p.video_bitrate()),
+        q.video_bit_rate,
+        q.max_streaming_bitrate,
+    );
+    let runtime_ticks = media
+        .probe_data
+        .as_ref()
+        .and_then(|p| p.run_time_ticks)
+        .filter(|&ticks| ticks > 0)
+        .or_else(|| {
+            media
+                .runtime
+                .filter(|&secs| secs > 0)
+                .map(|secs| secs.saturating_mul(10_000_000))
+        })
+        .unwrap_or(0);
+    let effective_audio_br = if audio_codec.is_copy() {
+        source_audio
+            .and_then(|s| s.bit_rate)
+            .unwrap_or(0)
+    } else {
+        q.audio_bit_rate
+            .unwrap_or(0)
+    };
+    let progress_bitrate = if is_copy_video {
+        media
+            .probe_data
+            .as_ref()
+            .and_then(|p| p.bitrate)
+    } else {
+        Some(i64::from(effective_video_br).saturating_add(effective_audio_br))
+    };
+    let (progress_width, progress_height) = progressive_output_dimensions(
+        source_video_stream.and_then(|s| s.width),
+        source_video_stream.and_then(|s| s.height),
+        q.max_width,
+        q.max_height,
+        is_copy_video,
+    );
+    let source_audio_channels = source_audio.and_then(|s| s.channels);
+    let progress_audio_channels = if audio_codec.is_copy() {
+        source_audio_channels
+    } else {
+        match (q.audio_channels, source_audio_channels) {
+            (Some(req), Some(src)) => Some(req.min(src)),
+            (Some(req), None) => Some(req),
+            (None, src) => src,
+        }
+    }
+    .map(|v| v as i32);
+    let progress_hw_accel = (!is_copy_video && accelerator.is_hw()).then(|| {
+        accelerator
+            .as_type()
+            .to_string()
+    });
+    let progress = Arc::new(ProgressiveProgress::new(
+        runtime_ticks,
+        q.start_time_ticks
+            .unwrap_or(0),
+        effective_container,
+        progress_bitrate,
+        progress_width,
+        progress_height,
+        progress_audio_channels,
+        progress_hw_accel,
+    ));
+
+    record_served(ServedPlayback::Ffmpeg {
+        video: FfmpegTrack::new(&video_codec.clone(), source_video_codec.as_deref()),
+        audio: FfmpegTrack::new(&audio_codec.clone(), source_audio_codec.as_deref()),
+        progress: Some(progress.clone()),
+    });
+
     let params = crate::playback::engine::ProgressiveTranscodeParams {
         input_url: url,
         input_is_hls: media.probes_as_hls(),
@@ -2193,14 +2335,7 @@ async fn videos_stream_inner(
         max_height: q
             .max_height
             .map(|v| v as u32),
-        video_bitrate: Some(crate::playback::engine::effective_video_bitrate(
-            media
-                .probe_data
-                .as_ref()
-                .and_then(|p| p.video_bitrate()),
-            q.video_bit_rate,
-            q.max_streaming_bitrate,
-        )),
+        video_bitrate: Some(effective_video_br),
         audio_bitrate: q
             .audio_bit_rate
             .map(|v| v as u32),
@@ -2224,6 +2359,7 @@ async fn videos_stream_inner(
         encoding_preset: encoding_opts.encoding_preset,
         source_video_codec,
         source_audio_codec,
+        source_frame_rate,
         hevc_copy_tag: q
             .video_codec_tag
             .clone(),
@@ -2258,16 +2394,10 @@ async fn videos_stream_inner(
             .unwrap_or(false),
     };
 
-    let stream = crate::playback::engine::start_progressive_transcode(params)?;
+    let stream =
+        crate::playback::engine::start_progressive_transcode(params, Some(progress))?;
     let body = Body::from_stream(stream);
 
-    // The engine transparently promotes copy+mp4 → matroska (no BSF needed for Matroska).
-    // Reflect that in the Content-Type so players don't get confused.
-    let effective_container = if is_copy_video && container == "mp4" {
-        "mkv"
-    } else {
-        container.as_str()
-    };
     let content_type = match effective_container {
         "ts" | "mpegts" => "video/mp2t",
         "webm" => "video/webm",
@@ -4261,6 +4391,7 @@ mod tests {
                         &"copy".into(),
                         Some("aac"),
                     ),
+                    progress: None,
                 },
             );
 
@@ -4298,6 +4429,89 @@ mod tests {
             info.audio_codec
                 .as_deref(),
             Some("aac")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_sessions_progressive_transcode_reports_live_progress_and_metadata() {
+        let (server, guard, token) = authenticated_server().await;
+        let auth = auth_header_with_token(&token);
+        let play_session_id = "progressive-live-progress";
+
+        server
+            .post("/sessions/playing")
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth).unwrap(),
+            )
+            .json(&json!({
+                "ItemId": "80ce1832bb797ffafaf65059b8b3dc9e",
+                "PlaySessionId": play_session_id,
+                "PlayMethod": "Transcode"
+            }))
+            .await
+            .assert_status(StatusCode::NO_CONTENT);
+
+        let progress =
+            std::sync::Arc::new(crate::playback_session::ProgressiveProgress::new(
+                600_i64 * 10_000_000,
+                0,
+                "mp4",
+                Some(4_192_000),
+                Some(1920),
+                Some(1080),
+                Some(2),
+                Some("nvenc".to_string()),
+            ));
+        progress.update_from_progress_line("out_time_us=300000000");
+        progress.update_from_progress_line("fps=59.94");
+
+        guard
+            .0
+            .sessions
+            .record_server_play_method(
+                play_session_id,
+                crate::playback_session::ServedPlayback::Ffmpeg {
+                    video: crate::playback_session::FfmpegTrack::new(
+                        &"h264".into(),
+                        Some("hevc"),
+                    ),
+                    audio: crate::playback_session::FfmpegTrack::new(
+                        &"aac".into(),
+                        Some("eac3"),
+                    ),
+                    progress: Some(progress),
+                },
+            );
+
+        let resp = server
+            .get("/sessions")
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth).unwrap(),
+            )
+            .await;
+        resp.assert_status_ok();
+        let sessions: Vec<crate::api::SessionInfoDto> = resp.json();
+        let info = sessions[0]
+            .transcoding_info
+            .as_ref()
+            .expect("progressive FFmpeg stream must carry TranscodingInfo");
+        assert_eq!(info.completion_percentage, Some(50.0));
+        assert_eq!(
+            info.container
+                .as_deref(),
+            Some("mp4")
+        );
+        assert_eq!(info.bitrate, Some(4_192_000));
+        assert_eq!(info.framerate, Some(59.94_f32));
+        assert_eq!(info.width, Some(1920));
+        assert_eq!(info.height, Some(1080));
+        assert_eq!(info.audio_channels, Some(2));
+        assert_eq!(
+            info.hardware_acceleration_type
+                .as_deref(),
+            Some("nvenc")
         );
     }
 
@@ -7583,5 +7797,68 @@ mod tests {
             .assert_status(StatusCode::PARTIAL_CONTENT);
 
         let _ = tokio::fs::remove_file(fixture).await;
+    }
+
+    #[tokio::test]
+    async fn uncached_stream_probe_failure_returns_ok_with_placeholder_instead_of_500()
+    {
+        let upstream = httpmock::MockServer::start();
+        upstream.mock(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path("/uncached.mkv");
+            then.status(503)
+                .body("not cached yet");
+        });
+
+        let (server, guard, token) = authenticated_server().await;
+        let auth = auth_header_with_token(&token);
+        let ctx = &guard.0;
+        let now = chrono::Utc::now().naive_utc();
+
+        let movie = crate::integration_test::seed_movie(ctx).await;
+        sqlx::query("UPDATE media SET streams_refreshed_at = ? WHERE id = ?")
+            .bind(now)
+            .bind(movie.id)
+            .execute(&ctx.db)
+            .await
+            .unwrap();
+
+        let mut source = crate::db::Media {
+            title: "TestMovie.2026.1080p.WEB.mkv".to_string(),
+            kind: crate::db::MediaKind::Stream,
+            parent_id: Some(movie.id),
+            idx: Some(0),
+            stream_info: Some(crate::stream::StreamInfo {
+                descriptor: crate::stream::StreamDescriptor::http(
+                    upstream.url("/uncached.mkv"),
+                ),
+                filename: Some("TestMovie.2026.1080p.WEB.mkv".to_string()),
+                service_id: Some("realdebrid".to_string()),
+                service_cached: Some(false),
+                ..Default::default()
+            }),
+            created_at: now,
+            updated_at: now,
+            ..Default::default()
+        };
+        source
+            .save(&ctx.db)
+            .await
+            .unwrap();
+
+        let resp = server
+            .post(&format!("/items/{}/playbackinfo", movie.id))
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth).unwrap(),
+            )
+            .json(&json!({ "MediaSourceId": source.id.simple().to_string() }))
+            .await;
+        resp.assert_status_ok();
+        let body: serde_json::Value = resp.json();
+        assert_eq!(
+            body["MediaSources"][0]["Name"].as_str(),
+            Some("No streams found")
+        );
     }
 }

@@ -14,6 +14,11 @@ pub trait DeviceProfileExt {
     fn supports_direct_play(&self, media_source: &MediaSourceInfo) -> bool;
     fn check_direct_play(&self, media_source: &MediaSourceInfo) -> TranscodeReasons;
     fn hevc_copy_tag(&self, media_source: &MediaSourceInfo) -> &'static str;
+    fn transcode_size_limit(
+        &self,
+        media_source: &MediaSourceInfo,
+        video_codec: &str,
+    ) -> (Option<u32>, Option<u32>);
 }
 
 /// Sample-entry fourcc for HEVC in an MP4-family container. `hvc1` asserts the
@@ -155,6 +160,63 @@ pub(crate) fn keeps_embedded_subtitle(
 }
 
 impl DeviceProfileExt for DeviceProfile {
+    /// The largest picture a video transcode to `video_codec` may produce:
+    /// the lowest `Width` and `Height` that the profile's video codec
+    /// profiles for that codec allow with `LessThanEqual` or `Equals`. Like
+    /// Jellyfin's `StreamBuilder`, which carries them on the transcoding URL
+    /// as `MaxWidth` and `MaxHeight`. Without them a source above the
+    /// client's limit is re-encoded at its own size, which the client can't
+    /// decode either.
+    fn transcode_size_limit(
+        &self,
+        media_source: &MediaSourceInfo,
+        video_codec: &str,
+    ) -> (Option<u32>, Option<u32>) {
+        let Some(video_stream) = media_source.video_stream() else {
+            return (None, None);
+        };
+        let mut width = None::<u32>;
+        let mut height = None::<u32>;
+        for condition in self
+            .codec_profiles
+            .iter()
+            .filter(|cp| matches!(cp.type_, None | Some(CodecProfileType::Video)))
+            .filter(|cp| cp.applies_to_media(media_source, video_stream, video_codec))
+            .flat_map(|cp| &cp.conditions)
+            .filter(|cond| {
+                matches!(
+                    cond.condition,
+                    Some(ProfileConditionType::LessThanEqual)
+                        | Some(ProfileConditionType::Equals)
+                )
+            })
+        {
+            let limit = match condition
+                .property
+                .as_ref()
+            {
+                Some(ProfileConditionProperty::Width) => &mut width,
+                Some(ProfileConditionProperty::Height) => &mut height,
+                _ => continue,
+            };
+            let Some(value) = condition
+                .value
+                .as_deref()
+                .and_then(|value| {
+                    value
+                        .trim()
+                        .parse::<u32>()
+                        .ok()
+                })
+                .filter(|value| *value > 0)
+            else {
+                continue;
+            };
+            *limit = Some(limit.map_or(value, |previous| previous.min(value)));
+        }
+        (width, height)
+    }
+
     fn video_transcoding_profile(&self) -> Option<&TranscodingProfile> {
         let is_video =
             |p: &&TranscodingProfile| matches!(p.type_, Some(DlnaProfileType::Video));

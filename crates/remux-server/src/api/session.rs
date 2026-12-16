@@ -554,6 +554,21 @@ pub async fn report_playback_stopped(
                 None => 0,
             }
         };
+        let release = changed_item_id.and_then(|item_id| {
+            crate::services::StreamService::played_release(
+                &state.ctx,
+                psid,
+                item_id,
+                data.media_source_id
+                    .as_deref()
+                    .or(playback
+                        .as_ref()
+                        .and_then(|p| {
+                            p.media_source_id
+                                .as_deref()
+                        })),
+            )
+        });
         let pctx =
             PlaybackContext::from_parts(&session, &data, playback.as_ref(), Some(psid));
         // Whether this counted as a watch is decided by the threshold check
@@ -569,6 +584,7 @@ pub async fn report_playback_stopped(
                 &session.user,
                 psid,
                 &data,
+                release,
             )
             .await
             .context_internal("failed to record stop")?;
@@ -639,6 +655,9 @@ pub async fn report_playback_stopped(
             &session.user,
             Some(data.item_id),
             data.position_ticks,
+            data.media_source_id
+                .as_deref()
+                .and_then(|id| uuid::Uuid::parse_str(id).ok()),
         )
         .await
         .context_internal("failed to record stop")?;
@@ -1046,7 +1065,34 @@ pub(crate) async fn build_session_list(
             // VideoCodec as audio-only output — so a re-encoded video must be
             // named, or it would show as a remux.
             .or_else(|| match ps.and_then(|ps| ps.served()) {
-                Some(ServedPlayback::Ffmpeg { video, audio }) => {
+                Some(ServedPlayback::Ffmpeg {
+                    video,
+                    audio,
+                    progress,
+                }) => {
+                    let video_stream = probe_data.and_then(|p| {
+                        p.media_streams
+                            .iter()
+                            .find(|s| s.type_ == api::MediaStreamType::Video)
+                    });
+                    let probe_width = video_stream.and_then(|v| {
+                        v.width
+                            .map(|x| x as i32)
+                    });
+                    let probe_height = video_stream.and_then(|v| {
+                        v.height
+                            .map(|x| x as i32)
+                    });
+                    let probe_audio_channels = probe_data.and_then(|p| {
+                        p.media_streams
+                            .iter()
+                            .find(|s| s.type_ == api::MediaStreamType::Audio)
+                            .and_then(|a| {
+                                a.channels
+                                    .map(|x| x as i32)
+                            })
+                    });
+                    let prog = progress.as_deref();
                     Some(api::TranscodingInfo {
                         video_codec: video
                             .codec
@@ -1054,8 +1100,39 @@ pub(crate) async fn build_session_list(
                         audio_codec: audio
                             .codec
                             .clone(),
+                        container: prog.map(|p| {
+                            p.container
+                                .clone()
+                        }),
                         is_video_direct: video.copied,
                         is_audio_direct: audio.copied,
+                        bitrate: prog.and_then(|p| p.bitrate),
+                        framerate: prog.and_then(|p| p.framerate()),
+                        completion_percentage: prog
+                            .and_then(|p| p.completion_percentage()),
+                        width: prog
+                            .and_then(|p| p.width)
+                            .or_else(|| {
+                                video
+                                    .copied
+                                    .then_some(probe_width)
+                                    .flatten()
+                            }),
+                        height: prog
+                            .and_then(|p| p.height)
+                            .or_else(|| {
+                                video
+                                    .copied
+                                    .then_some(probe_height)
+                                    .flatten()
+                            }),
+                        audio_channels: prog
+                            .and_then(|p| p.audio_channels)
+                            .or(probe_audio_channels),
+                        hardware_acceleration_type: prog.and_then(|p| {
+                            p.hardware_acceleration_type
+                                .clone()
+                        }),
                         ..Default::default()
                     })
                 }
@@ -1957,6 +2034,95 @@ mod e2e_tests {
                 .name
                 .as_deref(),
             Some("Second user's profile")
+        );
+    }
+
+    /// The release that played is judged by its own probed length, which can
+    /// differ from the item's metadata runtime (another cut, or a runtime that
+    /// counts something else).
+    #[tokio::test]
+    async fn a_stop_is_judged_against_the_played_release_length() {
+        let (server, ctx, token) = authenticated_server().await;
+        let auth = auth_header_with_token(&token);
+        let media = seed_movie(&ctx.0).await;
+        let runtime = media
+            .runtime
+            .unwrap();
+        let mut release = insert_test_source(&ctx.0).await;
+        release
+            .probe_data
+            .as_mut()
+            .unwrap()
+            .run_time_ticks = Some(runtime / 2 * 10_000_000);
+        release
+            .save(
+                &ctx.0
+                    .db,
+            )
+            .await
+            .unwrap();
+        let user = crate::db::User::get_by_username(
+            &ctx.0
+                .db,
+            "test",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        // 97 % of the release, under half of the metadata runtime.
+        let position_ticks = runtime / 2 * 97 / 100 * 10_000_000;
+
+        let stop = |source: Option<String>| {
+            let mut body = json!({
+                "ItemId": media.id.simple().to_string(),
+                "PositionTicks": position_ticks,
+                "CanSeek": true,
+                "IsPaused": false,
+                "IsMuted": false,
+            });
+            if let Some(source) = source {
+                body["MediaSourceId"] = json!(source);
+            }
+            server
+                .post("/sessions/playing/stopped")
+                .add_header(
+                    http::header::AUTHORIZATION,
+                    HeaderValue::from_str(&auth).unwrap(),
+                )
+                .json(&body)
+        };
+        let played = || async {
+            crate::db::UserMediaState::get_by_user_and_media(
+                &ctx.0
+                    .db,
+                &user,
+                &media,
+            )
+            .await
+            .unwrap()
+            .is_some_and(|state| {
+                state
+                    .played_at
+                    .is_some()
+            })
+        };
+
+        stop(None)
+            .await
+            .assert_status(StatusCode::NO_CONTENT);
+        assert!(!played().await, "against the runtime it is half watched");
+
+        stop(Some(
+            release
+                .id
+                .simple()
+                .to_string(),
+        ))
+        .await
+        .assert_status(StatusCode::NO_CONTENT);
+        assert!(
+            played().await,
+            "against the release that played it is watched"
         );
     }
 

@@ -42,6 +42,7 @@ RUN apt-get update \
         libfontconfig1 \
         libfreetype6 \
         libssl3 \
+        tzdata \
     && pip3 install --break-system-packages yt-dlp "curl-cffi>=0.10,<0.15" \
     && if [ "${TARGETARCH}" = "amd64" ]; then BGUTIL_ARCH="x86_64"; else BGUTIL_ARCH="aarch64"; fi \
     && curl -fsSL "https://github.com/jim60105/bgutil-ytdlp-pot-provider-rs/releases/download/v${BGUTIL_POT_VER}/bgutil-pot-linux-${BGUTIL_ARCH}" \

@@ -450,10 +450,16 @@ impl From<db::Media> for api::MediaSourceInfo {
             .probe_data
             .as_ref()
             .and_then(|p| p.bitrate);
-        let probe_size = source
+        let size = source
             .probe_data
             .as_ref()
-            .and_then(|p| p.size);
+            .and_then(|p| p.size)
+            .or_else(|| {
+                source
+                    .stream_info
+                    .as_ref()
+                    .and_then(|si| si.size)
+            });
         let media_attachments = source
             .probe_data
             .as_ref()
@@ -553,7 +559,7 @@ impl From<db::Media> for api::MediaSourceInfo {
             required_http_headers: Some(HashMap::new()),
             run_time_ticks,
             bitrate: probe_bitrate,
-            size: probe_size,
+            size,
             media_streams,
             media_attachments,
             // `default_audio_stream_index` / `default_subtitle_stream_index` are
@@ -674,11 +680,26 @@ pub fn subtitle_to_media_stream(sub: &SubtitleInfo) -> api::MediaStream {
             .lang
             .clone(),
         display_title: Some({
-            let lang = sub
+            let mut parts: Vec<String> = Vec::new();
+            let lang_label = sub
                 .lang
-                .clone()
-                .unwrap_or_else(|| "und".into());
-            format!("{} - {} - External", lang, codec.to_uppercase())
+                .as_deref()
+                .filter(|s| {
+                    !s.trim()
+                        .is_empty()
+                })
+                .map(api::language_label)
+                .unwrap_or_else(|| "Undefined".to_string());
+            parts.push(lang_label);
+            if sub.is_hi {
+                parts.push("Hearing Impaired".to_string());
+            }
+            if sub.is_forced {
+                parts.push("Forced".to_string());
+            }
+            parts.push(codec.to_uppercase());
+            parts.push("External".to_string());
+            parts.join(" - ")
         }),
         is_default: false,
         is_forced: sub.is_forced,
@@ -1419,5 +1440,82 @@ mod tests {
             2
         );
         assert_eq!(output["TrackEvents"][1]["Text"], "World");
+    }
+
+    #[test]
+    fn media_source_info_from_media_falls_back_to_stream_info_size() {
+        let with_probe_no_size = db::Media {
+            id: uuid::Uuid::new_v4(),
+            kind: db::MediaKind::Stream,
+            stream_info: Some(crate::stream::StreamInfo {
+                size: Some(4_200_000_000),
+                ..Default::default()
+            }),
+            probe_data: Some(api::MediaSourceInfo {
+                size: None,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let info = api::MediaSourceInfo::from(with_probe_no_size);
+        assert_eq!(info.size, Some(4_200_000_000));
+
+        let without_probe = db::Media {
+            id: uuid::Uuid::new_v4(),
+            kind: db::MediaKind::Stream,
+            stream_info: Some(crate::stream::StreamInfo {
+                size: Some(1_500_000_000),
+                ..Default::default()
+            }),
+            probe_data: None,
+            ..Default::default()
+        };
+        let info = api::MediaSourceInfo::from(without_probe);
+        assert_eq!(info.size, Some(1_500_000_000));
+
+        let probe_size_wins = db::Media {
+            id: uuid::Uuid::new_v4(),
+            kind: db::MediaKind::Stream,
+            stream_info: Some(crate::stream::StreamInfo {
+                size: Some(1_500_000_000),
+                ..Default::default()
+            }),
+            probe_data: Some(api::MediaSourceInfo {
+                size: Some(1_500_123_456),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let info = api::MediaSourceInfo::from(probe_size_wins);
+        assert_eq!(info.size, Some(1_500_123_456));
+    }
+
+    #[test]
+    fn external_forced_subtitle_display_title_includes_language_and_flags() {
+        let sub = SubtitleInfo {
+            id: "sub-1".to_string(),
+            url: Some(StreamDescriptor::Local("movie.en.forced.srt".into())),
+            lang: Some("eng".to_string()),
+            is_forced: true,
+            is_hi: false,
+            filename: None,
+            from_trusted: None,
+            ai_translated: None,
+        };
+        let stream = subtitle_to_media_stream(&sub);
+        assert_eq!(
+            stream
+                .display_title
+                .as_deref(),
+            Some("English - Forced - SUBRIP - External")
+        );
+
+        let sub_both = SubtitleInfo { is_hi: true, ..sub };
+        assert_eq!(
+            subtitle_to_media_stream(&sub_both)
+                .display_title
+                .as_deref(),
+            Some("English - Hearing Impaired - Forced - SUBRIP - External")
+        );
     }
 }

@@ -16,21 +16,8 @@ use axum_anyhow::ApiResult as Result;
 use tracing::warn;
 
 /// A private playlist is readable only by its owner and admins.
-pub(crate) fn require_playlist_read(
-    media: &db::Media,
-    session: &auth::AuthSession,
-) -> Result<()> {
-    if !media.public
-        && media.user_id
-            != Some(
-                session
-                    .user
-                    .id,
-            )
-        && !session
-            .user
-            .is_admin
-    {
+pub(crate) fn require_playlist_read(media: &db::Media, user: &db::User) -> Result<()> {
+    if !media.public && media.user_id != Some(user.id) && !user.is_admin {
         return Err(anyhow::anyhow!("Access denied").context_forbidden("Access denied"));
     }
     Ok(())
@@ -138,7 +125,8 @@ impl<'a> WatchlistPlaylist<'a> {
     pub(crate) async fn items(
         &self,
         state: &AppState,
-        session: &auth::AuthSession,
+        user: &db::User,
+        device: &auth::Device,
         mut q: api::GetItemsQuery,
         hide_sources: bool,
     ) -> Result<(Vec<api::BaseItemDto>, i64)> {
@@ -167,13 +155,8 @@ impl<'a> WatchlistPlaylist<'a> {
         q.include_item_types = Some(kinds);
         q.parent_id = None;
         q.recursive = true;
-        q.user_id = Some(
-            session
-                .user
-                .id,
-        );
-        if session
-            .device
+        q.user_id = Some(user.id);
+        if device
             .jellyfin_client()
             .is_default_sort(&q)
         {
@@ -199,7 +182,7 @@ impl<'a> WatchlistPlaylist<'a> {
             &q,
             q.enable_total_record_count
                 .unwrap_or(true),
-            Some(&session.user),
+            Some(user),
             Some(&server_config),
             self.0
                 .parse_smart_filter(),
@@ -207,7 +190,7 @@ impl<'a> WatchlistPlaylist<'a> {
             None,
         )
         .await?;
-        let translations = session
+        let translations = user
             .translations(
                 &state
                     .ctx
@@ -390,7 +373,13 @@ pub async fn get_playlist(
 
     if let Some(watchlist) = WatchlistPlaylist::of(&media) {
         let (items, _) = watchlist
-            .items(&state, &session, Default::default(), false)
+            .items(
+                &state,
+                &session.user,
+                &session.device,
+                Default::default(),
+                false,
+            )
             .await?;
         return Ok(Json(serde_json::json!({
             "OpenAccess": media.public,
@@ -483,12 +472,36 @@ pub struct PlaylistItemsQuery {
     /// Jellyfin `IncludeItemTypes` filter, applied before pagination.
     #[serde(default, deserialize_with = "deserialize_separated_str")]
     pub include_item_types: Option<Vec<api::MediaType>>,
+    #[serde(default, deserialize_with = "deserialize_separated_str")]
+    pub fields: Option<Vec<api::ItemFields>>,
+    pub enable_user_data: Option<bool>,
+    pub enable_images: Option<bool>,
+    pub image_type_limit: Option<i64>,
+    #[serde(default, deserialize_with = "deserialize_separated_str")]
+    pub enable_image_types: Option<Vec<String>>,
+}
+
+impl From<PlaylistItemsQuery> for api::GetItemsQuery {
+    fn from(q: PlaylistItemsQuery) -> Self {
+        Self {
+            start_index: q.start_index,
+            limit: q.limit,
+            include_item_types: q.include_item_types,
+            fields: q.fields,
+            enable_user_data: q.enable_user_data,
+            enable_images: q.enable_images,
+            image_type_limit: q.image_type_limit,
+            enable_image_types: q.enable_image_types,
+            ..Default::default()
+        }
+    }
 }
 
 #[get("/playlists/{id}/items")]
 pub async fn get_playlist_items(
     State(state): State<AppState>,
     session: auth::AuthSession,
+    auth::TargetUser(user): auth::TargetUser,
     Path(id): Path<Uuid>,
     Query(q): Query<PlaylistItemsQuery>,
 ) -> Result<impl IntoResponse> {
@@ -502,29 +515,23 @@ pub async fn get_playlist_items(
     .context_bad_request("DB error")?
     .filter(|m| m.kind == db::MediaKind::Playlist)
     .context_not_found("Playlist not found")?;
-    require_playlist_read(&media, &session)?;
+    require_playlist_read(&media, &user)?;
 
     if let Some(watchlist) = WatchlistPlaylist::of(&media) {
+        let fields = q
+            .fields
+            .clone();
+        let start_index = q
+            .start_index
+            .unwrap_or(0);
         let (items, total) = watchlist
-            .items(
-                &state,
-                &session,
-                api::GetItemsQuery {
-                    start_index: q.start_index,
-                    limit: q.limit,
-                    include_item_types: q.include_item_types,
-                    ..Default::default()
-                },
-                false,
-            )
+            .items(&state, &user, &session.device, q.into(), false)
             .await?;
-        return Ok(Json(api::BaseItemDtoQueryResult {
-            items,
-            total_record_count: total,
-            start_index: q
-                .start_index
-                .unwrap_or(0),
-        }));
+        return Ok(Json(serde_json::json!({
+            "Items": super::items::serialize_item_list(&items, fields.as_deref()),
+            "TotalRecordCount": total,
+            "StartIndex": start_index,
+        })));
     }
 
     let relations = db::MediaRelation::get_playlist_items(
@@ -582,7 +589,7 @@ pub async fn get_playlist_items(
         None => &ordered[start..],
     };
 
-    let translations = session
+    let translations = user
         .translations(
             &state
                 .ctx
@@ -595,19 +602,23 @@ pub async fn get_playlist_items(
     let items: Vec<api::BaseItemDto> = slice
         .iter()
         .map(|(relation_id, media)| {
-            let mut dto = api::db_media_to_item(media.clone(), false, &translations);
+            let mut dto = api::db_media_to_item_for_list(
+                media.clone(),
+                false,
+                q.fields
+                    .as_deref(),
+                &translations,
+            );
             dto.playlist_item_id = Some(relation_id.to_string());
             dto
         })
         .collect();
 
-    Ok(Json(api::BaseItemDtoQueryResult {
-        items,
-        total_record_count: total,
-        start_index: q
-            .start_index
-            .unwrap_or(0),
-    }))
+    Ok(Json(serde_json::json!({
+        "Items": super::items::serialize_item_list(&items, q.fields.as_deref()),
+        "TotalRecordCount": total,
+        "StartIndex": q.start_index.unwrap_or(0),
+    })))
 }
 
 #[query]
@@ -1247,5 +1258,59 @@ mod tests {
             get(&alice, &format!("/playlists/{wl}/items")).await["TotalRecordCount"],
             1
         );
+    }
+
+    #[tokio::test]
+    async fn playlist_items_honors_fields_query() {
+        use crate::integration_test::{auth_header_with_token, authenticated_server};
+        use http::header::HeaderValue;
+
+        let (server, guard, token) = authenticated_server().await;
+        let auth = HeaderValue::from_str(&auth_header_with_token(&token)).unwrap();
+        let db = &guard
+            .0
+            .db;
+        let me: db::User = sqlx::query_as("SELECT * FROM users LIMIT 1")
+            .fetch_one(db)
+            .await
+            .unwrap();
+        let mut pl = insert_playlist(db, &me, false).await;
+        pl.user_id = Some(me.id);
+        pl.save(db)
+            .await
+            .unwrap();
+
+        let mut movie = db::Media {
+            title: "Playlist Film".into(),
+            kind: db::MediaKind::Movie,
+            description: db::NonEmptyString::try_new("Secret synopsis".to_string())
+                .ok(),
+            external_ids: db::ExternalIds {
+                imdb: db::NonEmptyString::try_new("tt7950001".to_string()).ok(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        movie
+            .save(db)
+            .await
+            .unwrap();
+        db::MediaRelation::add_playlist_items(db, &pl.id, &[movie.id])
+            .await
+            .unwrap();
+
+        let without_overview: serde_json::Value = server
+            .get(&format!("/playlists/{}/items?fields=Genres", pl.id))
+            .add_header(http::header::AUTHORIZATION, auth.clone())
+            .await
+            .json();
+        assert!(without_overview["Items"][0]["Overview"].is_null());
+
+        let with_overview: serde_json::Value = server
+            .get(&format!("/playlists/{}/items?fields=Overview", pl.id))
+            .add_header(http::header::AUTHORIZATION, auth)
+            .await
+            .json();
+        assert_eq!(with_overview["Items"][0]["Overview"], "Secret synopsis");
     }
 }

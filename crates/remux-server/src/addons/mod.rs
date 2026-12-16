@@ -4315,8 +4315,17 @@ fn match_probe_version<'a>(
     // Torrent: match by info_hash + file_idx. Covers both raw Torrent descriptors and
     // debrid Http streams where the hash comes from AIOStreams streamData.
     if let Some((hash, hash_file_idx)) = si.torrent_identity() {
+        // RemuxDB can tie a hash to a probe of another file (a client that
+        // failed over to another release reported it under this hash). Its
+        // tracks then map to the wrong input streams, so a version whose size
+        // the listing cannot explain is never this release.
+        let versions: Vec<&remuxdb::MediaInfo> = versions
+            .iter()
+            .filter(|v| !crate::stream::sizes_disagree(si.size, v.size))
+            .collect();
         if let Some(v) = versions
             .iter()
+            .copied()
             .find(|v| {
                 v.sources
                     .iter()
@@ -4335,6 +4344,7 @@ fn match_probe_version<'a>(
         // Sizes from scrapers are often rounded; another release never matches.
         let same_release: Vec<&remuxdb::MediaInfo> = versions
             .iter()
+            .copied()
             .filter(|v| {
                 v.sources
                     .iter()
@@ -4464,13 +4474,24 @@ impl AddonService {
         }
 
         // Acquire per-media lock to prevent concurrent refreshes.
+        let asked_at = chrono::Utc::now().naive_utc();
         let _guard = STREAM_LOCKS
             .lock(media.id)
             .await;
 
         // Re-check after acquiring lock — another task may have just fetched
-        // some of these addons.
-        let stale = stale_stream_addons(media.id, &candidates, ttl_secs);
+        // some of these addons. One whose fetch failed while this request
+        // waited is not asked again here: this request takes that answer, so
+        // requests queued behind a slow failure don't each wait for it again.
+        let failed_meanwhile = db::Media::stream_addons_failed_at(media.id);
+        let stale: Vec<Uuid> = stale_stream_addons(media.id, &candidates, ttl_secs)
+            .into_iter()
+            .filter(|id| {
+                !failed_meanwhile
+                    .get(id)
+                    .is_some_and(|at| *at >= asked_at)
+            })
+            .collect();
         if stale.is_empty() {
             return Ok(());
         }
@@ -4651,17 +4672,25 @@ impl AddonService {
         if !sources.is_empty() {
             db::Media::upsert(&ctx.db, &sources).await?;
         }
-        // Stamp every addon that was due, including those that returned
-        // nothing or failed: their older rows stop being served (except a
-        // failed addon's torrents, see `Media::streams`), and they are asked
+        // Stamp every addon that answered, including those that returned
+        // nothing: their older rows stop being served, and they are asked
         // again once the TTL runs out (sooner for an empty answer, see
-        // `stale_stream_addons`) rather than on every request.
+        // `stale_stream_addons`) rather than on every request. A failed fetch
+        // (a timeout, a 429, a 5xx) is not stamped: its older rows stop being
+        // served too (except its torrents, see `Media::streams`), but the next
+        // request asks the addon again instead of reusing a failure as if it
+        // were an answer.
         let failed_ids: Vec<Uuid> = failed
             .iter()
             .map(|(id, _)| *id)
             .collect();
+        let answered: Vec<Uuid> = stale
+            .iter()
+            .copied()
+            .filter(|id| !failed_ids.contains(id))
+            .collect();
         db::Media::record_failed_stream_fetches(media.id, &stale, &failed_ids);
-        db::Media::record_stream_fetches(media.id, &stale, now);
+        db::Media::record_stream_fetches(media.id, &answered, now);
         db::Media::record_empty_stream_fetches(media.id, &stale, &empty);
         media.sources = None;
 
@@ -4709,6 +4738,13 @@ impl AddonService {
             }
             media.sources = None;
         }
+        // Stamped last, still under the lock, so every request that queued
+        // behind this fetch sees it (see `asked_at` above).
+        db::Media::record_failed_stream_attempts(
+            media.id,
+            &failed_ids,
+            chrono::Utc::now().naive_utc(),
+        );
         Ok(())
     }
 
@@ -7702,7 +7738,7 @@ mod tests {
         /// 0 serves `url`, 1 serves nothing, 2 fails, 3 serves two copies
         /// (`url` and a second path) with no filename or size, like an IPTV
         /// provider listing two versions of a title, 4 serves a torrent with
-        /// `url` as its info hash.
+        /// `url` as its info hash, 5 fails after 200 ms, like a timeout.
         mode: std::sync::atomic::AtomicU8,
         calls: std::sync::atomic::AtomicUsize,
         /// [`StreamAddon::max_concurrent_streams`]; 0: none.
@@ -7771,6 +7807,10 @@ mod tests {
                     },
                     ..Default::default()
                 }]),
+                5 => {
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    Err(anyhow!("addon timed out"))
+                }
                 _ => Err(anyhow!("addon down")),
             }
         }
@@ -8174,9 +8214,8 @@ mod tests {
         assert_eq!(stubs[0].calls(), 3);
     }
 
-    // An addon that returns nothing, or fails, gets its fetch stamped like any
-    // other: its older rows stop being served, to every scope, and the addons
-    // that answered aren't asked again.
+    // An addon that returns nothing, or fails, stops serving its older rows,
+    // to every scope, and the addons that answered aren't asked again.
     #[tokio::test]
     async fn empty_or_failing_addon_hides_its_old_rows() {
         let (_server, guard) = crate::integration_test::new_test_server()
@@ -8207,11 +8246,13 @@ mod tests {
             );
             assert_eq!(stubs[1].calls(), b_calls + 1);
             // B's old row is gone for the users who share B too, and A, still
-            // current, is not fetched again.
+            // current, is not fetched again. An empty answer is reused; a
+            // failure is not, so the next request that has B asks it again.
             assert_eq!(urls_for(ctx, movie, both).await, ["http://a/coco.mkv"]);
             assert_eq!(urls_for(ctx, movie, only_a).await, ["http://a/coco.mkv"]);
             assert_eq!(stubs[0].calls(), 1);
-            assert_eq!(stubs[1].calls(), b_calls + 1);
+            let asked_again = usize::from(mode == 2);
+            assert_eq!(stubs[1].calls(), b_calls + 1 + asked_again, "mode {mode}");
             // B answers again after its TTL.
             expire_addon(movie, ids[1]);
             stubs[1].set_mode(0);
@@ -8267,6 +8308,58 @@ mod tests {
         stubs[1].set_mode(2);
         assert_eq!(urls_for(ctx, movie, both).await, ["http://a/coco.mkv"]);
         assert_eq!(stubs[0].calls(), 1);
+    }
+
+    // A failed or timed-out fetch is not reused as if it were an answer: the
+    // next request asks the addon again, so a play right after a detail view
+    // whose fetch timed out doesn't get "no streams" from that failure. Once
+    // the addon answers, its list holds for the TTL as usual.
+    #[tokio::test]
+    async fn a_failed_fetch_is_asked_again_on_the_next_request() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let (ids, stubs, movie) = stream_fixture(ctx, &["http://a/coco.mkv"]).await;
+        let user = user_with_addons(ctx, "user", &ids).await;
+
+        stubs[0].set_mode(5);
+        assert!(
+            urls_for(ctx, movie, user)
+                .await
+                .is_empty()
+        );
+        assert_eq!(stubs[0].calls(), 1);
+        stubs[0].set_mode(0);
+        assert_eq!(urls_for(ctx, movie, user).await, ["http://a/coco.mkv"]);
+        assert_eq!(stubs[0].calls(), 2);
+        urls_for(ctx, movie, user).await;
+        assert_eq!(stubs[0].calls(), 2);
+    }
+
+    // Requests that queued behind a fetch that then failed take that answer
+    // instead of each asking the addon again, one after the other.
+    #[tokio::test]
+    async fn requests_waiting_on_a_failing_fetch_share_its_answer() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let (ids, stubs, movie) = stream_fixture(ctx, &["http://a/coco.mkv"]).await;
+        let user = user_with_addons(ctx, "user", &ids).await;
+
+        stubs[0].set_mode(5);
+        let (a, b, c) = tokio::join!(
+            urls_for(ctx, movie, user),
+            urls_for(ctx, movie, user),
+            urls_for(ctx, movie, user)
+        );
+        assert!(a.is_empty() && b.is_empty() && c.is_empty());
+        assert_eq!(stubs[0].calls(), 1);
+        // A request that comes after the failure asks again.
+        stubs[0].set_mode(0);
+        assert_eq!(urls_for(ctx, movie, user).await, ["http://a/coco.mkv"]);
+        assert_eq!(stubs[0].calls(), 2);
     }
 
     // A failed addon's torrents are kept for a day at most, the age stream
@@ -8553,6 +8646,30 @@ mod tests {
         };
         let found = match_probe_version(&versions, &stream).unwrap();
         assert_eq!(found.sources[0].torrent_file_idx, Some(4));
+    }
+
+    // The Odyssey (2026): RemuxDB tied hash 43a8f04c, file 0 (45 270 005 987 B,
+    // four Russian dubs then English) to a 45 767 690 727 B probe with five, so
+    // ffmpeg was told to map `0:a:5`, which does not exist.
+    #[test]
+    fn probe_version_rejects_same_hash_with_another_files_size() {
+        let versions = vec![probe_version(
+            "aaa",
+            0,
+            "Movie.2026.1080p.Remux.mkv",
+            45_767_690_727,
+        )];
+        let stream = sized(
+            torrent_stream("aaa", "Movie.2026.1080p.Remux.mkv", 0),
+            45_270_005_987,
+        );
+        assert!(match_probe_version(&versions, &stream).is_none());
+        // Listing rounding (three significant digits) still matches.
+        let rounded = sized(
+            torrent_stream("aaa", "Movie.2026.1080p.Remux.mkv", 0),
+            45_800_000_000,
+        );
+        assert!(match_probe_version(&versions, &rounded).is_some());
     }
 
     #[test]

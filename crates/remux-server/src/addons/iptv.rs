@@ -954,7 +954,7 @@ fn channel_to_media(
         .logo
         .clone()
     {
-        media.set_image(db::ImageKind::Primary, url);
+        media.set_image(db::ImageKind::Primary, url.into_inner());
     }
     media
 }

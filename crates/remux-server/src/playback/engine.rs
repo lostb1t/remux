@@ -6,7 +6,7 @@ use std::{
     process::Stdio,
     sync::{
         Arc,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering},
     },
 };
 use tokio::sync::RwLock;
@@ -1180,9 +1180,14 @@ pub(crate) fn build_hls_args(params: &TranscodeParams) -> Vec<String> {
         ),
     );
 
-    // Input seek (fast, before -i) — not applicable to live streams
+    // Input seek (fast, before -i) — not applicable to live streams. None
+    // at zero: a seek makes the Matroska demuxer load its index from the end
+    // of the file, a read a remote source pays for before the first frame.
     if !params.is_live {
-        if let Some(ticks) = params.start_time_ticks {
+        if let Some(ticks) = params
+            .start_time_ticks
+            .filter(|ticks| *ticks > 0)
+        {
             let secs = ticks as f64 / 10_000_000.0;
             args.extend(["-ss".into(), format!("{:.6}", secs)]);
         }
@@ -1895,6 +1900,9 @@ pub struct ProgressiveTranscodeParams {
     pub encoding_preset: Option<EncodingPreset>,
     pub source_video_codec: Option<String>,
     pub source_audio_codec: Option<String>,
+    /// Frame rate of the source video, used to size the GOP of encoders that
+    /// ignore forced keyframes; see `hls_keyframe_args`.
+    pub source_frame_rate: Option<f32>,
     /// See `TranscodeParams::hevc_copy_tag`.
     pub hevc_copy_tag: Option<String>,
     pub accelerator: Box<dyn Accelerator>,
@@ -1976,6 +1984,165 @@ impl ProgressiveFormat {
     }
 }
 
+/// Lock-free live progress tracker for a progressive FFmpeg transcode/remux.
+#[derive(Debug)]
+pub struct ProgressiveProgress {
+    pub runtime_ticks: i64,
+    pub start_time_ticks: i64,
+    pub container: String,
+    pub bitrate: Option<i64>,
+    pub width: Option<i32>,
+    pub height: Option<i32>,
+    pub audio_channels: Option<i32>,
+    pub hardware_acceleration_type: Option<String>,
+    out_time_us: AtomicI64,
+    saw_out_time_us: AtomicBool,
+    fps_bits: AtomicU64,
+}
+
+impl ProgressiveProgress {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        runtime_ticks: i64,
+        start_time_ticks: i64,
+        container: impl Into<String>,
+        bitrate: Option<i64>,
+        width: Option<i32>,
+        height: Option<i32>,
+        audio_channels: Option<i32>,
+        hardware_acceleration_type: Option<String>,
+    ) -> Self {
+        Self {
+            runtime_ticks,
+            start_time_ticks,
+            container: container.into(),
+            bitrate,
+            width,
+            height,
+            audio_channels,
+            hardware_acceleration_type,
+            out_time_us: AtomicI64::new(-1),
+            saw_out_time_us: AtomicBool::new(false),
+            fps_bits: AtomicU64::new(0),
+        }
+    }
+
+    /// Parse a single `key=value` line emitted by FFmpeg `-progress pipe:2`.
+    pub fn update_from_progress_line(&self, line: &str) {
+        let Some((key, value)) = line
+            .trim()
+            .split_once('=')
+        else {
+            return;
+        };
+        let key = key.trim();
+        let value = value.trim();
+        match key {
+            "out_time_us" => {
+                if let Ok(us) = value.parse::<i64>()
+                    && us >= 0
+                {
+                    self.saw_out_time_us
+                        .store(true, Ordering::Relaxed);
+                    self.out_time_us
+                        .store(us, Ordering::Relaxed);
+                }
+            }
+            "out_time_ms" => {
+                // FFmpeg's progress writer emits microseconds in `out_time_ms`;
+                // use it as a live fallback whenever `out_time_us` has not been seen.
+                if !self
+                    .saw_out_time_us
+                    .load(Ordering::Relaxed)
+                    && let Ok(us) = value.parse::<i64>()
+                    && us >= 0
+                {
+                    self.out_time_us
+                        .store(us, Ordering::Relaxed);
+                }
+            }
+            "fps" => {
+                if let Ok(fps) = value.parse::<f64>()
+                    && fps.is_finite()
+                    && fps > 0.0
+                {
+                    self.fps_bits
+                        .store(fps.to_bits(), Ordering::Relaxed);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Mark the transcode as cleanly completed (called only when FFmpeg exits with status 0).
+    pub fn mark_completed(&self) {
+        if self.runtime_ticks > 0 {
+            let remaining_ticks = self
+                .runtime_ticks
+                .saturating_sub(self.start_time_ticks)
+                .max(0);
+            let end_us = remaining_ticks.saturating_add(9) / 10;
+            self.out_time_us
+                .store(end_us, Ordering::Relaxed);
+        }
+    }
+
+    pub fn completion_percentage(&self) -> Option<f64> {
+        if self.runtime_ticks <= 0 {
+            return None;
+        }
+        let out_time_us = self
+            .out_time_us
+            .load(Ordering::Relaxed);
+        if out_time_us < 0 {
+            return None;
+        }
+        // 1 Jellyfin tick = 100 ns = 0.1 us, so 1 us = 10 ticks.
+        let transcoded_ticks = self
+            .start_time_ticks
+            .saturating_add(out_time_us.saturating_mul(10));
+        Some(
+            (transcoded_ticks as f64 / self.runtime_ticks as f64 * 100.0)
+                .clamp(0.0, 100.0),
+        )
+    }
+
+    pub fn framerate(&self) -> Option<f32> {
+        let bits = self
+            .fps_bits
+            .load(Ordering::Relaxed);
+        if bits == 0 {
+            None
+        } else {
+            Some(f64::from_bits(bits) as f32)
+        }
+    }
+}
+
+fn is_ffmpeg_progress_line(line: &str) -> bool {
+    let Some((key, _)) = line
+        .trim()
+        .split_once('=')
+    else {
+        return false;
+    };
+    let key = key.trim();
+    matches!(
+        key,
+        "frame"
+            | "fps"
+            | "bitrate"
+            | "total_size"
+            | "out_time_us"
+            | "out_time_ms"
+            | "out_time"
+            | "dup_frames"
+            | "drop_frames"
+            | "speed"
+            | "progress"
+    ) || key.starts_with("stream_")
+}
+
 pub(crate) fn build_progressive_args(
     params: &ProgressiveTranscodeParams,
 ) -> Vec<String> {
@@ -2026,6 +2193,8 @@ pub(crate) fn build_progressive_args(
     let mut args: Vec<String> = vec![
         "-v".into(),
         "error".into(),
+        "-progress".into(),
+        "pipe:2".into(),
         "-analyzeduration".into(),
         "5000000".into(),
         "-probesize".into(),
@@ -2048,8 +2217,11 @@ pub(crate) fn build_progressive_args(
         ),
     );
 
-    // Input seek (fast, before -i)
-    if let Some(ticks) = params.start_time_ticks {
+    // Input seek (fast, before -i); none at zero, as in `build_hls_args`.
+    if let Some(ticks) = params
+        .start_time_ticks
+        .filter(|ticks| *ticks > 0)
+    {
         let secs = ticks as f64 / 10_000_000.0;
         args.extend(["-ss".into(), format!("{:.6}", secs)]);
     }
@@ -2281,9 +2453,23 @@ pub(crate) fn build_progressive_args(
     // Format-specific flags
     args.extend(["-strict".into(), "unofficial".into()]);
     if format == "mp4" {
+        // Force a keyframe every 2 s (and size GOP from the source frame rate
+        // on encoders that ignore forced keyframes) and flush packets
+        // immediately so fragmented MP4 clients (e.g. Media3/ExoPlayer)
+        // receive their first keyframe-aligned `moof` well before muxer
+        // startup watchdogs expire.
+        if !video_encoder.is_copy() {
+            args.extend(hls_keyframe_args(
+                video_encoder.ffmpeg_name(),
+                2,
+                params.source_frame_rate,
+            ));
+        }
         args.extend([
             "-movflags".into(),
             "frag_keyframe+empty_moov+default_base_moof".into(),
+            "-flush_packets".into(),
+            "1".into(),
         ]);
     }
 
@@ -2295,6 +2481,7 @@ pub(crate) fn build_progressive_args(
 /// Start a progressive transcode that returns a readable byte stream.
 pub fn start_progressive_transcode(
     params: ProgressiveTranscodeParams,
+    progress: Option<Arc<ProgressiveProgress>>,
 ) -> Result<
     impl futures::Stream<Item = std::result::Result<bytes::Bytes, std::io::Error>>,
 > {
@@ -2337,7 +2524,10 @@ pub fn start_progressive_transcode(
             .next_line()
             .await
         {
-            if !line.is_empty() {
+            if let Some(ref prog) = progress {
+                prog.update_from_progress_line(&line);
+            }
+            if !line.is_empty() && !is_ffmpeg_progress_line(&line) {
                 debug!("ffmpeg: {}", crate::playback::probe::redact_urls_in(&line));
             }
         }
@@ -2355,7 +2545,12 @@ pub fn start_progressive_transcode(
                     error!("progressive ffmpeg exited: {}", status)
                 }
             }
-            Ok(status) => debug!("progressive ffmpeg exited: {}", status),
+            Ok(status) => {
+                if let Some(ref prog) = progress {
+                    prog.mark_completed();
+                }
+                debug!("progressive ffmpeg exited: {}", status);
+            }
             Err(e) => error!("progressive ffmpeg wait error: {}", e),
         }
     });
@@ -2497,6 +2692,41 @@ fn hevc_hls_codec_string(
 }
 
 /// Generate a master HLS playlist that references the variant playlist.
+/// The picture size the variant really has, for the master playlist's
+/// RESOLUTION: the source's when the video is copied or no size limit
+/// applies, else the source scaled down to fit the session's
+/// `max_width`/`max_height` as the scale filters do (shape kept, never
+/// enlarged, even numbers). A player that checks RESOLUTION against what it
+/// can decode (Tizen's AVPlay) refuses a 1080p transcode of a 4K source
+/// advertised as 3840x2160 before it fetches a segment.
+fn output_resolution(session: &TranscodeSession) -> Option<(i64, i64)> {
+    let (w, h) = (session.source_video_width?, session.source_video_height?);
+    if session
+        .video_codec
+        .is_copy()
+        || w <= 0
+        || h <= 0
+    {
+        return Some((w, h));
+    }
+    let scale = [
+        session
+            .max_width
+            .map(|m| f64::from(m) / w as f64),
+        session
+            .max_height
+            .map(|m| f64::from(m) / h as f64),
+    ]
+    .into_iter()
+    .flatten()
+    .fold(1.0_f64, f64::min);
+    if scale >= 1.0 {
+        return Some((w, h));
+    }
+    let even = |v: i64| ((((v as f64) * scale) / 2.0).round() as i64 * 2).max(2);
+    Some((even(w), even(h)))
+}
+
 pub fn generate_master_playlist(session: &TranscodeSession) -> String {
     use remux_sdks::remux::VideoRangeType;
 
@@ -2620,11 +2850,10 @@ pub fn generate_master_playlist(session: &TranscodeSession) -> String {
         ",VIDEO-RANGE=SDR"
     };
 
-    let resolution_attr =
-        match (session.source_video_width, session.source_video_height) {
-            (Some(w), Some(h)) => format!(",RESOLUTION={}x{}", w, h),
-            _ => String::new(),
-        };
+    let resolution_attr = match output_resolution(session) {
+        Some((w, h)) => format!(",RESOLUTION={}x{}", w, h),
+        None => String::new(),
+    };
 
     let frame_rate_attr = match session.source_frame_rate {
         Some(fps) if fps > 0.0 => format!(",FRAME-RATE={:.3}", fps),
@@ -3138,6 +3367,7 @@ mod tests {
             encoding_preset: None,
             source_video_codec: None,
             source_audio_codec: None,
+            source_frame_rate: None,
             hevc_copy_tag: None,
             accelerator: Box::new(NoAccel),
             source_video_range_type: None,
@@ -3534,6 +3764,26 @@ mod tests {
     }
 
     #[test]
+    fn hls_start_at_zero_does_not_seek() {
+        let dir = PathBuf::from("/tmp/test_seek_zero");
+        let args = build_hls_args(&TranscodeParams {
+            start_time_ticks: Some(0),
+            ..default_hls(dir)
+        });
+        assert!(!args_contains(&args, "-ss"));
+        assert_eq!(arg_after(&args, "-start_number"), Some("0"));
+    }
+
+    #[test]
+    fn progressive_start_at_zero_does_not_seek() {
+        let args = build_progressive_args(&ProgressiveTranscodeParams {
+            start_time_ticks: Some(0),
+            ..default_progressive()
+        });
+        assert!(!args_contains(&args, "-ss"));
+    }
+
+    #[test]
     fn hls_no_seek_start_number_zero() {
         let dir = PathBuf::from("/tmp/test_noseek");
         let args = build_hls_args(&default_hls(dir));
@@ -3586,6 +3836,8 @@ mod tests {
             source_video_height: None,
             source_frame_rate: None,
             video_bitrate: None,
+            max_width: None,
+            max_height: None,
             hardware_acceleration_type: None,
         }
     }
@@ -3744,6 +3996,43 @@ mod tests {
     }
 
     #[test]
+    fn master_playlist_advertises_the_transcode_size_not_the_source() {
+        let mut session = hevc_session("h264", None);
+        session.source_video_width = Some(3840);
+        session.source_video_height = Some(2160);
+        session.max_width = Some(1920);
+        session.max_height = Some(1080);
+        let playlist = generate_master_playlist(&session);
+        assert!(
+            playlist.contains(",RESOLUTION=1920x1080"),
+            "playlist: {playlist}"
+        );
+
+        // A wider film fits the width; a copy keeps the source's size; no
+        // limit keeps it too.
+        session.source_video_height = Some(1600);
+        let playlist = generate_master_playlist(&session);
+        assert!(
+            playlist.contains(",RESOLUTION=1920x800"),
+            "playlist: {playlist}"
+        );
+        session.video_codec = "copy".into();
+        let playlist = generate_master_playlist(&session);
+        assert!(
+            playlist.contains(",RESOLUTION=3840x1600"),
+            "playlist: {playlist}"
+        );
+        session.video_codec = "h264".into();
+        session.max_width = None;
+        session.max_height = None;
+        let playlist = generate_master_playlist(&session);
+        assert!(
+            playlist.contains(",RESOLUTION=3840x1600"),
+            "playlist: {playlist}"
+        );
+    }
+
+    #[test]
     fn master_playlist_for_a_track_advertises_audio_only() {
         let mut session = hevc_session("copy", None);
         session.source_video_codec = None;
@@ -3820,6 +4109,8 @@ mod tests {
             source_video_height: None,
             source_frame_rate: None,
             video_bitrate: None,
+            max_width: None,
+            max_height: None,
             hardware_acceleration_type: None,
         };
 
@@ -5195,12 +5486,190 @@ mod tests {
     }
 
     #[test]
+    fn progressive_mp4_includes_progress_flag() {
+        let args = build_progressive_args(&ProgressiveTranscodeParams {
+            video_codec: "libx264".into(),
+            container: "mp4".into(),
+            ..default_progressive()
+        });
+        assert_eq!(arg_after(&args, "-progress"), Some("pipe:2"));
+    }
+
+    #[test]
+    fn progressive_progress_parses_ffmpeg_out_time_and_fps() {
+        let runtime_ticks = 600_i64 * 10_000_000;
+        let start_time_ticks = 60_i64 * 10_000_000;
+        let progress = ProgressiveProgress::new(
+            runtime_ticks,
+            start_time_ticks,
+            "mp4",
+            Some(4_192_000),
+            Some(1920),
+            Some(1080),
+            Some(2),
+            None,
+        );
+
+        assert_eq!(progress.completion_percentage(), None);
+        assert_eq!(progress.framerate(), None);
+
+        // N/A and negative values are ignored.
+        progress.update_from_progress_line("out_time_us=N/A");
+        progress.update_from_progress_line("out_time_us=-500");
+        progress.update_from_progress_line("fps=0.00");
+        assert_eq!(progress.completion_percentage(), None);
+        assert_eq!(progress.framerate(), None);
+
+        // 240s transcoded from 60s offset => 300s / 600s = 50%.
+        progress.update_from_progress_line("out_time_us=240000000");
+        progress.update_from_progress_line("fps=48.50");
+        assert_eq!(progress.completion_percentage(), Some(50.0));
+        assert_eq!(progress.framerate(), Some(48.5));
+
+        // Values past runtime clamp to 100.0.
+        progress.update_from_progress_line("out_time_us=900000000");
+        assert_eq!(progress.completion_percentage(), Some(100.0));
+
+        // progress=end alone must NOT force 100% (FFmpeg emits it on EPIPE/error);
+        // only mark_completed() (invoked on exit 0) marks completion.
+        let ended = ProgressiveProgress::new(
+            runtime_ticks,
+            0,
+            "mp4",
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        ended.update_from_progress_line("out_time_us=120000000");
+        ended.update_from_progress_line("progress=end");
+        assert_eq!(ended.completion_percentage(), Some(20.0));
+        ended.mark_completed();
+        assert_eq!(ended.completion_percentage(), Some(100.0));
+
+        // out_time_ms fallback updates across multiple blocks until out_time_us is seen.
+        let ms_fallback = ProgressiveProgress::new(
+            runtime_ticks,
+            0,
+            "mp4",
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        ms_fallback.update_from_progress_line("out_time_ms=60000000");
+        assert_eq!(ms_fallback.completion_percentage(), Some(10.0));
+        ms_fallback.update_from_progress_line("out_time_ms=180000000");
+        assert_eq!(ms_fallback.completion_percentage(), Some(30.0));
+        // Once out_time_us is observed, stale out_time_ms lines no longer overwrite it.
+        ms_fallback.update_from_progress_line("out_time_us=300000000");
+        ms_fallback.update_from_progress_line("out_time_ms=180000000");
+        assert_eq!(ms_fallback.completion_percentage(), Some(50.0));
+    }
+
+    #[test]
     fn progressive_ts_container() {
         let args = build_progressive_args(&ProgressiveTranscodeParams {
             container: "ts".into(),
             ..default_progressive()
         });
         assert_eq!(arg_after(&args, "-f"), Some("mpegts"));
+    }
+
+    #[test]
+    fn progressive_mp4_transcode_uses_time_based_keyframes_and_flushes_packets() {
+        let args = build_progressive_args(&ProgressiveTranscodeParams {
+            video_codec: "libx264".into(),
+            container: "mp4".into(),
+            source_frame_rate: Some(60.0),
+            ..default_progressive()
+        });
+        assert_eq!(
+            arg_after(&args, "-force_key_frames:0"),
+            Some("expr:gte(t,n_forced*2)")
+        );
+        assert_eq!(arg_after(&args, "-sc_threshold:v:0"), Some("0"));
+        assert_eq!(arg_after(&args, "-g"), None);
+        assert_eq!(arg_after(&args, "-g:v:0"), None);
+        assert_eq!(
+            arg_after(&args, "-movflags"),
+            Some("frag_keyframe+empty_moov+default_base_moof")
+        );
+        assert_eq!(arg_after(&args, "-flush_packets"), Some("1"));
+
+        // Encoders that ignore forced keyframes size their GOP from source_frame_rate.
+        let qsv_24 = build_progressive_args(&ProgressiveTranscodeParams {
+            video_codec: "libx264".into(),
+            container: "mp4".into(),
+            accelerator: Box::new(qsv()),
+            source_frame_rate: Some(23.976),
+            ..default_progressive()
+        });
+        assert_eq!(arg_after(&qsv_24, "-g:v:0"), Some("48"));
+        assert_eq!(arg_after(&qsv_24, "-keyint_min:v:0"), Some("48"));
+        assert_eq!(arg_after(&qsv_24, "-force_key_frames:0"), None);
+        assert_eq!(arg_after(&qsv_24, "-flush_packets"), Some("1"));
+
+        let qsv_60 = build_progressive_args(&ProgressiveTranscodeParams {
+            video_codec: "libx264".into(),
+            container: "mp4".into(),
+            accelerator: Box::new(qsv()),
+            source_frame_rate: Some(60.0),
+            ..default_progressive()
+        });
+        assert_eq!(arg_after(&qsv_60, "-g:v:0"), Some("120"));
+        assert_eq!(arg_after(&qsv_60, "-keyint_min:v:0"), Some("120"));
+        assert_eq!(arg_after(&qsv_60, "-force_key_frames:0"), None);
+        assert_eq!(arg_after(&qsv_60, "-flush_packets"), Some("1"));
+
+        let qsv_no_fps = build_progressive_args(&ProgressiveTranscodeParams {
+            video_codec: "libx264".into(),
+            container: "mp4".into(),
+            accelerator: Box::new(qsv()),
+            source_frame_rate: None,
+            ..default_progressive()
+        });
+        assert_eq!(arg_after(&qsv_no_fps, "-g:v:0"), None);
+        assert_eq!(arg_after(&qsv_no_fps, "-keyint_min:v:0"), None);
+        assert_eq!(arg_after(&qsv_no_fps, "-force_key_frames:0"), None);
+        assert_eq!(
+            arg_after(&qsv_no_fps, "-movflags"),
+            Some("frag_keyframe+empty_moov+default_base_moof")
+        );
+        assert_eq!(arg_after(&qsv_no_fps, "-flush_packets"), Some("1"));
+
+        // Stream-copy MP4 promotes to Matroska and must not emit keyframe or fMP4 flags.
+        let copy_args = build_progressive_args(&ProgressiveTranscodeParams {
+            video_codec: "copy".into(),
+            container: "mp4".into(),
+            source_frame_rate: Some(60.0),
+            ..default_progressive()
+        });
+        assert_eq!(arg_after(&copy_args, "-f"), Some("matroska"));
+        assert_eq!(arg_after(&copy_args, "-force_key_frames:0"), None);
+        assert_eq!(arg_after(&copy_args, "-sc_threshold:v:0"), None);
+        assert_eq!(arg_after(&copy_args, "-g"), None);
+        assert_eq!(arg_after(&copy_args, "-g:v:0"), None);
+        assert_eq!(arg_after(&copy_args, "-keyint_min:v:0"), None);
+        assert_eq!(arg_after(&copy_args, "-movflags"), None);
+        assert_eq!(arg_after(&copy_args, "-flush_packets"), None);
+
+        // Non-MP4 progressive transcodes must not emit MP4 keyframe or fMP4 flags.
+        let mkv_args = build_progressive_args(&ProgressiveTranscodeParams {
+            video_codec: "libx264".into(),
+            container: "mkv".into(),
+            source_frame_rate: Some(60.0),
+            ..default_progressive()
+        });
+        assert_eq!(arg_after(&mkv_args, "-force_key_frames:0"), None);
+        assert_eq!(arg_after(&mkv_args, "-sc_threshold:v:0"), None);
+        assert_eq!(arg_after(&mkv_args, "-g"), None);
+        assert_eq!(arg_after(&mkv_args, "-g:v:0"), None);
+        assert_eq!(arg_after(&mkv_args, "-keyint_min:v:0"), None);
+        assert_eq!(arg_after(&mkv_args, "-movflags"), None);
+        assert_eq!(arg_after(&mkv_args, "-flush_packets"), None);
     }
 
     #[test]

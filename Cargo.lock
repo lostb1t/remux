@@ -1321,12 +1321,6 @@ dependencies = [
 
 [[package]]
 name = "convert_case"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6245d59a3e82a7fc217c5828a6692dbc6dfb63a0c8c90495621f7b9d79704a0e"
-
-[[package]]
-name = "convert_case"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ec182b0ca2f35d8fc196cf3404988fd8b8c739a4d270ff118a398feb0cbec1ca"
@@ -7182,7 +7176,6 @@ dependencies = [
  "rust_iso639",
  "serde",
  "serde-aux",
- "serde_alias",
  "serde_derive",
  "serde_json",
  "serde_urlencoded",
@@ -7265,7 +7258,6 @@ dependencies = [
  "rust_iso3166",
  "serde",
  "serde-aux",
- "serde_alias",
  "serde_derive",
  "serde_json",
  "serde_urlencoded",
@@ -7858,19 +7850,6 @@ dependencies = [
  "js-sys",
  "serde",
  "wasm-bindgen",
-]
-
-[[package]]
-name = "serde_alias"
-version = "0.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2be4d78e3674912678d7c86b8c507fa72ebff66a8dd3359dc54ec97164b68474"
-dependencies = [
- "convert_case 0.4.0",
- "proc-macro-error",
- "proc-macro2",
- "quote",
- "syn 1.0.109",
 ]
 
 [[package]]

@@ -629,6 +629,19 @@ pub enum ReleaseInfo {
 }
 
 impl ReleaseInfo {
+    /// Start or release year carried by this `releaseInfo` entry, if valid.
+    pub fn start_year(&self) -> Option<i32> {
+        let year = match self {
+            ReleaseInfo::Year(y)
+            | ReleaseInfo::Ongoing { start: y }
+            | ReleaseInfo::Ended { start: y, .. } => Some(*y),
+            ReleaseInfo::StartsAt(dt) => Some(chrono::Datelike::year(dt)),
+            ReleaseInfo::Live => None,
+        };
+        // Deserializing non-numeric strings (e.g. "", "TBA", "-2023") produces 0 via unwrap_or(0).
+        year.filter(|&y| y > 0)
+    }
+
     pub fn end_year(&self) -> Option<i32> {
         match self {
             ReleaseInfo::Ended { end, .. } => Some(*end),
@@ -1874,5 +1887,38 @@ mod resource_tests {
                 ResourceType::Other("something_new".into()),
             ]
         );
+    }
+
+    #[test]
+    fn release_info_start_year_extracts_year_variants() {
+        use chrono::TimeZone;
+        assert_eq!(ReleaseInfo::Year(2022).start_year(), Some(2022));
+        assert_eq!(
+            ReleaseInfo::Ongoing { start: 2021 }.start_year(),
+            Some(2021)
+        );
+        assert_eq!(
+            ReleaseInfo::Ended {
+                start: 2019,
+                end: 2023,
+            }
+            .start_year(),
+            Some(2019)
+        );
+        let dt = chrono::Utc
+            .with_ymd_and_hms(2026, 11, 29, 10, 30, 0)
+            .unwrap();
+        assert_eq!(ReleaseInfo::StartsAt(dt).start_year(), Some(2026));
+        assert_eq!(ReleaseInfo::Live.start_year(), None);
+
+        for raw in ["", "TBA", "N/A", "2024 (US)", "-2023", "abc-"] {
+            let parsed: ReleaseInfo =
+                serde_json::from_value(serde_json::json!(raw)).unwrap();
+            assert_eq!(
+                parsed.start_year(),
+                None,
+                "junk releaseInfo {raw:?} must yield None"
+            );
+        }
     }
 }

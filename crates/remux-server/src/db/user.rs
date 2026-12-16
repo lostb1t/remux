@@ -44,6 +44,45 @@ pub struct UserFilter {
 }
 
 impl User {
+    /// This user's metadata language when it differs from the server
+    /// default.
+    pub async fn metadata_language(
+        &self,
+        db: &SqlitePool,
+    ) -> Option<remux_sdks::remux::MetadataLanguage> {
+        let config = &self
+            .configuration
+            .as_ref()?
+            .0;
+        config
+            .remux
+            .as_ref()?
+            .metadata_language
+            .as_ref()?;
+        let server = crate::db::Settings::get_config_or_default(db).await;
+        config.metadata_language_override(
+            server
+                .preferred_metadata_language
+                .as_deref(),
+        )
+    }
+
+    /// Titles and overviews of `media` in this user's metadata language.
+    pub async fn translations<'a>(
+        &self,
+        db: &SqlitePool,
+        media: impl IntoIterator<Item = &'a crate::db::Media>,
+    ) -> crate::db::Translations {
+        crate::db::Translations::load(
+            db,
+            self.metadata_language(db)
+                .await
+                .as_ref(),
+            media,
+        )
+        .await
+    }
+
     /// The admin turned this account off (`Policy.IsDisabled`): it can't sign
     /// in, and the tokens it already has stop working.
     pub fn is_disabled(&self) -> bool {
@@ -1211,9 +1250,10 @@ impl UserMediaState {
     /// * `source_id` – the media source those selections were made on. An
     ///   index means nothing in another release, so a change of source drops
     ///   the index of the other kind that this report leaves unchanged.
-    /// * `runtime_seconds` – when `Some`, the 90 % "mark as watched" threshold
-    ///   is applied. Pass `None` for progress updates (no watched-check) and
-    ///   `Some(media.runtime)` for stop events.
+    /// * `runtime_seconds` – the length the position is judged against. When
+    ///   `Some`, the resume and played thresholds are applied, as Jellyfin's
+    ///   `UpdatePlayState` does for both progress and stop reports. `None` (no
+    ///   known length) only saves the position.
     ///
     /// Returns whether this report crossed the played threshold, which is
     /// always `false` when `runtime_seconds` is `None` because no threshold
@@ -1254,7 +1294,7 @@ impl UserMediaState {
             ms.subtitle_idx = Some(idx);
         }
 
-        // On stop events apply resume/played thresholds from server config.
+        // Apply the resume and played thresholds from the server config.
         let crossed_played_threshold = if let Some(runtime) = runtime_seconds {
             let server_config = Settings::get_config_or_default(db).await;
             let min_pct = server_config
@@ -1267,7 +1307,11 @@ impl UserMediaState {
                 .min_resume_duration_seconds
                 .unwrap_or(90);
 
-            let played = runtime > 0 && position_seconds >= runtime * max_pct / 100;
+            // Past the played percentage, or within a second of the end, as
+            // in Jellyfin's `UpdatePlayState`.
+            let played = runtime > 0
+                && (position_seconds >= runtime * max_pct / 100
+                    || position_ticks >= (runtime - 1) * 10_000_000);
             let no_resume = runtime > 0
                 && (runtime < min_duration
                     || position_seconds < runtime * min_pct / 100);
@@ -1973,6 +2017,48 @@ mod playback_threshold_tests {
         .await
         .unwrap();
         assert!(!crossed, "no runtime means no threshold was applied");
+    }
+
+    #[tokio::test]
+    async fn a_position_within_a_second_of_the_end_is_played() {
+        let (_s, guard) = new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let mut config = db::Settings::get_config_or_default(&ctx.db).await;
+        config.max_resume_pct = Some(100);
+        db::Settings::set_config(&ctx.db, &config)
+            .await
+            .unwrap();
+        let user = db::User::get_by_username(&ctx.db, "test")
+            .await
+            .unwrap()
+            .unwrap();
+        let media = crate::integration_test::seed_movie(ctx).await;
+
+        let played = |at: i64| {
+            UserMediaState::update_playback(
+                &ctx.db,
+                &user,
+                &media,
+                at,
+                None,
+                None,
+                None,
+                media.runtime,
+            )
+        };
+        assert!(
+            !played(ticks(RUNTIME - 2))
+                .await
+                .unwrap()
+        );
+        assert!(
+            played(ticks(RUNTIME) - 5_000_000)
+                .await
+                .unwrap(),
+            "half a second before the end counts as played"
+        );
     }
 }
 
