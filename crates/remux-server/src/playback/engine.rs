@@ -1180,9 +1180,14 @@ pub(crate) fn build_hls_args(params: &TranscodeParams) -> Vec<String> {
         ),
     );
 
-    // Input seek (fast, before -i) — not applicable to live streams
+    // Input seek (fast, before -i) — not applicable to live streams. None
+    // at zero: a seek makes the Matroska demuxer load its index from the end
+    // of the file, a read a remote source pays for before the first frame.
     if !params.is_live {
-        if let Some(ticks) = params.start_time_ticks {
+        if let Some(ticks) = params
+            .start_time_ticks
+            .filter(|ticks| *ticks > 0)
+        {
             let secs = ticks as f64 / 10_000_000.0;
             args.extend(["-ss".into(), format!("{:.6}", secs)]);
         }
@@ -2212,8 +2217,11 @@ pub(crate) fn build_progressive_args(
         ),
     );
 
-    // Input seek (fast, before -i)
-    if let Some(ticks) = params.start_time_ticks {
+    // Input seek (fast, before -i); none at zero, as in `build_hls_args`.
+    if let Some(ticks) = params
+        .start_time_ticks
+        .filter(|ticks| *ticks > 0)
+    {
         let secs = ticks as f64 / 10_000_000.0;
         args.extend(["-ss".into(), format!("{:.6}", secs)]);
     }
@@ -3753,6 +3761,26 @@ mod tests {
 
         // start_number = floor(30 / 6) = 5
         assert_eq!(arg_after(&args, "-start_number"), Some("5"));
+    }
+
+    #[test]
+    fn hls_start_at_zero_does_not_seek() {
+        let dir = PathBuf::from("/tmp/test_seek_zero");
+        let args = build_hls_args(&TranscodeParams {
+            start_time_ticks: Some(0),
+            ..default_hls(dir)
+        });
+        assert!(!args_contains(&args, "-ss"));
+        assert_eq!(arg_after(&args, "-start_number"), Some("0"));
+    }
+
+    #[test]
+    fn progressive_start_at_zero_does_not_seek() {
+        let args = build_progressive_args(&ProgressiveTranscodeParams {
+            start_time_ticks: Some(0),
+            ..default_progressive()
+        });
+        assert!(!args_contains(&args, "-ss"));
     }
 
     #[test]
