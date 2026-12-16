@@ -200,6 +200,10 @@ pub struct TranscodeSession {
     pub state: TranscodeState,
     /// Broadcasts state transitions so waiters can react immediately.
     pub state_tx: Arc<watch::Sender<TranscodeState>>,
+    /// The newest segment the current ffmpeg run has opened, as ffmpeg
+    /// reports it. ffmpeg opens a segment only after closing the one before,
+    /// so every segment below it is complete. `None` until the run opens one.
+    pub segment_tx: Arc<watch::Sender<Option<u32>>>,
     pub created_at: Instant,
     pub video_codec: crate::playback::codec::CodecTarget,
     pub audio_codec: crate::playback::codec::CodecTarget,
@@ -316,6 +320,7 @@ impl TranscodeSession {
             input_url,
             state: TranscodeState::Starting,
             state_tx: Arc::new(state_tx),
+            segment_tx: Arc::new(watch::channel(None).0),
             created_at: Instant::now(),
             video_codec,
             audio_codec,
