@@ -1624,12 +1624,15 @@ pub async fn items_flat(
     let client = session
         .device
         .jellyfin_client();
+    let mut is_series_library = false;
     if let Some(parent_id) = q
         .parent_id
         .clone()
     {
         let resolved = MediaResolveService::resolve_item(parent_id, &state.ctx).await?;
         if let Some(ref parent) = resolved {
+            is_series_library =
+                parent.collection_media_kind == Some(db::CollectionMediaKind::Series);
             if parent.id != parent_id {
                 q.parent_id = Some(parent.id);
             }
@@ -1681,7 +1684,15 @@ pub async fn items_flat(
     if q.sort_by
         .is_none()
     {
-        q.sort_by = Some(vec![api::ItemSortBy::DateCreated]);
+        let use_last_content_added = is_series_library
+            || q.include_item_types
+                .as_deref()
+                .is_some_and(|types| types.contains(&api::MediaType::Series));
+        q.sort_by = Some(vec![if use_last_content_added {
+            api::ItemSortBy::DateLastContentAdded
+        } else {
+            api::ItemSortBy::DateCreated
+        }]);
         q.sort_order = Some(vec![api::SortOrder::Descending]);
     }
     let items = get_items(state.clone(), &user, &session.device, q, false)
@@ -9246,6 +9257,153 @@ mod tests {
                 "{} must never be listed as latest: {ids:?}",
                 other.kind
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn items_latest_tv_orders_series_by_latest_episode_added() {
+        let (server, guard, token) = authenticated_server().await;
+        let auth_hdr = auth_header_with_token(&token);
+        let db = &guard
+            .0
+            .db;
+        let now = Utc::now().naive_utc();
+
+        let mut tv_lib = db::Media {
+            title: "TV Shows".to_string(),
+            kind: db::MediaKind::Collection,
+            collection_kind: Some(db::CollectionKind::Manual),
+            collection_media_kind: Some(db::CollectionMediaKind::Series),
+            created_at: now - chrono::Duration::days(30),
+            updated_at: now - chrono::Duration::days(30),
+            ..Default::default()
+        };
+        tv_lib
+            .save(db)
+            .await
+            .unwrap();
+
+        let mut series_old =
+            insert_media(db, "Old Show", db::MediaKind::Series, "tt8100101").await;
+        series_old.created_at = now - chrono::Duration::days(10);
+        series_old.updated_at = now - chrono::Duration::days(10);
+        series_old
+            .save(db)
+            .await
+            .unwrap();
+
+        let mut series_new =
+            insert_media(db, "New Show", db::MediaKind::Series, "tt8100102").await;
+        series_new.created_at = now - chrono::Duration::days(5);
+        series_new.updated_at = now - chrono::Duration::days(5);
+        series_new
+            .save(db)
+            .await
+            .unwrap();
+
+        let mut series_empty =
+            insert_media(db, "Empty Show", db::MediaKind::Series, "tt8100103").await;
+        series_empty.created_at = now - chrono::Duration::days(3);
+        series_empty.updated_at = now - chrono::Duration::days(3);
+        series_empty
+            .save(db)
+            .await
+            .unwrap();
+
+        db::MediaRelation::add_collection_items(
+            db,
+            &tv_lib.id,
+            &[series_old.id, series_new.id, series_empty.id],
+        )
+        .await
+        .unwrap();
+
+        let mut season = db::Media {
+            title: "Season 1".to_string(),
+            kind: db::MediaKind::Season,
+            parent_id: Some(series_old.id),
+            grandparent_id: Some(series_old.id),
+            idx: Some(1),
+            created_at: now - chrono::Duration::days(10),
+            updated_at: now - chrono::Duration::days(10),
+            ..Default::default()
+        };
+        season
+            .save(db)
+            .await
+            .unwrap();
+
+        let mut episode = db::Media {
+            title: "Episode 1".to_string(),
+            kind: db::MediaKind::Episode,
+            parent_id: Some(season.id),
+            grandparent_id: Some(series_old.id),
+            idx: Some(1),
+            parent_idx: Some(1),
+            released_at: Some(now - chrono::Duration::days(1)),
+            created_at: now + chrono::Duration::hours(1),
+            updated_at: now + chrono::Duration::hours(1),
+            ..Default::default()
+        };
+        episode
+            .save(db)
+            .await
+            .unwrap();
+
+        let expected = vec![
+            series_old
+                .id
+                .simple()
+                .to_string(),
+            series_empty
+                .id
+                .simple()
+                .to_string(),
+            series_new
+                .id
+                .simple()
+                .to_string(),
+        ];
+
+        for query in [
+            vec![
+                (
+                    "parentId",
+                    tv_lib
+                        .id
+                        .simple()
+                        .to_string(),
+                ),
+                ("limit", "20".to_string()),
+            ],
+            vec![
+                ("includeItemTypes", "Series".to_string()),
+                ("limit", "20".to_string()),
+            ],
+        ] {
+            let resp = server
+                .get("/items/latest")
+                .add_header(
+                    http::header::AUTHORIZATION,
+                    HeaderValue::from_str(&auth_hdr).unwrap(),
+                )
+                .add_query_params(&query)
+                .await;
+            resp.assert_status_ok();
+            let body: serde_json::Value = resp.json();
+            let items = body
+                .as_array()
+                .or_else(|| body["Items"].as_array())
+                .expect("items array");
+            let ids: Vec<String> = items
+                .iter()
+                .filter_map(|i| {
+                    i["Id"]
+                        .as_str()
+                        .map(ToString::to_string)
+                })
+                .collect();
+            assert_eq!(ids, expected, "unexpected order for query {query:?}");
         }
     }
 
