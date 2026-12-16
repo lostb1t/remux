@@ -29,6 +29,7 @@ pub mod sdks {
 mod addons;
 mod analytics;
 pub mod api;
+pub mod cli;
 mod common;
 pub mod jellyfin_client;
 pub use common::stable_media_uuid;
