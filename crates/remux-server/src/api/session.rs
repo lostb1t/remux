@@ -413,6 +413,23 @@ pub async fn report_playback_progress(
             )
             .await
             .context_internal("failed to update progress")?;
+        // Near the end of an episode, the next one is warmed up so autoplay
+        // starts warm (`WarmPlayback`).
+        if let (Some(item_id), Some(position_ticks)) = (item_id, data.position_ticks) {
+            super::playback::warm_next_episode(
+                state
+                    .ctx
+                    .clone(),
+                session
+                    .user
+                    .clone(),
+                session
+                    .device
+                    .clone(),
+                item_id,
+                position_ticks,
+            );
+        }
         if let Some(before) = before.as_ref() {
             crate::services::StreamService::remember_track_choice(
                 &state.ctx,

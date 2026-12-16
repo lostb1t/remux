@@ -1526,6 +1526,318 @@ async fn download_source(
     Ok(source)
 }
 
+/// How much of the opening a warm-up demuxes: segment 0 and a little more.
+const WARM_PREROLL: std::time::Duration = std::time::Duration::from_secs(12);
+/// A swarm that cannot deliver the opening in this long is left to Play.
+const WARM_PREROLL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
+/// How long a page-open warm-up keeps its torrent connected to peers after
+/// probing, so a Play pressed a little later still finds it live.
+pub(crate) const WARM_HOLD: std::time::Duration = std::time::Duration::from_secs(90);
+/// How close to the end of an episode the next one is warmed: before the
+/// credits, where clients offer the next episode.
+const WARM_NEXT_BEFORE_END: std::time::Duration =
+    std::time::Duration::from_secs(5 * 60);
+/// How long past the current episode's end the next one's torrent is kept,
+/// for a viewer who sits through the credits or pauses there.
+const WARM_NEXT_GRACE: std::time::Duration = std::time::Duration::from_secs(3 * 60);
+
+/// Probes, in the background, the release Play would pick for this user on
+/// this device, ranked with the device's last profile. The PlaybackInfo that
+/// follows a detail page then finds the probe cached and the torrent already
+/// connected to peers, instead of resolving and probing on the Play press.
+/// One warm-up per item and user every two minutes, two at most at once.
+pub(crate) fn warm_playback(
+    ctx: crate::AppContext,
+    user: db::User,
+    device: auth::Device,
+    item_id: Uuid,
+    hold: std::time::Duration,
+) {
+    static RUNNING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    let key = format!("warm-playback:{item_id}:{}", user.id);
+    if ctx
+        .store
+        .get::<()>(key.as_str())
+        .is_some()
+    {
+        return;
+    }
+    let Ok(permit) = RUNNING.try_acquire() else {
+        debug!(%item_id, "playback warm-up skipped, two already running");
+        return;
+    };
+    ctx.store
+        .save(key, (), std::time::Duration::from_secs(120));
+    tokio::spawn(async move {
+        let started = std::time::Instant::now();
+        let source = warm_source(&ctx, &user, &device, item_id).await;
+        drop(permit);
+        let source = match source {
+            Ok(Some(source)) => source,
+            Ok(None) => {
+                debug!(%item_id, "playback warm-up found no source");
+                return;
+            }
+            Err(error) => {
+                debug!(%item_id, "playback warm-up failed: {error:#}");
+                return;
+            }
+        };
+        info!(
+            %item_id,
+            source = %source.id,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "playback warmed"
+        );
+        let Some(crate::stream::StreamDescriptor::Torrent { info_hash, .. }) = source
+            .stream_info
+            .as_ref()
+            .map(|si| &si.descriptor)
+        else {
+            return;
+        };
+        let Some(torrent) = ctx
+            .torrent
+            .read()
+            .await
+            .clone()
+        else {
+            return;
+        };
+        let _lease = torrent
+            .acquire(info_hash)
+            .await;
+        // A cached probe never touched the torrent. Demux the opening seconds
+        // through the stream proxy, copying to nowhere, so the torrent
+        // fetches what segment 0 will read first before Play, whatever the
+        // container's layout: a Matroska header and first cluster, an MP4
+        // index at the end of the file.
+        let input = source
+            .stream_info
+            .as_ref()
+            .filter(|si| si.is_p2p())
+            .map(|si| {
+                si.descriptor
+                    .server_input(
+                        source.id,
+                        ctx.config
+                            .port,
+                    )
+            });
+        if let Some(input) = input {
+            let preroll_secs = WARM_PREROLL
+                .as_secs()
+                .to_string();
+            let preroll = tokio::process::Command::new(crate::tools::ffmpeg())
+                .args([
+                    "-nostdin",
+                    "-v",
+                    "error",
+                    "-analyzeduration",
+                    "1000000",
+                    "-probesize",
+                    "1000000",
+                    "-i",
+                    &input,
+                    "-map",
+                    "0:v:0?",
+                    "-map",
+                    "0:a:0?",
+                    "-t",
+                    &preroll_secs,
+                    "-c",
+                    "copy",
+                    "-f",
+                    "null",
+                    "-",
+                ])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .kill_on_drop(true)
+                .status();
+            let started = std::time::Instant::now();
+            match tokio::time::timeout(WARM_PREROLL_DEADLINE, preroll).await {
+                Ok(Ok(status)) => debug!(
+                    %item_id,
+                    ok = status.success(),
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "warm-up pre-rolled the opening"
+                ),
+                Ok(Err(error)) => {
+                    debug!(%item_id, "warm-up pre-roll failed to start: {error}")
+                }
+                Err(_) => debug!(%item_id, "warm-up pre-roll timed out"),
+            }
+        }
+        tokio::time::sleep(hold).await;
+    });
+}
+
+/// The episode after `episode` in its series, in season and episode order;
+/// specials (season 0) are neither followed nor warmed, as in Next Up.
+async fn next_episode(db: &sqlx::SqlitePool, episode: &db::Media) -> Option<db::Media> {
+    let series = episode.grandparent_id?;
+    let season = episode
+        .parent_idx
+        .filter(|s| *s > 0)?;
+    let index = episode.idx?;
+    sqlx::query_as::<_, db::Media>(
+        "SELECT * FROM media WHERE grandparent_id = ? AND kind = 'episode' \
+         AND parent_idx > 0 AND idx IS NOT NULL \
+         AND (parent_idx > ? OR (parent_idx = ? AND idx > ?)) \
+         ORDER BY parent_idx ASC, idx ASC LIMIT 1",
+    )
+    .bind(series)
+    .bind(season)
+    .bind(season)
+    .bind(index)
+    .fetch_optional(db)
+    .await
+    .ok()
+    .flatten()
+}
+
+/// How long before the end `position_ticks` is, if the next episode should
+/// be warmed now: inside [`WARM_NEXT_BEFORE_END`] of a known runtime.
+fn time_left_to_warm(
+    runtime_secs: Option<i64>,
+    position_ticks: i64,
+) -> Option<std::time::Duration> {
+    let runtime = u64::try_from(runtime_secs?)
+        .ok()
+        .filter(|r| *r > 0)?;
+    let position = u64::try_from(position_ticks / 10_000_000).ok()?;
+    let left = std::time::Duration::from_secs(runtime.saturating_sub(position));
+    (left <= WARM_NEXT_BEFORE_END).then_some(left)
+}
+
+/// Called with each progress report: near the end of an episode, warms the
+/// next one ([`warm_playback`]), so the client's autoplay, or the viewer's
+/// next-episode press, starts warm. Its torrent is held until a little past
+/// the end of the current one. Checked at most every 30 s per item and user,
+/// and warmed once.
+pub(crate) fn warm_next_episode(
+    ctx: crate::AppContext,
+    user: db::User,
+    device: auth::Device,
+    item_id: Uuid,
+    position_ticks: i64,
+) {
+    let check = format!("warm-next-check:{item_id}:{}", user.id);
+    if ctx
+        .store
+        .get::<()>(check.as_str())
+        .is_some()
+    {
+        return;
+    }
+    ctx.store
+        .save(check.as_str(), (), std::time::Duration::from_secs(30));
+    tokio::spawn(async move {
+        if !db::Settings::get_config_or_default(&ctx.db)
+            .await
+            .warm_playback
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let Ok(Some(episode)) = db::Media::get_by_id(&ctx.db, &item_id).await else {
+            return;
+        };
+        if episode.kind != db::MediaKind::Episode {
+            return;
+        }
+        let Some(left) = time_left_to_warm(episode.runtime, position_ticks) else {
+            return;
+        };
+        let Some(next) = next_episode(&ctx.db, &episode).await else {
+            return;
+        };
+        // Once per episode: the warm-up holds the torrent past its end.
+        ctx.store
+            .save(check, (), left + WARM_NEXT_GRACE);
+        debug!(%item_id, next = %next.id, left_secs = left.as_secs(), "warming the next episode");
+        warm_playback(ctx, user, device, next.id, left + WARM_NEXT_GRACE);
+    });
+}
+
+/// The release PlaybackInfo would probe first for this device, probed.
+async fn warm_source(
+    ctx: &crate::AppContext,
+    user: &db::User,
+    device: &auth::Device,
+    id: Uuid,
+) -> anyhow::Result<Option<db::Media>> {
+    let Some(media) = MediaResolveService::resolve_item(id, ctx).await? else {
+        return Ok(None);
+    };
+    let probe_cfg = db::Settings::get_config_or_default(&ctx.db).await;
+    let encoding_cfg = db::Settings::get_encoding_config(&ctx.db)
+        .await
+        .unwrap_or_default();
+    let item_language = media
+        .inherited_original_language(&ctx.db)
+        .await
+        .ok()
+        .flatten();
+    let selection = SourceSelection::load(
+        ctx,
+        user,
+        id,
+        item_language,
+        &probe_cfg,
+        encoding_cfg
+            .subtitle_mode
+            .unwrap_or_default(),
+        PlaybackPermissions::for_user(&encoding_cfg, Some(user)),
+    )
+    .await;
+    let mut service = selection.service(ctx, id, None);
+    // The profile the device sent with its last PlaybackInfo: the ranking
+    // PlaybackInfo falls back to when a request carries none.
+    let profile = crate::jellyfin_client::merge_device_profile_subtitles(
+        device,
+        device.parsed_device_profile(),
+    );
+    let max_bitrate = profile
+        .as_ref()
+        .and_then(|p| {
+            [
+                p.max_streaming_bitrate,
+                p.max_static_bitrate
+                    .filter(|b| *b > 0),
+            ]
+            .into_iter()
+            .flatten()
+            .min()
+        });
+    let ranking = selection.ranking(
+        profile.as_ref(),
+        device.is_4k_capable == Some(true),
+        None,
+        max_bitrate,
+    );
+    let prefs = selection.prefs(None, None);
+    service
+        .load(media, ranking, prefs)
+        .await?;
+    // Only a torrent is warmed. A debrid or other HTTP release would be
+    // resolved on a page view: for an uncached one that can add it to the
+    // debrid account, all for a title nobody may play.
+    if !service
+        .candidate()
+        .stream_info
+        .as_ref()
+        .is_some_and(|si| si.is_p2p())
+    {
+        return Ok(None);
+    }
+    service
+        .probe_first(ranking, prefs)
+        .await
+}
+
 /// What a source continues from: the add-on's binge group and the torrent
 /// it is a file of, where known.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -2626,6 +2938,79 @@ mod tests {
     use http::{StatusCode, header::HeaderValue};
     use remux_sdks::remux::VideoContainer;
     use serde_json::json;
+
+    #[test]
+    fn the_next_episode_is_warmed_in_the_last_minutes() {
+        let mins = |m: i64| m * 60 * 10_000_000;
+        // 45 min episode: not at 30 min, at 41 min with 4 min left.
+        assert_eq!(super::time_left_to_warm(Some(45 * 60), mins(30)), None);
+        assert_eq!(
+            super::time_left_to_warm(Some(45 * 60), mins(41)),
+            Some(std::time::Duration::from_secs(4 * 60))
+        );
+        // Past the listed runtime still counts as the end.
+        assert_eq!(
+            super::time_left_to_warm(Some(45 * 60), mins(50)),
+            Some(std::time::Duration::ZERO)
+        );
+        // No runtime, no guess.
+        assert_eq!(super::time_left_to_warm(None, mins(41)), None);
+        assert_eq!(super::time_left_to_warm(Some(0), mins(41)), None);
+    }
+
+    #[tokio::test]
+    async fn the_next_episode_follows_season_order_and_skips_specials() {
+        let (_server, guard, _token) = authenticated_server().await;
+        let db = &guard
+            .0
+            .db;
+        let mut series = db::Media {
+            title: "Binge Show".into(),
+            kind: db::MediaKind::Series,
+            ..Default::default()
+        };
+        series
+            .save(db)
+            .await
+            .unwrap();
+        let mut episodes = std::collections::HashMap::new();
+        for (season, idx) in [(0, 1), (1, 1), (1, 2), (2, 1)] {
+            let mut episode = db::Media {
+                title: format!("S{season}E{idx}"),
+                kind: db::MediaKind::Episode,
+                parent_id: Some(series.id),
+                grandparent_id: Some(series.id),
+                parent_idx: Some(season),
+                idx: Some(idx),
+                ..Default::default()
+            };
+            episode
+                .save(db)
+                .await
+                .unwrap();
+            episodes.insert((season, idx), episode);
+        }
+        let next = async |season, idx| {
+            super::next_episode(db, &episodes[&(season, idx)])
+                .await
+                .map(|e| e.title)
+        };
+        assert_eq!(
+            next(1, 1)
+                .await
+                .as_deref(),
+            Some("S1E2")
+        );
+        // Into the next season, past the specials.
+        assert_eq!(
+            next(1, 2)
+                .await
+                .as_deref(),
+            Some("S2E1")
+        );
+        assert_eq!(next(2, 1).await, None);
+        assert_eq!(next(0, 1).await, None);
+    }
 
     use crate::integration_test::{
         assert_api_keys_are_real, auth_header_with_token, authenticated_server,
