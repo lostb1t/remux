@@ -4873,13 +4873,17 @@ mod tests {
     #[tokio::test]
     async fn genre_pages_list_released_titles_by_popularity() {
         let tmdb = httpmock::MockServer::start();
-        // The only test that reads the English TV genre list (the SDK's
-        // HTTP cache is process-wide and keyed on the url).
+        // The SDK's HTTP cache is process-wide and keyed on the url, and
+        // httpmock reuses its servers' ports, so every test that reads the
+        // English TV genre list answers with the same list.
         tmdb.mock(|when, then| {
             when.path("/genre/tv/list");
             then.status(200)
                 .json_body(serde_json::json!({
-                    "genres": [{ "id": 10764, "name": "Reality" }]
+                    "genres": [
+                        { "id": 37, "name": "Western" },
+                        { "id": 10764, "name": "Reality" }
+                    ]
                 }));
         });
         let discover = tmdb.mock(|when, then| {
@@ -4920,7 +4924,7 @@ mod tests {
         assert_eq!(page.total, 41);
 
         assert!(
-            tmdb_genre_page(&db::MediaKind::Series, "Western", 1, ctx)
+            tmdb_genre_page(&db::MediaKind::Series, "Musical", 1, ctx)
                 .await
                 .unwrap()
                 .is_none()
