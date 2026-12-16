@@ -187,7 +187,6 @@ struct ProbeLimits {
     timeout_p2p: u64,
     auto_next: bool,
     max_retries: usize,
-    hedging: crate::playback::probe::ProbeHedging,
 }
 
 impl From<&api::ServerConfiguration> for ProbeLimits {
@@ -205,12 +204,6 @@ impl From<&api::ServerConfiguration> for ProbeLimits {
             max_retries: cfg
                 .max_probe_fallback_streams
                 .unwrap_or(3) as usize,
-            hedging: crate::playback::probe::ProbeHedging::new(
-                cfg.probe_hedge_secs
-                    .unwrap_or(5),
-                cfg.probe_max_parallel
-                    .unwrap_or(3),
-            ),
         }
     }
 }
@@ -1144,7 +1137,7 @@ impl StreamService {
             timeout,
             limits.auto_next,
             limits.max_retries,
-            limits.hedging,
+            crate::playback::probe::ProbeHedging::default(),
             pool,
             restrict_resolution,
             false,
@@ -1197,7 +1190,6 @@ impl StreamService {
             timeout_p2p,
             auto_next,
             max_retries,
-            hedging,
         } = ProbeLimits::from(&probe_cfg);
         let port = self
             .ctx
@@ -1309,7 +1301,7 @@ impl StreamService {
                 timeout_secs,
                 auto_next,
                 max_retries,
-                hedging,
+                crate::playback::probe::ProbeHedging::default(),
                 pool,
                 restrict_resolution,
                 allow_downloading_clip,

@@ -1696,8 +1696,7 @@ fn has_playable_stream(probed: &api::MediaSourceInfo) -> bool {
 
 /// How fallback probes overlap: when the running probes have not answered
 /// within `delay`, the next candidate starts alongside them, up to
-/// `max_inflight` at once. From the server configuration's `ProbeHedgeSecs`
-/// and `ProbeMaxParallel`.
+/// `max_inflight` at once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ProbeHedging {
     pub delay: std::time::Duration,
@@ -1706,22 +1705,11 @@ pub(crate) struct ProbeHedging {
 
 impl ProbeHedging {
     /// One probe at a time, each until it answers or times out.
+    #[cfg(test)]
     pub const SEQUENTIAL: Self = Self {
         delay: std::time::Duration::MAX,
         max_inflight: std::num::NonZeroUsize::MIN,
     };
-
-    /// `hedge_secs <= 0` or `max_parallel <= 1` probes one at a time.
-    pub fn new(hedge_secs: i64, max_parallel: i64) -> Self {
-        match (u64::try_from(hedge_secs), usize::try_from(max_parallel)) {
-            (Ok(secs @ 1..), Ok(n @ 2..)) => Self {
-                delay: std::time::Duration::from_secs(secs),
-                max_inflight: std::num::NonZeroUsize::new(n)
-                    .unwrap_or(std::num::NonZeroUsize::MIN),
-            },
-            _ => Self::SEQUENTIAL,
-        }
-    }
 }
 
 /// When the next hedge may start; a delay too large to add means never.
@@ -1731,9 +1719,15 @@ fn hedge_deadline(delay: std::time::Duration) -> tokio::time::Instant {
         .unwrap_or_else(|| now + std::time::Duration::from_secs(86_400 * 365))
 }
 
+/// A torrent probe that has not answered in 5 s is usually waiting on a slow
+/// or dead swarm; three at once keeps the extra swarms a Play connects to few.
 impl Default for ProbeHedging {
     fn default() -> Self {
-        Self::new(5, 3)
+        Self {
+            delay: std::time::Duration::from_secs(5),
+            max_inflight: std::num::NonZeroUsize::new(3)
+                .unwrap_or(std::num::NonZeroUsize::MIN),
+        }
     }
 }
 
@@ -3576,25 +3570,6 @@ mod probe_tests {
 #[cfg(test)]
 mod timeout_tests {
     use super::*;
-
-    #[test]
-    fn probe_hedging_reads_off_values_as_one_at_a_time() {
-        use std::{num::NonZeroUsize, time::Duration};
-        assert_eq!(
-            ProbeHedging::new(5, 3),
-            ProbeHedging {
-                delay: Duration::from_secs(5),
-                max_inflight: NonZeroUsize::new(3).unwrap(),
-            }
-        );
-        for (secs, parallel) in [(0, 3), (-1, 3), (5, 1), (5, 0), (5, -2)] {
-            assert_eq!(
-                ProbeHedging::new(secs, parallel),
-                ProbeHedging::SEQUENTIAL,
-                "{secs} {parallel}"
-            );
-        }
-    }
 
     #[tokio::test]
     async fn a_sequential_hedge_deadline_does_not_overflow() {
