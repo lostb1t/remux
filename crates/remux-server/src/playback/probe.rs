@@ -1405,6 +1405,15 @@ fn can_fallback_to_stale_probe_cache(cached: &api::MediaSourceInfo) -> bool {
                 .is_some())
 }
 
+/// How long a release a probe fell back to stands in for the one it replaced:
+/// long enough to carry a page-open warm-up over to the Play press, short
+/// enough that a release that was only slow gets probed again soon.
+const PROBE_FALLBACK_TTL: std::time::Duration = std::time::Duration::from_secs(2 * 60);
+
+fn probe_fallback_key(id: &uuid::Uuid) -> String {
+    format!("probe_fallback:{id}")
+}
+
 /// How long a probe of another file than listed is reused before probing
 /// again, in case the resolver now serves the listed file.
 const MISMATCHED_PROBE_TTL: std::time::Duration =
@@ -1478,6 +1487,80 @@ pub(crate) async fn probe_stream(
         }
         return Ok((info, stream.clone(), ProbeOutcome::Cached));
     }
+    // One live probe per stream at a time: a PlaybackInfo arriving while a
+    // page-open warm-up probes the same stream waits for it and takes its
+    // result from the database instead of probing again.
+    static PROBE_LOCKS: crate::keyed_lock::KeyedLock<uuid::Uuid> =
+        crate::keyed_lock::KeyedLock::new();
+    let _probe_guard = PROBE_LOCKS
+        .lock(stream.id)
+        .await;
+    // The caller's row is current (refresh_streams built it); take only the
+    // probe a run that held the lock before us may have stored since.
+    let merged;
+    let stream = if stream
+        .probe_data
+        .as_ref()
+        .is_some_and(|cached| reuses_cached_probe(stream, cached, store))
+    {
+        stream
+    } else if let Some(probe_data) = db::Media::get_by_id(db, &stream.id)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|row| row.probe_data)
+        .filter(|cached| reuses_cached_probe(stream, cached, store))
+    {
+        merged = db::Media {
+            probe_data: Some(probe_data),
+            ..stream.clone()
+        };
+        &merged
+    } else {
+        stream
+    };
+    // A probe of this stream fell back to another release moments ago (this
+    // one was dead or slow): serve that release's probe instead of probing
+    // again, e.g. for the PlaybackInfo after a page-open warm-up. Only a
+    // release this request may fall back to itself.
+    if auto_next_stream
+        && !stream
+            .probe_data
+            .as_ref()
+            .is_some_and(|cached| reuses_cached_probe(stream, cached, store))
+        && let Some(fallback) = store.get::<uuid::Uuid>(probe_fallback_key(&stream.id))
+        && let Some(candidate) = probe_pool
+            .iter()
+            .find(|m| m.id == *fallback)
+        && let Some(probe_data) = db::Media::get_by_id(db, &candidate.id)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|row| row.probe_data)
+        && reuses_cached_probe(candidate, &probe_data, store)
+    {
+        let effective = db::Media {
+            probe_data: Some(probe_data),
+            ..candidate.clone()
+        };
+        let alive = match effective
+            .stream_info
+            .as_ref()
+            .map(|si| &si.descriptor)
+        {
+            Some(d) => {
+                d.is_alive()
+                    .await
+            }
+            None => true,
+        };
+        if alive {
+            debug!(id = %stream.id, fallback = %effective.id, "reusing the release a recent probe fell back to");
+            let mut info = api::MediaSourceInfo::from(effective.clone());
+            apply_video_bitrate_fallback(&mut info.media_streams, info.bitrate);
+            return Ok((info, effective, ProbeOutcome::Cached));
+        }
+    }
     // A reusable probe of another file still beats failing playback.
     let can_fallback_to_stale = stream
         .probe_data
@@ -1546,6 +1629,21 @@ pub(crate) async fn probe_stream(
             "probed file is not the listed release"
         );
         store.save(mismatched_probe_key(effective), (), MISMATCHED_PROBE_TTL);
+    }
+    // Torrents only, as the page-open warm-up: a debrid release is probed
+    // when it is played, as before.
+    if let Ok((_, effective, _)) = &result
+        && effective.id != stream.id
+        && stream
+            .stream_info
+            .as_ref()
+            .is_some_and(|si| si.is_p2p())
+    {
+        store.save(
+            probe_fallback_key(&stream.id),
+            effective.id,
+            PROBE_FALLBACK_TTL,
+        );
     }
     match result {
         Ok((info, effective, true)) => Ok((info, effective, ProbeOutcome::Placeholder)),

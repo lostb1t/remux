@@ -811,6 +811,11 @@ pub struct ServerConfiguration {
     /// Maximum number of alternative streams to try before giving up (default: 3).
     #[default(Some(3_i64))]
     pub max_probe_fallback_streams: Option<i64>,
+    /// Probe the release Play would pick when a movie or episode page opens,
+    /// and keep its torrent connected for a while, so Play starts warm
+    /// (default false).
+    #[default(Some(false))]
+    pub warm_playback_on_item_open: Option<bool>,
     /// Group streams at all (default true). Off ignores every stream group
     /// without touching their own enabled flags.
     #[default(Some(true))]

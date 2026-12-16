@@ -2810,6 +2810,20 @@ pub async fn item_for_user(
             .refresh_streams(&mut media, &state.ctx, Some(user.id))
             .await
             .log_err("failed to refresh sources");
+        if matches!(media.kind, db::MediaKind::Movie | db::MediaKind::Episode)
+            && server_config
+                .warm_playback_on_item_open
+                .unwrap_or(false)
+        {
+            super::playback::warm_playback(
+                state
+                    .ctx
+                    .clone(),
+                user.clone(),
+                device.clone(),
+                media.id,
+            );
+        }
     }
 
     let user_stream_filter = user
