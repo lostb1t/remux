@@ -1294,6 +1294,18 @@ pub trait SegmentAddon: Send + Sync {
         media: &db::Media,
         ctx: &AppContext,
     ) -> Result<MediaSegments>;
+    /// The segments of one release of `media`, the one a client was given to
+    /// play. Addons that mark the title rather than a file (IntroDb's
+    /// timestamps for an episode) answer as for the title.
+    async fn segment_fetch_for_release(
+        &self,
+        media: &db::Media,
+        _release: Uuid,
+        ctx: &AppContext,
+    ) -> Result<MediaSegments> {
+        self.segment_fetch(media, ctx)
+            .await
+    }
 }
 
 #[async_trait]
@@ -4754,6 +4766,22 @@ impl AddonService {
         ctx: &AppContext,
         background: bool,
     ) -> MediaSegments {
+        self.fetch_segments_for(media, None, ctx, background)
+            .await
+    }
+
+    /// The item's segments as `release` marks them, where a client was given
+    /// that release to play: a film's cuts and an episode's releases put the
+    /// intro and credits at different times, so another release's chapters
+    /// would put Skip Credits in the middle of the film. Without a release,
+    /// every addon's answer for the item.
+    pub async fn fetch_segments_for(
+        &self,
+        media: &db::Media,
+        release: Option<Uuid>,
+        ctx: &AppContext,
+        background: bool,
+    ) -> MediaSegments {
         let addons: Vec<(String, Arc<dyn SegmentAddon>)> = self
             .inner
             .load()
@@ -4792,10 +4820,19 @@ impl AddonService {
         let instant = Instant::now();
         let mut merged = MediaSegments::default();
         for (name, addon) in addons {
-            match addon
-                .segment_fetch(media, ctx)
-                .await
-            {
+            let fetched = match release {
+                Some(release) => {
+                    addon
+                        .segment_fetch_for_release(media, release, ctx)
+                        .await
+                }
+                None => {
+                    addon
+                        .segment_fetch(media, ctx)
+                        .await
+                }
+            };
+            match fetched {
                 Ok(segs) if !segs.is_empty() => merged.merge_from(segs),
                 Ok(_) => {}
                 Err(e) => {

@@ -5201,7 +5201,7 @@ fn segments_to_dtos(
 
 #[get("/mediasegments/{id}")]
 pub async fn media_segments(
-    _session: auth::AuthSession,
+    session: auth::AuthSession,
     PlayableItemId { id, requested }: PlayableItemId,
     Query(q): Query<SegmentQuery>,
     State(state): State<crate::AppState>,
@@ -5235,10 +5235,23 @@ pub async fn media_segments(
         )
         .await;
 
+    // The release this device was given for the item (PlaybackInfo's pick, or
+    // the version it chose), so the segments are that file's and not another
+    // cut's.
+    let release = state
+        .ctx
+        .store
+        .get::<Uuid>(crate::store_keys::device_stream(
+            media.id,
+            &session
+                .device
+                .id,
+        ))
+        .map(|id| *id);
     let segs = state
         .ctx
         .addons
-        .fetch_segments(&media, &state.ctx, false)
+        .fetch_segments_for(&media, release, &state.ctx, false)
         .await;
     let dtos = segments_to_dtos(requested, requested, &segs, filter_ref);
 
