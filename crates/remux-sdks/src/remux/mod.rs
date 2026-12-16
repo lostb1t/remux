@@ -811,6 +811,15 @@ pub struct ServerConfiguration {
     /// Maximum number of alternative streams to try before giving up (default: 3).
     #[default(Some(3_i64))]
     pub max_probe_fallback_streams: Option<i64>,
+    /// Seconds a probe may run before the next fallback candidate is probed
+    /// alongside it; the first usable probe wins (default: 5). `0` probes
+    /// candidates one at a time.
+    #[default(Some(5_i64))]
+    pub probe_hedge_secs: Option<i64>,
+    /// Most fallback candidates probed at once (default: 3). `1` probes them
+    /// one at a time.
+    #[default(Some(3_i64))]
+    pub probe_max_parallel: Option<i64>,
     /// Group streams at all (default true). Off ignores every stream group
     /// without touching their own enabled flags.
     #[default(Some(true))]
