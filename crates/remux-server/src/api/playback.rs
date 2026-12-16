@@ -1231,24 +1231,10 @@ async fn items_playbackinfo_inner(
             specific_stream_requested,
             extras.stream_id,
             extras.effective_stream_id,
+            media_sources
+                .get(selected_idx)
+                .map(|source| source.id),
         );
-        // The source's TranscodingUrl and DirectStreamUrl carry its own id (a
-        // stream group's, when the item was asked for), and the HLS and stream
-        // endpoints look the selection up by it. Without this they fall back
-        // to the group's top stream, which may be the one whose probe failed.
-        if let Some(source) = media_sources.get(selected_idx) {
-            state
-                .ctx
-                .store
-                .save(
-                    crate::store_keys::session_selected_stream(
-                        &play_session_id,
-                        source.id,
-                    ),
-                    extras.effective_stream_id,
-                    std::time::Duration::from_secs(24 * 3600),
-                );
-        }
         selection.remember_release(&state.ctx, &extras.effective_release);
     }
     if let Some(prefetch) = source_extras
@@ -4951,7 +4937,7 @@ mod tests {
             stream_filter: None,
             user_id: Some(device.user_id),
         })
-        .save_selected_stream("running", &device.id, false, playing, playing);
+        .save_selected_stream("running", &device.id, false, playing, playing, None);
 
         let ask = async || {
             let resp = server
@@ -7284,15 +7270,18 @@ mod tests {
                 http::header::AUTHORIZATION,
                 HeaderValue::from_str(&auth).unwrap(),
             )
-            // Below the release's bitrate, so the client gets a transcode.
-            .json(&json!({ "MaxStreamingBitrate": 100 }))
+            // A transcode whatever the probe reports about the release.
+            .json(&json!({ "EnableDirectPlay": false, "EnableDirectStream": false }))
             .await;
         resp.assert_status_ok();
         let body: serde_json::Value = resp.json();
         let source = &body["MediaSources"][0];
         let url = source["TranscodingUrl"]
             .as_str()
-            .unwrap_or_else(|| panic!("no TranscodingUrl: {source}"));
+            .or_else(|| source["DirectStreamUrl"].as_str())
+            .unwrap_or_else(|| {
+                panic!("no TranscodingUrl or DirectStreamUrl: {source}")
+            });
         let source_id: uuid::Uuid = url
             .split(['?', '&'])
             .find_map(|kv| kv.strip_prefix("MediaSourceId="))
@@ -7306,27 +7295,33 @@ mod tests {
             .as_str()
             .unwrap();
 
-        let response = server
-            .get(&format!(
-                "/videos/{}/stream?MediaSourceId={}&PlaySessionId={}&Static=true",
-                movie.id, source_id, play_session_id
-            ))
-            .add_header(
-                http::header::AUTHORIZATION,
-                HeaderValue::from_str(&auth).unwrap(),
-            )
-            .await;
-        response.assert_status_ok();
-        assert!(
-            response.as_bytes() == super::NO_STREAMS_VIDEO,
-            "the group's URL must serve the release PlaybackInfo described, got {:?}",
-            String::from_utf8_lossy(
-                &response.as_bytes()[..response
-                    .as_bytes()
-                    .len()
-                    .min(32)]
-            )
-        );
+        // The URL as given, and as Android TV asks on auto-play: with the
+        // item id as MediaSourceId.
+        for (asked, media_source_id) in
+            [("the group id", source_id), ("the item id", movie.id)]
+        {
+            let response = server
+                .get(&format!(
+                    "/videos/{}/stream?MediaSourceId={}&PlaySessionId={}&Static=true",
+                    movie.id, media_source_id, play_session_id
+                ))
+                .add_header(
+                    http::header::AUTHORIZATION,
+                    HeaderValue::from_str(&auth).unwrap(),
+                )
+                .await;
+            response.assert_status_ok();
+            assert!(
+                response.as_bytes() == super::NO_STREAMS_VIDEO,
+                "asked by {asked}, the stream must be the release PlaybackInfo described, got {:?}",
+                String::from_utf8_lossy(
+                    &response.as_bytes()[..response
+                        .as_bytes()
+                        .len()
+                        .min(32)]
+                )
+            );
+        }
     }
 
     /// When the client POSTs an explicit `AudioStreamIndex`, language preference
