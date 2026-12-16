@@ -1213,6 +1213,40 @@ pub trait SearchAddon: Send + Sync {
     ) -> Result<Option<GenrePage>> {
         Ok(None)
     }
+
+    /// Page `page` (from 1) of the `kind` titles first released from `first`
+    /// to `last` (years, both included), as remote stubs like `search`
+    /// returns, the most popular first. `None` when this addon can't list
+    /// titles by year. Only asked when a library's listing of those years runs
+    /// past the library's own titles.
+    async fn years_page(
+        &self,
+        _kind: &db::MediaKind,
+        _first: i32,
+        _last: i32,
+        _page: u32,
+        _ctx: &AppContext,
+    ) -> Result<Option<GenrePage>> {
+        Ok(None)
+    }
+}
+
+/// What a listing's remote titles are: a genre's, by the genre's name as the
+/// library stores it, or those of a run of years (first and last included).
+#[derive(Debug, Clone, PartialEq)]
+pub enum TailOf<'a> {
+    Genre(&'a str),
+    Years(i32, i32),
+}
+
+impl TailOf<'_> {
+    /// The part of the cache key naming what the titles are.
+    fn key(&self) -> String {
+        match self {
+            TailOf::Genre(genre) => format!("genre-tail:{}", genre.to_lowercase()),
+            TailOf::Years(first, last) => format!("years-tail:{first}-{last}"),
+        }
+    }
 }
 
 /// One page of a genre's titles from an addon ([`SearchAddon::genre_page`]).
@@ -3970,6 +4004,20 @@ impl AddonService {
         ctx: &AppContext,
         user_id: Option<Uuid>,
     ) -> GenreTitles {
+        self.tail_titles(kind, &TailOf::Genre(genre), upto, ctx, user_id)
+            .await
+    }
+
+    /// Like [`Self::genre_titles`], for what a listing's remote titles are:
+    /// a genre's or a run of years'.
+    pub async fn tail_titles(
+        &self,
+        kind: &db::MediaKind,
+        of: &TailOf<'_>,
+        upto: usize,
+        ctx: &AppContext,
+        user_id: Option<Uuid>,
+    ) -> GenreTitles {
         let upto = upto.min(MAX_GENRE_TAIL);
         let timeout = db::Settings::get_config_or_default(&ctx.db)
             .await
@@ -3985,11 +4033,11 @@ impl AddonService {
                 continue;
             };
             let key = format!(
-                "genre-tail:{}:{kind}:{}",
+                "{}:{}:{kind}",
+                of.key(),
                 addon
                     .row
-                    .id,
-                genre.to_lowercase()
+                    .id
             );
             let tail = match ctx
                 .store
@@ -4036,10 +4084,20 @@ impl AddonService {
                 let Some(page) = tail.next_page else {
                     break;
                 };
-                let answer = tokio::time::timeout(
-                    timeout,
-                    search.genre_page(kind, genre, page, ctx),
-                )
+                let answer = tokio::time::timeout(timeout, async {
+                    match of {
+                        TailOf::Genre(genre) => {
+                            search
+                                .genre_page(kind, genre, page, ctx)
+                                .await
+                        }
+                        TailOf::Years(first, last) => {
+                            search
+                                .years_page(kind, *first, *last, page, ctx)
+                                .await
+                        }
+                    }
+                })
                 .await;
                 let page_of = match answer {
                     Ok(Ok(Some(page_of))) => page_of,

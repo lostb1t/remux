@@ -276,6 +276,17 @@ impl SearchAddon for TmdbAddon {
     ) -> Result<Option<super::GenrePage>> {
         tmdb_genre_page(kind, genre, page, ctx).await
     }
+
+    async fn years_page(
+        &self,
+        kind: &db::MediaKind,
+        first: i32,
+        last: i32,
+        page: u32,
+        ctx: &AppContext,
+    ) -> Result<Option<super::GenrePage>> {
+        tmdb_years_page(kind, first, last, page, ctx).await
+    }
 }
 
 /// Titles with fewer votes stay out of a genre's remote titles: TMDB files
@@ -326,15 +337,96 @@ async fn tmdb_genre_page(
         include_adult: Some(false),
         ..Default::default()
     };
+    let query = match list_kind {
+        sdks::tmdb::GenreListKind::Movie => sdks::tmdb::DiscoverQuery {
+            primary_release_date_lte: Some(today),
+            ..query
+        },
+        sdks::tmdb::GenreListKind::Tv => sdks::tmdb::DiscoverQuery {
+            first_air_date_lte: Some(today),
+            ..query
+        },
+    };
+    tmdb_discover_stub_page(&client, list_kind, query, page)
+        .await
+        .map(Some)
+}
+
+/// Page `page` of TMDB's non-adult `kind` titles first released from `first`
+/// to `last` (years, both included) and by today, the most popular first,
+/// with as many votes as a genre's remote titles need. `None` for a kind TMDB
+/// doesn't list.
+async fn tmdb_years_page(
+    kind: &db::MediaKind,
+    first: i32,
+    last: i32,
+    page: u32,
+    ctx: &AppContext,
+) -> Result<Option<super::GenrePage>> {
+    let list_kind = match kind {
+        db::MediaKind::Movie => sdks::tmdb::GenreListKind::Movie,
+        db::MediaKind::Series => sdks::tmdb::GenreListKind::Tv,
+        _ => return Ok(None),
+    };
+    let today = chrono::Utc::now().date_naive();
+    let Some(from) = chrono::NaiveDate::from_ymd_opt(first, 1, 1) else {
+        return Ok(None);
+    };
+    let to = chrono::NaiveDate::from_ymd_opt(last, 12, 31)
+        .map_or(today, |end| end.min(today));
+    if from > to {
+        return Ok(None);
+    }
+    let config = crate::db::Settings::get_config(&ctx.db).await?;
+    let client = tmdb_client(
+        config.get_tmdb_key(),
+        &ctx.config
+            .tmdb_base_url,
+    )?;
+    let (from, to) = (
+        from.format("%Y-%m-%d")
+            .to_string(),
+        to.format("%Y-%m-%d")
+            .to_string(),
+    );
+    let query = sdks::tmdb::DiscoverQuery {
+        language: config
+            .preferred_metadata_language
+            .clone(),
+        sort_by: Some("popularity.desc".into()),
+        page: Some(page),
+        vote_count_gte: Some(GENRE_MIN_VOTES),
+        include_adult: Some(false),
+        ..Default::default()
+    };
+    let query = match list_kind {
+        sdks::tmdb::GenreListKind::Movie => sdks::tmdb::DiscoverQuery {
+            primary_release_date_gte: Some(from),
+            primary_release_date_lte: Some(to),
+            ..query
+        },
+        sdks::tmdb::GenreListKind::Tv => sdks::tmdb::DiscoverQuery {
+            first_air_date_gte: Some(from),
+            first_air_date_lte: Some(to),
+            ..query
+        },
+    };
+    tmdb_discover_stub_page(&client, list_kind, query, page)
+        .await
+        .map(Some)
+}
+
+/// One page of a TMDB discover query, as remote stubs.
+async fn tmdb_discover_stub_page(
+    client: &sdks::RestClient<sdks::BearerAuth>,
+    list_kind: sdks::tmdb::GenreListKind,
+    query: sdks::tmdb::DiscoverQuery,
+    page: u32,
+) -> Result<super::GenrePage> {
     let (items, total_pages, total_results) = match list_kind {
         sdks::tmdb::GenreListKind::Movie => {
             let resp = client
-                .execute(sdks::tmdb::DiscoverMovieEndpoint {
-                    query: sdks::tmdb::DiscoverQuery {
-                        primary_release_date_lte: Some(today),
-                        ..query
-                    },
-                })
+                .execute(sdks::tmdb::DiscoverMovieEndpoint { query })
                 .await?;
             let items = resp
                 .results
@@ -345,12 +437,7 @@ async fn tmdb_genre_page(
         }
         sdks::tmdb::GenreListKind::Tv => {
             let resp = client
-                .execute(sdks::tmdb::DiscoverTvEndpoint {
-                    query: sdks::tmdb::DiscoverQuery {
-                        first_air_date_lte: Some(today),
-                        ..query
-                    },
-                })
+                .execute(sdks::tmdb::DiscoverTvEndpoint { query })
                 .await?;
             let items = resp
                 .results
@@ -361,11 +448,11 @@ async fn tmdb_genre_page(
         }
     };
     let last_page = total_pages.min(TMDB_LAST_DISCOVER_PAGE);
-    Ok(Some(super::GenrePage {
+    Ok(super::GenrePage {
         items,
         has_more: page < last_page,
         total: (total_results as usize).min(last_page as usize * TMDB_PAGE_SIZE),
-    }))
+    })
 }
 
 /// TMDB's id for the `kind` genre named `genre`, matched without regard to
@@ -4898,6 +4985,60 @@ mod tests {
     /// A genre page asks TMDB for the genre's released, non-adult titles with
     /// enough votes, most popular first, finding the genre by name whatever
     /// its case; a genre TMDB doesn't have for the kind is no page at all.
+    #[tokio::test]
+    async fn years_pages_list_a_decades_titles_by_popularity() {
+        let tmdb = httpmock::MockServer::start();
+        let discover = tmdb.mock(|when, then| {
+            when.path("/discover/movie")
+                .query_param("primary_release_date.gte", "1920-01-01")
+                .query_param("primary_release_date.lte", "1929-12-31")
+                .query_param("sort_by", "popularity.desc")
+                .query_param("page", "1")
+                .query_param("vote_count.gte", "10")
+                .query_param("include_adult", "false");
+            then.status(200)
+                .json_body(serde_json::json!({
+                    "page": 1,
+                    "total_pages": 2,
+                    "total_results": 27,
+                    "results": [
+                        { "id": 19, "title": "Metropolis", "release_date": "1927-01-10" }
+                    ]
+                }));
+        });
+        let guard = ctx_with_tmdb(&tmdb).await;
+        let ctx = &guard.0;
+
+        let page = tmdb_years_page(&db::MediaKind::Movie, 1920, 1929, 1, ctx)
+            .await
+            .unwrap()
+            .unwrap();
+        discover.assert_hits(1);
+        assert_eq!(page.items[0].title, "Metropolis");
+        assert_eq!(
+            page.items[0]
+                .external_ids
+                .tmdb,
+            Some(19),
+            "a stub, so opening it imports it"
+        );
+        assert!(page.has_more);
+        assert_eq!(page.total, 27);
+        // A decade that hasn't started, and a kind TMDB doesn't list.
+        assert!(
+            tmdb_years_page(&db::MediaKind::Movie, 2990, 2999, 1, ctx)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            tmdb_years_page(&db::MediaKind::Episode, 1920, 1929, 1, ctx)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
     #[tokio::test]
     async fn genre_pages_list_released_titles_by_popularity() {
         let tmdb = httpmock::MockServer::start();

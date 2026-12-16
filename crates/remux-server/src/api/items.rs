@@ -1566,15 +1566,35 @@ struct GenreListing {
     kinds: Vec<db::MediaKind>,
 }
 
-/// A genre as a request names it.
+/// What a listing remote titles can continue is of, as a request names it:
+/// a genre, by id or name, or a run of years (a decade, say), first and last
+/// included.
 #[derive(Debug, PartialEq)]
 enum GenreRef {
     Id(Uuid),
     Name(String),
+    Years(i32, i32),
+}
+
+/// Longest run of years a listing by years is continued for: a decade.
+const MAX_TAIL_YEARS: i64 = 10;
+
+/// The run of years `years` names, when it is one: consecutive years, in any
+/// order, at most [`MAX_TAIL_YEARS`] of them.
+fn year_run(years: &[i64]) -> Option<(i32, i32)> {
+    let mut sorted = years.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let (&first, &last) = (sorted.first()?, sorted.last()?);
+    let consecutive = last - first + 1 == sorted.len() as i64;
+    (consecutive && sorted.len() as i64 <= MAX_TAIL_YEARS)
+        .then(|| Some((i32::try_from(first).ok()?, i32::try_from(last).ok()?)))
+        .flatten()
 }
 
 /// The genre listing `q` asks for, when remote titles can follow the
-/// library's own as they follow a person's: one genre, by id or name, of
+/// library's own as they follow a person's: one genre, by id or name, or one
+/// run of years with no genre (a decade's titles), of
 /// movies or shows, in a whole Movies or Shows `library` (a library holds one
 /// kind, so no kinds asked for means that one) or across the server (no
 /// parent); in an order remote titles listed after the library's don't break
@@ -1593,12 +1613,20 @@ fn genre_listing_query(
         Some([one]) => Ok(Some(one.clone())),
         Some(_) => Err(()),
     };
-    let genre = match (one(&q.genre_ids).ok()?, one(&q.genres).ok()?) {
-        (Some(id), None) => GenreRef::Id(
+    let years = q
+        .years
+        .as_deref()
+        .filter(|y| !y.is_empty());
+    let genre = match (one(&q.genre_ids).ok()?, one(&q.genres).ok()?, years) {
+        (Some(id), None, None) => GenreRef::Id(
             id.parse()
                 .ok()?,
         ),
-        (None, Some(name)) => GenreRef::Name(name),
+        (None, Some(name), None) => GenreRef::Name(name),
+        (None, None, Some(years)) => {
+            let (first, last) = year_run(years)?;
+            GenreRef::Years(first, last)
+        }
         _ => return None,
     };
     let types = q
@@ -1644,6 +1672,7 @@ fn genre_listing_query(
         parent_id: if library.is_some() { None } else { q.parent_id },
         genre_ids: None,
         genres: None,
+        years: None,
         include_item_types: None,
         filters: None,
         sort_by: None,
@@ -1811,6 +1840,7 @@ async fn remote_genre_titles(
         return Default::default();
     }
     let genre = match &listing.genre {
+        GenreRef::Years(..) => String::new(),
         GenreRef::Name(name) => name.clone(),
         GenreRef::Id(id) => match db::Media::get_by_id(
             &state
@@ -1828,13 +1858,17 @@ async fn remote_genre_titles(
     let addons = &state
         .ctx
         .addons;
+    let of = match listing.genre {
+        GenreRef::Years(first, last) => crate::addons::TailOf::Years(first, last),
+        _ => crate::addons::TailOf::Genre(&genre),
+    };
     // An equal share each; a kind that runs out leaves its turns to the
     // others, which then read further.
     let share = upto.div_ceil(kinds.len());
     let mut tails = futures::future::join_all(
         kinds
             .iter()
-            .map(|&kind| addons.genre_titles(kind, &genre, share, &state.ctx, user_id)),
+            .map(|&kind| addons.tail_titles(kind, &of, share, &state.ctx, user_id)),
     )
     .await;
     let short: usize = tails
@@ -1856,7 +1890,7 @@ async fn remote_genre_titles(
                 == share
             {
                 *tail = addons
-                    .genre_titles(kind, &genre, share + short, &state.ctx, user_id)
+                    .tail_titles(kind, &of, share + short, &state.ctx, user_id)
                     .await;
             }
         }
@@ -5762,6 +5796,91 @@ mod tests {
         assert_eq!(page(6, 4, 0), vec![3, 4, 5]);
         let all: Vec<u32> = remote_credits_page(vec![1, 2], 0, None, 4, 4).collect();
         assert_eq!(all, vec![1, 2]);
+    }
+
+    #[test]
+    fn year_run_is_consecutive_years_up_to_a_decade() {
+        use super::year_run;
+        let decade: Vec<i64> = (1920..=1929).collect();
+        assert_eq!(year_run(&decade), Some((1920, 1929)));
+        assert_eq!(
+            year_run(&[1929, 1920, 1921, 1922, 1923, 1924, 1925, 1926, 1927, 1928]),
+            Some((1920, 1929))
+        );
+        assert_eq!(year_run(&[1999]), Some((1999, 1999)));
+        assert_eq!(year_run(&[1990, 1990, 1991]), Some((1990, 1991)));
+        assert_eq!(year_run(&[1990, 1992]), None, "a gap");
+        let two_decades: Vec<i64> = (1920..=1939).collect();
+        assert_eq!(year_run(&two_decades), None, "longer than a decade");
+        assert_eq!(year_run(&[]), None);
+    }
+
+    #[test]
+    fn genre_listing_query_takes_a_decade_without_a_genre() {
+        use super::{GenreListing, GenreRef, genre_listing_query};
+        use crate::{api, db};
+        use remux_sdks::remux::{CollectionFilter, FilterGroup};
+        let library = db::Media {
+            kind: db::MediaKind::Collection,
+            collection_kind: Some(db::CollectionKind::Smart),
+            collection_media_kind: Some(db::CollectionMediaKind::Movie),
+            collection_smart_filter: Some(CollectionFilter {
+                groups: vec![FilterGroup::default()],
+                ..Default::default()
+            }),
+            promoted: true,
+            ..Default::default()
+        };
+        // A client's decade grid: the decade's years, the kind, paging and
+        // the newest added first.
+        let decade = api::GetItemsQuery {
+            years: Some((1920..=1929).collect()),
+            include_item_types: Some(vec![api::MediaType::Movie]),
+            recursive: true,
+            start_index: Some(0),
+            limit: Some(42),
+            enable_total_record_count: Some(true),
+            sort_by: Some(vec![api::ItemSortBy::DateCreated]),
+            sort_order: Some(vec![api::SortOrder::Descending]),
+            ..Default::default()
+        };
+        let twenties = Some(GenreListing {
+            genre: GenreRef::Years(1920, 1929),
+            kinds: vec![db::MediaKind::Movie],
+        });
+        assert_eq!(
+            genre_listing_query(&decade, Some(&library), false),
+            twenties
+        );
+        // Across the server, the kinds asked for.
+        assert_eq!(genre_listing_query(&decade, None, false), twenties);
+        // A decade and a genre together stay library-only, as do years that
+        // aren't one run, and an order the remote titles would break.
+        let with_genre = api::GetItemsQuery {
+            genres: Some(vec!["Horror".into()]),
+            ..decade.clone()
+        };
+        assert_eq!(
+            genre_listing_query(&with_genre, Some(&library), false),
+            None
+        );
+        let gappy = api::GetItemsQuery {
+            years: Some(vec![1920, 1925]),
+            ..decade.clone()
+        };
+        assert_eq!(genre_listing_query(&gappy, Some(&library), false), None);
+        let by_name = api::GetItemsQuery {
+            sort_by: Some(vec![api::ItemSortBy::SortName]),
+            sort_order: Some(vec![api::SortOrder::Ascending]),
+            ..decade.clone()
+        };
+        assert_eq!(genre_listing_query(&by_name, Some(&library), false), None);
+        // No years at all is no listing (and no genre either).
+        let nothing = api::GetItemsQuery {
+            years: Some(vec![]),
+            ..decade.clone()
+        };
+        assert_eq!(genre_listing_query(&nothing, Some(&library), false), None);
     }
 
     #[test]
@@ -12585,6 +12704,141 @@ mod tests {
 
         discover.assert_hits(1);
         discover_tv.assert_hits(1);
+    }
+
+    /// A client's decade grid (a run of years, no genre, newest added first)
+    /// goes on after the library's titles from that decade with TMDB's.
+    #[tokio::test]
+    async fn decade_listing_continues_with_tmdb_titles() {
+        let tmdb = httpmock::MockServer::start_async().await;
+        let discover = tmdb.mock(|when, then| {
+            when.path("/discover/movie")
+                .query_param("primary_release_date.gte", "1920-01-01")
+                .query_param("primary_release_date.lte", "1929-12-31")
+                .query_param("sort_by", "popularity.desc")
+                .query_param("page", "1");
+            then.status(200)
+                .json_body(serde_json::json!({
+                    "page": 1,
+                    "total_pages": 1,
+                    "total_results": 3,
+                    "results": [
+                        { "id": 653, "title": "Nosferatu", "release_date": "1922-03-04" },
+                        { "id": 19, "title": "Metropolis", "release_date": "1927-01-10" },
+                        { "id": 631, "title": "Sunrise", "release_date": "1927-09-23" }
+                    ]
+                }));
+        });
+        let (server, guard) =
+            crate::integration_test::new_test_server_with_config(crate::Config {
+                database_url: Some("sqlite::memory:".into()),
+                torrent_http_port: None,
+                torrent_peer_port: None,
+                disable_dht: true,
+                disable_startup_tasks: true,
+                tmdb_base_url: tmdb.base_url(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let token = server
+            .post("/users/authenticatebyname")
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_static(crate::integration_test::AUTH_HEADER),
+            )
+            .json(&serde_json::json!({ "Username": "test", "Pw": "test" }))
+            .await
+            .json::<serde_json::Value>()["AccessToken"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let auth = HeaderValue::from_str(&auth_header_with_token(&token)).unwrap();
+        let ctx = &guard.0;
+        let now = Utc::now().naive_utc();
+        let released = chrono::NaiveDate::from_ymd_opt(1922, 3, 4)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap();
+        let mut stored = db::Media {
+            id: crate::common::stable_media_uuid(&db::MediaKind::Movie, "tmdb:653"),
+            title: "Nosferatu".into(),
+            kind: db::MediaKind::Movie,
+            external_ids: db::ExternalIds {
+                tmdb: Some(653),
+                ..Default::default()
+            },
+            created_at: now,
+            updated_at: now,
+            released_at: Some(released),
+            digital_released_at: Some(released),
+            ..Default::default()
+        };
+        stored
+            .save(&ctx.db)
+            .await
+            .unwrap();
+        let movies = "a1b2c3d4-0000-4000-8000-000000000001";
+        let user: serde_json::Value = server
+            .get("/users/me")
+            .add_header(http::header::AUTHORIZATION, auth.clone())
+            .await
+            .json();
+        let user_id = user["Id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let decade: String = (1920..=1929)
+            .map(|y: i32| y.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let page = |sort: Option<(&'static str, &'static str)>| {
+            let req = server
+                .get(&format!("/users/{user_id}/items"))
+                .add_header(http::header::AUTHORIZATION, auth.clone())
+                .add_query_param("ParentId", movies)
+                .add_query_param("Recursive", "true")
+                .add_query_param("StartIndex", "0")
+                .add_query_param("Limit", "42")
+                .add_query_param("EnableTotalRecordCount", "true")
+                .add_query_param("IncludeItemTypes", "Movie")
+                .add_query_param("Years", decade.clone());
+            match sort {
+                Some((by, order)) => req
+                    .add_query_param("SortBy", by)
+                    .add_query_param("SortOrder", order),
+                None => req,
+            }
+        };
+        let names = |res: &serde_json::Value| -> Vec<String> {
+            res["Items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|i| {
+                    i["Name"]
+                        .as_str()
+                        .unwrap()
+                        .to_string()
+                })
+                .collect()
+        };
+        let res: serde_json::Value = page(Some(("DateCreated", "Descending")))
+            .await
+            .json();
+        assert_eq!(names(&res), ["Nosferatu", "Metropolis", "Sunrise"], "{res}");
+        assert_eq!(res["TotalRecordCount"], 3);
+        discover.assert_hits(1);
+        // A client's "Default" order sends none, which leaves it to the library.
+        let res: serde_json::Value = page(None)
+            .await
+            .json();
+        assert_eq!(names(&res), ["Nosferatu", "Metropolis", "Sunrise"], "{res}");
+        // A rating order stays the library's: remote titles would break it.
+        let res: serde_json::Value = page(Some(("CommunityRating", "Descending")))
+            .await
+            .json();
+        assert_eq!(res["TotalRecordCount"], 1, "{res}");
     }
 
     /// Dropping POST /items/{id} part-way (the client disconnects or times
