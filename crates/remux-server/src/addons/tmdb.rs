@@ -381,26 +381,54 @@ async fn tmdb_genre_id(
     if let Some(language) = language.filter(|l| !l.starts_with("en")) {
         languages.insert(0, language.to_string());
     }
-    for language in languages {
-        let list = client
-            .execute_arc(
-                sdks::tmdb::GenreListEndpoint { kind, language }
-                    .with_cache(Duration::from_secs(86400)),
-            )
-            .await?;
-        if let Some(found) = list
-            .genres
-            .iter()
-            .find(|g| {
-                g.name
-                    .to_lowercase()
-                    == genre.to_lowercase()
-            })
-        {
-            return Ok(Some(found.id));
+    // Then, for a show, the name TMDB's TV list gives the same genre.
+    let mut names = vec![(genre, languages)];
+    if kind == sdks::tmdb::GenreListKind::Tv {
+        if let Some(alias) = tmdb_tv_genre_alias(genre) {
+            names.push((alias, vec!["en".to_string()]));
+        }
+    }
+    for (name, languages) in names {
+        for language in languages {
+            let list = client
+                .execute_arc(
+                    sdks::tmdb::GenreListEndpoint { kind, language }
+                        .with_cache(Duration::from_secs(86400)),
+                )
+                .await?;
+            if let Some(found) = list
+                .genres
+                .iter()
+                .find(|g| {
+                    g.name
+                        .to_lowercase()
+                        == name.to_lowercase()
+                })
+            {
+                return Ok(Some(found.id));
+            }
         }
     }
     Ok(None)
+}
+
+/// TMDB's English name for a show genre that other sources name apart:
+/// TheTVDB, and TMDB's own movie list, say "Action", "Science Fiction" or
+/// "Children" where TMDB's TV list has "Action & Adventure", "Sci-Fi &
+/// Fantasy" or "Kids". Only the same genre under another name: a show genre
+/// TMDB's TV list doesn't have at all (Thriller, Horror, Anime) has none.
+fn tmdb_tv_genre_alias(genre: &str) -> Option<&'static str> {
+    match genre
+        .to_lowercase()
+        .as_str()
+    {
+        "action" | "adventure" => Some("Action & Adventure"),
+        "science fiction" | "sci-fi" | "fantasy" => Some("Sci-Fi & Fantasy"),
+        "war" | "politics" => Some("War & Politics"),
+        "children" => Some("Kids"),
+        "talk show" => Some("Talk"),
+        _ => None,
+    }
 }
 
 /// A credit's title, keyed by the id its stub gets.
@@ -4882,7 +4910,8 @@ mod tests {
                 .json_body(serde_json::json!({
                     "genres": [
                         { "id": 37, "name": "Western" },
-                        { "id": 10764, "name": "Reality" }
+                        { "id": 10764, "name": "Reality" },
+                        { "id": 10765, "name": "Sci-Fi & Fantasy" }
                     ]
                 }));
         });
@@ -4925,6 +4954,34 @@ mod tests {
 
         assert!(
             tmdb_genre_page(&db::MediaKind::Series, "Musical", 1, ctx)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        // TheTVDB's name for a genre TMDB's TV list pairs with another.
+        let science_fiction = tmdb.mock(|when, then| {
+            when.path("/discover/tv")
+                .query_param("with_genres", "10765")
+                .query_param("page", "1");
+            then.status(200)
+                .json_body(serde_json::json!({
+                    "page": 1,
+                    "total_pages": 1,
+                    "total_results": 1,
+                    "results": [
+                        { "id": 2001, "name": "Severance", "first_air_date": "2022-02-18" }
+                    ]
+                }));
+        });
+        let page = tmdb_genre_page(&db::MediaKind::Series, "Science Fiction", 1, ctx)
+            .await
+            .unwrap()
+            .unwrap();
+        science_fiction.assert_hits(1);
+        assert_eq!(page.items[0].title, "Severance");
+        // A genre TMDB's TV list has under no name: no page, as before.
+        assert!(
+            tmdb_genre_page(&db::MediaKind::Series, "Thriller", 1, ctx)
                 .await
                 .unwrap()
                 .is_none()

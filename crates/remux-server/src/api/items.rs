@@ -12379,7 +12379,8 @@ mod tests {
                 .json_body(serde_json::json!({
                     "genres": [
                         { "id": 37, "name": "Western" },
-                        { "id": 10764, "name": "Reality" }
+                        { "id": 10764, "name": "Reality" },
+                        { "id": 10765, "name": "Sci-Fi & Fantasy" }
                     ]
                 }));
         });
