@@ -49,6 +49,12 @@ impl Task for CleanTranscodeFolderTask {
                 .file_name()
                 .to_string_lossy()
                 .into_owned();
+            // The download spool cache is not a transcode session: removing
+            // it would delete every completed download and unlink the file an
+            // in-flight spool is still writing.
+            if name == crate::api::playback::DOWNLOAD_SPOOL_DIR {
+                continue;
+            }
             if !active.contains(&name) {
                 // Kill any orphaned ffmpeg process before removing the dir.
                 #[cfg(unix)]
