@@ -4315,8 +4315,17 @@ fn match_probe_version<'a>(
     // Torrent: match by info_hash + file_idx. Covers both raw Torrent descriptors and
     // debrid Http streams where the hash comes from AIOStreams streamData.
     if let Some((hash, hash_file_idx)) = si.torrent_identity() {
+        // RemuxDB can tie a hash to a probe of another file (a client that
+        // failed over to another release reported it under this hash). Its
+        // tracks then map to the wrong input streams, so a version whose size
+        // the listing cannot explain is never this release.
+        let versions: Vec<&remuxdb::MediaInfo> = versions
+            .iter()
+            .filter(|v| !crate::stream::sizes_disagree(si.size, v.size))
+            .collect();
         if let Some(v) = versions
             .iter()
+            .copied()
             .find(|v| {
                 v.sources
                     .iter()
@@ -4335,6 +4344,7 @@ fn match_probe_version<'a>(
         // Sizes from scrapers are often rounded; another release never matches.
         let same_release: Vec<&remuxdb::MediaInfo> = versions
             .iter()
+            .copied()
             .filter(|v| {
                 v.sources
                     .iter()
@@ -8636,6 +8646,30 @@ mod tests {
         };
         let found = match_probe_version(&versions, &stream).unwrap();
         assert_eq!(found.sources[0].torrent_file_idx, Some(4));
+    }
+
+    // The Odyssey (2026): RemuxDB tied hash 43a8f04c, file 0 (45 270 005 987 B,
+    // four Russian dubs then English) to a 45 767 690 727 B probe with five, so
+    // ffmpeg was told to map `0:a:5`, which does not exist.
+    #[test]
+    fn probe_version_rejects_same_hash_with_another_files_size() {
+        let versions = vec![probe_version(
+            "aaa",
+            0,
+            "Movie.2026.1080p.Remux.mkv",
+            45_767_690_727,
+        )];
+        let stream = sized(
+            torrent_stream("aaa", "Movie.2026.1080p.Remux.mkv", 0),
+            45_270_005_987,
+        );
+        assert!(match_probe_version(&versions, &stream).is_none());
+        // Listing rounding (three significant digits) still matches.
+        let rounded = sized(
+            torrent_stream("aaa", "Movie.2026.1080p.Remux.mkv", 0),
+            45_800_000_000,
+        );
+        assert!(match_probe_version(&versions, &rounded).is_some());
     }
 
     #[test]
