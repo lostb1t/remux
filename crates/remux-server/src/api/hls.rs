@@ -1696,6 +1696,79 @@ async fn wait_for_file_ready(
     matches!(tokio::fs::metadata(path).await, Ok(m) if m.len() > 0)
 }
 
+/// Whether ffmpeg reports segment `idx` done: it has opened a later one,
+/// which it does only after closing this one, or the run has ended.
+fn segment_complete(opened: Option<u32>, idx: u32, state: &TranscodeState) -> bool {
+    opened.is_some_and(|newest| newest > idx)
+        || !matches!(state, TranscodeState::Starting | TranscodeState::Running)
+}
+
+/// Holds a segment request until the segment can be served: at once when
+/// ffmpeg reports it done ([`segment_complete`]), woken by ffmpeg's own
+/// report rather than a poll, or else once its size has held for two polls,
+/// as [`wait_for_file_ready`] does. ffmpeg closes a segment only when it
+/// reads the next keyframe, which over a stalling torrent can come seconds
+/// after the segment's last bytes are written; the size check serves those
+/// sooner. Without the report, a segment ffmpeg had long finished still
+/// waited out the two polls.
+async fn wait_for_segment(
+    path: &std::path::Path,
+    idx: u32,
+    segment_rx: &mut tokio::sync::watch::Receiver<Option<u32>>,
+    state_rx: &mut tokio::sync::watch::Receiver<TranscodeState>,
+    timeout: std::time::Duration,
+) -> bool {
+    const POLL: std::time::Duration = std::time::Duration::from_millis(250);
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut last_size: Option<u64> = None;
+    let mut stable = 0u32;
+    let mut next_poll = tokio::time::Instant::now() + POLL;
+    let mut events = true;
+    loop {
+        if events {
+            let opened = *segment_rx.borrow_and_update();
+            let state = state_rx
+                .borrow_and_update()
+                .clone();
+            if segment_complete(opened, idx, &state) {
+                break;
+            }
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        if now >= next_poll {
+            next_poll = now + POLL;
+            match tokio::fs::metadata(path).await {
+                Ok(meta) if meta.len() > 0 => {
+                    if Some(meta.len()) == last_size {
+                        stable += 1;
+                        if stable >= 2 {
+                            return true;
+                        }
+                    } else {
+                        stable = 0;
+                    }
+                    last_size = Some(meta.len());
+                }
+                _ => {
+                    last_size = None;
+                    stable = 0;
+                }
+            }
+            continue;
+        }
+        let wake = next_poll.min(deadline);
+        tokio::select! {
+            r = segment_rx.changed(), if events => events &= r.is_ok(),
+            r = state_rx.changed(), if events => events &= r.is_ok(),
+            _ = tokio::time::sleep_until(wake) => {}
+        }
+    }
+    matches!(tokio::fs::metadata(path).await, Ok(m) if m.len() > 0)
+}
+
 /// How long to hold a segment request while ffmpeg finishes writing it.
 ///
 /// ffmpeg writes a segment in well under a second, so a few seconds covers
@@ -2090,10 +2163,34 @@ async fn hls_segment_inner(
         }
         None => false,
     };
-    if session.is_some()
-        && !wait_for_file_ready(&segment_path, segment_wait(is_live)).await
-    {
-        // fall through to the not-found error below
+    if let Some(session) = &session {
+        match requested_idx {
+            Some(idx) => {
+                let (mut segment_rx, mut state_rx) = {
+                    let s = session
+                        .read()
+                        .await;
+                    (
+                        s.segment_tx
+                            .subscribe(),
+                        s.state_tx
+                            .subscribe(),
+                    )
+                };
+                wait_for_segment(
+                    &segment_path,
+                    idx,
+                    &mut segment_rx,
+                    &mut state_rx,
+                    segment_wait(is_live),
+                )
+                .await;
+            }
+            None => {
+                wait_for_file_ready(&segment_path, segment_wait(is_live)).await;
+            }
+        }
+        // a segment still missing falls through to the not-found error below
     }
 
     if !segment_path.exists() {
@@ -2134,6 +2231,151 @@ mod tests {
     use super::SegmentContainer::{Fmp4, Ts};
     use crate::playback::codec::CodecTarget;
     use remux_sdks::remux::VideoContainer;
+
+    /// ffmpeg reports a segment done once it has moved past it or stopped.
+    #[test]
+    fn a_segment_is_complete_once_ffmpeg_moved_on_or_stopped() {
+        use crate::playback::session::TranscodeState::*;
+        assert!(!super::segment_complete(None, 3, &Running));
+        assert!(!super::segment_complete(Some(3), 3, &Running));
+        assert!(!super::segment_complete(Some(3), 3, &Starting));
+        assert!(super::segment_complete(Some(4), 3, &Running));
+        assert!(super::segment_complete(Some(1195), 3, &Running));
+        assert!(super::segment_complete(Some(3), 3, &Complete));
+        assert!(super::segment_complete(None, 3, &Error("x".into())));
+    }
+
+    #[tokio::test]
+    async fn segment_wait_serves_on_ffmpegs_report_or_a_settled_size() {
+        use crate::playback::session::TranscodeState;
+        let dir = tempfile::tempdir().unwrap();
+        let seg = dir
+            .path()
+            .join("segment_00003.ts");
+        std::fs::write(&seg, b"partial").unwrap();
+        let (segment_tx, mut segment_rx) = tokio::sync::watch::channel(Some(3));
+        let (_state_tx, mut state_rx) =
+            tokio::sync::watch::channel(TranscodeState::Running);
+
+        // Not reported done: served once its size held for two polls.
+        let t = std::time::Instant::now();
+        assert!(
+            super::wait_for_segment(
+                &seg,
+                3,
+                &mut segment_rx,
+                &mut state_rx,
+                std::time::Duration::from_secs(5),
+            )
+            .await
+        );
+        let waited = t.elapsed();
+        assert!(
+            waited >= std::time::Duration::from_millis(500),
+            "{waited:?}"
+        );
+        assert!(waited < std::time::Duration::from_millis(900), "{waited:?}");
+
+        // Still growing: held until it stops.
+        let grow = seg.clone();
+        let writer = tokio::spawn(async move {
+            for _ in 0..6 {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                let mut f = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&grow)
+                    .unwrap();
+                std::io::Write::write_all(&mut f, b"more").unwrap();
+            }
+        });
+        let t = std::time::Instant::now();
+        assert!(
+            super::wait_for_segment(
+                &seg,
+                3,
+                &mut segment_rx,
+                &mut state_rx,
+                std::time::Duration::from_secs(5),
+            )
+            .await
+        );
+        assert!(t.elapsed() >= std::time::Duration::from_millis(600));
+        writer
+            .await
+            .unwrap();
+
+        // ffmpeg opens segment 4: served on that report, not after a delay.
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            segment_tx.send_replace(Some(4));
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        });
+        let t = std::time::Instant::now();
+        assert!(
+            super::wait_for_segment(
+                &seg,
+                3,
+                &mut segment_rx,
+                &mut state_rx,
+                std::time::Duration::from_secs(5),
+            )
+            .await
+        );
+        let waited = t.elapsed();
+        assert!(waited >= std::time::Duration::from_millis(100));
+        assert!(waited < std::time::Duration::from_millis(150), "{waited:?}");
+    }
+
+    #[tokio::test]
+    async fn segment_wait_wakes_when_the_run_ends() {
+        use crate::playback::session::TranscodeState;
+        let dir = tempfile::tempdir().unwrap();
+        let seg = dir
+            .path()
+            .join("segment_00009.ts");
+        std::fs::write(&seg, b"last").unwrap();
+        let (_segment_tx, mut segment_rx) = tokio::sync::watch::channel(Some(9));
+        let (state_tx, mut state_rx) =
+            tokio::sync::watch::channel(TranscodeState::Running);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let _ = state_tx.send(TranscodeState::Complete);
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        });
+        let t = std::time::Instant::now();
+        assert!(
+            super::wait_for_segment(
+                &seg,
+                9,
+                &mut segment_rx,
+                &mut state_rx,
+                std::time::Duration::from_secs(5),
+            )
+            .await
+        );
+        assert!(t.elapsed() < std::time::Duration::from_millis(150));
+    }
+
+    /// A run that ended without writing the segment is not found, at once.
+    #[tokio::test]
+    async fn segment_wait_does_not_serve_a_missing_file() {
+        use crate::playback::session::TranscodeState;
+        let dir = tempfile::tempdir().unwrap();
+        let (_segment_tx, mut segment_rx) = tokio::sync::watch::channel(None);
+        let (_state_tx, mut state_rx) =
+            tokio::sync::watch::channel(TranscodeState::Error("x".into()));
+        assert!(
+            !super::wait_for_segment(
+                &dir.path()
+                    .join("segment_00001.ts"),
+                1,
+                &mut segment_rx,
+                &mut state_rx,
+                std::time::Duration::from_secs(5),
+            )
+            .await
+        );
+    }
 
     /// A recorded title starts ffmpeg on its first segment request, and moves
     /// it only when the client jumps outside what the current run has buffered.
