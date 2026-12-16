@@ -1556,8 +1556,10 @@ mod tests {
     #[tokio::test]
     async fn admin_session_returns_403_for_non_admin_and_401_for_unauthenticated() {
         use crate::integration_test::{auth_header_with_token, authenticated_server};
-        use http::StatusCode;
-        use http::header::{AUTHORIZATION, HeaderValue};
+        use http::{
+            StatusCode,
+            header::{AUTHORIZATION, HeaderValue},
+        };
         use serde_json::json;
 
         let (server, _guard, admin_token) = authenticated_server().await;

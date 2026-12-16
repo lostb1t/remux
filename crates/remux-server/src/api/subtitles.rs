@@ -4076,10 +4076,10 @@ mod tests {
 
     #[tokio::test]
     async fn external_subtitle_failover_serves_backup_when_primary_returns_404() {
-        use crate::addons::{
-            AddonCapabilities, AddonRuntime, SubtitleAddon, SubtitleQuery,
+        use crate::{
+            addons::{AddonCapabilities, AddonRuntime, SubtitleAddon, SubtitleQuery},
+            integration_test::{auth_header_with_token, authenticated_server},
         };
-        use crate::integration_test::{auth_header_with_token, authenticated_server};
 
         let mock = httpmock::MockServer::start_async().await;
         mock.mock_async(|when, then| {
