@@ -572,6 +572,13 @@ pub async fn get_items(
         parent
     };
 
+    // A genre in a whole Movies or Shows library continues past the library
+    // with remote titles, like a person's page. Decided on the client's own
+    // query, before a library default sort replaces "no preference".
+    let genre_listing = parent
+        .as_ref()
+        .and_then(|p| genre_listing_query(&q, p));
+
     // Apply the collection's default sort override when the client sends no sort
     // preference or its built-in default sort (treated as "no preference").
     if let Some(ref p) = parent {
@@ -1279,6 +1286,61 @@ pub async fn get_items(
             )
             .await?;
 
+            // A genre listing: after the library's titles, the genre's other
+            // titles as remote items, as a person's page lists theirs.
+            if let Some(listing) = &genre_listing {
+                let want_total = q
+                    .enable_total_record_count
+                    .unwrap_or(true);
+                let local_on_page = result
+                    .records
+                    .len();
+                let start = q
+                    .start_index
+                    .unwrap_or(0) as usize;
+                let limit = q
+                    .limit
+                    .map(|l| l as usize);
+                // Without a total, only a short page shows the library ran out.
+                let local_total = if want_total {
+                    Some(result.total_count)
+                } else if limit.is_none_or(|l| local_on_page < l) {
+                    Some(start + local_on_page)
+                } else {
+                    None
+                };
+                if let (Some(local_total), Some(limit)) = (local_total, limit) {
+                    let upto = (start + limit).saturating_sub(local_total);
+                    // With a total asked for, the first remote page is read
+                    // before the listing reaches it, so the total counts the
+                    // remote part from the first page on.
+                    let upto = if want_total { upto.max(1) } else { upto };
+                    if upto > 0 {
+                        let remote = remote_genre_titles(
+                            &state,
+                            &session,
+                            &server_config,
+                            listing,
+                            upto,
+                        )
+                        .await;
+                        result.total_count += remote.total;
+                        let page: Vec<db::Media> = remote_credits_page(
+                            remote.items,
+                            start,
+                            Some(limit),
+                            local_total,
+                            local_on_page,
+                        )
+                        .collect();
+                        crate::addons::stash_remote_stubs(&state.ctx, &page);
+                        result
+                            .records
+                            .extend(page);
+                    }
+                }
+            }
+
             if lists_upcoming {
                 let now = chrono::Utc::now().naive_utc();
                 for media in &mut result.records {
@@ -1472,19 +1534,35 @@ fn person_filmography_query(q: &api::GetItemsQuery) -> Option<Uuid> {
         person_ids: None,
         include_item_types: None,
         exclude_item_types: None,
+        sort_by: None,
+        sort_order: None,
+        ..q.clone()
+    };
+    if !only_paging_and_display_left(&rest) {
+        return None;
+    }
+    person_id
+        .parse()
+        .ok()
+}
+
+/// Whether `rest`, a query with the parameters a remote listing answers
+/// taken out, sets nothing but the user, paging and display options. Any
+/// other parameter is a filter remote titles can't answer, so this is an
+/// allow-list: a filter added later is never answered by mistake.
+fn only_paging_and_display_left(rest: &api::GetItemsQuery) -> bool {
+    let rest = api::GetItemsQuery {
         user_id: None,
         recursive: false,
         start_index: None,
         limit: None,
-        sort_by: None,
-        sort_order: None,
         fields: None,
         enable_images: None,
         image_type_limit: None,
         enable_image_types: None,
         enable_user_data: None,
         enable_total_record_count: None,
-        ..q.clone()
+        ..rest.clone()
     };
     // What is set, leaving out empty lists (`Genres=`, serialized as "").
     let set = |q: &api::GetItemsQuery| match serde_json::to_value(q) {
@@ -1502,17 +1580,203 @@ fn person_filmography_query(q: &api::GetItemsQuery) -> Option<Uuid> {
         _ => None,
     };
     // `promoted` and `strict_item_filters` are internal and not serialized.
-    let plain = rest
-        .promoted
+    rest.promoted
         .is_none()
         && !rest.strict_item_filters
-        && set(&rest).is_some_and(|r| Some(r) == set(&api::GetItemsQuery::default()));
-    if !plain {
+        && set(&rest).is_some_and(|r| Some(r) == set(&api::GetItemsQuery::default()))
+}
+
+/// A library's genre listing that remote titles can continue: the genre and
+/// the kind of title the library holds.
+#[derive(Debug, PartialEq)]
+struct GenreListing {
+    genre: GenreRef,
+    kind: db::MediaKind,
+}
+
+/// A genre as a request names it.
+#[derive(Debug, PartialEq)]
+enum GenreRef {
+    Id(Uuid),
+    Name(String),
+}
+
+/// The genre listing `q` asks `library` for, when remote titles can follow
+/// the library's own: one genre (by id or name) in a whole Movies or Shows
+/// library, in an order titles after the library's don't break
+/// ([`keeps_order_for_remote_titles`]), at most the unplayed filter (a
+/// played title is always stored), and otherwise only the library's kind,
+/// paging and display options. Like a person's page, anything else is
+/// answered from the library alone.
+fn genre_listing_query(
+    q: &api::GetItemsQuery,
+    library: &db::Media,
+) -> Option<GenreListing> {
+    let kind = whole_library_kind(library)?;
+    let one = |list: &Option<Vec<String>>| match list.as_deref() {
+        None | Some([]) => Ok(None),
+        Some([one]) => Ok(Some(one.clone())),
+        Some(_) => Err(()),
+    };
+    let genre = match (one(&q.genre_ids).ok()?, one(&q.genres).ok()?) {
+        (Some(id), None) => GenreRef::Id(
+            id.parse()
+                .ok()?,
+        ),
+        (None, Some(name)) => GenreRef::Name(name),
+        _ => return None,
+    };
+    let library_type: api::MediaType = kind
+        .clone()
+        .into();
+    let types_ok = q
+        .include_item_types
+        .as_deref()
+        .is_none_or(|t| t.is_empty() || t == [library_type]);
+    let filters_ok = q
+        .filters
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .all(|f| *f == api::ItemFilter::IsUnplayed);
+    if !(keeps_order_for_remote_titles(q) && types_ok && filters_ok) {
         return None;
     }
-    person_id
-        .parse()
-        .ok()
+    let rest = api::GetItemsQuery {
+        parent_id: None,
+        genre_ids: None,
+        genres: None,
+        include_item_types: None,
+        filters: None,
+        sort_by: None,
+        sort_order: None,
+        ..q.clone()
+    };
+    only_paging_and_display_left(&rest).then_some(GenreListing { genre, kind })
+}
+
+/// Whether `q`'s order still holds with remote titles listed after the
+/// library's, most popular first: no order, the newest added first (remote
+/// titles were never added), or the most popular first. A name, date or
+/// rating order would be broken where the library's titles end.
+fn keeps_order_for_remote_titles(q: &api::GetItemsQuery) -> bool {
+    let descending = q
+        .sort_order
+        .as_deref()
+        .and_then(|o| o.first())
+        .is_none_or(|o| *o == api::SortOrder::Descending);
+    match q
+        .sort_by
+        .as_deref()
+        .and_then(|s| s.first())
+    {
+        None => true,
+        Some(
+            api::ItemSortBy::DateCreated
+            | api::ItemSortBy::PopularityAllTime
+            | api::ItemSortBy::PopularityDay
+            | api::ItemSortBy::PopularityWeek
+            | api::ItemSortBy::PopularityMonth,
+        ) => descending,
+        Some(_) => false,
+    }
+}
+
+/// The kind of title `library` holds when it is a whole Movies or Shows
+/// library: a promoted smart collection of movies or series whose rules
+/// leave nothing out.
+fn whole_library_kind(library: &db::Media) -> Option<db::MediaKind> {
+    let unfiltered = library
+        .parse_smart_filter()
+        .is_none_or(|f| {
+            f.groups
+                .iter()
+                .all(|g| {
+                    g.rules
+                        .is_empty()
+                })
+        });
+    if library.kind != db::MediaKind::Collection
+        || !library.promoted
+        || library.collection_kind != Some(db::CollectionKind::Smart)
+        || !unfiltered
+    {
+        return None;
+    }
+    match library.collection_media_kind {
+        Some(db::CollectionMediaKind::Movie) => Some(db::MediaKind::Movie),
+        Some(db::CollectionMediaKind::Series) => Some(db::MediaKind::Series),
+        _ => None,
+    }
+}
+
+/// The genre's titles that aren't stored, from the start of the remote part
+/// as far as `upto`, when the user and server allow remote search for the
+/// library's kind and the user sees everything: remote stubs can't be
+/// checked against a parental rating or tag rule.
+async fn remote_genre_titles(
+    state: &AppState,
+    session: &auth::AuthSession,
+    cfg: &api::ServerConfiguration,
+    listing: &GenreListing,
+    upto: usize,
+) -> crate::addons::GenreTitles {
+    let unrestricted = session
+        .user
+        .policy
+        .as_ref()
+        .is_none_or(|p| {
+            p.enable_remote_search
+                && p.max_parental_rating
+                    .is_none()
+                && p.blocked_tags
+                    .is_empty()
+                && p.allowed_tags
+                    .is_empty()
+                && p.filter_rules
+                    .as_ref()
+                    .is_none_or(|f| {
+                        f.groups
+                            .iter()
+                            .flat_map(|g| {
+                                g.rules
+                                    .iter()
+                            })
+                            .all(|r| r.is_collection_visibility())
+                    })
+        });
+    if !unrestricted || !is_remote_enabled(cfg, &listing.kind) {
+        return Default::default();
+    }
+    let genre = match &listing.genre {
+        GenreRef::Name(name) => name.clone(),
+        GenreRef::Id(id) => match db::Media::get_by_id(
+            &state
+                .ctx
+                .db,
+            id,
+        )
+        .await
+        {
+            Ok(Some(genre)) if genre.kind == db::MediaKind::Genre => genre.title,
+            _ => return Default::default(),
+        },
+    };
+    state
+        .ctx
+        .addons
+        .genre_titles(
+            &listing.kind,
+            &genre,
+            upto,
+            &state.ctx,
+            Some(
+                session
+                    .user
+                    .id,
+            ),
+        )
+        .await
 }
 
 /// The person's credited titles that aren't stored, of the kinds `q` asks
@@ -5378,6 +5642,203 @@ mod tests {
         assert_eq!(page(6, 4, 0), vec![3, 4, 5]);
         let all: Vec<u32> = remote_credits_page(vec![1, 2], 0, None, 4, 4).collect();
         assert_eq!(all, vec![1, 2]);
+    }
+
+    #[test]
+    fn genre_listing_query_is_one_genre_in_a_whole_library() {
+        use super::{GenreListing, GenreRef, genre_listing_query};
+        use crate::{api, db};
+        use remux_sdks::remux::{CollectionFilter, FilterGroup, FilterRule};
+        let library = db::Media {
+            kind: db::MediaKind::Collection,
+            collection_kind: Some(db::CollectionKind::Smart),
+            collection_media_kind: Some(db::CollectionMediaKind::Series),
+            collection_smart_filter: Some(CollectionFilter {
+                groups: vec![FilterGroup::default()],
+                ..Default::default()
+            }),
+            promoted: true,
+            ..Default::default()
+        };
+        let genre = uuid::Uuid::new_v4();
+        // A genre grid as a client opens it: kinds, paging, display options
+        // and its default sort.
+        let listing = api::GetItemsQuery {
+            user_id: Some(uuid::Uuid::new_v4()),
+            parent_id: Some(library.id),
+            genre_ids: Some(vec![genre.to_string()]),
+            include_item_types: Some(vec![api::MediaType::Series]),
+            recursive: true,
+            start_index: Some(42),
+            limit: Some(42),
+            fields: Some(vec![api::ItemFields::Overview]),
+            enable_total_record_count: Some(true),
+            sort_by: Some(vec![
+                api::ItemSortBy::DateCreated,
+                api::ItemSortBy::SortName,
+            ]),
+            sort_order: Some(vec![api::SortOrder::Descending]),
+            ..Default::default()
+        };
+        let reality = Some(GenreListing {
+            genre: GenreRef::Id(genre),
+            kind: db::MediaKind::Series,
+        });
+        assert_eq!(genre_listing_query(&listing, &library), reality);
+        // Unwatched keeps it: a played title is always stored.
+        let unplayed = api::GetItemsQuery {
+            filters: Some(vec![api::ItemFilter::IsUnplayed]),
+            ..listing.clone()
+        };
+        assert_eq!(genre_listing_query(&unplayed, &library), reality);
+        let by_name = api::GetItemsQuery {
+            genre_ids: None,
+            genres: Some(vec!["Reality".into()]),
+            include_item_types: None,
+            ..listing.clone()
+        };
+        assert_eq!(
+            genre_listing_query(&by_name, &library),
+            Some(GenreListing {
+                genre: GenreRef::Name("Reality".into()),
+                kind: db::MediaKind::Series,
+            })
+        );
+        // The most popular first, or no order, keep it too.
+        for order in [
+            Some(vec![api::ItemSortBy::PopularityWeek]),
+            Some(vec![]),
+            None,
+        ] {
+            let sorted = api::GetItemsQuery {
+                sort_by: order,
+                ..listing.clone()
+            };
+            assert_eq!(
+                genre_listing_query(&sorted, &library),
+                reality,
+                "{sorted:?}"
+            );
+        }
+        // A name, date or rating order would be broken where the library's
+        // titles end, and so would the oldest added first.
+        for order in [
+            (api::ItemSortBy::SortName, api::SortOrder::Ascending),
+            (api::ItemSortBy::PremiereDate, api::SortOrder::Descending),
+            (api::ItemSortBy::CommunityRating, api::SortOrder::Descending),
+            (api::ItemSortBy::DateCreated, api::SortOrder::Ascending),
+        ] {
+            let sorted = api::GetItemsQuery {
+                sort_by: Some(vec![order.0]),
+                sort_order: Some(vec![order.1]),
+                ..listing.clone()
+            };
+            assert_eq!(genre_listing_query(&sorted, &library), None, "{sorted:?}");
+        }
+        for narrowed in [
+            api::GetItemsQuery {
+                filters: Some(vec![api::ItemFilter::IsPlayed]),
+                ..listing.clone()
+            },
+            api::GetItemsQuery {
+                filters: Some(vec![
+                    api::ItemFilter::IsUnplayed,
+                    api::ItemFilter::IsFavorite,
+                ]),
+                ..listing.clone()
+            },
+            api::GetItemsQuery {
+                years: Some(vec![1990]),
+                ..listing.clone()
+            },
+            api::GetItemsQuery {
+                genre_ids: Some(vec![
+                    genre.to_string(),
+                    uuid::Uuid::new_v4().to_string(),
+                ]),
+                ..listing.clone()
+            },
+            api::GetItemsQuery {
+                genres: Some(vec!["Reality".into()]),
+                ..listing.clone()
+            },
+            api::GetItemsQuery {
+                genre_ids: Some(vec!["not-an-id".into()]),
+                ..listing.clone()
+            },
+            api::GetItemsQuery {
+                genre_ids: None,
+                ..listing.clone()
+            },
+            api::GetItemsQuery {
+                include_item_types: Some(vec![api::MediaType::Movie]),
+                ..listing.clone()
+            },
+            api::GetItemsQuery {
+                include_item_types: Some(vec![
+                    api::MediaType::Series,
+                    api::MediaType::Episode,
+                ]),
+                ..listing.clone()
+            },
+            api::GetItemsQuery {
+                tags: Some(vec!["kids".into()]),
+                ..listing.clone()
+            },
+            api::GetItemsQuery {
+                official_ratings: Some(vec!["PG".into()]),
+                ..listing.clone()
+            },
+            api::GetItemsQuery {
+                search_term: Some("x".into()),
+                ..listing.clone()
+            },
+            api::GetItemsQuery {
+                name_starts_with_or_greater: Some("M".into()),
+                ..listing.clone()
+            },
+            api::GetItemsQuery {
+                is_watchlist: Some(true),
+                ..listing.clone()
+            },
+            api::GetItemsQuery {
+                person_ids: Some(vec![uuid::Uuid::new_v4().to_string()]),
+                ..listing.clone()
+            },
+        ] {
+            assert_eq!(
+                genre_listing_query(&narrowed, &library),
+                None,
+                "{narrowed:?}"
+            );
+        }
+        // Only a whole Movies or Shows library.
+        for other in [
+            db::Media {
+                collection_smart_filter: Some(CollectionFilter {
+                    groups: vec![FilterGroup {
+                        rules: vec![FilterRule::Upcoming { value: true }],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                ..library.clone()
+            },
+            db::Media {
+                promoted: false,
+                ..library.clone()
+            },
+            db::Media {
+                collection_kind: Some(db::CollectionKind::Manual),
+                ..library.clone()
+            },
+            db::Media {
+                collection_media_kind: Some(db::CollectionMediaKind::Music),
+                ..library.clone()
+            },
+        ] {
+            assert_eq!(genre_listing_query(&listing, &other), None, "{other:?}");
+        }
     }
 
     #[test]
@@ -11619,6 +12080,189 @@ mod tests {
             );
         }
         assert_eq!(names, ["Spirited Away", "Pulp Fiction", "Forrest Gump"]);
+    }
+
+    /// A genre in a whole library goes on past the library's titles with
+    /// TMDB's other titles in the genre, a page at a time: stored titles are
+    /// left out of the remote part, the listed stubs are held so they open,
+    /// an unplayed filter keeps the remote part, and an order the client
+    /// chose answers from the library alone. TMDB is read once for all of it.
+    #[tokio::test]
+    async fn genre_listing_continues_with_tmdb_titles() {
+        let tmdb = httpmock::MockServer::start_async().await;
+        // The only test that reads the English movie genre list (the SDK's
+        // HTTP cache is process-wide and keyed on the url).
+        tmdb.mock(|when, then| {
+            when.path("/genre/movie/list");
+            then.status(200)
+                .json_body(serde_json::json!({
+                    "genres": [{ "id": 37, "name": "Western" }]
+                }));
+        });
+        let discover = tmdb.mock(|when, then| {
+            when.path("/discover/movie")
+                .query_param("with_genres", "37")
+                .query_param("sort_by", "popularity.desc")
+                .query_param("page", "1");
+            then.status(200)
+                .json_body(serde_json::json!({
+                    "page": 1,
+                    "total_pages": 1,
+                    "total_results": 3,
+                    "results": [
+                        { "id": 100, "title": "Stored Western", "release_date": "1990-01-01" },
+                        { "id": 101, "title": "Unforgiven", "release_date": "1992-08-07" },
+                        { "id": 102, "title": "Tombstone", "release_date": "1993-12-24" }
+                    ]
+                }));
+        });
+        let (server, guard) =
+            crate::integration_test::new_test_server_with_config(crate::Config {
+                database_url: Some("sqlite::memory:".into()),
+                torrent_http_port: None,
+                torrent_peer_port: None,
+                disable_dht: true,
+                disable_startup_tasks: true,
+                tmdb_base_url: tmdb.base_url(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let token = server
+            .post("/users/authenticatebyname")
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_static(crate::integration_test::AUTH_HEADER),
+            )
+            .json(&serde_json::json!({ "Username": "test", "Pw": "test" }))
+            .await
+            .json::<serde_json::Value>()["AccessToken"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let auth = HeaderValue::from_str(&auth_header_with_token(&token)).unwrap();
+        let ctx = &guard.0;
+        let now = Utc::now().naive_utc();
+        let mut stored = db::Media {
+            id: crate::common::stable_media_uuid(&db::MediaKind::Movie, "tmdb:100"),
+            title: "Stored Western".into(),
+            kind: db::MediaKind::Movie,
+            external_ids: db::ExternalIds {
+                tmdb: Some(100),
+                ..Default::default()
+            },
+            created_at: now,
+            updated_at: now,
+            released_at: Some(now - chrono::Duration::days(365)),
+            // Out at home, so the library lists it (`FilterByDigitalReleaseDate`).
+            digital_released_at: Some(now - chrono::Duration::days(300)),
+            ..Default::default()
+        };
+        stored
+            .save(&ctx.db)
+            .await
+            .unwrap();
+        add_genre(&ctx.db, stored.id, "Western").await;
+        let genre_id = db::build_genre_relations_from_names(
+            stored.id,
+            &["Western".to_string()],
+            db::MediaKind::Genre,
+        )[0]
+        .1
+        .id;
+        // The seeded Movies library.
+        let movies = "a1b2c3d4-0000-4000-8000-000000000001";
+        let held = |tmdb: &str| {
+            ctx.store
+                .get::<db::Media>(
+                    crate::common::stable_media_uuid(&db::MediaKind::Movie, tmdb)
+                        .to_string(),
+                )
+                .is_some()
+        };
+        let user: serde_json::Value = server
+            .get("/users/me")
+            .add_header(http::header::AUTHORIZATION, auth.clone())
+            .await
+            .json();
+        let user_id = user["Id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        // A genre grid as a tvOS client opens it, with its default "date
+        // added" order and the fields its cards show.
+        let page = |start: u32| {
+            server
+                .get("/items")
+                .add_header(http::header::AUTHORIZATION, auth.clone())
+                .add_query_param("userId", &user_id)
+                .add_query_param("ParentId", movies)
+                .add_query_param("Recursive", "true")
+                .add_query_param("StartIndex", start.to_string())
+                .add_query_param("Limit", "2")
+                .add_query_param(
+                    "Fields",
+                    "PrimaryImageAspectRatio,Overview,Genres,ProductionYear,PremiereDate,\
+                     RunTimeTicks,CommunityRating,OfficialRating,ChildCount,Tags",
+                )
+                .add_query_param("EnableTotalRecordCount", "true")
+                .add_query_param("IncludeItemTypes", "Movie")
+                .add_query_param("GenreIds", genre_id.to_string())
+                .add_query_param("SortBy", "DateCreated,SortName")
+                .add_query_param("SortOrder", "Descending")
+        };
+        let names = |body: &serde_json::Value| -> Vec<String> {
+            body["Items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|i| {
+                    i["Name"]
+                        .as_str()
+                        .unwrap()
+                        .to_string()
+                })
+                .collect()
+        };
+
+        let first: serde_json::Value = page(0)
+            .await
+            .json();
+        assert_eq!(names(&first), vec!["Stored Western", "Unforgiven"]);
+        assert_eq!(first["TotalRecordCount"], 3);
+        assert!(held("tmdb:101"));
+        assert!(!held("tmdb:102"), "not on this page");
+
+        let second: serde_json::Value = page(2)
+            .await
+            .json();
+        assert_eq!(names(&second), vec!["Tombstone"]);
+        assert_eq!(second["TotalRecordCount"], 3);
+        assert!(held("tmdb:102"));
+
+        let unplayed: serde_json::Value = page(0)
+            .add_query_param("Filters", "IsUnplayed")
+            .await
+            .json();
+        assert_eq!(names(&unplayed), vec!["Stored Western", "Unforgiven"]);
+        assert_eq!(unplayed["TotalRecordCount"], 3);
+
+        let by_rating: serde_json::Value = server
+            .get("/items")
+            .add_header(http::header::AUTHORIZATION, auth.clone())
+            .add_query_param("ParentId", movies)
+            .add_query_param("Recursive", "true")
+            .add_query_param("Limit", "2")
+            .add_query_param("EnableTotalRecordCount", "true")
+            .add_query_param("GenreIds", genre_id.to_string())
+            .add_query_param("SortBy", "CommunityRating")
+            .add_query_param("SortOrder", "Descending")
+            .await
+            .json();
+        assert_eq!(names(&by_rating), vec!["Stored Western"]);
+        assert_eq!(by_rating["TotalRecordCount"], 1);
+
+        discover.assert_hits(1);
     }
 
     /// Dropping POST /items/{id} part-way (the client disconnects or times

@@ -1199,6 +1199,81 @@ pub trait SearchAddon: Send + Sync {
     ) -> Result<(Vec<db::Media>, std::collections::HashMap<Uuid, String>)> {
         Ok(Default::default())
     }
+
+    /// Page `page` (from 1) of the `kind` titles in `genre`, a genre's name as
+    /// the library stores it, as remote stubs like `search` returns, the most
+    /// popular first. `None` when this addon can't list that genre. Only asked
+    /// when a library's genre listing runs past the library's own titles.
+    async fn genre_page(
+        &self,
+        _kind: &db::MediaKind,
+        _genre: &str,
+        _page: u32,
+        _ctx: &AppContext,
+    ) -> Result<Option<GenrePage>> {
+        Ok(None)
+    }
+}
+
+/// One page of a genre's titles from an addon ([`SearchAddon::genre_page`]).
+pub struct GenrePage {
+    pub items: Vec<db::Media>,
+    /// Whether a later page has more.
+    pub has_more: bool,
+    /// How many titles the addon has in the genre, all pages together.
+    pub total: usize,
+}
+
+/// A genre listing's remote part, as far as one request reads into it
+/// ([`Addons::genre_titles`]).
+#[derive(Default)]
+pub struct GenreTitles {
+    /// The remote part from its start, at least as far as asked where the
+    /// genre has that many.
+    pub items: Vec<db::Media>,
+    /// How many titles the whole remote part is expected to hold: exact once
+    /// the addon has no more pages, its own count less the stored titles left
+    /// out so far until then.
+    pub total: usize,
+}
+
+/// At most this many remote titles follow a library's genre listing, per
+/// genre and kind.
+const MAX_GENRE_TAIL: usize = 1000;
+
+/// One addon's titles in a genre that aren't stored, in the addon's order,
+/// read a page at a time as far as a listing has asked for. Kept for as long
+/// as the stubs it lists are held, so the pages of a listing stay put while
+/// someone scrolls.
+struct GenreTail {
+    items: Vec<db::Media>,
+    next_page: Option<u32>,
+    /// Whether the addon lists this genre at all.
+    listed: bool,
+    /// The addon's count for the whole genre, and how many of those were
+    /// left out as stored so far.
+    addon_total: usize,
+    left_out: usize,
+}
+
+impl GenreTail {
+    fn total(&self) -> usize {
+        if self
+            .next_page
+            .is_none()
+        {
+            self.items
+                .len()
+        } else {
+            self.addon_total
+                .saturating_sub(self.left_out)
+                .max(
+                    self.items
+                        .len(),
+                )
+        }
+        .min(MAX_GENRE_TAIL)
+    }
 }
 
 #[derive(Clone)]
@@ -3875,6 +3950,162 @@ impl AddonService {
             }
         }
         (credits, kept)
+    }
+
+    /// The `kind` titles in `genre` that aren't stored, as remote stubs, from
+    /// the first search addon `user_id` may use that lists the genre: what a
+    /// library's genre listing appends after the library's own titles. Reads
+    /// the addon a page at a time, only as far as `upto` titles, and keeps
+    /// what it read (per addon, kind and genre) so later pages of the listing
+    /// continue where this one stopped. The caller stashes the ones it lists
+    /// (`stash_remote_stubs`), so opening one imports it.
+    ///
+    /// One addon answers for the whole listing: merging several addons'
+    /// lists a page at a time would reorder titles already listed.
+    pub async fn genre_titles(
+        &self,
+        kind: &db::MediaKind,
+        genre: &str,
+        upto: usize,
+        ctx: &AppContext,
+        user_id: Option<Uuid>,
+    ) -> GenreTitles {
+        let upto = upto.min(MAX_GENRE_TAIL);
+        let timeout = db::Settings::get_config_or_default(&ctx.db)
+            .await
+            .addon_fetch_timeout();
+        for addon in self
+            .search_addons(kind, ctx, user_id)
+            .await
+        {
+            let Some(search) = addon
+                .search
+                .as_ref()
+            else {
+                continue;
+            };
+            let key = format!(
+                "genre-tail:{}:{kind}:{}",
+                addon
+                    .row
+                    .id,
+                genre.to_lowercase()
+            );
+            let tail = match ctx
+                .store
+                .get::<tokio::sync::Mutex<GenreTail>>(key.clone())
+            {
+                Some(tail) => tail,
+                None => {
+                    let tail = Arc::new(tokio::sync::Mutex::new(GenreTail {
+                        items: Vec::new(),
+                        next_page: Some(1),
+                        listed: true,
+                        addon_total: 0,
+                        left_out: 0,
+                    }));
+                    ctx.store
+                        .save_arc_with_weight(
+                            key,
+                            tail.clone(),
+                            1,
+                            Duration::from_secs(3600),
+                        );
+                    tail
+                }
+            };
+            let mut tail = tail
+                .lock()
+                .await;
+            // A title imported since it was listed is in the library part now.
+            let listed = upto.min(
+                tail.items
+                    .len(),
+            );
+            let gone = Self::stored_ids(&tail.items[..listed], ctx).await;
+            if !gone.is_empty() {
+                tail.items
+                    .retain(|m| !gone.contains(&m.id));
+                tail.left_out += gone.len();
+            }
+            while tail
+                .items
+                .len()
+                < upto
+            {
+                let Some(page) = tail.next_page else {
+                    break;
+                };
+                let answer = tokio::time::timeout(
+                    timeout,
+                    search.genre_page(kind, genre, page, ctx),
+                )
+                .await;
+                let page_of = match answer {
+                    Ok(Ok(Some(page_of))) => page_of,
+                    Ok(Ok(None)) => {
+                        tail.listed = false;
+                        tail.next_page = None;
+                        break;
+                    }
+                    // Tried again by the next request.
+                    Ok(Err(e)) => {
+                        warn!(addon = %addon.row.name, error = %e, "genre titles error");
+                        break;
+                    }
+                    Err(_) => {
+                        warn!(addon = %addon.row.name, "genre titles timed out");
+                        break;
+                    }
+                };
+                let mut fresh = page_of.items;
+                let read = fresh.len();
+                // Adopted first, so a stored title is found by any of its ids.
+                db::Media::adopt_existing_rows(&ctx.db, &mut fresh).await;
+                let stored = Self::stored_ids(&fresh, ctx).await;
+                let mut seen: std::collections::HashSet<Uuid> = tail
+                    .items
+                    .iter()
+                    .map(|m| m.id)
+                    .collect();
+                fresh.retain(|m| !stored.contains(&m.id) && seen.insert(m.id));
+                tail.left_out += read - fresh.len();
+                tail.addon_total = page_of.total;
+                tail.items
+                    .extend(fresh);
+                tail.next_page = (page_of.has_more && read > 0).then_some(page + 1);
+            }
+            if !tail.listed {
+                continue;
+            }
+            return GenreTitles {
+                items: tail
+                    .items
+                    .iter()
+                    .take(upto)
+                    .cloned()
+                    .collect(),
+                total: tail.total(),
+            };
+        }
+        GenreTitles::default()
+    }
+
+    /// The ids among `items` that are stored rows.
+    async fn stored_ids(
+        items: &[db::Media],
+        ctx: &AppContext,
+    ) -> std::collections::HashSet<Uuid> {
+        let ids: Vec<Uuid> = items
+            .iter()
+            .map(|m| m.id)
+            .collect();
+        db::Media::get_by_ids(&ctx.db, &ids)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|m| m.id)
+            .collect()
     }
 
     #[tracing::instrument(skip_all, fields(title = %media.title, kind = %media.kind))]
