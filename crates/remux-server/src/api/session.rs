@@ -754,11 +754,25 @@ pub struct SessionsQuery {
 }
 
 /// Build the full session list — shared by the HTTP handler and the WS push.
+///
+/// With `include_health`, playing sessions carry `remux.stream_health`: their
+/// sources' hosts and errors, which only administrators should see.
 pub(crate) async fn build_session_list(
     state: &AppState,
     active_within: Option<Duration>,
     device_id: Option<&str>,
+    include_health: bool,
 ) -> anyhow::Result<Vec<api::SessionInfoDto>> {
+    let torrent = if include_health {
+        state
+            .ctx
+            .torrent
+            .read()
+            .await
+            .clone()
+    } else {
+        None
+    };
     let mut devices = auth::Device::get_all(
         &state
             .ctx
@@ -1139,6 +1153,23 @@ pub(crate) async fn build_session_list(
                 _ => None,
             });
 
+        let remux = ps
+            .filter(|_| include_health)
+            .map(|ps| api::SessionInfoRemux {
+                stream_health: Some(crate::stream_health::session_health(
+                    &state
+                        .ctx
+                        .transfers,
+                    crate::stream_health::SessionHealthInput {
+                        session: ps,
+                        source: source_media.as_ref(),
+                        media_bitrate: probe_data.and_then(|p| p.bitrate),
+                        hls: transcode_guard.as_deref(),
+                        torrent: torrent.as_deref(),
+                    },
+                )),
+            });
+
         // Build PlayState from active playback session, always non-null.
         let play_state = Some(
             ps.map(|ps| api::PlayerStateInfo {
@@ -1282,6 +1313,7 @@ pub(crate) async fn build_session_list(
             supports_remote_control,
             is_active: true,
             server_id: crate::common::server_id(),
+            remux,
             ..Default::default()
         });
     }
@@ -1293,7 +1325,7 @@ pub(crate) async fn build_session_list(
 #[get("/sessions")]
 pub async fn get_sessions(
     State(state): State<AppState>,
-    _session: auth::AuthSession,
+    session: auth::AuthSession,
     Query(q): Query<SessionsQuery>,
 ) -> Result<impl IntoResponse> {
     // Unlike Jellyfin (in-memory sessions that vanish on restart), our sessions
@@ -1308,6 +1340,9 @@ pub async fn get_sessions(
         active_within,
         q.device_id
             .as_deref(),
+        session
+            .user
+            .is_admin,
     )
     .await?;
 
@@ -2687,6 +2722,109 @@ mod e2e_tests {
         ctx.sessions
             .stop_all()
             .await;
+    }
+
+    /// A direct-play request's outcome reaches `/Sessions` as the playback's
+    /// stream health, for administrators only: it names the source's errors
+    /// and hosts.
+    #[tokio::test]
+    async fn stream_health_reports_a_failed_source_to_admins_only() {
+        let (server, guard, token) = authenticated_server().await;
+        let ctx = &guard.0;
+        let auth = auth_header_with_token(&token);
+        // Its Local file does not exist, so serving it fails.
+        let item = insert_test_source(ctx)
+            .await
+            .id;
+        server
+            .get(&format!(
+                "/videos/{item}/stream?Static=true&PlaySessionId=ps&MediaSourceId={item}"
+            ))
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth).unwrap(),
+            )
+            .expect_failure()
+            .await
+            .assert_status(StatusCode::NOT_FOUND);
+        let start = json!({
+            "ItemId": item,
+            "MediaSourceId": item.to_string(),
+            "PlaySessionId": "ps",
+            "PlayMethod": "DirectPlay",
+        });
+        report(&server, &auth, "/sessions/playing", start).await;
+
+        let health = device_session(&server, &auth)
+            .await
+            .remux
+            .and_then(|r| r.stream_health)
+            .expect("admins get stream health");
+        assert_eq!(health.media_bitrate, Some(8_000_000));
+        assert_eq!(
+            health
+                .transfers
+                .len(),
+            1
+        );
+        assert!(!health.transfers[0].active);
+        assert!(
+            health
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.starts_with("404")),
+            "{:?}",
+            health.last_error
+        );
+
+        server
+            .post("/users/new")
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth).unwrap(),
+            )
+            .json(&json!({ "Name": "viewer", "Password": "viewer" }))
+            .await
+            .assert_status_ok();
+        let viewer_token = server
+            .post("/users/authenticatebyname")
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_static(
+                    "MediaBrowser Client=\"Test\", Device=\"Viewer\", \
+                     DeviceId=\"viewer-device\", Version=\"1.0\"",
+                ),
+            )
+            .json(&json!({ "Username": "viewer", "Pw": "viewer" }))
+            .await
+            .json::<serde_json::Value>()["AccessToken"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let sessions: serde_json::Value = server
+            .get("/sessions")
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&format!(
+                    "MediaBrowser Client=\"Test\", Device=\"Viewer\", \
+                     DeviceId=\"viewer-device\", Version=\"1.0\", Token=\"{viewer_token}\""
+                ))
+                .unwrap(),
+            )
+            .await
+            .json();
+        let sessions = sessions
+            .as_array()
+            .unwrap();
+        assert!(!sessions.is_empty());
+        assert!(
+            sessions
+                .iter()
+                .all(|s| s
+                    .get("remux")
+                    .is_none()),
+            "{sessions:?}"
+        );
     }
 
     /// A client reporting without PlaySessionId gets a start under a random

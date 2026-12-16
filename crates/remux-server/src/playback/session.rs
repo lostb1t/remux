@@ -274,6 +274,8 @@ pub struct TranscodeSession {
     pub max_height: Option<u32>,
     /// Hardware acceleration type used for this transcode, e.g. "VAAPI", "QSV".
     pub hardware_acceleration_type: Option<String>,
+    /// How fast ffmpeg produces segments, sampled by the buffer monitor.
+    pub encode_progress: Arc<crate::stream_health::EncodeProgress>,
 }
 
 impl TranscodeSession {
@@ -352,6 +354,7 @@ impl TranscodeSession {
             max_width: None,
             max_height: None,
             hardware_acceleration_type,
+            encode_progress: Default::default(),
         }))
     }
 

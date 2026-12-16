@@ -5459,6 +5459,191 @@ pub struct SessionInfoDto {
     pub server_id: String,
     pub user_primary_image_tag: Option<String>,
     pub supported_commands: Vec<String>,
+    /// Remux extensions; only sent to administrators.
+    #[serde(rename = "remux", default, skip_serializing_if = "Option::is_none")]
+    pub remux: Option<SessionInfoRemux>,
+}
+
+/// Remux extensions on [`SessionInfoDto`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SessionInfoRemux {
+    /// How well the playing stream's bytes are flowing, to diagnose
+    /// buffering. `None` when nothing is playing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_health: Option<StreamHealth>,
+}
+
+/// What limits a playing stream, judged from what passes through remux.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    strum_macros::Display,
+    strum_macros::EnumString,
+)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum StreamVerdict {
+    /// Bytes arrive at least as fast as the media plays.
+    Healthy,
+    /// Slower than the media plays, and remux spends most of the time waiting
+    /// on the source (debrid, addon, torrent swarm, remote storage).
+    UpstreamLimited,
+    /// Slower than the media plays while the source keeps up: the client
+    /// reads slowly. Also seen when a client has buffered far ahead.
+    ClientLimited,
+    /// FFmpeg encodes slower than real time and the buffer is running low.
+    TranscoderLimited,
+    /// A read from the source has been waiting for many seconds.
+    Stalled,
+    /// Paused, or no bytes requested lately.
+    Idle,
+    /// The client was redirected to the source, so remux sees no bytes.
+    NotProxied,
+    /// Nothing measured yet.
+    #[default]
+    NoData,
+}
+
+/// Why a stream's network throughput is not measured.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    strum_macros::Display,
+    strum_macros::EnumString,
+)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum UnmeteredReason {
+    /// The client was sent a redirect and fetches the source itself.
+    Redirected,
+    /// FFmpeg opens the source URL itself rather than through remux.
+    FfmpegReadsSource,
+}
+
+/// Who reads a transfer's bytes.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    strum_macros::Display,
+    strum_macros::EnumString,
+)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum TransferPurpose {
+    /// The client, served the source directly.
+    #[default]
+    Client,
+    /// This server's FFmpeg, reading its transcode input.
+    FfmpegInput,
+}
+
+/// Live delivery measurements for one playing session. Rates are in bits per
+/// second, like bitrates; sizes in bytes.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct StreamHealth {
+    pub verdict: StreamVerdict,
+    /// Who provides the stream, e.g. "AIOStreams · Comet · real-debrid".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// Host the bytes come from, for HTTP sources.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unmetered: Option<UnmeteredReason>,
+    /// Over the last 10 seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_bps: Option<i64>,
+    /// Over the whole of the current connections.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub average_bps: Option<i64>,
+    /// Fastest single second in the last 30.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_bps: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_bitrate: Option<i64>,
+    /// Share (0–1) of the last 10 seconds spent waiting on the source rather
+    /// than on the reader.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_wait_share: Option<f64>,
+    /// Reads from the source that took over 2 seconds.
+    #[serde(default)]
+    pub stalls: u32,
+    /// How long the source has kept an open read waiting, when it has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_secs: Option<f64>,
+    /// Time to the first byte of the newest connection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttfb_ms: Option<u64>,
+    #[serde(default)]
+    pub bytes_total: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub torrent: Option<TorrentHealth>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcode: Option<TranscodeHealth>,
+    /// One entry per connection seen in the last two minutes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub transfers: Vec<StreamTransfer>,
+}
+
+/// The torrent swarm behind a stream.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TorrentHealth {
+    pub download_bps: i64,
+    pub upload_bps: i64,
+    pub peers_live: u32,
+    pub peers_seen: u32,
+    pub seeders: u32,
+}
+
+/// How far FFmpeg is ahead of the client.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TranscodeHealth {
+    /// Media seconds encoded per wall-clock second.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed: Option<f64>,
+    /// Encoded media ahead of the client's position, in seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buffer_ahead_secs: Option<f64>,
+    /// FFmpeg is paused because the buffer is full.
+    #[serde(default)]
+    pub throttled: bool,
+}
+
+/// One connection carrying a stream's bytes.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct StreamTransfer {
+    pub purpose: TransferPurpose,
+    pub active: bool,
+    pub bytes: u64,
+    pub current_bps: i64,
+    pub age_secs: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range_start: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_wait_share: Option<f64>,
+    #[serde(default)]
+    pub stalls: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[dto]

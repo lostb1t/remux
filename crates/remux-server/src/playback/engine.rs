@@ -398,7 +398,9 @@ fn spawn_buffer_monitor(
     mut stop_rx: tokio::sync::oneshot::Receiver<()>,
     play_session_id: String,
     is_live: bool,
+    encode_progress: Arc<crate::stream_health::EncodeProgress>,
 ) {
+    encode_progress.reset();
     tokio::spawn(async move {
         let mut paused = false;
         let mut ticks: u32 = 0;
@@ -410,11 +412,9 @@ fn spawn_buffer_monitor(
             ticks += 1;
 
             let pid = ffmpeg_pid.load(Ordering::Relaxed);
-            let buffered_secs = buffered_secs_from_segments(
-                highest_segment_index(&output_dir),
-                start_index,
-                segment_length,
-            );
+            let highest = highest_segment_index(&output_dir);
+            let buffered_secs =
+                buffered_secs_from_segments(highest, start_index, segment_length);
             // playback_offset_secs is how far the client has actually played
             // relative to the start of this transcode session (from progress reports).
             let playback_secs = playback_offset_secs.load(Ordering::Relaxed);
@@ -438,6 +438,14 @@ fn spawn_buffer_monitor(
                 send_signal(pid, libc::SIGCONT);
                 paused = false;
             }
+
+            // Segment names are absolute, so the newest one tells how far
+            // into the media ffmpeg has got.
+            encode_progress.record(
+                std::time::Instant::now(),
+                highest.map(|idx| f64::from((idx + 1) * segment_length)),
+                paused,
+            );
 
             // Every 30 seconds, delete segments that are no longer needed.
             if ticks % 30 == 0 {
@@ -1712,6 +1720,8 @@ pub async fn start_transcode(
                     monitor_stop_rx,
                     s.id.clone(),
                     params.is_live,
+                    s.encode_progress
+                        .clone(),
                 );
                 s.output_dir
                     .clone()
@@ -1998,6 +2008,8 @@ pub struct ProgressiveProgress {
     out_time_us: AtomicI64,
     saw_out_time_us: AtomicBool,
     fps_bits: AtomicU64,
+    /// FFmpeg's reported `speed=`, media seconds per second.
+    speed_bits: AtomicU64,
 }
 
 impl ProgressiveProgress {
@@ -2024,6 +2036,7 @@ impl ProgressiveProgress {
             out_time_us: AtomicI64::new(-1),
             saw_out_time_us: AtomicBool::new(false),
             fps_bits: AtomicU64::new(0),
+            speed_bits: AtomicU64::new(0),
         }
     }
 
@@ -2059,6 +2072,19 @@ impl ProgressiveProgress {
                 {
                     self.out_time_us
                         .store(us, Ordering::Relaxed);
+                }
+            }
+            "speed" => {
+                // `speed=1.23x`, or `N/A` before the first frame.
+                if let Ok(speed) = value
+                    .trim_end_matches('x')
+                    .trim()
+                    .parse::<f64>()
+                    && speed.is_finite()
+                    && speed >= 0.0
+                {
+                    self.speed_bits
+                        .store(speed.to_bits(), Ordering::Relaxed);
                 }
             }
             "fps" => {
@@ -2105,6 +2131,25 @@ impl ProgressiveProgress {
             (transcoded_ticks as f64 / self.runtime_ticks as f64 * 100.0)
                 .clamp(0.0, 100.0),
         )
+    }
+
+    /// FFmpeg's encode speed, media seconds per second, once reported.
+    pub fn speed(&self) -> Option<f64> {
+        let bits = self
+            .speed_bits
+            .load(Ordering::Relaxed);
+        (bits != 0).then(|| f64::from_bits(bits))
+    }
+
+    /// The media position (absolute, in ticks) FFmpeg has encoded up to.
+    pub fn transcoded_ticks(&self) -> Option<i64> {
+        let out_time_us = self
+            .out_time_us
+            .load(Ordering::Relaxed);
+        (out_time_us >= 0).then(|| {
+            self.start_time_ticks
+                .saturating_add(out_time_us.saturating_mul(10))
+        })
     }
 
     pub fn framerate(&self) -> Option<f32> {
@@ -3839,6 +3884,7 @@ mod tests {
             max_width: None,
             max_height: None,
             hardware_acceleration_type: None,
+            encode_progress: Default::default(),
         }
     }
 
@@ -4112,6 +4158,7 @@ mod tests {
             max_width: None,
             max_height: None,
             hardware_acceleration_type: None,
+            encode_progress: Default::default(),
         };
 
         let playlist = generate_variant_playlist(&session, "");

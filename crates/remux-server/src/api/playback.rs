@@ -1802,6 +1802,69 @@ fn progressive_output_dimensions(
     (Some(out_w), Some(out_h))
 }
 
+/// Serve a source's bytes unchanged, accounting them to the playback's
+/// stream health (see `crate::stream_health`).
+async fn serve_source_direct(
+    state: &AppState,
+    descriptor: &crate::stream::StreamDescriptor,
+    headers: &headers::HeaderMap,
+    download: bool,
+    media_id: Uuid,
+    playback_id: Option<&str>,
+) -> Result<axum::response::Response> {
+    let transfer = state
+        .ctx
+        .transfers
+        .start(
+            remux_sdks::remux::TransferPurpose::Client,
+            media_id,
+            playback_id.map(str::to_string),
+            crate::stream_health::range_start(headers),
+        );
+    let served = if let Some(addon_id) = descriptor.addon_id() {
+        match state
+            .ctx
+            .addons
+            .get(addon_id)
+            .context_not_found("addon not found")
+        {
+            Ok(addon) => match addon
+                .stream
+                .as_ref()
+                .context_not_found("addon does not support streams")
+            {
+                Ok(stream) => {
+                    stream
+                        .serve_stream(descriptor, headers)
+                        .await
+                }
+                Err(e) => Err(e),
+            },
+            Err(e) => Err(e),
+        }
+    } else if let crate::stream::StreamDescriptor::Http {
+        url,
+        request_headers,
+        response_headers,
+    } = descriptor
+    {
+        crate::stream::HttpSource {
+            url: url.clone(),
+            request_headers: request_headers.clone(),
+            response_headers: response_headers.clone(),
+        }
+        .serve_with_downloading_clip(headers, !download)
+        .await
+    } else {
+        descriptor
+            .clone()
+            .into_source()
+            .serve(state, headers)
+            .await
+    };
+    crate::stream_health::account(served, transfer)
+}
+
 async fn videos_stream_inner(
     headers: headers::HeaderMap,
     state: AppState,
@@ -2034,6 +2097,10 @@ async fn videos_stream_inner(
             .await?
             .is_some_and(|item| item.is_live())
         {
+            state
+                .ctx
+                .transfers
+                .mark_redirected(media.id, playback_id.clone());
             return Ok(axum::response::Redirect::temporary(url).into_response());
         }
         // If the producing addon has http_redirect_stream enabled, issue a 302
@@ -2054,41 +2121,22 @@ async fn videos_stream_inner(
                 })
                 .unwrap_or(false)
         {
+            state
+                .ctx
+                .transfers
+                .mark_redirected(media.id, playback_id.clone());
             return Ok(axum::response::Redirect::temporary(url).into_response());
         }
 
-        let resp = if let Some(addon_id) = descriptor.addon_id() {
-            let addon = state
-                .ctx
-                .addons
-                .get(addon_id)
-                .context_not_found("addon not found")?;
-            addon
-                .stream
-                .as_ref()
-                .context_not_found("addon does not support streams")?
-                .serve_stream(&descriptor, &headers)
-                .await?
-        } else if let crate::stream::StreamDescriptor::Http {
-            url,
-            request_headers,
-            response_headers,
-        } = descriptor
-        {
-            crate::stream::HttpSource {
-                url: url.clone(),
-                request_headers: request_headers.clone(),
-                response_headers: response_headers.clone(),
-            }
-            .serve_with_downloading_clip(&headers, !download)
-            .await?
-        } else {
-            descriptor
-                .clone()
-                .into_source()
-                .serve(&state, &headers)
-                .await?
-        };
+        let resp = serve_source_direct(
+            &state,
+            &descriptor,
+            &headers,
+            download,
+            media.id,
+            playback_id.as_deref(),
+        )
+        .await?;
         return Ok(resp.into_response());
     }
 
@@ -2197,38 +2245,15 @@ async fn videos_stream_inner(
             == 0
     {
         record_served(ServedPlayback::Direct);
-        let resp = if let Some(addon_id) = descriptor.addon_id() {
-            let addon = state
-                .ctx
-                .addons
-                .get(addon_id)
-                .context_not_found("addon not found")?;
-            addon
-                .stream
-                .as_ref()
-                .context_not_found("addon does not support streams")?
-                .serve_stream(&descriptor, &headers)
-                .await?
-        } else if let crate::stream::StreamDescriptor::Http {
-            url,
-            request_headers,
-            response_headers,
-        } = descriptor
-        {
-            crate::stream::HttpSource {
-                url: url.clone(),
-                request_headers: request_headers.clone(),
-                response_headers: response_headers.clone(),
-            }
-            .serve_with_downloading_clip(&headers, !download)
-            .await?
-        } else {
-            descriptor
-                .clone()
-                .into_source()
-                .serve(&state, &headers)
-                .await?
-        };
+        let resp = serve_source_direct(
+            &state,
+            &descriptor,
+            &headers,
+            download,
+            media.id,
+            playback_id.as_deref(),
+        )
+        .await?;
         return Ok(resp.into_response());
     }
 

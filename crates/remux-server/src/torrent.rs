@@ -281,6 +281,34 @@ impl TorrentManager {
 
     /// Resolve a magnet URI (possibly with `&tr=`, `&file_idx=`, `&file=` params
     /// we encode) to a local `http://127.0.0.1:<port>/torrents/<id>/stream/<file_idx>` URL
+    /// Swarm speed and peers of a managed torrent, while it is live.
+    pub fn live_stats(&self, info_hash: &str) -> Option<crate::api::TorrentHealth> {
+        let id = librqbit::Magnet::parse(&format!("magnet:?xt=urn:btih:{info_hash}"))
+            .ok()?
+            .as_id20()?;
+        let stats = self
+            .session
+            .get(TorrentIdOrHash::Hash(id))?
+            .stats();
+        let live = stats.live?;
+        let peers = &live
+            .snapshot
+            .peer_stats;
+        Some(crate::api::TorrentHealth {
+            download_bps: (live
+                .download_speed
+                .as_bytes()
+                * 8) as i64,
+            upload_bps: (live
+                .upload_speed
+                .as_bytes()
+                * 8) as i64,
+            peers_live: peers.live,
+            peers_seen: peers.seen,
+            seeders: peers.live_seeders,
+        })
+    }
+
     pub async fn resolve_url(&self, magnet: &str) -> Result<String> {
         let file_idx_override = parse_file_idx_param(magnet);
         let wanted_file = parse_file_param(magnet);

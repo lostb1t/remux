@@ -65,9 +65,13 @@ pub async fn stream_proxy(
             .stream
             .as_ref()
             .context_not_found("addon does not support streams")?;
-        return stream
-            .serve_stream(&descriptor, &headers)
-            .await;
+        let transfer = start_ffmpeg_transfer(&state, id, &headers);
+        return crate::stream_health::account(
+            stream
+                .serve_stream(&descriptor, &headers)
+                .await,
+            transfer,
+        );
     }
 
     // Live streams go through the transcoder, never this proxy.
@@ -93,10 +97,31 @@ pub async fn stream_proxy(
         }
     }
 
-    descriptor
-        .into_source()
-        .serve(&state, &headers)
-        .await
+    let transfer = start_ffmpeg_transfer(&state, id, &headers);
+    crate::stream_health::account(
+        descriptor
+            .into_source()
+            .serve(&state, &headers)
+            .await,
+        transfer,
+    )
+}
+
+/// Account an FFmpeg read of `media_id` to its stream health.
+fn start_ffmpeg_transfer(
+    state: &AppState,
+    media_id: Uuid,
+    headers: &axum::http::HeaderMap,
+) -> std::sync::Arc<crate::stream_health::Transfer> {
+    state
+        .ctx
+        .transfers
+        .start(
+            remux_sdks::remux::TransferPurpose::FfmpegInput,
+            media_id,
+            None,
+            crate::stream_health::range_start(headers),
+        )
 }
 
 #[cfg(test)]

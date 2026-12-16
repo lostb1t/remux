@@ -5,8 +5,10 @@ use crate::{
 use dioxus::prelude::*;
 use remux_sdks::remux::{
     ActivityLogEntry, BaseItemDto, GetActivityLog, GetSessions, MediaSourceInfo,
-    MediaStream, MediaStreamType, SessionInfoDto, TranscodeReason, TranscodingInfo,
+    MediaStream, MediaStreamType, SessionInfoDto, StreamHealth, StreamTransfer,
+    StreamVerdict, TranscodeReason, TranscodingInfo, TransferPurpose, UnmeteredReason,
 };
+use std::collections::HashSet;
 use uuid::Uuid;
 
 const PAGE_SIZE: i64 = 25;
@@ -258,6 +260,286 @@ fn fmt_bitrate(bps: i64) -> String {
     }
 }
 
+/// "1.5 KB", "3.2 GB": decimal units, like the rates.
+fn fmt_bytes(bytes: u64) -> String {
+    if bytes < 1000 {
+        return format!("{bytes} B");
+    }
+    let mut value = bytes as f64;
+    let mut unit = "B";
+    for next in ["KB", "MB", "GB", "TB"] {
+        if value < 1000.0 {
+            break;
+        }
+        value /= 1000.0;
+        unit = next;
+    }
+    format!("{value:.1} {unit}")
+}
+
+fn verdict_label(verdict: StreamVerdict) -> &'static str {
+    match verdict {
+        StreamVerdict::Healthy => "Healthy",
+        StreamVerdict::UpstreamLimited => "Source too slow",
+        StreamVerdict::ClientLimited => "Client reading slowly",
+        StreamVerdict::TranscoderLimited => "Transcoder too slow",
+        StreamVerdict::Stalled => "Stalled",
+        StreamVerdict::Idle => "Idle",
+        StreamVerdict::NotProxied => "Not proxied",
+        StreamVerdict::NoData => "No data",
+    }
+}
+
+fn verdict_badge_class(verdict: StreamVerdict) -> &'static str {
+    match verdict {
+        StreamVerdict::Healthy => "task-badge-completed",
+        StreamVerdict::UpstreamLimited
+        | StreamVerdict::ClientLimited
+        | StreamVerdict::TranscoderLimited => "task-badge-warning",
+        StreamVerdict::Stalled => "task-badge-failed",
+        StreamVerdict::Idle | StreamVerdict::NotProxied | StreamVerdict::NoData => {
+            "task-badge-neutral"
+        }
+    }
+}
+
+/// What the verdict means for whoever is diagnosing the playback.
+fn verdict_hint(health: &StreamHealth) -> Option<String> {
+    Some(match health.verdict {
+        StreamVerdict::UpstreamLimited => "Slower than the media plays, and remux spends \
+            most of the time waiting on the source: the debrid service, addon, torrent \
+            swarm or remote storage."
+            .to_string(),
+        StreamVerdict::ClientLimited => "Slower than the media plays while the source keeps \
+            up: the client reads slowly. A slow client connection, or a client that has \
+            buffered far ahead."
+            .to_string(),
+        StreamVerdict::TranscoderLimited => "FFmpeg encodes slower than real time and the \
+            buffer is running low. Lower the client's quality or enable hardware encoding."
+            .to_string(),
+        StreamVerdict::Stalled => format!(
+            "A read from the source has been waiting for {:.0} s.",
+            health
+                .waiting_secs
+                .unwrap_or_default()
+        ),
+        StreamVerdict::NotProxied => "The client was redirected to the source, so remux \
+            sees none of its bytes."
+            .to_string(),
+        StreamVerdict::Healthy
+        | StreamVerdict::Idle
+        | StreamVerdict::NoData => return None,
+    })
+}
+
+/// One line for the session row: "▼ 24.3 Mbps · 2.1× bitrate · encode 1.4×".
+fn health_summary(health: &StreamHealth) -> String {
+    let mut parts = Vec::new();
+    if let Some(bps) = health.current_bps {
+        parts.push(format!("▼ {}", fmt_bitrate(bps)));
+        if let Some(bitrate) = health
+            .media_bitrate
+            .filter(|b| *b > 0)
+        {
+            parts.push(format!("{:.1}× bitrate", bps as f64 / bitrate as f64));
+        }
+    } else if health.unmetered == Some(UnmeteredReason::FfmpegReadsSource) {
+        parts.push("FFmpeg reads the source directly".to_string());
+    }
+    if let Some(t) = &health.transcode {
+        if let Some(speed) = t.speed {
+            parts.push(format!("encode {speed:.1}×"));
+        }
+        if let Some(ahead) = t.buffer_ahead_secs {
+            parts.push(format!("{ahead:.0} s ahead"));
+        }
+    }
+    if let Some(torrent) = &health.torrent {
+        parts.push(format!("{} peers", torrent.peers_live));
+    }
+    parts.join(" · ")
+}
+
+/// "Client · active · 12.3 Mbps · 45.0 MB · from byte 1024 · 30 s".
+fn transfer_line(t: &StreamTransfer) -> String {
+    let mut parts = vec![
+        match t.purpose {
+            TransferPurpose::Client => "Client",
+            TransferPurpose::FfmpegInput => "FFmpeg",
+        }
+        .to_string(),
+        if t.active { "open" } else { "closed" }.to_string(),
+        fmt_bitrate(t.current_bps),
+        fmt_bytes(t.bytes),
+    ];
+    if let Some(start) = t
+        .range_start
+        .filter(|s| *s > 0)
+    {
+        parts.push(format!("from {}", fmt_bytes(start)));
+    }
+    if let Some(share) = t.upstream_wait_share {
+        parts.push(format!("{:.0}% waiting on source", share * 100.0));
+    }
+    if t.stalls > 0 {
+        parts.push(format!("{} stalls", t.stalls));
+    }
+    parts.push(format!("{:.0} s old", t.age_secs));
+    parts.join(" · ")
+}
+
+#[component]
+fn StreamHealthDetails(health: StreamHealth) -> Element {
+    let rates = [
+        health
+            .current_bps
+            .map(|b| format!("{} now", fmt_bitrate(b))),
+        health
+            .average_bps
+            .map(|b| format!("{} average", fmt_bitrate(b))),
+        health
+            .peak_bps
+            .map(|b| format!("{} peak", fmt_bitrate(b))),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" · ");
+    let unmetered = health
+        .unmetered
+        .map(|reason| match reason {
+            UnmeteredReason::Redirected => "Client fetches the source itself",
+            UnmeteredReason::FfmpegReadsSource => "FFmpeg reads the source itself",
+        });
+    let transcode = health
+        .transcode
+        .as_ref()
+        .map(|t| {
+            let mut parts = Vec::new();
+            if let Some(speed) = t.speed {
+                parts.push(format!("{speed:.2}× real time"));
+            }
+            if let Some(ahead) = t.buffer_ahead_secs {
+                parts.push(format!("{ahead:.0} s ahead of the client"));
+            }
+            if t.throttled {
+                parts.push("paused, buffer full".to_string());
+            }
+            if parts.is_empty() {
+                "Starting…".to_string()
+            } else {
+                parts.join(" · ")
+            }
+        });
+    let torrent = health
+        .torrent
+        .as_ref()
+        .map(|t| {
+            format!(
+                "▼ {} · ▲ {} · {} peers ({} seeders) of {} seen",
+                fmt_bitrate(t.download_bps),
+                fmt_bitrate(t.upload_bps),
+                t.peers_live,
+                t.seeders,
+                t.peers_seen
+            )
+        });
+    rsx! {
+        div { class: "mt-1 text-xs",
+            if let Some(hint) = verdict_hint(&health) {
+                div { class: "session-user mb-1", "{hint}" }
+            }
+            if let Some(source) = &health.source {
+                div { class: "kv-row",
+                    span { class: "kv-label", "Source" }
+                    span { class: "kv-value", "{source}" }
+                }
+            }
+            if let Some(host) = &health.host {
+                div { class: "kv-row",
+                    span { class: "kv-label", "Host" }
+                    span { class: "kv-value", style: "overflow-wrap:anywhere", "{host}" }
+                }
+            }
+            if let Some(unmetered) = unmetered {
+                div { class: "kv-row",
+                    span { class: "kv-label", "Throughput" }
+                    span { class: "kv-value", "Not measured: {unmetered}" }
+                }
+            }
+            if !rates.is_empty() {
+                div { class: "kv-row",
+                    span { class: "kv-label", "Speed" }
+                    span { class: "kv-value", "{rates}" }
+                }
+            }
+            if let Some(bitrate) = health.media_bitrate.filter(|b| *b > 0) {
+                div { class: "kv-row",
+                    span { class: "kv-label", "Media bitrate" }
+                    span { class: "kv-value", "{fmt_bitrate(bitrate)}" }
+                }
+            }
+            if let Some(share) = health.upstream_wait_share {
+                div { class: "kv-row",
+                    span { class: "kv-label", "Waiting on source" }
+                    span { class: "kv-value", "{share * 100.0:.0}% of the last 10 s" }
+                }
+            }
+            if health.current_bps.is_some() {
+                div { class: "kv-row",
+                    span { class: "kv-label", "Stalls (reads over 2 s)" }
+                    span { class: "kv-value", "{health.stalls}" }
+                }
+            }
+            if let Some(ttfb) = health.ttfb_ms {
+                div { class: "kv-row",
+                    span { class: "kv-label", "First byte" }
+                    span { class: "kv-value", "{ttfb} ms" }
+                }
+            }
+            if health.bytes_total > 0 {
+                div { class: "kv-row",
+                    span { class: "kv-label", "Transferred" }
+                    span { class: "kv-value", "{fmt_bytes(health.bytes_total)}" }
+                }
+            }
+            if let Some(torrent) = torrent {
+                div { class: "kv-row",
+                    span { class: "kv-label", "Torrent swarm" }
+                    span { class: "kv-value", "{torrent}" }
+                }
+            }
+            if let Some(transcode) = transcode {
+                div { class: "kv-row",
+                    span { class: "kv-label", "Transcoder" }
+                    span { class: "kv-value", "{transcode}" }
+                }
+            }
+            if let Some(error) = &health.last_error {
+                div { class: "kv-row",
+                    span { class: "kv-label", "Last error" }
+                    span {
+                        class: "kv-value",
+                        style: "color:var(--error);overflow-wrap:anywhere",
+                        "{error}"
+                    }
+                }
+            }
+            if !health.transfers.is_empty() {
+                div { class: "kv-label mt-1", "Connections (last 2 min)" }
+                for (i, t) in health.transfers.iter().enumerate() {
+                    div {
+                        key: "{i}",
+                        class: "session-user font-mono",
+                        style: "overflow-wrap:anywhere",
+                        "{transfer_line(t)}"
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// "VideoCodecNotSupported" → "Video codec not supported".
 fn reason_text(reason: &TranscodeReason) -> String {
     let mut out = String::new();
@@ -292,6 +574,8 @@ pub fn SessionsCard(app_state: AppState) -> Element {
     let mut sessions: Signal<Vec<SessionInfoDto>> = use_signal(Vec::new);
     let mut loading = use_signal(|| true);
     let mut error = use_signal(|| Option::<String>::None);
+    // Sessions whose stream health details are open; kept across refreshes.
+    let mut expanded: Signal<HashSet<String>> = use_signal(HashSet::new);
 
     // Refreshed every few seconds so position, progress and pause state
     // follow playback.
@@ -407,6 +691,42 @@ pub fn SessionsCard(app_state: AppState) -> Element {
                                                             class: "session-user mt-0.5",
                                                             style: "overflow-wrap:anywhere",
                                                             "{version}"
+                                                        }
+                                                    }
+                                                    if let Some(health) = session
+                                                        .remux
+                                                        .as_ref()
+                                                        .and_then(|r| r.stream_health.clone())
+                                                    {
+                                                        {
+                                                            let id = session.id.clone().unwrap_or_default();
+                                                            let open = expanded.read().contains(&id);
+                                                            let summary = health_summary(&health);
+                                                            rsx! {
+                                                                div { class: "session-meta mt-0.5",
+                                                                    span {
+                                                                        class: "task-badge {verdict_badge_class(health.verdict)}",
+                                                                        "{verdict_label(health.verdict)}"
+                                                                    }
+                                                                    if !summary.is_empty() {
+                                                                        span { class: "session-user", "{summary}" }
+                                                                    }
+                                                                    button {
+                                                                        class: "btn btn-ghost",
+                                                                        style: "height:22px;padding:0 6px;font-size:.7rem",
+                                                                        onclick: move |_| {
+                                                                            let mut set = expanded.write();
+                                                                            if !set.remove(&id) {
+                                                                                set.insert(id.clone());
+                                                                            }
+                                                                        },
+                                                                        if open { "Hide details" } else { "Details" }
+                                                                    }
+                                                                }
+                                                                if open {
+                                                                    StreamHealthDetails { health: health.clone() }
+                                                                }
+                                                            }
                                                         }
                                                     }
                                                 }
@@ -759,5 +1079,96 @@ mod tests {
         assert_eq!(fmt_ticks(245 * TICKS_PER_SECOND), "4:05");
         assert_eq!(fmt_ticks(3723 * TICKS_PER_SECOND), "1:02:03");
         assert_eq!(fmt_bitrate(640_000), "640 kbps");
+    }
+
+    #[test]
+    fn bytes_read_in_decimal_units() {
+        assert_eq!(fmt_bytes(512), "512 B");
+        assert_eq!(fmt_bytes(1_500), "1.5 KB");
+        assert_eq!(fmt_bytes(45_000_000), "45.0 MB");
+        assert_eq!(fmt_bytes(3_200_000_000), "3.2 GB");
+    }
+
+    #[test]
+    fn health_summary_compares_the_rate_to_the_bitrate() {
+        use remux_sdks::remux::{TorrentHealth, TranscodeHealth};
+        let health = StreamHealth {
+            current_bps: Some(24_300_000),
+            media_bitrate: Some(12_000_000),
+            torrent: Some(TorrentHealth {
+                peers_live: 14,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            health_summary(&health),
+            "▼ 24.3 Mbps · 2.0× bitrate · 14 peers"
+        );
+        let transcode = StreamHealth {
+            unmetered: Some(UnmeteredReason::FfmpegReadsSource),
+            transcode: Some(TranscodeHealth {
+                speed: Some(1.42),
+                buffer_ahead_secs: Some(95.0),
+                throttled: false,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            health_summary(&transcode),
+            "FFmpeg reads the source directly · encode 1.4× · 95 s ahead"
+        );
+        assert_eq!(health_summary(&StreamHealth::default()), "");
+    }
+
+    #[test]
+    fn verdicts_read_as_problems_or_not() {
+        assert_eq!(
+            verdict_badge_class(StreamVerdict::Healthy),
+            "task-badge-completed"
+        );
+        assert_eq!(
+            verdict_badge_class(StreamVerdict::UpstreamLimited),
+            "task-badge-warning"
+        );
+        assert_eq!(
+            verdict_badge_class(StreamVerdict::Stalled),
+            "task-badge-failed"
+        );
+        let stalled = StreamHealth {
+            verdict: StreamVerdict::Stalled,
+            waiting_secs: Some(12.4),
+            ..Default::default()
+        };
+        assert_eq!(
+            verdict_hint(&stalled).as_deref(),
+            Some("A read from the source has been waiting for 12 s.")
+        );
+        assert_eq!(verdict_hint(&StreamHealth::default()), None);
+        assert!(verdict_hint(&StreamHealth {
+            verdict: StreamVerdict::UpstreamLimited,
+            ..Default::default()
+        })
+        .unwrap()
+        .starts_with("Slower than the media plays, and remux spends most"));
+    }
+
+    #[test]
+    fn transfer_lines_name_reader_and_range() {
+        let t = StreamTransfer {
+            purpose: TransferPurpose::FfmpegInput,
+            active: true,
+            bytes: 45_000_000,
+            current_bps: 12_300_000,
+            age_secs: 30.2,
+            range_start: Some(1_000_000),
+            upstream_wait_share: Some(0.85),
+            stalls: 2,
+            error: None,
+        };
+        assert_eq!(
+            transfer_line(&t),
+            "FFmpeg · open · 12.3 Mbps · 45.0 MB · from 1.0 MB · 85% waiting on source · 2 stalls · 30 s old"
+        );
     }
 }

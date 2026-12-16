@@ -48,6 +48,7 @@ pub mod services;
 pub mod signals;
 pub mod store_keys;
 pub mod stream;
+pub mod stream_health;
 mod subtitle_selection;
 pub mod tasks;
 pub mod tools;
@@ -361,6 +362,7 @@ pub async fn init_app(
         db: conn.clone(),
         store: Store::new_weighted(128 * 1024 * 1024),
         sessions: playback_session::PlaybackSessionManager::new(transcode_sessions_dir),
+        transfers: stream_health::TransferRegistry::default(),
         torrent: Arc::new(tokio::sync::RwLock::new(torrent_mgr.map(Arc::new))),
         ws_tx,
         default_web_client: Arc::new(tokio::sync::RwLock::new(
@@ -407,6 +409,12 @@ pub async fn init_app(
         .spawn_cleanup_task(
             std::time::Duration::from_secs(60),
             std::time::Duration::from_secs(60 * 15),
+        );
+    ctx.transfers
+        .clone()
+        .spawn_prune_task(
+            ctx.sessions
+                .clone(),
         );
 
     db::StreamGroup::migrate_from_settings(&conn).await;
@@ -493,6 +501,8 @@ pub struct AppContext {
     pub db: sqlx::SqlitePool,
     pub store: Store,
     pub sessions: playback_session::PlaybackSessionManager,
+    /// Live byte counts of the streams remux proxies (see `stream_health`).
+    pub transfers: stream_health::TransferRegistry,
     pub torrent: Arc<tokio::sync::RwLock<Option<Arc<torrent::TorrentManager>>>>,
     pub ws_tx: tokio::sync::broadcast::Sender<ws::WsEvent>,
     pub default_web_client: Arc<tokio::sync::RwLock<String>>,
