@@ -1572,7 +1572,7 @@ pub(crate) async fn probe_stream(
         store.save(mismatched_probe_key(effective), (), MISMATCHED_PROBE_TTL);
     }
     match &result {
-        Ok((_, effective)) if effective.id != stream.id => {
+        Ok((_, effective, _)) if effective.id != stream.id => {
             note_failed_probe(store, &stream.id)
         }
         Err(_) => note_failed_probe(store, &stream.id),
