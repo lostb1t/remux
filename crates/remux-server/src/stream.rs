@@ -751,6 +751,20 @@ fn stream_link_mac(media_id: Uuid) -> hmac::Hmac<sha2::Sha256> {
 /// The token a `/stream/{id}` link carries. The route is unauthenticated (ffmpeg
 /// sends no credentials), and stream ids are derived from public data, so the
 /// token is what keeps anyone else from streaming through this server.
+/// The transcoder's own input: a stream link from
+/// [`StreamDescriptor::server_input`] asks the proxy for the Matroska lean
+/// view ([`crate::mkv_lean`]). Any other input comes back unchanged.
+pub(crate) fn lean_input(input: &str) -> std::borrow::Cow<'_, str> {
+    let is_stream_link = input.starts_with("http://127.0.0.1:")
+        && input.contains("/stream/")
+        && input.contains("?token=");
+    if is_stream_link && !input.contains("&lean=") {
+        format!("{input}&lean=1").into()
+    } else {
+        input.into()
+    }
+}
+
 pub(crate) fn stream_link_token(media_id: Uuid) -> String {
     use hmac::Mac;
     stream_link_mac(media_id)
@@ -1347,6 +1361,23 @@ mod tests {
     };
     use axum::response::Response;
     use std::path::Path;
+
+    #[test]
+    fn lean_input_marks_only_our_own_stream_links() {
+        let link = "http://127.0.0.1:8096/stream/abc?token=t";
+        assert_eq!(super::lean_input(link), format!("{link}&lean=1"));
+        // Asked once, not twice.
+        let lean = super::lean_input(link).into_owned();
+        assert_eq!(super::lean_input(&lean), lean);
+        // Debrid and other HTTP sources, local files and live inputs stay.
+        for other in [
+            "https://cdn.example.com/stream/abc?token=t",
+            "/media/movie.mkv",
+            "rtsp://127.0.0.1:554/stream/1",
+        ] {
+            assert_eq!(super::lean_input(other), other);
+        }
+    }
 
     #[test]
     fn only_a_reachable_hls_playlist_without_headers_is_passed_through() {

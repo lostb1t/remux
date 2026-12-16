@@ -42,6 +42,7 @@ pub mod intro;
 mod iptv;
 pub mod localization;
 pub mod logging;
+mod mkv_lean;
 pub mod playback;
 pub mod playback_session;
 pub mod services;
