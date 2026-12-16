@@ -2812,7 +2812,7 @@ pub async fn item_for_user(
             .log_err("failed to refresh sources");
         if matches!(media.kind, db::MediaKind::Movie | db::MediaKind::Episode)
             && server_config
-                .warm_playback_on_item_open
+                .warm_playback
                 .unwrap_or(false)
         {
             super::playback::warm_playback(
@@ -2822,6 +2822,7 @@ pub async fn item_for_user(
                 user.clone(),
                 device.clone(),
                 media.id,
+                super::playback::WARM_HOLD,
             );
         }
     }
