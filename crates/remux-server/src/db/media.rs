@@ -9,6 +9,21 @@ pub(crate) const SQLITE_VAR_LIMIT: usize = 999;
 /// SQLite falls back to reading and sorting every matching row.
 pub(crate) const DATE_CREATED_ORDER_EXPR: &str = "unixepoch(created_at)";
 
+/// ORDER BY expression for `ItemSortBy::DateLastContentAdded`. For series:
+/// newest episode by `grandparent_id`, newest season by `parent_id`, then the
+/// item's own `created_at`. Each subquery is served by a covering index from
+/// migration `202612170001_media_last_content_added_indexes.sql`.
+const DATE_LAST_CONTENT_ADDED_SQL: &str = "COALESCE(\
+    NULLIF(MAX(\
+        COALESCE((SELECT MAX(c.created_at) FROM media c \
+         WHERE c.grandparent_id = media.id AND c.kind = 'episode' AND c.created_at IS NOT NULL), ''), \
+        COALESCE((SELECT MAX(c.created_at) FROM media c \
+         WHERE c.parent_id = media.id AND c.kind = 'episode' AND c.created_at IS NOT NULL), ''), \
+        COALESCE((SELECT MAX(c.created_at) FROM media c \
+         WHERE c.parent_id = media.id AND c.kind = 'season' AND c.created_at IS NOT NULL), '')\
+    ), ''), \
+    media.created_at)";
+
 static DB_WRITE_SEMAPHORE: std::sync::LazyLock<tokio::sync::Semaphore> =
     std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(1));
 use crate::{
@@ -6233,14 +6248,7 @@ impl Media {
                             )
                         }
                         api::ItemSortBy::DateLastContentAdded => {
-                            // For series/seasons: the most recent season/episode
-                            // creation date; for other items, their own date.
-                            format!(
-                                "COALESCE((SELECT MAX(c.created_at) FROM media c \
-                                   WHERE (c.parent_id = media.id OR c.grandparent_id = media.id) \
-                                   AND c.kind IN ('season','episode')), media.created_at) {}",
-                                dir
-                            )
+                            format!("{DATE_LAST_CONTENT_ADDED_SQL} {dir}")
                         }
                         api::ItemSortBy::IndexNumber => {
                             format!("COALESCE(idx, 999999) {}", dir)
@@ -16855,7 +16863,8 @@ mod tests {
         assert_eq!(titles, vec!["Alpha Ep", "Zulu Ep"]);
     }
 
-    /// DateLastContentAdded sorts series by their most recently added episode.
+    /// DateLastContentAdded sorts series by their most recently added episode,
+    /// falling back to the most recently added season, then the series' own created_at.
     #[tokio::test]
     async fn sort_by_date_last_content_added() {
         let (_server, guard) = crate::integration_test::new_test_server()
@@ -16866,15 +16875,42 @@ mod tests {
             .db;
         let now = chrono::Utc::now().naive_utc();
 
-        let mut series_old = media_row(MediaKind::Series, "Old Series", "tt8001");
-        series_old.created_at = now - chrono::Duration::days(100);
-        series_old
+        // Series with an old created_at (100 days ago) but a brand-new episode (1 day ago)
+        // must come first, ahead of series with newer created_at values.
+        let mut series_old_new_ep =
+            media_row(MediaKind::Series, "Old Series New Ep", "tt8001");
+        series_old_new_ep.created_at = now - chrono::Duration::days(100);
+        series_old_new_ep
             .save(db)
             .await
             .unwrap();
-        let mut series_new = media_row(MediaKind::Series, "New Series", "tt8002");
-        series_new.created_at = now - chrono::Duration::days(100);
-        series_new
+
+        // Series with an old created_at (100 days ago), no episodes, and a new season (2 days ago)
+        // exercises the season fallback.
+        let mut series_season_fallback =
+            media_row(MediaKind::Series, "Season Fallback Series", "tt8002");
+        series_season_fallback.created_at = now - chrono::Duration::days(100);
+        series_season_fallback
+            .save(db)
+            .await
+            .unwrap();
+
+        // Series with a newer created_at (3 days ago) and no seasons/episodes exercises
+        // the series' own created_at fallback.
+        let mut series_own_date =
+            media_row(MediaKind::Series, "Empty Newer Series", "tt8003");
+        series_own_date.created_at = now - chrono::Duration::days(3);
+        series_own_date
+            .save(db)
+            .await
+            .unwrap();
+
+        // Series with a newer created_at (2 days ago) but only an old episode (50 days ago)
+        // sorts by its episode date rather than its own created_at.
+        let mut series_new_old_ep =
+            media_row(MediaKind::Series, "Newer Series Old Ep", "tt8004");
+        series_new_old_ep.created_at = now - chrono::Duration::days(2);
+        series_new_old_ep
             .save(db)
             .await
             .unwrap();
@@ -16893,15 +16929,38 @@ mod tests {
                 ep.idx = Some(1);
                 ep
             };
-        let mut ep_old =
-            mk_episode("Old Ep", series_old.id, now - chrono::Duration::days(50));
-        ep_old
+
+        let mut ep_new = mk_episode(
+            "New Ep",
+            series_old_new_ep.id,
+            now - chrono::Duration::days(1),
+        );
+        ep_new
             .save(db)
             .await
             .unwrap();
-        let mut ep_new =
-            mk_episode("New Ep", series_new.id, now - chrono::Duration::days(1));
-        ep_new
+
+        let mut season_new = Media {
+            id: uuid::Uuid::new_v4(),
+            title: "Season 1".to_string(),
+            kind: MediaKind::Season,
+            parent_id: Some(series_season_fallback.id),
+            grandparent_id: Some(series_season_fallback.id),
+            idx: Some(1),
+            created_at: now - chrono::Duration::days(2),
+            ..Default::default()
+        };
+        season_new
+            .save(db)
+            .await
+            .unwrap();
+
+        let mut ep_old = mk_episode(
+            "Old Ep",
+            series_new_old_ep.id,
+            now - chrono::Duration::days(50),
+        );
+        ep_old
             .save(db)
             .await
             .unwrap();
@@ -16913,7 +16972,83 @@ mod tests {
             api::SortOrder::Descending,
         )
         .await;
-        assert_eq!(titles, vec!["New Series", "Old Series"]);
+        assert_eq!(
+            titles,
+            vec![
+                "Old Series New Ep",
+                "Season Fallback Series",
+                "Empty Newer Series",
+                "Newer Series Old Ep",
+            ]
+        );
+    }
+
+    /// Verify that SQLite resolves both DateLastContentAdded correlated subqueries
+    /// via covering index lookups rather than scanning the media table.
+    #[tokio::test]
+    async fn sort_by_date_last_content_added_uses_covering_indexes() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+
+        let sql = format!(
+            "EXPLAIN QUERY PLAN \
+             SELECT media.id FROM media \
+             WHERE media.kind = 'series' \
+             ORDER BY {DATE_LAST_CONTENT_ADDED_SQL} DESC"
+        );
+        let plan_rows: Vec<(i64, i64, i64, String)> = sqlx::query_as(&sql)
+            .fetch_all(db)
+            .await
+            .unwrap();
+
+        let details: Vec<&str> = plan_rows
+            .iter()
+            .map(|r| {
+                r.3.as_str()
+            })
+            .collect();
+        let plan_text = details.join("\n");
+
+        assert!(
+            details
+                .iter()
+                .any(|d| {
+                    d.contains(
+                        "SEARCH c USING COVERING INDEX idx_media_episode_last_added",
+                    )
+                }),
+            "expected covering index lookup on idx_media_episode_last_added, got:\n{plan_text}"
+        );
+        assert!(
+            details
+                .iter()
+                .any(|d| {
+                    d.contains(
+                        "SEARCH c USING COVERING INDEX idx_media_parent_episode_last_added",
+                    )
+                }),
+            "expected covering index lookup on idx_media_parent_episode_last_added, got:\n{plan_text}"
+        );
+        assert!(
+            details
+                .iter()
+                .any(|d| {
+                    d.contains(
+                        "SEARCH c USING COVERING INDEX idx_media_parent_season_last_added",
+                    )
+                }),
+            "expected covering index lookup on idx_media_parent_season_last_added, got:\n{plan_text}"
+        );
+        assert!(
+            !details
+                .iter()
+                .any(|d| d.contains("SCAN c")),
+            "unexpected full scan of media c in query plan:\n{plan_text}"
+        );
     }
 
     /// `ItemSortBy::Default` on a manual collection follows the curated order

@@ -1663,6 +1663,9 @@ pub async fn items_flat(
             }
         }
     }
+    let explicit_include_types = q
+        .include_item_types
+        .clone();
     // Jellyfin's latest feeds the home screen from the libraries' items,
     // grouped into their series and albums, never from people, artists or
     // live TV. We don't group, so an unscoped query lists the kinds grouping
@@ -1685,7 +1688,7 @@ pub async fn items_flat(
         .is_none()
     {
         let use_last_content_added = is_series_library
-            || q.include_item_types
+            || explicit_include_types
                 .as_deref()
                 .is_some_and(|types| types.contains(&api::MediaType::Series));
         q.sort_by = Some(vec![if use_last_content_added {
