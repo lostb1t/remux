@@ -764,9 +764,6 @@ fn stream_link_mac(media_id: Uuid) -> hmac::Hmac<sha2::Sha256> {
     mac
 }
 
-/// The token a `/stream/{id}` link carries. The route is unauthenticated (ffmpeg
-/// sends no credentials), and stream ids are derived from public data, so the
-/// token is what keeps anyone else from streaming through this server.
 /// The transcoder's own input: a stream link from
 /// [`StreamDescriptor::server_input`] asks the proxy for the Matroska lean
 /// view ([`crate::mkv_lean`]). Any other input comes back unchanged.
@@ -781,6 +778,9 @@ pub(crate) fn lean_input(input: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// The token a `/stream/{id}` link carries. The route is unauthenticated (ffmpeg
+/// sends no credentials), and stream ids are derived from public data, so the
+/// token is what keeps anyone else from streaming through this server.
 pub(crate) fn stream_link_token(media_id: Uuid) -> String {
     use hmac::Mac;
     stream_link_mac(media_id)

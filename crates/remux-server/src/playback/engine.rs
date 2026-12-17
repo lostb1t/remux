@@ -1056,7 +1056,6 @@ fn add_hls_extension_compat_args(
     }
 }
 
-/// Build the ffmpeg CLI args for an HLS transcode.
 /// The HLS transcoder's input: the Matroska lean view of our own stream link
 /// (see [`crate::mkv_lean`]), except for a live stream.
 fn transcoder_input(params: &TranscodeParams) -> String {
@@ -1069,6 +1068,7 @@ fn transcoder_input(params: &TranscodeParams) -> String {
     }
 }
 
+/// Build the ffmpeg CLI args for an HLS transcode.
 pub(crate) fn build_hls_args(params: &TranscodeParams) -> Vec<String> {
     let accel = params
         .accelerator

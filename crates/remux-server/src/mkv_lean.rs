@@ -10,6 +10,10 @@
 //! in which those elements are Void elements of the same span. Every other
 //! byte keeps its offset, and the demuxer skips a Void with one range jump.
 //!
+//! Burning in a text subtitle would need the fonts: its `subtitles` filter
+//! must read the plain stream link (or an extracted fonts folder), never the
+//! lean view.
+//!
 //! [`patches`] works out the rewrite from the head of the file; [`apply`]
 //! overlays it on any chunk of the body by absolute offset.
 
