@@ -411,6 +411,15 @@ pub async fn stream_import_epg(
 /// The tags a guide programme's flags become (`EpgProgram::marks`).
 const MARKS: [&str; 3] = ["Live", "Repeat", "Premiere"];
 
+/// A guide programme's `<category>` is kept as a tag with this in front, and
+/// sent back as one of its `Genres` (`api::models`), as Jellyfin does.
+pub const GENRE_TAG: &str = "xmltv-genre:";
+
+/// Whether `tag` is one the guide sets on its programmes: a mark or a genre.
+fn guide_tag(tag: &str) -> bool {
+    MARKS.contains(&tag) || tag.starts_with(GENRE_TAG)
+}
+
 /// Write the guide's live, repeat and premiere marks of `rows` as their tags,
 /// as Jellyfin keeps them, so the API can send them (`IsLive`, `IsRepeat`,
 /// `IsPremiere`); a mark a programme no longer carries goes. The bulk upsert
@@ -422,11 +431,13 @@ async fn save_marks(db: &sqlx::SqlitePool, rows: &[db::Media]) -> Result<()> {
     let mut tx = db
         .begin()
         .await?;
-    let mut qb = sqlx::QueryBuilder::new("DELETE FROM media_tags WHERE tag IN (");
+    let mut qb = sqlx::QueryBuilder::new("DELETE FROM media_tags WHERE (tag IN (");
     let mut sep = qb.separated(", ");
     for mark in MARKS {
         sep.push_bind(mark);
     }
+    qb.push(") OR tag LIKE ");
+    qb.push_bind(format!("{GENRE_TAG}%"));
     qb.push(") AND media_id IN (");
     let mut sep = qb.separated(", ");
     for row in rows {
@@ -441,7 +452,7 @@ async fn save_marks(db: &sqlx::SqlitePool, rows: &[db::Media]) -> Result<()> {
         .flat_map(|row| {
             row.tags
                 .iter()
-                .filter(|tag| MARKS.contains(&tag.as_str()))
+                .filter(|tag| guide_tag(tag))
                 .map(move |tag| (row.id, tag))
         })
         .collect();
@@ -464,7 +475,12 @@ async fn save_marks(db: &sqlx::SqlitePool, rows: &[db::Media]) -> Result<()> {
 
 /// Build the `tv_program` row for one guide programme on one channel.
 fn programme_media(channel_id: Uuid, prog: xmltv::EpgProgram) -> db::Media {
-    let marks = prog.marks();
+    let mut marks = prog.marks();
+    marks.extend(
+        prog.categories
+            .iter()
+            .map(|c| format!("{GENRE_TAG}{c}")),
+    );
     let prog_id = Uuid::new_v5(
         &channel_id,
         format!(

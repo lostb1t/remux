@@ -28,6 +28,17 @@ fn program_mark(media: &db::Media, mark: &str) -> Option<bool> {
     .then_some(true)
 }
 
+/// A guide programme's genres: its guide's `<category>` values, which the
+/// IPTV refresh keeps as tags (`iptv::GENRE_TAG`), in the guide's order.
+fn program_genres(media: &db::Media) -> Vec<String> {
+    media
+        .tags
+        .iter()
+        .filter_map(|tag| tag.strip_prefix(crate::iptv::GENRE_TAG))
+        .map(str::to_string)
+        .collect()
+}
+
 pub fn fields_include_tags(fields: Option<&[ItemFields]>) -> bool {
     fields.is_some_and(|fields| fields.contains(&ItemFields::Tags))
 }
@@ -743,24 +754,28 @@ fn db_media_to_item_inner(
                     None
                 }
             }),
-        genres: media
-            .relations
-            .as_ref()
-            .map(|rels| {
-                rels.iter()
-                    .filter(|(_, m)| {
-                        matches!(
-                            m.kind,
-                            db::MediaKind::Genre | db::MediaKind::MusicGenre
-                        )
-                    })
-                    .map(|(_, m)| {
-                        m.title
-                            .clone()
-                    })
-                    .collect()
-            })
-            .unwrap_or_default(),
+        genres: if media.kind == db::MediaKind::TvProgram {
+            program_genres(&media)
+        } else {
+            media
+                .relations
+                .as_ref()
+                .map(|rels| {
+                    rels.iter()
+                        .filter(|(_, m)| {
+                            matches!(
+                                m.kind,
+                                db::MediaKind::Genre | db::MediaKind::MusicGenre
+                            )
+                        })
+                        .map(|(_, m)| {
+                            m.title
+                                .clone()
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        },
         genre_items: media
             .relations
             .as_ref()
@@ -1001,7 +1016,10 @@ fn db_media_to_item_inner(
         },
         tags: media
             .tags
-            .clone(),
+            .iter()
+            .filter(|tag| !tag.starts_with(crate::iptv::GENRE_TAG))
+            .cloned()
+            .collect(),
         status: media
             .status
             .as_ref()
@@ -1561,6 +1579,29 @@ mod stream_row_tests {
                 .media_sources
                 .is_none()
         );
+    }
+}
+
+#[cfg(test)]
+mod program_genre_tests {
+    use super::*;
+
+    #[test]
+    fn a_programmes_guide_categories_are_its_genres_not_its_tags() {
+        let media = db::Media {
+            kind: db::MediaKind::TvProgram,
+            title: "Runar - Kolstad".into(),
+            tags: vec![
+                "Live".into(),
+                format!("{}Handball", crate::iptv::GENRE_TAG),
+                format!("{}Sports", crate::iptv::GENRE_TAG),
+            ],
+            ..Default::default()
+        };
+        let item = db_media_to_item(media, false, &db::Translations::none());
+        assert_eq!(item.genres, vec!["Handball", "Sports"]);
+        assert_eq!(item.tags, vec!["Live"]);
+        assert_eq!(item.is_live, Some(true));
     }
 }
 
