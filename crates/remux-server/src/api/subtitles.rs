@@ -1243,25 +1243,38 @@ pub(crate) fn parse_subtitle_cues(bytes: &[u8]) -> Vec<SubtitleCue> {
     let text = text.trim_start_matches('\u{FEFF}');
     // ASS detection is anchored to line starts: a cue's text can
     // contain "[Events]" or "Dialogue:" without being an ASS file.
-    let looks_ass = text
+    // A `Dialogue:` line with ASS's comma-separated timing/fields is
+    // enough on its own: some extractors emit the dialogue lines
+    // without the `[Events]` section header, and requiring it would
+    // silently drop every cue.
+    let has_events = text
         .lines()
         .any(|line| {
             line.trim_start()
                 .starts_with("[Events]")
-        })
-        && text
-            .lines()
-            .any(|line| {
-                line.trim_start()
-                    .starts_with("Dialogue:")
-            });
+        });
+    let has_ass_dialogue = text
+        .lines()
+        .any(|line| {
+            let line = line.trim_start();
+            line.starts_with("Dialogue:") && ass_dialogue_fields(line).is_some()
+        });
+    let looks_ass = has_events || has_ass_dialogue;
     let mut cues = if text
         .trim_start()
         .starts_with("WEBVTT")
     {
         parse_timed_blocks(text)
     } else if looks_ass {
-        parse_ass_cues(text)
+        let ass = parse_ass_cues(text);
+        // An SRT whose cue text merely contains a `Dialogue:` line must
+        // not lose its cues to the ASS parser: fall back when it found
+        // none.
+        if ass.is_empty() {
+            parse_timed_blocks(text)
+        } else {
+            ass
+        }
     } else {
         parse_timed_blocks(text)
     };
@@ -1390,6 +1403,32 @@ fn parse_timestamp_ms(value: &str) -> Option<i64> {
         .checked_add(frac_ms)
 }
 
+/// Whether a `Dialogue:` line has ASS's canonical shape: at least ten
+/// comma-separated fields with parsable Start/End timestamps. Used to tell a
+/// real ASS file from an SRT cue whose text happens to start with
+/// `Dialogue:`.
+fn ass_dialogue_fields(line: &str) -> Option<(i64, i64)> {
+    let fields: Vec<&str> = line
+        .strip_prefix("Dialogue:")?
+        .splitn(10, ',')
+        .collect();
+    if fields.len() < 10 {
+        return None;
+    }
+    Some((
+        parse_timestamp_ms(
+            fields
+                .get(1)?
+                .trim(),
+        )?,
+        parse_timestamp_ms(
+            fields
+                .get(2)?
+                .trim(),
+        )?,
+    ))
+}
+
 /// Minimal ASS `Dialogue:` parsing for external tracks served as ASS:
 /// enough to land cues on the timeline with their text. Override
 /// blocks are dropped except italic/bold/underline toggles, which
@@ -1511,14 +1550,19 @@ fn clean_ass_text(raw: &str) -> String {
 /// restarts expressible: after a seek the output timeline rebases
 /// to the seek point, and an absolute cue time would need a
 /// negative map. A cue straddling a boundary appears in both
-/// segments (clamped at the window start in the later one), which
-/// the player resolves by its own cue bookkeeping.
+/// segments, clamped to the window at each end (its earlier copy ends
+/// at the boundary, its later one starts there), so the two never
+/// overlap.
 pub(crate) fn render_vtt_segment(
     cues: &[SubtitleCue],
     window_start_ms: i64,
     window_end_ms: i64,
     timestamp_map_mpegts: i64,
 ) -> String {
+    // MPEG-TS timestamps are 33-bit: the map must name the wrapped value,
+    // or hls.js compares it against the unwrapped video PTS and misplaces
+    // every cue by a multiple of ~26.5 hours.
+    let timestamp_map_mpegts = timestamp_map_mpegts.rem_euclid(1 << 33);
     let mut out = String::from("WEBVTT\n");
     out.push_str(&format!(
         "X-TIMESTAMP-MAP=MPEGTS:{timestamp_map_mpegts},LOCAL:00:00:00.000\n\n"
@@ -1533,6 +1577,13 @@ pub(crate) fn render_vtt_segment(
         if cue.end_ms <= window_start_ms {
             continue;
         }
+        // A cue straddling the window end is clamped to it here: the next
+        // segment emits the same cue from its own start, and two
+        // overlapping copies would render twice in a player that shows
+        // every active cue.
+        let cue_end = cue
+            .end_ms
+            .min(window_end_ms);
         // Cue times are rebased to the window start (segment-local):
         // `timestamp_map_mpegts` is the video PTS at the window
         // start, so a cue displays at map + local time. Local times
@@ -1543,7 +1594,7 @@ pub(crate) fn render_vtt_segment(
             (cue.start_ms - window_start_ms).max(0),
         ));
         out.push_str(" --> ");
-        out.push_str(&format_timestamp_ms((cue.end_ms - window_start_ms).max(0)));
+        out.push_str(&format_timestamp_ms((cue_end - window_start_ms).max(0)));
         out.push('\n');
         out.push_str(&cue.text);
         out.push_str("\n\n");
@@ -4248,6 +4299,30 @@ Dialogue: 0,0:00:01.00,0:00:02.50,Default,,0,0,0,,{\\i1}Hello, there{\\i0}\\Nsec
                 text: "<i>Hello, there</i>\nsecond line".into(),
             }]
         );
+    }
+
+    #[test]
+    fn cues_parse_from_ass_dialogue_without_the_events_header() {
+        let cues = parse_subtitle_cues(
+            b"Dialogue: 0,0:00:02.00,0:00:03.00,Default,,0,0,0,,bare dialogue\n",
+        );
+        assert_eq!(cues.len(), 1);
+        assert_eq!(cues[0].text, "bare dialogue");
+    }
+
+    #[test]
+    fn vtt_segment_clamps_a_straddling_cue_and_wraps_the_map() {
+        let cues = vec![SubtitleCue {
+            start_ms: 1_000,
+            end_ms: 9_000,
+            text: "long".into(),
+        }];
+        let segment = render_vtt_segment(&cues, 2_000, 5_000, (1i64 << 33) + 900);
+        assert!(
+            segment.contains("00:00:00.000 --> 00:00:03.000\nlong"),
+            "{segment}"
+        );
+        assert!(segment.contains("X-TIMESTAMP-MAP=MPEGTS:900,"), "{segment}");
     }
 
     #[test]

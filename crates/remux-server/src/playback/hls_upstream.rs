@@ -105,49 +105,131 @@ impl std::fmt::Debug for HlsUpstream {
 /// design). Another host may not point at this machine or a cloud metadata
 /// endpoint: loopback, link-local (169.254.169.254), unspecified and
 /// multicast addresses are refused, as are names that only mean localhost or
-/// metadata. Private ranges stay allowed - self-hosted IPTV lives there.
-fn host_allowed(source: &url::Url, target: &url::Url) -> bool {
+/// metadata. Private ranges stay allowed - self-hosted IPTV lives there - but
+/// a hostname is resolved and every address it resolves to is checked, so a
+/// public name cannot smuggle a request to loopback. A name that does not
+/// resolve is refused: the fetch would fail anyway, and allowing it would make
+/// a resolution failure a way around the check. The connection resolves the
+/// name again, so a record that changes between check and connect (DNS
+/// rebinding) is not fully ruled out; pinning would need a custom resolver.
+async fn host_allowed(source: &url::Url, target: &url::Url) -> bool {
     if !matches!(target.scheme(), "http" | "https") {
         return false;
     }
     let Some(host) = target.host_str() else {
         return false;
     };
-    if source.host_str() == Some(host) {
+    let source_host = source
+        .host_str()
+        .unwrap_or_default();
+    if hosts_equal(source_host, host) {
         return true;
     }
+    if is_local_alias(host) {
+        return false;
+    }
+    let target_port = target
+        .port_or_known_default()
+        .unwrap_or(80);
+    let target_ips = resolve_ips(host, target_port).await;
+    if target_ips.is_empty() {
+        return false;
+    }
+    if target_ips
+        .iter()
+        .all(|ip| !ip_is_never_a_media_source(*ip))
+    {
+        return true;
+    }
+    // A target resolving to a never-a-media address is only allowed when the
+    // source itself resolves there too: a local relay redirecting between
+    // its own loopback and LAN addresses is legitimate, a playlist pointing
+    // at this machine's loopback is not. The source lookup only happens in
+    // that case.
+    let source_port = source
+        .port_or_known_default()
+        .unwrap_or(80);
+    let source_ips = if is_local_alias(source_host) || host_is_ip_literal(source_host) {
+        Vec::new()
+    } else {
+        resolve_ips(source_host, source_port).await
+    };
+    target_ips
+        .iter()
+        .all(|ip| !ip_is_never_a_media_source(*ip) || source_ips.contains(ip))
+}
+
+/// Host comparison that ignores case and a trailing root dot (`localhost.`
+/// is `localhost`).
+fn hosts_equal(a: &str, b: &str) -> bool {
+    a.trim_end_matches('.')
+        .eq_ignore_ascii_case(b.trim_end_matches('.'))
+}
+
+/// Names that only ever mean this machine or a metadata service.
+fn is_local_alias(host: &str) -> bool {
+    let host = host
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    host == "localhost"
+        || host.ends_with(".localhost")
+        || host == "metadata"
+        || host == "metadata.google.internal"
+}
+
+/// Whether the host is an IP literal, for which no lookup is needed.
+fn host_is_ip_literal(host: &str) -> bool {
+    host.parse::<std::net::IpAddr>()
+        .is_ok()
+        || host
+            .strip_prefix('[')
+            .and_then(|host| host.strip_suffix(']'))
+            .is_some_and(|host| {
+                host.parse::<std::net::IpAddr>()
+                    .is_ok()
+            })
+}
+
+/// Every address `host` resolves to (the literal itself for an IP).
+async fn resolve_ips(host: &str, port: u16) -> Vec<IpAddr> {
     // `Url::host_str` keeps an IPv6 literal's brackets.
-    let bare_host = host
+    let bare = host
         .strip_prefix('[')
         .and_then(|host| host.strip_suffix(']'))
         .unwrap_or(host);
-    if let Ok(ip) = bare_host.parse::<IpAddr>() {
-        // Private ranges are legitimate here (self-hosted IPTV lives there);
-        // only the never-a-media-source addresses are refused.
-        let never_a_media_source = match ip {
-            IpAddr::V4(v4) => {
-                v4.is_loopback()
-                    || v4.is_link_local()
-                    || v4.is_unspecified()
-                    || v4.is_multicast()
-            }
-            IpAddr::V6(v6) => {
-                v6.is_loopback()
-                    || v6.is_unspecified()
-                    || v6.is_multicast()
-                    // fe80::/10
-                    || (v6.segments()[0] & 0xffc0) == 0xfe80
-                    // fc00::/7
-                    || (v6.segments()[0] & 0xfe00) == 0xfc00
-            }
-        };
-        return !never_a_media_source;
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        return vec![ip];
     }
-    let host = host.to_ascii_lowercase();
-    !host.eq_ignore_ascii_case("localhost")
-        && !host.ends_with(".localhost")
-        && host != "metadata"
-        && host != "metadata.google.internal"
+    tokio::net::lookup_host((host.trim_end_matches('.'), port))
+        .await
+        .map(|addrs| {
+            addrs
+                .map(|addr| addr.ip())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Addresses that are never a media source: loopback, link-local,
+/// unspecified, multicast (and IPv6 unique-local / link-local ranges).
+fn ip_is_never_a_media_source(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                // fe80::/10
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+                // fc00::/7
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+        }
+    }
 }
 
 impl HlsUpstream {
@@ -194,7 +276,7 @@ impl HlsUpstream {
                 .map_err(|_| anyhow!("HLS fetch limiter closed"))?;
         let mut url = target.clone();
         for _ in 0..=MAX_REDIRECTS {
-            if !host_allowed(&self.master, &url) {
+            if !host_allowed(&self.master, &url).await {
                 return Err(anyhow!("upstream host is not allowed"));
             }
             let mut request = CLIENT.get(url.clone());
@@ -385,8 +467,8 @@ mod tests {
         url::Url::parse(value).unwrap()
     }
 
-    #[test]
-    fn host_policy_allows_private_ranges_but_refuses_never_media_sources() {
+    #[tokio::test]
+    async fn host_policy_allows_private_ranges_but_refuses_never_media_sources() {
         let source = url("http://provider.example/master.m3u8?token=x");
         for allowed in [
             "http://192.168.1.5/seg.ts",
@@ -395,7 +477,7 @@ mod tests {
             "http://8.8.8.8/seg.ts",
             "http://provider.example/variant.m3u8",
         ] {
-            assert!(host_allowed(&source, &url(allowed)), "{allowed}");
+            assert!(host_allowed(&source, &url(allowed)).await, "{allowed}");
         }
         for refused in [
             "http://127.0.0.1/x",
@@ -405,10 +487,12 @@ mod tests {
             "http://[::1]/x",
             "http://[fe80::1]/x",
             "http://localhost/x",
+            "http://localhost./x",
+            "http://LOCALHOST/x",
             "http://metadata.google.internal/x",
             "ftp://provider.example/x",
         ] {
-            assert!(!host_allowed(&source, &url(refused)), "{refused}");
+            assert!(!host_allowed(&source, &url(refused)).await, "{refused}");
         }
     }
 

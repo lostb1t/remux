@@ -264,6 +264,14 @@ pub struct UpstreamRenditionSession {
     pub request_headers: std::collections::HashMap<String, String>,
     /// Running timeline of that variant playlist, advanced on every fetch.
     pub live_timeline: tokio::sync::Mutex<LiveTimeline>,
+    /// Last variant playlist fetched, with when it was fetched: a burst of
+    /// segment requests reuses it instead of re-reading it per segment.
+    pub last_playlist: tokio::sync::Mutex<
+        Option<(
+            std::time::Instant,
+            crate::playback::hls_playlist::MediaPlaylist,
+        )>,
+    >,
 }
 
 /// Running timeline of an upstream live playlist, kept per rendition session
@@ -328,13 +336,15 @@ impl LiveTimeline {
                 .insert(segment, (*start, end));
             windows.push((segment, *start, end));
         }
-        // Bound the history: a receiver only asks for recent segments.
+        // Bound the history: a receiver only asks for recent segments, but
+        // the window itself is retained too - keeping only a handful of
+        // sequences 404s the ones that just scrolled out.
         if self
             .windows
             .len()
             > 600
         {
-            let oldest = msn.saturating_sub(4);
+            let oldest = msn.saturating_sub(600);
             self.windows
                 .retain(|&segment, _| segment >= oldest);
         }

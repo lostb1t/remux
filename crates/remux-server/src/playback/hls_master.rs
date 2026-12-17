@@ -552,6 +552,17 @@ pub(crate) fn align_subtitle_playlist(
     if segments.is_empty() || video.is_empty() {
         return None;
     }
+    // A discontinuity (or a wall-clock tag) breaks the caption timeline:
+    // chaining EXTINF across it would anchor every later segment on the
+    // wrong time, and this rewrite has nowhere to put the tags it drops.
+    // Falling back to the unaligned rewrite keeps both honest.
+    if segments
+        .iter()
+        .any(|segment| segment.discontinuity > 0)
+        || subtitle_playlist.contains("#EXT-X-PROGRAM-DATE-TIME")
+    {
+        return None;
+    }
     let mut maps = Vec::with_capacity(segments.len());
     let mut map = i64::try_from(first_map).ok()?;
     for segment in &segments {
@@ -580,10 +591,19 @@ pub(crate) fn align_subtitle_playlist(
         })
         .collect();
     let mut assigned: Vec<Vec<u64>> = vec![Vec::new(); video.len()];
+    let first_video_start = video
+        .first()
+        .map(|entry| entry.pts)
+        .unwrap_or(i64::MIN);
     for (segment, map) in segments
         .iter()
         .zip(maps)
     {
+        // Anchored before the first served video segment: there is no slot
+        // it belongs to, and putting it on video[0] would present it late.
+        if map < first_video_start {
+            continue;
+        }
         let position = ends.partition_point(|&end| map >= end);
         if let Some(slot) = assigned.get_mut(position) {
             slot.push(segment.sequence);
@@ -782,6 +802,11 @@ pub(crate) fn anchor_timestamp_map(vtt: &str, mpegts: u64) -> String {
 pub(crate) fn merge_anchored_segments(bodies: &[String], anchor_mpegts: u64) -> String {
     let mut local0_str = "00:00:00.000".to_string();
     let mut local0_sec = 0.0;
+    // Header blocks (STYLE, REGION) must precede the cues; NOTE blocks are
+    // free-standing comments. Neither is a cue identifier, so keep them out
+    // of `pending` (which becomes the next cue's id lines).
+    let mut header_blocks = String::new();
+    let mut note_blocks = String::new();
     let mut cues: Vec<(f64, f64, Vec<String>, String, Vec<String>)> = Vec::new();
     for (index, body) in bodies
         .iter()
@@ -819,6 +844,38 @@ pub(crate) fn merge_anchored_segments(bodies: &[String], anchor_mpegts: u64) -> 
             }
             if trimmed.starts_with("WEBVTT") || trimmed.starts_with("X-TIMESTAMP-MAP=")
             {
+                continue;
+            }
+            // STYLE/REGION/NOTE open a block that runs to the next blank
+            // line. Keep it as a block of its own instead of letting its
+            // lines attach to the next cue as identifiers.
+            if ["STYLE", "REGION", "NOTE"]
+                .iter()
+                .any(|kind| trimmed.starts_with(kind))
+            {
+                let is_note = trimmed.starts_with("NOTE");
+                let mut block = String::new();
+                block.push_str(line);
+                block.push('\n');
+                while let Some(next) = lines.peek() {
+                    if clean_line(next).is_empty() {
+                        lines.next();
+                        break;
+                    }
+                    block.push_str(
+                        lines
+                            .next()
+                            .unwrap(),
+                    );
+                    block.push('\n');
+                }
+                block.push('\n');
+                if is_note {
+                    note_blocks.push_str(&block);
+                } else {
+                    header_blocks.push_str(&block);
+                }
+                pending.clear();
                 continue;
             }
             let Some((start_s, rest)) = trimmed.split_once("-->") else {
@@ -870,6 +927,8 @@ pub(crate) fn merge_anchored_segments(bodies: &[String], anchor_mpegts: u64) -> 
     let mut out = format!(
         "WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:{anchor_mpegts},LOCAL:{local0_str}\n\n"
     );
+    out.push_str(&header_blocks);
+    out.push_str(&note_blocks);
     for (start, end, id_lines, settings, text) in cues {
         for id in id_lines {
             out.push_str(&id);
@@ -944,7 +1003,7 @@ fn first_cue_start_secs(vtt: &str) -> Option<f64> {
         })
 }
 
-fn parse_vtt_time(value: &str) -> Option<f64> {
+pub(crate) fn parse_vtt_time(value: &str) -> Option<f64> {
     let parts: Vec<&str> = value
         .split(':')
         .collect();

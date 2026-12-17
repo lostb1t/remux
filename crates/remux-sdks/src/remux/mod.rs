@@ -1024,6 +1024,13 @@ pub struct EncodingOptions {
     /// Cast receivers, browser players) can show them without a subtitle
     /// burn-in re-encode. Live sessions and sessions burning a subtitle
     /// never carry renditions. Defaults to true.
+    ///
+    /// The rendition's `X-TIMESTAMP-MAP` is anchored on probed local
+    /// segment PTS where a transcode runs; for a DirectPlay upstream
+    /// rendition it is the upstream window's nominal start plus the
+    /// MPEG-TS mux delay, so a failed probe can leave cues off by an
+    /// unknown mux delay. Set this to false to fall back to the
+    /// pre-rendition behaviour.
     #[default(Some(true))]
     pub enable_hls_subtitle_renditions: Option<bool>,
 }

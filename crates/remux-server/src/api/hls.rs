@@ -1137,7 +1137,17 @@ pub async fn master_hls_video(
     )
     .await
     {
-        if let Some(snapshot) = source_subtitle_routes(&state, &source).await {
+        // Optional work on the master's critical path: the upstream master
+        // read can take seconds (or the HTTP timeout) on a cold cache. Bound
+        // it; a client that times out waiting for its master is worse than
+        // one that gets no renditions this time (the read keeps its cache for
+        // the next request).
+        if let Ok(Some(snapshot)) = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            source_subtitle_routes(&state, &source),
+        )
+        .await
+        {
             let advertised: Vec<_> = snapshot
                 .routes
                 .iter()
@@ -1518,13 +1528,17 @@ fn match_rendition<'a>(
         .title
         .as_deref()
     {
+        let title = title.trim();
         let named: Vec<_> = renditions
             .iter()
             .filter(|rendition| {
                 rendition
                     .name
                     .as_deref()
-                    == Some(title)
+                    .is_some_and(|name| {
+                        name.trim()
+                            .eq_ignore_ascii_case(title)
+                    })
             })
             .collect();
         if let [only] = named.as_slice() {
@@ -1859,16 +1873,21 @@ async fn video_timeline(
             match extend_video_timeline(&cached, &entries) {
                 Some(extended) => {
                     let timeline = std::sync::Arc::new(extended);
-                    state
-                        .ctx
-                        .store
-                        .save_with_weight(
-                            key,
-                            (*timeline).clone(),
-                            (std::mem::size_of::<hls_master::VideoTimelineEntry>()
-                                * timeline.len()) as u32,
-                            VIDEO_TIMELINE_TTL,
-                        );
+                    // Every request reads the playlist; only a grown one
+                    // needs writing back to the store.
+                    if *timeline != *cached {
+                        state
+                            .ctx
+                            .store
+                            .save_with_weight(
+                                key,
+                                (*timeline).clone(),
+                                (std::mem::size_of::<hls_master::VideoTimelineEntry>()
+                                    * timeline.len())
+                                    as u32,
+                                VIDEO_TIMELINE_TTL,
+                            );
+                    }
                     return Some(timeline);
                 }
                 None => {
@@ -2053,7 +2072,11 @@ async fn upstream_subtitle_playlist_proxy(
                             &String::from_utf8_lossy(&body),
                         )
                 {
-                    first_map = Some((mpegts as i64 - elapsed).max(0) as u64);
+                    // MPEG-TS timestamps are 33-bit: back the map out modulo
+                    // 2^33 rather than clamping at zero, which would happen
+                    // whenever the first segment's map is near a wrap.
+                    first_map =
+                        Some((mpegts as i64 - elapsed).rem_euclid(1 << 33) as u64);
                     break;
                 }
                 elapsed += (segment.duration * 90_000.0) as i64;
@@ -2099,7 +2122,10 @@ async fn upstream_subtitle_playlist_proxy(
                     aligned_key,
                     aligned.clone(),
                     aligned.len() as u32,
-                    std::time::Duration::from_secs(3600),
+                    // As long as a session can last: the entry is re-saved
+                    // while alignment succeeds, and a long stretch of failures
+                    // must not expire the numbering it protects.
+                    std::time::Duration::from_secs(12 * 60 * 60),
                 );
             aligned
         }
@@ -2146,6 +2172,9 @@ async fn upstream_subtitle_playlist_proxy(
 }
 
 /// One segment of a subtitle rendition.
+///
+/// `{_id}` is informational: the `PlaySessionId` query resolves the session
+/// and its source.
 ///
 /// `Sub` is the upstream segment sequence (always written by our playlist),
 /// comma-separated when several fall in this slot — their cues are merged
@@ -2910,7 +2939,16 @@ pub(crate) async fn subtitle_renditions_for(
                 .filename
                 .as_deref()
                 .unwrap_or("");
-            if is_image_subtitle_filename(filename) {
+            // A sidecar can be an image format with no filename (the URL
+            // path carries the extension): checking only `filename` would
+            // feed a `.sup` to the text parser, which yields no cues at all.
+            let url_path = match descriptor {
+                crate::stream::StreamDescriptor::Http { url, .. } => Some(url.as_str()),
+                _ => None,
+            };
+            if is_image_subtitle_filename(filename)
+                || url_path.is_some_and(is_image_subtitle_filename)
+            {
                 continue;
             }
             let stream_index = route.index as i32;
@@ -3069,12 +3107,28 @@ async fn restart_on_subtitle_change(
     let Some(existing) = sessions.get_transcode(play_session_id) else {
         return false;
     };
-    let (session_burn, session_index) = {
+    let (session_burn, session_index, requested_is_rendition) = {
         let session = existing
             .read()
             .await;
-        (session.burn_subtitle, session.subtitle_stream_index)
+        let requested_is_rendition = requested.is_some_and(|index| {
+            session
+                .subtitle_renditions
+                .iter()
+                .any(|rendition| rendition.stream_index == index)
+        });
+        (
+            session.burn_subtitle,
+            session.subtitle_stream_index,
+            requested_is_rendition,
+        )
     };
+    // An HLS rendition is delivered by the manifest, never mapped into the
+    // transcode, so the create path stores a suppressed burn for it (see
+    // `is_hls_subtitle` below). Suppress it here the same way: comparing the
+    // unsuppressed request against the stored value made every master
+    // refetch look like a subtitle change and restart the transcode.
+    let burn_subtitle = burn_subtitle && !requested_is_rendition;
     if !burned_subtitle_changed(session_burn, session_index, burn_subtitle, requested) {
         return false;
     }
@@ -3384,15 +3438,33 @@ fn upstream_rendition_session(
     let psid = q
         .play_session_id
         .as_ref()?;
+    let key = crate::store_keys::upstream_renditions(psid);
+    let session = state
+        .ctx
+        .store
+        .get::<crate::playback::session::UpstreamRenditionSession>(key.clone())?;
+    // The play session is pinged for as long as it is used, but its store entry
+    // had a fixed TTL: a long session would lose its rendition snapshot
+    // mid-playback. Re-save the same shared value on every read to keep it
+    // alive (no copy: `save_arc_with_weight` stores the Arc).
     state
         .ctx
         .store
-        .get(crate::store_keys::upstream_renditions(psid))
+        .save_arc_with_weight(
+            key,
+            session.clone(),
+            1,
+            std::time::Duration::from_secs(12 * 60 * 60),
+        );
+    Some(session)
 }
 
 /// HLS subtitle rendition playlist for one of the session's tracks
 /// (Jellyfin precedent: static 30s WebVTT segments over the whole
 /// runtime; see `engine::generate_subtitle_playlist`).
+///
+/// `{id}` is informational: the `PlaySessionId` query resolves the session
+/// and its source, so the path item is not looked up.
 #[get("/videos/{id}/subs/{ordinal}/subtitles.m3u8")]
 pub async fn hls_subtitle_playlist(
     State(state): State<AppState>,
@@ -3666,10 +3738,15 @@ async fn upstream_hls_subtitle_segment(
             return Ok(not_found_response());
         };
         let start_ticks = (start * 10_000_000.0) as i64;
+        let window_start_ms = (start * 1000.0) as i64;
         (
-            (start * 1000.0) as i64,
+            window_start_ms,
             (end * 1000.0) as i64,
-            upstream_timestamp_map_offset(start_ticks, fmp4),
+            // The upstream segment's own map is the exact caption-to-video
+            // relation; the nominal window start only approximates it.
+            upstream_segment_map_offset(state, &rendition, window_start_ms)
+                .await
+                .unwrap_or_else(|| upstream_timestamp_map_offset(start_ticks, fmp4)),
         )
     } else {
         let Some(index) = parse_subtitle_segment_file(segment_file) else {
@@ -3683,10 +3760,13 @@ async fn upstream_hls_subtitle_segment(
         else {
             return Ok(not_found_response());
         };
+        let window_start_ms = start_ticks / 10_000;
         (
-            start_ticks / 10_000,
+            window_start_ms,
             end_ticks / 10_000,
-            upstream_timestamp_map_offset(start_ticks, fmp4),
+            upstream_segment_map_offset(state, &rendition, window_start_ms)
+                .await
+                .unwrap_or_else(|| upstream_timestamp_map_offset(start_ticks, fmp4)),
         )
     };
     let cues = match load_rendition_cues(
@@ -3721,19 +3801,86 @@ async fn upstream_hls_subtitle_segment(
         .unwrap())
 }
 
+/// The offset `render_vtt_segment` expects, read from a VTT body's own
+/// `X-TIMESTAMP-MAP`: `MPEGTS + (window_start - LOCAL) * 90`, in 90 kHz ticks.
+///
+/// A cue at body-local time `t` is really at `MPEGTS + (t - LOCAL)` on the
+/// video timeline; rendering it rebased to the window with `offset` displays
+/// it at `offset + (t - window_start)`, so solving for `offset` preserves the
+/// body's own timing. `None` when the body carries no usable map.
+fn offset_from_body_map(body: &str, window_start_ms: i64) -> Option<i64> {
+    let (mpegts, local) = body
+        .lines()
+        .find_map(|line| {
+            line.trim()
+                .strip_prefix("X-TIMESTAMP-MAP=")
+                .map(crate::playback::hls_master::parse_timestamp_map)
+        })?;
+    let mpegts = mpegts?;
+    let local_secs = crate::playback::hls_master::parse_vtt_time(local.as_deref()?)?;
+    Some((mpegts as i64).saturating_add(
+        ((window_start_ms as f64 / 1000.0 - local_secs) * 90_000.0).round() as i64,
+    ))
+}
+
+/// [`offset_from_body_map`] for a rendition: re-reads the same body the cues
+/// were parsed from (a small VTT file, not the video) and derives its map.
+/// `None` leaves the caller on the nominal fallback.
+async fn upstream_segment_map_offset(
+    state: &AppState,
+    rendition: &crate::playback::session::SubtitleRendition,
+    window_start_ms: i64,
+) -> Option<i64> {
+    let crate::playback::session::SubtitleRenditionSource::External(descriptor) =
+        &rendition.source
+    else {
+        return None;
+    };
+    let bytes = crate::api::subtitles::fetch_external_subtitle_bytes_limited(
+        state,
+        descriptor,
+        16 * 1024 * 1024,
+    )
+    .await
+    .ok()?;
+    offset_from_body_map(&String::from_utf8_lossy(&bytes), window_start_ms)
+}
+
 /// MPEGTS anchor for an upstream rendition window, in 90 kHz ticks: the
 /// nominal window start plus the MPEG-TS mux delay ffmpeg-written sources
-/// carry (zero for fMP4, whose timestamps start at zero). Without a local
-/// ffmpeg run there is no segment to probe, so this stays approximate for
-/// TS upstreams.
+/// carry (zero for fMP4, whose timestamps start at zero). This is the
+/// fallback for when the upstream segment's own `X-TIMESTAMP-MAP` cannot be
+/// read (see [`offset_from_body_map`]): without a local ffmpeg run there is
+/// no segment to probe, so it stays approximate for TS upstreams - the window
+/// start comes from the playlist's media sequence and target duration, and
+/// the cues can be off by an unknown mux delay. The client still gets a
+/// monotonic timeline, which keeps consecutive subtitle fragments in order.
 fn upstream_timestamp_map_offset(window_start_ticks: i64, fmp4: bool) -> i64 {
     window_start_ticks * 9 / 1000 + if fmp4 { 0 } else { 133_200 }
 }
 
 /// Fetch and parse the first variant playlist of an upstream live master.
+///
+/// A burst of segment requests for one rendition shares the read: the parsed
+/// playlist is reused for [`LIVE_PLAYLIST_REUSE`]. Any variant shares the
+/// segment timeline (only the bitrate differs), so the first one is as good
+/// as the one the client actually plays - which remux never sees, since the
+/// rewritten master points the client straight at the upstream variants.
 async fn fetch_live_playlist(
     upstream: &crate::playback::session::UpstreamRenditionSession,
 ) -> Option<crate::playback::hls_playlist::MediaPlaylist> {
+    const LIVE_PLAYLIST_REUSE: std::time::Duration = std::time::Duration::from_secs(2);
+    {
+        let cached = upstream
+            .last_playlist
+            .lock()
+            .await;
+        if let Some((fetched_at, playlist)) = cached.as_ref()
+            && fetched_at.elapsed() < LIVE_PLAYLIST_REUSE
+        {
+            return Some(playlist.clone());
+        }
+    }
     let url = upstream
         .variant_url
         .lock()
@@ -3750,7 +3897,12 @@ async fn fetch_live_playlist(
         .fetch_playlist_text()
         .await
         .ok()?;
-    crate::playback::hls_playlist::parse_media_playlist(&body)
+    let playlist = crate::playback::hls_playlist::parse_media_playlist(&body)?;
+    *upstream
+        .last_playlist
+        .lock()
+        .await = Some((std::time::Instant::now(), playlist.clone()));
+    Some(playlist)
 }
 
 /// The window of a live upstream segment: from the timeline when the playlist
@@ -4855,6 +5007,42 @@ mod tests {
         assert_eq!(super::first_packet_pts("  12.5, \n"), Some(12.5));
         assert_eq!(super::first_packet_pts(""), None);
         assert_eq!(super::first_packet_pts("N/A,\n"), None);
+    }
+
+    /// The upstream rendition anchor is the window start on the video
+    /// timeline: TS output adds the mux delay, fMP4 is rebased to zero.
+    #[test]
+    fn upstream_timestamp_map_offset_follows_the_container() {
+        use crate::playback::hls_master::MPEGTS_MUX_DELAY_TICKS;
+        // 10 s, in the 100 ns ticks the window bounds use.
+        let window_start = 10 * 10_000_000i64;
+        let window_ticks = window_start * 9 / 1000;
+        assert_eq!(
+            super::upstream_timestamp_map_offset(window_start, false),
+            window_ticks + MPEGTS_MUX_DELAY_TICKS
+        );
+        assert_eq!(
+            super::upstream_timestamp_map_offset(window_start, true),
+            window_ticks
+        );
+    }
+
+    /// The upstream segment's own map wins over the nominal window: the
+    /// rendered cues keep their real relation to the video PTS.
+    #[test]
+    fn the_body_timestamp_map_anchors_the_window() {
+        // A cue at body-local 10 s is at video 900000 ticks; the window
+        // starts at 12 s on the source timeline.
+        let body = "WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:900000,LOCAL:00:00:10.000\n\n00:00:10.000 --> 00:00:11.000\nhi\n";
+        assert_eq!(super::offset_from_body_map(body, 12_000), Some(1_080_000));
+        // No map (or a map without LOCAL) leaves the caller on the fallback.
+        assert_eq!(
+            super::offset_from_body_map(
+                "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nx\n",
+                0
+            ),
+            None
+        );
     }
 
     /// A cached timeline must grow with the playlist: returning the

@@ -2047,6 +2047,7 @@ async fn serve_rendition_master(
                     _ => Default::default(),
                 },
                 live_timeline: Default::default(),
+                last_playlist: Default::default(),
             },
             std::time::Duration::from_secs(12 * 60 * 60),
         );
