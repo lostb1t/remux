@@ -238,7 +238,7 @@ pub async fn update_display_preferences(
 fn require_enabled(user: &User) -> Result<()> {
     if user.is_disabled() {
         return Err(anyhow::anyhow!("user account is disabled")
-            .context_unauthorized("User account has been disabled."));
+            .context_forbidden("User account has been disabled."));
     }
     Ok(())
 }
@@ -5408,7 +5408,7 @@ mod e2e_tests {
         sign_in()
             .expect_failure()
             .await
-            .assert_status(http::StatusCode::UNAUTHORIZED);
+            .assert_status(http::StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]
