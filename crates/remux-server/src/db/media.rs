@@ -8155,6 +8155,9 @@ impl Media {
                 id: filter
                     .ids
                     .clone(),
+                exclude_ids: filter
+                    .exclude_ids
+                    .clone(),
                 // album_ids maps directly to parent_id (tracks are children of albums)
                 parent_id: filter
                     .parent_id

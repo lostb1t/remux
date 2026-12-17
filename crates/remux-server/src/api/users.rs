@@ -2031,8 +2031,32 @@ async fn resume_items(
     device: &auth::Device,
     resume_q: api::ResumeItemsQuery,
 ) -> Result<Json<serde_json::Value>> {
+    let exclude_active_sessions = resume_q
+        .exclude_active_sessions
+        .unwrap_or(false);
     let mut q = api::GetItemsQuery::from(resume_q);
     q.filters = Some(vec![api::ItemFilter::IsResumable]);
+    let active_item_ids: Vec<Uuid> = if exclude_active_sessions {
+        state
+            .ctx
+            .sessions
+            .get_all()
+            .into_iter()
+            .filter(|s| s.user_id == user.id && s.is_reported())
+            .map(|s| s.item_id)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if !active_item_ids.is_empty() {
+        q.exclude_ids
+            .get_or_insert_with(Vec::new)
+            .extend(
+                active_item_ids
+                    .iter()
+                    .copied(),
+            );
+    }
     let limit = *q
         .limit
         .get_or_insert(50);
@@ -2089,9 +2113,10 @@ async fn resume_items(
         let activity: HashMap<Uuid, chrono::DateTime<chrono::Utc>> = candidates
             .into_iter()
             .filter(|(media, _)| {
-                media
-                    .released_at
-                    .is_some_and(|date| date.and_utc() <= now)
+                !active_item_ids.contains(&media.id)
+                    && media
+                        .released_at
+                        .is_some_and(|date| date.and_utc() <= now)
                     && media
                         .grandparent_id
                         .is_some_and(|id| !represented.contains(&id))
@@ -3521,6 +3546,144 @@ mod e2e_tests {
                 .simple()
                 .to_string(),
             "least-recently-played item must be second"
+        );
+    }
+
+    /// Continue Watching must exclude items currently playing in an active
+    /// session for the requesting user when `ExcludeActiveSessions=true` (refs #952).
+    #[tokio::test]
+    async fn resume_excludes_active_sessions() {
+        let (server, ctx, token) = authenticated_server().await;
+        let auth = auth_header_with_token(&token);
+        let db = &ctx
+            .0
+            .db;
+
+        let movie_a = insert_test_source(&ctx.0).await;
+        let movie_b = insert_test_source(&ctx.0).await;
+
+        let user = db::User::get_by_username(db, "test")
+            .await
+            .unwrap()
+            .unwrap();
+
+        sqlx::query(
+            "INSERT INTO user_media_state (user_id, media_id, playback_position, last_played_at) VALUES \
+             (?1, ?2, 60, '2026-01-01 10:00:00'), \
+             (?1, ?3, 60, '2026-01-01 11:00:00')",
+        )
+        .bind(user.id)
+        .bind(movie_a.id)
+        .bind(movie_b.id)
+        .execute(db)
+        .await
+        .unwrap();
+
+        // Active reported playback session for the requesting user on movie_a.
+        let play_resp = server
+            .post("/sessions/playing")
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth).unwrap(),
+            )
+            .json(&serde_json::json!({
+                "ItemId": movie_a.id.simple().to_string(),
+                "PlaySessionId": "active-session-a",
+                "PositionTicks": 600_000_000i64,
+            }))
+            .await;
+        play_resp.assert_status_no_content();
+
+        // Active reported playback session for a *different* user on movie_b.
+        let other_user_id = uuid::Uuid::new_v4();
+        let mut other_session =
+            crate::playback_session::PlaybackSession::playing_for_test(
+                "active-session-other",
+                movie_b.id,
+                None,
+            );
+        other_session.user_id = other_user_id;
+        ctx.0
+            .sessions
+            .insert(other_session)
+            .await;
+
+        // Omitted or false: both movies appear.
+        for path in [
+            "/useritems/resume",
+            "/useritems/resume?ExcludeActiveSessions=false",
+        ] {
+            let resp = server
+                .get(path)
+                .add_header(
+                    http::header::AUTHORIZATION,
+                    HeaderValue::from_str(&auth).unwrap(),
+                )
+                .await;
+            resp.assert_status_ok();
+            let body: serde_json::Value = resp.json();
+            assert_eq!(body["TotalRecordCount"], 2, "path={path}");
+        }
+
+        // ExcludeActiveSessions=true: movie_a is excluded, movie_b remains.
+        let resp = server
+            .get("/useritems/resume?ExcludeActiveSessions=true")
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth).unwrap(),
+            )
+            .await;
+        resp.assert_status_ok();
+        let body: serde_json::Value = resp.json();
+        assert_eq!(body["TotalRecordCount"], 1);
+        let ids: Vec<&str> = body["Items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|i| i["Id"].as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                movie_b
+                    .id
+                    .simple()
+                    .to_string()
+            ]
+        );
+
+        // Unified feed (enable_next_up_in_continue_watching=true) also honors
+        // ExcludeActiveSessions=true with exact TotalRecordCount.
+        let mut cfg = db::Settings::get_config_or_default(db).await;
+        cfg.enable_next_up_in_continue_watching = Some(true);
+        db::Settings::set_config(db, &cfg)
+            .await
+            .unwrap();
+
+        let unified = server
+            .get("/useritems/resume?ExcludeActiveSessions=true")
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth).unwrap(),
+            )
+            .await;
+        unified.assert_status_ok();
+        let unified_body: serde_json::Value = unified.json();
+        assert_eq!(unified_body["TotalRecordCount"], 1);
+        let unified_ids: Vec<&str> = unified_body["Items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|i| i["Id"].as_str())
+            .collect();
+        assert_eq!(
+            unified_ids,
+            vec![
+                movie_b
+                    .id
+                    .simple()
+                    .to_string()
+            ]
         );
     }
 
