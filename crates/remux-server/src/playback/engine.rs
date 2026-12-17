@@ -1057,6 +1057,18 @@ fn add_hls_extension_compat_args(
 }
 
 /// Build the ffmpeg CLI args for an HLS transcode.
+/// The HLS transcoder's input: the Matroska lean view of our own stream link
+/// (see [`crate::mkv_lean`]), except for a live stream.
+fn transcoder_input(params: &TranscodeParams) -> String {
+    if params.is_live {
+        params
+            .input_url
+            .clone()
+    } else {
+        crate::stream::lean_input(&params.input_url).into_owned()
+    }
+}
+
 pub(crate) fn build_hls_args(params: &TranscodeParams) -> Vec<String> {
     let accel = params
         .accelerator
@@ -1224,9 +1236,7 @@ pub(crate) fn build_hls_args(params: &TranscodeParams) -> Vec<String> {
     args.extend([
         "-copyts".into(),
         "-i".into(),
-        params
-            .input_url
-            .clone(),
+        transcoder_input(params),
         "-avoid_negative_ts".into(),
         "disabled".into(),
         "-max_muxing_queue_size".into(),
@@ -2295,9 +2305,7 @@ pub(crate) fn build_progressive_args(
 
     args.extend([
         "-i".into(),
-        params
-            .input_url
-            .clone(),
+        crate::stream::lean_input(&params.input_url).into_owned(),
     ]);
 
     let tonemap = TonemapOptions {
