@@ -1151,6 +1151,7 @@ impl StreamService {
             timeout,
             limits.auto_next,
             limits.max_retries,
+            crate::playback::probe::ProbeHedging::for_request(sel.specific_requested),
             pool,
             restrict_resolution,
             false,
@@ -1314,6 +1315,9 @@ impl StreamService {
                 timeout_secs,
                 auto_next,
                 max_retries,
+                crate::playback::probe::ProbeHedging::for_request(
+                    sel.specific_requested,
+                ),
                 pool,
                 restrict_resolution,
                 allow_downloading_clip,
