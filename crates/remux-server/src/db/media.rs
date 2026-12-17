@@ -10964,30 +10964,29 @@ fn push_played_filter<'a>(
     qb.push(" AND ep.grandparent_id IS NOT NULL)");
 }
 
+const UNPLAYED_HEAD: &str =
+    "NOT EXISTS (SELECT 1 FROM user_media_state ums WHERE ums.media_id = media.id";
+const UNPLAYED_TAIL: &str = " AND ums.play_count > 0)";
+
 /// Bound-parameter counterpart to [`unplayed_filter_sql`].
 fn push_unplayed_filter<'a>(
     qb: &mut sqlx::QueryBuilder<'a, sqlx::Sqlite>,
     user_id: Option<&'a Uuid>,
 ) {
-    qb.push(
-        " AND NOT EXISTS (SELECT 1 FROM user_media_state ums \
-                          WHERE ums.media_id = media.id",
-    );
+    qb.push(" AND ")
+        .push(UNPLAYED_HEAD);
     if let Some(user_id) = user_id {
         qb.push(" AND ums.user_id = ")
             .push_bind(user_id);
     }
-    qb.push(" AND ums.play_count > 0)");
+    qb.push(UNPLAYED_TAIL);
 }
 
 /// SQL predicate for items without any `play_count > 0` state for the user
 /// (or across any user when `user_clause` is empty). Shared with
-/// [`push_unplayed_filter`].
+/// [`push_unplayed_filter`] via `UNPLAYED_HEAD` / `UNPLAYED_TAIL`.
 fn unplayed_filter_sql(user_clause: &str) -> String {
-    format!(
-        "NOT EXISTS (SELECT 1 FROM user_media_state ums \
-         WHERE ums.media_id = media.id{user_clause} AND ums.play_count > 0)"
-    )
+    format!("{UNPLAYED_HEAD}{user_clause}{UNPLAYED_TAIL}")
 }
 
 /// Append WHERE clauses for a set of `FilterRule`s onto a query builder.
