@@ -452,6 +452,7 @@ pub fn CollectionForm(
                 remux_sdks::remux::MediaKind::Track => "music".to_string(),
                 remux_sdks::remux::MediaKind::Collection => "collections".to_string(),
                 remux_sdks::remux::MediaKind::Playlist => "playlists".to_string(),
+                remux_sdks::remux::MediaKind::TvChannel => "livetv".to_string(),
                 _ => "movies".to_string(),
             };
         }
@@ -1151,6 +1152,7 @@ pub fn CollectionForm(
                     option { value: "music",       "Music"       }
                     option { value: "collections", "Collections" }
                     option { value: "playlists",   "Playlists"   }
+                    option { value: "livetv",      "Live TV Channels" }
                 }
             }
 

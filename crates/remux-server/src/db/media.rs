@@ -569,6 +569,8 @@ pub enum CollectionMediaKind {
     Music,
     Collection,
     Playlist,
+    /// Live TV channels, such as the channels of one IPTV group.
+    TvChannel,
 }
 
 impl CollectionMediaKind {
@@ -584,6 +586,7 @@ impl CollectionMediaKind {
             }
             Self::Playlist => vec![MediaKind::Playlist],
             Self::Collection => vec![MediaKind::Collection],
+            Self::TvChannel => vec![MediaKind::TvChannel],
         }
     }
 }
