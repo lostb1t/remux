@@ -58,6 +58,13 @@ pub async fn import_catalog_items(
     let mut catalog_position = 0i64;
     let mut imported_ids: HashSet<Uuid> = HashSet::new();
     let membership = catalog_membership(media_id);
+    // With `catalog_placeholders`, a movie or series the library doesn't hold
+    // is kept in the catalog's placeholder list instead of being stored.
+    let use_placeholders = catalog_membership(media_id).is_some()
+        && db::Settings::get_config_or_default(&ctx.db)
+            .await
+            .catalog_placeholders;
+    let mut placeholders: Vec<(i64, db::Media)> = Vec::new();
 
     let collection_id: Uuid = match membership {
         Some((addon_str, local_id)) => Uuid::parse_str(addon_str)
@@ -202,6 +209,34 @@ pub async fn import_catalog_items(
         let (new_items, existing_items): (Vec<db::Media>, Vec<db::Media>) = items
             .into_iter()
             .partition(|m| !existing_ids.contains(&m.id));
+        let (new_items, held_back): (Vec<db::Media>, Vec<db::Media>) =
+            if use_placeholders {
+                new_items
+                    .into_iter()
+                    .partition(|m| {
+                        !matches!(m.kind, db::MediaKind::Movie | db::MediaKind::Series)
+                    })
+            } else {
+                (new_items, Vec::new())
+            };
+        let held_back_kinds: Vec<db::MediaKind> = held_back
+            .iter()
+            .map(|item| {
+                item.kind
+                    .clone()
+            })
+            .collect();
+        placeholders.extend(
+            held_back
+                .into_iter()
+                .filter_map(|item| {
+                    let position = item_weights
+                        .iter()
+                        .find(|(id, _)| *id == item.id)
+                        .map(|(_, w)| *w)?;
+                    Some((position, item))
+                }),
+        );
         let new_item_kinds: Vec<db::MediaKind> = new_items
             .iter()
             .map(|item| {
@@ -254,7 +289,7 @@ pub async fn import_catalog_items(
             .partition(|item| item.kind == db::MediaKind::Track);
         let mut id_remap = match ctx
             .addons
-            .process_meta_batch(new_roots, ctx, true, None)
+            .process_new_catalog_batch(new_roots, ctx)
             .await
         {
             Ok(map) => map,
@@ -484,6 +519,7 @@ pub async fn import_catalog_items(
         }
         for kind in new_item_kinds
             .iter()
+            .chain(held_back_kinds.iter())
             .chain(
                 existing_items
                     .iter()
@@ -553,6 +589,25 @@ pub async fn import_catalog_items(
                 {
                     warn!(catalog = media_id, error = %e, "failed to remove stale catalog members");
                 }
+            }
+        }
+    }
+
+    // The placeholder list follows the catalog like its members do: replaced by
+    // a complete import, left alone by a partial one.
+    if use_placeholders && completeness.is_complete() {
+        match db::catalog_placeholders::replace(
+            &ctx.db,
+            collection_id,
+            catalog_collection_id(&catalog.collection_id),
+            &placeholders,
+        )
+        .await
+        {
+            Ok(changed) => change |= changed.into(),
+            Err(e) => {
+                change = LibraryChange::Changed;
+                warn!(catalog = media_id, error = %e, "failed to record catalog placeholders");
             }
         }
     }
@@ -1593,6 +1648,134 @@ mod tests {
             .expect("the import creates the catalog collection");
         assert_eq!(collection.collection_kind, Some(db::CollectionKind::Manual));
         assert_eq!(collection_members(&ctx.db, &id).await, ids);
+    }
+
+    /// With `catalog_placeholders` on, a catalog import stores no media row for
+    /// a movie or series the library doesn't hold: it keeps their place in the
+    /// catalog instead, replaced by the next complete import and kept by a
+    /// partial one. Held titles stay members.
+    #[tokio::test]
+    async fn catalog_import_keeps_placeholders_instead_of_new_titles() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let mut config = db::Settings::get_config_or_default(&ctx.db).await;
+        config.catalog_placeholders = true;
+        db::Settings::set_config(&ctx.db, &config)
+            .await
+            .unwrap();
+        let addon_id = Uuid::new_v4();
+        let collection_id = Uuid::new_v5(&addon_id, b"top");
+        let catalog = ResolvedCatalog {
+            provider_catalog_id: "top".into(),
+            catalog_id: format!("addon:{addon_id}:top"),
+            collection_id,
+            name: "Top".into(),
+            media_kind: Some(db::MediaKind::Movie),
+            collection_media_kind: Some(db::CollectionMediaKind::Movie),
+            enabled: true,
+            max_items: None,
+            tags: vec![],
+            collection: false,
+            window: None,
+        };
+        let movie = |n: i64| db::Media {
+            id: Uuid::new_v4(),
+            kind: db::MediaKind::Movie,
+            title: format!("Movie {n}"),
+            external_ids: db::ExternalIds {
+                tmdb: Some(9_400_000 + n),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut held = movie(1);
+        held.save(&ctx.db)
+            .await
+            .unwrap();
+        let progress = ProgressReporter::new(Default::default());
+        let import = |items: Vec<db::Media>, complete: bool| {
+            let progress = &progress;
+            let catalog = &catalog;
+            async move {
+                let completeness = crate::addons::CatalogCompleteness::default();
+                if !complete {
+                    completeness.mark_incomplete();
+                }
+                import_catalog_items(
+                    ctx,
+                    catalog,
+                    &catalog.catalog_id,
+                    100,
+                    crate::addons::CatalogStream::new(
+                        Box::pin(futures::stream::iter(items)),
+                        completeness,
+                    ),
+                    progress,
+                )
+                .await
+                .unwrap()
+            }
+        };
+        let placeholders = || async {
+            db::catalog_placeholders::list(&ctx.db, collection_id)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|(position, m)| (position, m.title))
+                .collect::<Vec<_>>()
+        };
+        let rows = || async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM media WHERE kind = 'movie'",
+            )
+            .fetch_one(&ctx.db)
+            .await
+            .unwrap()
+        };
+
+        let items = vec![movie(0), movie(1), movie(2)];
+        let first = import(items.clone(), true).await;
+        assert_eq!(
+            first
+                .counts
+                .get("movie"),
+            Some(&3)
+        );
+        assert_eq!(rows().await, 1, "no row for the new titles");
+        assert_eq!(
+            placeholders().await,
+            vec![(0, "Movie 0".to_string()), (2, "Movie 2".to_string())]
+        );
+        let members: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT right_media_id FROM media_relations WHERE left_media_id = ? AND role = 'catalog'",
+        )
+        .bind(collection_id)
+        .fetch_all(&ctx.db)
+        .await
+        .unwrap();
+        assert_eq!(members, vec![held.id]);
+
+        // The same catalog again changes nothing.
+        let again = import(items, true).await;
+        assert!(
+            !again
+                .change
+                .is_changed()
+        );
+
+        // A partial import leaves the list; a complete one replaces it.
+        import(vec![movie(1), movie(3)], false).await;
+        assert_eq!(
+            placeholders()
+                .await
+                .len(),
+            2
+        );
+        import(vec![movie(3), movie(1)], true).await;
+        assert_eq!(placeholders().await, vec![(0, "Movie 3".to_string())]);
+        assert_eq!(rows().await, 1);
     }
 
     #[test]
