@@ -2275,6 +2275,12 @@ async fn fetch_tmdb_meta(
                     ),
                     status,
                     end_date,
+                    provider_episode_count: tv_details
+                        .number_of_episodes
+                        .map(i64::from),
+                    provider_season_count: tv_details
+                        .number_of_seasons
+                        .map(i64::from),
                     trailers: tmdb_trailers(
                         tv_details
                             .videos

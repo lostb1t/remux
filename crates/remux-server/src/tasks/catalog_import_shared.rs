@@ -254,7 +254,7 @@ pub async fn import_catalog_items(
             .partition(|item| item.kind == db::MediaKind::Track);
         let mut id_remap = match ctx
             .addons
-            .process_meta_batch(new_roots, ctx, true, None)
+            .process_new_catalog_batch(new_roots, ctx)
             .await
         {
             Ok(map) => map,
