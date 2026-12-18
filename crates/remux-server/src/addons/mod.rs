@@ -2,6 +2,7 @@
 //! media types it serves; user-added instances are rows in the `addons` table.
 
 pub mod addon;
+pub mod anilist;
 pub mod betterposters;
 pub mod catalog_window;
 pub mod deezer;
