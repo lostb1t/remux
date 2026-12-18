@@ -789,9 +789,14 @@ pub(crate) fn anchor_timestamp_map(vtt: &str, mpegts: u64) -> String {
     out
 }
 
+/// The MPEG-TS mux delay ffmpeg adds to the video PTS of TS segments:
+/// measured ~1.48 s, i.e. 133200 ticks at 90 kHz. fMP4 segments are
+/// rebased to zero (`-start_at_zero`) and carry no delay.
+pub(crate) const MPEGTS_MUX_DELAY_TICKS: i64 = 133_200;
+
 /// Merges several upstream WebVTT segment bodies into the one segment a
 /// video slot serves, anchored at `anchor_mpegts` (the slot's first video
-/// PTS) and keeping the first body's `LOCAL`.
+/// PTS).
 ///
 /// An aligned playlist slot can contain more than one upstream segment
 /// when they are shorter than the video segments; serving only one per
@@ -799,9 +804,18 @@ pub(crate) fn anchor_timestamp_map(vtt: &str, mpegts: u64) -> String {
 /// time is preserved by converting from its own body's map frame
 /// (`(cue - LOCAL) + (MPEGTS - anchor)`) into the merged frame. Cue
 /// settings and text lines pass through verbatim.
+///
+/// The served `LOCAL` is the caption time corresponding to the video
+/// anchor, not the first body's `LOCAL` verbatim: the two only describe the
+/// same instant when that body starts exactly on the slot boundary, and
+/// caption bodies (4 s) rarely do against video segments (4-8 s). A header
+/// whose `LOCAL` and `MPEGTS` disagree by that much makes a player place the
+/// cues of the slot off by it. It is clamped to zero when the body starts
+/// after the anchor (a VTT timestamp cannot be negative), with the cues kept
+/// in the emitted frame so their placement is unchanged.
 pub(crate) fn merge_anchored_segments(bodies: &[String], anchor_mpegts: u64) -> String {
-    let mut local0_str = "00:00:00.000".to_string();
-    let mut local0_sec = 0.0;
+    // LOCAL of the emitted header, in seconds. Set from the first body's map.
+    let mut header_local_sec = 0.0;
     // Header blocks (STYLE, REGION) must precede the cues; NOTE blocks are
     // free-standing comments. Neither is a cue identifier, so keep them out
     // of `pending` (which becomes the next cue's id lines).
@@ -825,10 +839,15 @@ pub(crate) fn merge_anchored_segments(bodies: &[String], anchor_mpegts: u64) -> 
             .and_then(parse_vtt_time)
             .unwrap_or(0.0);
         if index == 0 {
-            if let Some(local) = &local_i_str {
-                local0_str = local.clone();
-            }
-            local0_sec = local_i;
+            // The body's map says `local_i` is at `mpegts_i`, so at the slot
+            // anchor the caption time is `local_i - (mpegts_i - anchor)`.
+            // No map (or no LOCAL) keeps the previous frame.
+            header_local_sec = match (mpegts_i, &local_i_str) {
+                (Some(mpegts), Some(_)) => (local_i
+                    - (mpegts as f64 - anchor_mpegts as f64) / 90_000.0)
+                    .max(0.0),
+                _ => local_i,
+            };
         }
         let shift = (mpegts_i.unwrap_or(anchor_mpegts) as f64 - anchor_mpegts as f64)
             / 90_000.0;
@@ -910,8 +929,8 @@ pub(crate) fn merge_anchored_segments(bodies: &[String], anchor_mpegts: u64) -> 
                         .to_string(),
                 );
             }
-            let out_start = local0_sec + (start - local_i) + shift;
-            let out_end = local0_sec + (end - local_i) + shift;
+            let out_start = header_local_sec + (start - local_i) + shift;
+            let out_end = header_local_sec + (end - local_i) + shift;
             cues.push((
                 out_start,
                 out_end,
@@ -925,7 +944,8 @@ pub(crate) fn merge_anchored_segments(bodies: &[String], anchor_mpegts: u64) -> 
         a.0.total_cmp(&b.0)
     });
     let mut out = format!(
-        "WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:{anchor_mpegts},LOCAL:{local0_str}\n\n"
+        "WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:{anchor_mpegts},LOCAL:{}\n\n",
+        format_vtt_timestamp(header_local_sec)
     );
     out.push_str(&header_blocks);
     out.push_str(&note_blocks);
@@ -1772,6 +1792,147 @@ mod tests {
                     .unwrap(),
             "{out}"
         );
+    }
+
+    /// The `MPEGTS` (seconds) and `LOCAL` (seconds) of a segment's header.
+    fn header_map(vtt: &str) -> (f64, f64) {
+        let (mpegts, local) = vtt
+            .lines()
+            .find_map(|line| {
+                clean_line(line)
+                    .strip_prefix("X-TIMESTAMP-MAP=")
+                    .map(parse_timestamp_map)
+            })
+            .expect("header map");
+        (
+            mpegts.expect("mpegts") as f64 / 90_000.0,
+            parse_vtt_time(
+                local
+                    .as_deref()
+                    .expect("local"),
+            )
+            .expect("local"),
+        )
+    }
+
+    /// Cue start times as a client places them: `anchor + (cue - LOCAL)`.
+    fn placed_cues(vtt: &str) -> Vec<f64> {
+        let (anchor, local) = header_map(vtt);
+        vtt.lines()
+            .filter_map(|line| {
+                let (start, _) = line.split_once(" --> ")?;
+                parse_vtt_time(start)
+            })
+            .map(|cue| anchor + cue - local)
+            .collect()
+    }
+
+    fn caption_body(
+        mpegts: u64,
+        local: &str,
+        start: &str,
+        end: &str,
+        text: &str,
+    ) -> String {
+        format!(
+            "WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:{mpegts},LOCAL:{local}\n\n{start} --> {end}\n{text}\n"
+        )
+    }
+
+    /// Caption bodies are 4 s while video slots are 4-8 s, so the first body
+    /// of a slot rarely starts on the slot boundary. The served header must
+    /// name the caption time at the video anchor: with the first body's
+    /// LOCAL verbatim, the two describe different instants and a player
+    /// places the slot's cues off by the difference, leaving a hole at the
+    /// boundary (measured 1.0/3.5/2.2 s).
+    #[test]
+    fn consecutive_slots_with_different_durations_place_cues_continuously() {
+        // Contiguous 4 s bodies on the caption timeline: 0, 4, 8, 12 s.
+        let slot0 = merge_anchored_segments(
+            &[
+                caption_body(0, "00:00:00.000", "00:00:00.500", "00:00:01.500", "A"),
+                caption_body(
+                    360_000,
+                    "00:00:04.000",
+                    "00:00:04.500",
+                    "00:00:05.500",
+                    "B",
+                ),
+            ],
+            0,
+        );
+        // A 5.005 s slot, then a 7.507 s one: the second slot's first body
+        // starts 2.995 s after its anchor.
+        let slot1_anchor = (5.005 * 90_000.0) as u64;
+        let slot1 = merge_anchored_segments(
+            &[
+                caption_body(
+                    720_000,
+                    "00:00:08.000",
+                    "00:00:08.500",
+                    "00:00:09.500",
+                    "C",
+                ),
+                caption_body(
+                    1_080_000,
+                    "00:00:12.000",
+                    "00:00:12.500",
+                    "00:00:13.500",
+                    "D",
+                ),
+            ],
+            slot1_anchor,
+        );
+        let placed0 = placed_cues(&slot0);
+        let placed1 = placed_cues(&slot1);
+        // Every cue lands on its own absolute caption time.
+        for (got, want) in placed0
+            .iter()
+            .zip([0.5, 4.5])
+        {
+            assert!((got - want).abs() < 0.001, "{got} != {want}\n{slot0}");
+        }
+        for (got, want) in placed1
+            .iter()
+            .zip([8.5, 12.5])
+        {
+            assert!((got - want).abs() < 0.001, "{got} != {want}\n{slot1}");
+        }
+        // The two served slots join with the same 4 s caption step: no hole.
+        assert!(
+            (placed1[0] - placed0[1] - 4.0).abs() < 0.001,
+            "{placed0:?} {placed1:?}"
+        );
+    }
+
+    /// A slot whose first caption body starts after the video anchor has a
+    /// negative caption time at that anchor. LOCAL is clamped to zero (a VTT
+    /// timestamp cannot be negative) and the cues stay in the emitted frame.
+    #[test]
+    fn a_body_starting_after_the_anchor_clamps_local_to_zero() {
+        let body = "WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:360000,LOCAL:00:00:00.000\n\n\
+            00:00:04.500 --> 00:00:05.500\nX\n";
+        // The video slot starts at 0 while the caption body starts at 4 s.
+        let out = merge_anchored_segments(&[body.to_string()], 0);
+        assert!(out.contains("MPEGTS:0,LOCAL:00:00:00.000"), "{out}");
+        // Cue absolute time is unchanged: 4 s map + 4.5 s local = 8.5 s.
+        assert_eq!(placed_cues(&out), vec![8.5]);
+    }
+
+    /// The container offset is unchanged: TS keeps the upstream map, fMP4 is
+    /// rebased to zero keeping LOCAL, and the TS mux delay is the measured
+    /// 1.48 s.
+    #[test]
+    fn the_container_offset_is_unchanged() {
+        use crate::playback::session::SegmentContainer::{Fmp4, Ts};
+        let body = "WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:900000,LOCAL:00:00:04.000\n\n\
+            00:00:04.500 --> 00:00:05.500\nhi\n";
+        assert_eq!(rewrite_timestamp_map(body, Ts), body);
+        assert!(
+            rewrite_timestamp_map(body, Fmp4).contains("MPEGTS:0,LOCAL:00:00:04.000")
+        );
+        assert_eq!(MPEGTS_MUX_DELAY_TICKS, 133_200);
+        assert!((MPEGTS_MUX_DELAY_TICKS as f64 / 90_000.0 - 1.48).abs() < 1e-9);
     }
 
     #[test]

@@ -3856,7 +3856,12 @@ async fn upstream_segment_map_offset(
 /// the cues can be off by an unknown mux delay. The client still gets a
 /// monotonic timeline, which keeps consecutive subtitle fragments in order.
 fn upstream_timestamp_map_offset(window_start_ticks: i64, fmp4: bool) -> i64 {
-    window_start_ticks * 9 / 1000 + if fmp4 { 0 } else { 133_200 }
+    window_start_ticks * 9 / 1000
+        + if fmp4 {
+            0
+        } else {
+            crate::playback::hls_master::MPEGTS_MUX_DELAY_TICKS
+        }
 }
 
 /// Fetch and parse the first variant playlist of an upstream live master.
@@ -4166,7 +4171,12 @@ async fn rendition_timestamp_map_offset(
 ) -> i64 {
     let seglen_ms = i64::from(segment_length) * 1_000;
     let window_start_ms = window_start_ticks / 10_000;
-    let fallback = window_start_ticks * 9 / 1000 + if use_fmp4 { 0 } else { 133_200 };
+    let fallback = window_start_ticks * 9 / 1000
+        + if use_fmp4 {
+            0
+        } else {
+            crate::playback::hls_master::MPEGTS_MUX_DELAY_TICKS
+        };
     if segment_length == 0 {
         return fallback;
     }
