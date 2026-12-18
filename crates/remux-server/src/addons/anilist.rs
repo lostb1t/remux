@@ -391,10 +391,10 @@ fn watched_episodes(
 
 /// The entries a played item reaches, each with the item's last episode in
 /// it: one episode, or each released episode of a season or series. The item
-/// is looked up by its TMDB numbers, which are the ones Remux shows; TVDB's
-/// would be a guess, since a season number can mean another run there
-/// (Bleach's season 2 is Thousand-Year Blood War on TMDB, the original series
-/// on TVDB). An episode that would be two entries sends nothing.
+/// is looked up by its TMDB numbers, which the target carries; TVDB's would
+/// be a guess, since a season number can mean another run there (Bleach's
+/// season 2 is Thousand-Year Blood War on TMDB, the original series on TVDB).
+/// An episode that would be two entries sends nothing.
 fn played_entries(mappings: &Mappings, target: &MediaTrackerTarget) -> Vec<(i64, i64)> {
     let series = match target.kind {
         db::MediaKind::Series => Some(target),

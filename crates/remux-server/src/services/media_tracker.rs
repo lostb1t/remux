@@ -22,6 +22,14 @@ use crate::{
 };
 
 fn describe(media: &db::Media, series: Option<&db::Media>) -> MediaTrackerTarget {
+    // Trackers name an episode as TMDB numbers it, wherever it is shown.
+    let (season, episode) = match media.kind {
+        db::MediaKind::Season => (media.idx, None),
+        db::MediaKind::Episode => media
+            .tmdb_numbers()
+            .unzip(),
+        _ => (media.parent_idx, media.idx),
+    };
     MediaTrackerTarget {
         kind: media
             .kind
@@ -36,14 +44,8 @@ fn describe(media: &db::Media, series: Option<&db::Media>) -> MediaTrackerTarget
             .external_ids
             .clone(),
         series: series.map(|s| Box::new(describe(s, None))),
-        season: match media.kind {
-            db::MediaKind::Season => media.idx,
-            _ => media.parent_idx,
-        },
-        episode: match media.kind {
-            db::MediaKind::Season => None,
-            _ => media.idx,
-        },
+        season,
+        episode,
         episodes: Vec::new(),
         runtime_secs: media.runtime,
     }
@@ -1805,6 +1807,54 @@ mod tests {
                 .last_success_at
                 .is_some()
         );
+    }
+
+    /// Trackers name episodes as TMDB numbers them, so an episode shown in
+    /// another season than TMDB's is sent, and matched on import, by TMDB's
+    /// numbers, not its shown ones.
+    #[tokio::test]
+    async fn an_episode_shown_elsewhere_is_named_where_tmdb_has_it() {
+        let (_s, guard) = new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let mut episode = crate::integration_test::seed_episode(ctx).await;
+        episode.parent_idx = Some(2);
+        episode.idx = Some(3);
+        episode
+            .external_ids
+            .tmdb_season = Some(1);
+        episode
+            .external_ids
+            .tmdb_episode = Some(27);
+        episode
+            .save(&ctx.db)
+            .await
+            .unwrap();
+        let user = test_user(ctx).await;
+
+        let target = describe(&episode, None);
+        let shown = apply_remote_watches(
+            ctx,
+            &user,
+            &[remote(
+                db::ExternalIds {
+                    tvdb: Some(79126),
+                    ..Default::default()
+                },
+                Some(2),
+                Some(3),
+            )],
+        )
+        .await
+        .unwrap();
+        let tmdb = apply_remote_watches(ctx, &user, &[the_wire_episode(27)])
+            .await
+            .unwrap();
+
+        assert_eq!((target.season, target.episode), (Some(1), Some(27)));
+        assert_eq!((shown.unmatched, shown.marked_played), (1, 0));
+        assert_eq!((tmdb.unmatched, tmdb.marked_played), (0, 1));
     }
 
     fn the_wire_episode(episode: i64) -> RemoteWatch {
