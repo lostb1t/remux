@@ -1253,11 +1253,15 @@ impl UserMediaState {
     /// * `runtime_seconds` – the length the position is judged against. When
     ///   `Some`, the resume and played thresholds are applied, as Jellyfin's
     ///   `UpdatePlayState` does for both progress and stop reports. `None` (no
-    ///   known length) only saves the position.
+    ///   known length) only saves the position unless `outro_start_ticks` is
+    ///   crossed.
+    /// - `outro_start_ticks`: start of the played release's outro segment, when
+    ///   known on stop. A position at or past a positive outro start counts as
+    ///   played, the same as passing `MaxResumePct`.
     ///
     /// Returns whether this report crossed the played threshold, which is
-    /// always `false` when `runtime_seconds` is `None` because no threshold
-    /// was applied.
+    /// always `false` when `runtime_seconds` is `None` and no outro marker was
+    /// crossed.
     pub async fn update_playback(
         db: &SqlitePool,
         user: &User,
@@ -1267,6 +1271,7 @@ impl UserMediaState {
         subtitle_idx: Option<i64>,
         source_id: Option<Uuid>,
         runtime_seconds: Option<i64>,
+        outro_start_ticks: Option<i64>,
     ) -> Result<bool> {
         let mut ms = Self::get_or_new(db, user, media).await?;
         let position_seconds = position_ticks / 10_000_000;
@@ -1295,6 +1300,8 @@ impl UserMediaState {
         }
 
         // Apply the resume and played thresholds from the server config.
+        let past_outro =
+            outro_start_ticks.is_some_and(|start| start > 0 && position_ticks >= start);
         let crossed_played_threshold = if let Some(runtime) = runtime_seconds {
             let server_config = Settings::get_config_or_default(db).await;
             let min_pct = server_config
@@ -1307,11 +1314,12 @@ impl UserMediaState {
                 .min_resume_duration_seconds
                 .unwrap_or(90);
 
-            // Past the played percentage, or within a second of the end, as
-            // in Jellyfin's `UpdatePlayState`.
-            let played = runtime > 0
-                && (position_seconds >= runtime * max_pct / 100
-                    || position_ticks >= (runtime - 1) * 10_000_000);
+            // Past the played percentage, within a second of the end (as in
+            // Jellyfin's `UpdatePlayState`), or at/past the release's outro.
+            let played = past_outro
+                || (runtime > 0
+                    && (position_seconds >= runtime * max_pct / 100
+                        || position_ticks >= (runtime - 1) * 10_000_000));
             let no_resume = runtime > 0
                 && (runtime < min_duration
                     || position_seconds < runtime * min_pct / 100);
@@ -1348,6 +1356,23 @@ impl UserMediaState {
                     .await?;
             }
             played
+        } else if past_outro {
+            let server_config = Settings::get_config_or_default(db).await;
+            ms.playback_position = 0;
+            ms.save(db)
+                .await?;
+            media
+                .mark_played(db, user, true, server_config.release_date_threshold())
+                .await?;
+            sqlx::query(
+                "UPDATE user_media_state SET playback_position = 0 \
+                 WHERE user_id = ? AND media_id = ?",
+            )
+            .bind(user.id)
+            .bind(media.id)
+            .execute(db)
+            .await?;
+            true
         } else {
             ms.save(db)
                 .await?;
@@ -1951,6 +1976,7 @@ mod playback_threshold_tests {
             None,
             None,
             media.runtime,
+            None,
         )
         .await
         .unwrap()
@@ -2013,6 +2039,7 @@ mod playback_threshold_tests {
             None,
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -2046,6 +2073,7 @@ mod playback_threshold_tests {
                 None,
                 None,
                 media.runtime,
+                None,
             )
         };
         assert!(
@@ -2058,6 +2086,116 @@ mod playback_threshold_tests {
                 .await
                 .unwrap(),
             "half a second before the end counts as played"
+        );
+    }
+
+    #[tokio::test]
+    async fn stopping_at_or_past_outro_marks_played_below_max_resume_pct() {
+        let (_s, guard) = new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let user = db::User::get_by_username(&ctx.db, "test")
+            .await
+            .unwrap()
+            .unwrap();
+        let media = crate::integration_test::seed_movie(ctx).await;
+        let outro_start = ticks(RUNTIME * 80 / 100);
+
+        // Before outro (75%): stays resumable, not played.
+        assert!(
+            !UserMediaState::update_playback(
+                &ctx.db,
+                &user,
+                &media,
+                ticks(RUNTIME * 75 / 100),
+                None,
+                None,
+                None,
+                media.runtime,
+                Some(outro_start),
+            )
+            .await
+            .unwrap()
+        );
+        let state = UserMediaState::get_or_new(&ctx.db, &user, &media)
+            .await
+            .unwrap();
+        assert_eq!(state.playback_position, RUNTIME * 75 / 100);
+        assert!(
+            state
+                .played_at
+                .is_none()
+        );
+
+        // Zero or negative outro start is ignored.
+        assert!(
+            !UserMediaState::update_playback(
+                &ctx.db,
+                &user,
+                &media,
+                0,
+                None,
+                None,
+                None,
+                media.runtime,
+                Some(0),
+            )
+            .await
+            .unwrap()
+        );
+
+        // At outro start (80% < 90% MaxResumePct): marks played and zeroes position.
+        assert!(
+            UserMediaState::update_playback(
+                &ctx.db,
+                &user,
+                &media,
+                outro_start,
+                None,
+                None,
+                None,
+                media.runtime,
+                Some(outro_start),
+            )
+            .await
+            .unwrap()
+        );
+        let state = UserMediaState::get_or_new(&ctx.db, &user, &media)
+            .await
+            .unwrap();
+        assert_eq!(state.playback_position, 0);
+        assert!(
+            state
+                .played_at
+                .is_some()
+        );
+
+        // Even without runtime_seconds, crossing outro_start marks played.
+        let media_no_runtime = crate::integration_test::seed_movie(ctx).await;
+        assert!(
+            UserMediaState::update_playback(
+                &ctx.db,
+                &user,
+                &media_no_runtime,
+                outro_start,
+                None,
+                None,
+                None,
+                None,
+                Some(outro_start),
+            )
+            .await
+            .unwrap()
+        );
+        let state_no_rt = UserMediaState::get_or_new(&ctx.db, &user, &media_no_runtime)
+            .await
+            .unwrap();
+        assert_eq!(state_no_rt.playback_position, 0);
+        assert!(
+            state_no_rt
+                .played_at
+                .is_some()
         );
     }
 }
@@ -2077,6 +2215,7 @@ mod live_tv_position_tests {
             user,
             media,
             212 * 10_000_000,
+            None,
             None,
             None,
             None,
@@ -2151,6 +2290,7 @@ mod live_tv_position_tests {
             None,
             None,
             program.runtime,
+            None,
         )
         .await
         .unwrap();
@@ -2185,6 +2325,7 @@ mod remembered_index_tests {
         let report = |audio, subtitle, release| {
             UserMediaState::update_playback(
                 &ctx.db, &user, &media, 10_000_000, audio, subtitle, release, None,
+                None,
             )
         };
         let indexes = || async {
