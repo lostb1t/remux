@@ -61,6 +61,15 @@ async fn version_as_source(
     id
 }
 
+/// Segment length for a request that names none, as in Jellyfin's
+/// `StreamState.SegmentLength`: 3 s when the video is transcoded, 6 s when it
+/// is copied. The first segment is written whole before it is served, so its
+/// length is a floor under time to first frame. A copy can only cut on the
+/// source's keyframes, so a shorter target buys little there.
+fn default_segment_length(video_codec: &crate::playback::codec::CodecTarget) -> u32 {
+    if video_codec.is_copy() { 6 } else { 3 }
+}
+
 /// Whether a session's ffmpeg starts with the playlist request rather than
 /// waiting for its first segment request.
 ///
@@ -148,7 +157,7 @@ async fn create_hls_session(
     let burn_subtitle = resolved_codecs.burn_subtitle;
     let segment_length = q
         .segment_length
-        .unwrap_or(6) as u32;
+        .map_or_else(|| default_segment_length(&video_codec), |secs| secs as u32);
 
     // A playlist request never starts or moves the transcode. `StartTimeTicks`
     // is the client's resume position, not a new start: the playlist is always
@@ -2231,6 +2240,17 @@ mod tests {
     use super::SegmentContainer::{Fmp4, Ts};
     use crate::playback::codec::CodecTarget;
     use remux_sdks::remux::VideoContainer;
+
+    /// A request without `SegmentLength` gets Jellyfin's default: 3 s for a
+    /// transcode, 6 s for a copy.
+    #[test]
+    fn segment_length_defaults_follow_jellyfin() {
+        assert_eq!(super::default_segment_length(&CodecTarget::Copy), 6);
+        assert_eq!(
+            super::default_segment_length(&CodecTarget::Transcode("h264".into())),
+            3
+        );
+    }
 
     /// ffmpeg reports a segment done once it has moved past it or stopped.
     #[test]
