@@ -174,7 +174,8 @@ pub async fn fetch_xtream_channels(
     let resp = client
         .get(&url)
         .send()
-        .await?;
+        .await?
+        .error_for_status()?;
     let byte_stream = resp
         .bytes_stream()
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e));
@@ -766,7 +767,8 @@ pub async fn fetch_series_list(
     let resp = client
         .get(&url)
         .send()
-        .await?;
+        .await?
+        .error_for_status()?;
     let byte_stream = resp
         .bytes_stream()
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e));

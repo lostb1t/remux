@@ -1099,10 +1099,13 @@ impl CatalogAddon for IptvAddon {
             }
         } else {
             debug!(url = %crate::playback::probe::redact_url(&self.m3u_url), "fetching M3U playlist");
+            // A refused or failed download (a panel blocking the request, a
+            // wrong link) is an error, not an empty playlist.
             let resp = client
                 .get(&self.m3u_url)
                 .send()
-                .await?;
+                .await?
+                .error_for_status()?;
             let channels = iptv::parse_m3u_stream(resp).await?;
             channels
                 .iter()
@@ -1329,6 +1332,56 @@ mod tests {
             urls,
             [format!("{}/movie/user/pass/7.mkv", provider.base_url())]
         );
+    }
+
+    /// A playlist the provider refuses is an error, not an empty playlist, so
+    /// a blocked or wrong link shows up instead of reading as zero channels.
+    #[tokio::test]
+    async fn a_refused_playlist_is_an_error() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let provider = httpmock::MockServer::start();
+        provider.mock(|when, then| {
+            when.path("/list.m3u");
+            then.status(403)
+                .body("#EXTM3U\n");
+        });
+        provider.mock(|when, then| {
+            when.path("/player_api.php")
+                .query_param("action", "get_live_streams");
+            then.status(403)
+                .json_body(json!([]));
+        });
+        let config = crate::Config::default();
+        let m3u = IptvM3uPreset
+            .from_cfg(
+                Uuid::new_v4(),
+                &json!({ "url": format!("{}/list.m3u", provider.base_url()) }),
+                &config,
+            )
+            .unwrap();
+        let xtream = IptvXstreamPreset
+            .from_cfg(
+                Uuid::new_v4(),
+                &json!({
+                    "server_url": provider.base_url(),
+                    "username": "user",
+                    "password": "pass",
+                }),
+                &config,
+            )
+            .unwrap();
+        for caps in [m3u, xtream] {
+            assert!(
+                caps.catalog
+                    .unwrap()
+                    .catalog_stream(ctx, "all")
+                    .await
+                    .is_err()
+            );
+        }
     }
 
     #[tokio::test]
