@@ -733,6 +733,7 @@ impl PlaybackSessionManager {
                 subtitle_idx,
                 release,
                 Self::played_length_seconds(db, &media, release).await,
+                None,
             )
             .await?;
         }
@@ -773,13 +774,13 @@ impl PlaybackSessionManager {
     /// Handle a `POST /sessions/playing/stopped` report.
     ///
     /// Removes the playback session (stopping any active transcode), persists
-    /// the final position to the DB (with the 90 % watched-mark check), and
-    /// emits an info log line.
+    /// the final position to the DB (with the 90 % / outro watched-mark check),
+    /// and emits an info log line.
     ///
     /// Returns whether this stop crossed the watched threshold.
     pub async fn stopped(
         &self,
-        db: &sqlx::SqlitePool,
+        ctx: &crate::AppContext,
         user: &db::User,
         psid: &str,
         data: &PlaybackInfo,
@@ -809,7 +810,7 @@ impl PlaybackSessionManager {
             });
 
         let played =
-            Self::persist_stop(db, user, item_id, final_ticks, release).await?;
+            Self::persist_stop(ctx, user, item_id, final_ticks, release).await?;
 
         let position_source = if data
             .position_ticks
@@ -831,10 +832,10 @@ impl PlaybackSessionManager {
         Ok(played)
     }
 
-    /// Persist the final position of a stop report (with the 90 % watched-mark
-    /// check) for `item_id`, if it names a known media row. A stop without an
-    /// authoritative position is a no-op so it cannot overwrite a saved
-    /// position with zero.
+    /// Persist the final position of a stop report (with the 90 % / outro
+    /// watched-mark check) for `item_id`, if it names a known media row. A stop
+    /// without an authoritative position is a no-op so it cannot overwrite a
+    /// saved position with zero.
     ///
     /// Shared by session-backed stops and stop reports that arrive without any
     /// play session: some clients never call
@@ -845,7 +846,7 @@ impl PlaybackSessionManager {
     ///
     /// Returns whether this stop crossed the watched threshold.
     pub async fn persist_stop(
-        db: &sqlx::SqlitePool,
+        ctx: &crate::AppContext,
         user: &db::User,
         item_id: Option<uuid::Uuid>,
         final_ticks: Option<i64>,
@@ -857,20 +858,69 @@ impl PlaybackSessionManager {
         let Some(final_ticks) = final_ticks else {
             return Ok(false);
         };
-        let Ok(Some(media)) = db::Media::get_by_id(db, &item_id).await else {
+        let Ok(Some(mut media)) = db::Media::get_by_id(&ctx.db, &item_id).await else {
             return Ok(false);
         };
+        let runtime = Self::played_length_seconds(&ctx.db, &media, release).await;
+        let outro_start_ticks =
+            Self::played_outro_start_ticks(ctx, &mut media, release).await;
         db::UserMediaState::update_playback(
-            db,
+            &ctx.db,
             user,
             &media,
             final_ticks,
             None, // don't overwrite stream selections on stop
             None,
             None,
-            Self::played_length_seconds(db, &media, release).await,
+            runtime,
+            outro_start_ticks,
         )
         .await
+    }
+
+    /// Start ticks of the played release's outro segment, if known.
+    ///
+    /// Uses `AddonService::fetch_segments_for` (matching `/MediaSegments`) with
+    /// a short timeout so a slow external segment addon cannot stall playback
+    /// stop. Requires a known played release so another cut's chapters are
+    /// never merged in.
+    async fn played_outro_start_ticks(
+        ctx: &crate::AppContext,
+        media: &mut db::Media,
+        release: Option<Uuid>,
+    ) -> Option<i64> {
+        if !matches!(media.kind, db::MediaKind::Episode | db::MediaKind::Movie) {
+            return None;
+        }
+        let release = release.filter(|id| *id != media.id)?;
+        if media.kind == db::MediaKind::Episode {
+            let _ = media
+                .grandparent(&ctx.db)
+                .await;
+        }
+        let server_config = db::Settings::get_config_or_default(&ctx.db).await;
+        let timeout = server_config
+            .addon_fetch_timeout()
+            .min(Duration::from_secs(2));
+        match tokio::time::timeout(
+            timeout,
+            ctx.addons
+                .fetch_segments_for(media, Some(release), ctx, true),
+        )
+        .await
+        {
+            Ok(segs) => segs
+                .outro
+                .map(|o| o.start_ticks)
+                .filter(|t| *t > 0),
+            Err(_) => {
+                warn!(
+                    item_id = %media.id,
+                    "timed out fetching segments on playback stop; falling back to percentage threshold"
+                );
+                None
+            }
+        }
     }
 
     /// Read the last persisted playback position for an item. This is used
