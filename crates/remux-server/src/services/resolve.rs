@@ -401,7 +401,7 @@ impl MediaResolveService {
                     .tmdb = Some(episode_tmdb);
                 series_tmdb
             };
-            let (Some(season), Some(episode)) = (media.parent_idx, media.idx) else {
+            let Some((season, episode)) = media.tmdb_numbers() else {
                 return;
             };
             let Ok(Some(ids)) =
@@ -719,9 +719,8 @@ impl MediaResolveService {
             return Ok(changed);
         }
 
-        let (Some(season), Some(number), Some(series_tmdb)) = (
-            episode.parent_idx,
-            episode.idx,
+        let (Some((season, number)), Some(series_tmdb)) = (
+            episode.tmdb_numbers(),
             series
                 .external_ids
                 .tmdb,

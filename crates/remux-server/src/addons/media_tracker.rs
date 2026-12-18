@@ -171,9 +171,12 @@ pub struct MediaTrackerTarget {
     pub ids: db::ExternalIds,
     /// Set for episodes and seasons: the parent series' title, year and ids.
     pub series: Option<Box<MediaTrackerTarget>>,
-    /// For an episode its season's number, for a season its own.
+    /// For an episode its season's number, for a season its own. An episode
+    /// is named as TMDB numbers it (`ExternalIds::tmdb_season`), which is
+    /// how trackers and id mappings name it, whatever season Remux shows it
+    /// in.
     pub season: Option<i64>,
-    /// For an episode its number. For a season the number of its last
+    /// For an episode its number, as TMDB has it. For a season the number of its last
     /// episode in the library, so a provider that numbers seasons
     /// differently can tell which of its episodes the season holds.
     pub episode: Option<i64>,

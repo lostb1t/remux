@@ -799,11 +799,15 @@ impl From<&sdks::tmdb::Episode> for db::Media {
                 .and_then(|o| db::NonEmptyString::try_new(o).ok()),
             idx: Some(ep.episode_number),
             parent_idx: Some(ep.season_number),
-            external_ids: tmdb_external_ids(
-                ep.id,
-                ep.external_ids
-                    .as_ref(),
-            ),
+            external_ids: db::ExternalIds {
+                tmdb_season: Some(ep.season_number),
+                tmdb_episode: Some(ep.episode_number),
+                ..tmdb_external_ids(
+                    ep.id,
+                    ep.external_ids
+                        .as_ref(),
+                )
+            },
             released_at: ep
                 .air_date
                 .and_then(|d| d.and_hms_opt(0, 0, 0)),
@@ -2405,10 +2409,9 @@ async fn fetch_tmdb_meta(
         db::MediaKind::Episode => {
             let series_tmdb_id =
                 MediaResolveService::stored_series_tmdb_id(media, ctx).await?;
-            let season_number = media.parent_idx;
-            let episode_number = media.idx;
-            if let (Some(tmdb_id), Some(s_n), Some(e_n)) =
-                (series_tmdb_id, season_number, episode_number)
+            // TMDB knows the episode by its own numbers, wherever it is shown.
+            if let (Some(tmdb_id), Some((s_n, e_n))) =
+                (series_tmdb_id, media.tmdb_numbers())
             {
                 // Use the SeasonEndpoint (already cached from get_tree) instead of
                 // a separate per-episode EpisodeEndpoint call.
@@ -2433,7 +2436,11 @@ async fn fetch_tmdb_meta(
                 else {
                     return Ok(None);
                 };
-                let mut patch = db::Media::from(ep);
+                let mut patch = db::Media {
+                    parent_idx: media.parent_idx,
+                    idx: media.idx,
+                    ..db::Media::from(ep)
+                };
                 let credits = episode_credits(ep);
                 if !credits
                     .cast
@@ -3298,8 +3305,8 @@ async fn tmdb_remote_images(
         db::MediaKind::Episode => {
             let series_tmdb_id =
                 MediaResolveService::stored_series_tmdb_id(media, ctx).await?;
-            if let (Some(tmdb_id), Some(s_n), Some(e_n)) =
-                (series_tmdb_id, media.parent_idx, media.idx)
+            if let (Some(tmdb_id), Some((s_n, e_n))) =
+                (series_tmdb_id, media.tmdb_numbers())
             {
                 let mut endpoint = sdks::tmdb::EpisodeEndpoint::new(
                     tmdb_id,

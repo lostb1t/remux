@@ -4549,8 +4549,8 @@ impl AddonService {
                 return None;
             }
             let (season, episode) = if media.kind == db::MediaKind::Episode {
-                let (Some(season), Some(episode)) = (media.parent_idx, media.idx)
-                else {
+                // By TMDB's numbers, as the probes were submitted.
+                let Some((season, episode)) = media.tmdb_numbers() else {
                     // Without both, the lookup would be series-wide.
                     return None;
                 };
