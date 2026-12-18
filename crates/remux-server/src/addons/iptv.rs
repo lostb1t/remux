@@ -77,8 +77,10 @@ impl AddonPreset for IptvM3uPreset {
     fn metadata(&self) -> AddonMetadata {
         AddonMetadata {
             id: "iptv-m3u".to_string(),
-            display_name: "M3U Playlist".to_string(),
-            description: "Import live TV channels from an M3U playlist URL."
+            display_name: "IPTV (M3U)".to_string(),
+            description: "Import live TV channels from an M3U playlist URL. For a \
+                          link with a username and password in it, use IPTV \
+                          (Xtream) instead."
                 .to_string(),
             icon: None,
             supported_resources: vec![
@@ -178,8 +180,10 @@ impl AddonPreset for IptvXstreamPreset {
     fn metadata(&self) -> AddonMetadata {
         AddonMetadata {
             id: "iptv-xtream".to_string(),
-            display_name: "Xtream Codes".to_string(),
-            description: "Import live TV channels from an Xtream Codes provider."
+            display_name: "IPTV (Xtream)".to_string(),
+            description: "Import live TV channels, movies and series from an IPTV \
+                          provider that gives you a server, username and password, \
+                          or a link with get.php?username=…&password=… in it."
                 .to_string(),
             icon: None,
             supported_resources: vec![AddonMetadata::simple_resource(ResourceType::Stream), AddonMetadata::simple_resource(ResourceType::Catalog)],
@@ -192,7 +196,8 @@ impl AddonPreset for IptvXstreamPreset {
                     id: "server_url".to_string(),
                     name: "Server URL".to_string(),
                     description: Some(
-                        "Base URL of the Xtream Codes server (e.g. http://provider.com:8080)."
+                        "Base URL of the provider's server (e.g. http://provider.com:8080). \
+                         For a get.php link, the part before /get.php."
                             .to_string(),
                     ),
                     required: true,
