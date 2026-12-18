@@ -184,6 +184,10 @@ pub struct MediaTrackerTarget {
     /// marks (those released by the release-date threshold), as TMDB numbers
     /// it. Empty for other kinds.
     pub episodes: Vec<(i64, i64)>,
+    /// For a season Remux shows cut out of a longer TMDB season: it has no
+    /// TMDB season of its own, so `ids` is empty, and `season` and
+    /// `episodes` name its run in that TMDB season.
+    pub part_of_tmdb_season: bool,
     /// Seconds, when known. Providers that track progress as a percentage
     /// need it to turn a position into one.
     pub runtime_secs: Option<i64>,
@@ -634,6 +638,7 @@ mod tests {
             season: None,
             episode: None,
             episodes: Vec::new(),
+            part_of_tmdb_season: false,
             runtime_secs: None,
         }
     }

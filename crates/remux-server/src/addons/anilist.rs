@@ -1167,6 +1167,7 @@ mod tests {
             season: None,
             episode: None,
             episodes: Vec::new(),
+            part_of_tmdb_season: false,
             runtime_secs: None,
         };
         if kind == db::MediaKind::Series {
@@ -1600,6 +1601,37 @@ mod tests {
         .unwrap();
 
         save.assert_hits(1);
+    }
+
+    /// A season cut out of a longer TMDB season reaches only the entries of
+    /// its own run: Re:ZERO's second season, TMDB's S1E26-38, is the second
+    /// entry alone, where all of TMDB's season 1 would be both.
+    #[test]
+    fn a_cut_season_reaches_only_the_entries_of_its_run() {
+        let mappings = Mappings::from_json(
+            mappings_json()
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap();
+        let mut whole = rezero(1, 38);
+        whole.kind = db::MediaKind::Season;
+        whole.episodes = (1..=38)
+            .map(|e| (1, e))
+            .collect();
+        let cut = MediaTrackerTarget {
+            episodes: (26..=38)
+                .map(|e| (1, e))
+                .collect(),
+            part_of_tmdb_season: true,
+            ..whole.clone()
+        };
+
+        assert_eq!(
+            played_entries(&mappings, &whole),
+            [(21355, 25), (108632, 13)]
+        );
+        assert_eq!(played_entries(&mappings, &cut), [(108632, 13)]);
     }
 
     /// Re:ZERO's second season, episode 5, as TMDB numbers it: season 1,

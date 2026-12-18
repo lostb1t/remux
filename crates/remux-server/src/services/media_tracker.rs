@@ -47,6 +47,7 @@ fn describe(media: &db::Media, series: Option<&db::Media>) -> MediaTrackerTarget
         season,
         episode,
         episodes: Vec::new(),
+        part_of_tmdb_season: false,
         runtime_secs: media.runtime,
     }
 }
@@ -120,6 +121,28 @@ pub async fn resolve_target(
                 .iter()
                 .map(|&(_, e)| e)
                 .max();
+        }
+        // Named by its episodes' TMDB numbers, like an episode. A season cut
+        // out of a longer TMDB season has no TMDB season of its own.
+        if media.kind == db::MediaKind::Season
+            && let (Some(&(season, _)), Some(series)) = (
+                target
+                    .episodes
+                    .first(),
+                series.as_ref(),
+            )
+            && target
+                .episodes
+                .iter()
+                .all(|&(s, _)| s == season)
+        {
+            target.season = Some(season);
+            if db::Media::tmdb_season_is_cut(&ctx.db, series.id, media.id, season)
+                .await?
+            {
+                target.part_of_tmdb_season = true;
+                target.ids = db::ExternalIds::default();
+            }
         }
     }
     if !target.is_matchable() {
@@ -1855,6 +1878,113 @@ mod tests {
         assert_eq!((target.season, target.episode), (Some(1), Some(27)));
         assert_eq!((shown.unmatched, shown.marked_played), (1, 0));
         assert_eq!((tmdb.unmatched, tmdb.marked_played), (0, 1));
+    }
+
+    /// A season cut out of a longer TMDB season is named by its released run
+    /// there, and carries no ids, which would name the whole TMDB season:
+    /// Jujutsu Kaisen's third season, still airing with 5 of 12 episodes out,
+    /// is TMDB's S1E48-52. The season it was cut from is cut too, though its
+    /// numbers look whole.
+    #[tokio::test]
+    async fn a_cut_season_still_airing_is_named_by_its_released_run() {
+        let (_s, guard) = new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let now = chrono::Utc::now().naive_utc();
+        let mut first = crate::integration_test::seed_episode_with(
+            ctx,
+            db::ExternalIds {
+                tmdb: Some(95479),
+                ..Default::default()
+            },
+        )
+        .await;
+        first.released_at = Some(now - chrono::Duration::days(2000));
+        first
+            .save(&ctx.db)
+            .await
+            .unwrap();
+        let mut first_season = db::Media::get_by_id(
+            &ctx.db,
+            &first
+                .parent_id
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        first_season
+            .external_ids
+            .tmdb = Some(130000);
+        first_season
+            .save(&ctx.db)
+            .await
+            .unwrap();
+        let mut third_season = db::Media {
+            title: "Season 3".into(),
+            kind: db::MediaKind::Season,
+            parent_id: first.grandparent_id,
+            grandparent_id: first.grandparent_id,
+            idx: Some(3),
+            ..Default::default()
+        };
+        third_season
+            .save(&ctx.db)
+            .await
+            .unwrap();
+        for number in 1..=12 {
+            let aired = if number <= 5 {
+                now - chrono::Duration::days(7 * (6 - number))
+            } else {
+                now + chrono::Duration::days(7 * (number - 5))
+            };
+            let mut episode = db::Media {
+                title: format!("Episode {number}"),
+                kind: db::MediaKind::Episode,
+                parent_id: Some(third_season.id),
+                grandparent_id: first.grandparent_id,
+                parent_idx: Some(3),
+                idx: Some(number),
+                released_at: Some(aired),
+                external_ids: db::ExternalIds {
+                    tmdb_season: Some(1),
+                    tmdb_episode: Some(47 + number),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            episode
+                .save(&ctx.db)
+                .await
+                .unwrap();
+        }
+
+        let third = resolve_target(ctx, &mut third_season)
+            .await
+            .unwrap()
+            .expect("a season is matchable through its series");
+        let first = resolve_target(ctx, &mut first_season)
+            .await
+            .unwrap()
+            .expect("a season is matchable through its series");
+
+        assert_eq!((third.season, third.episode), (Some(1), Some(52)));
+        assert_eq!(
+            third.episodes,
+            (48..=52)
+                .map(|e| (1, e))
+                .collect::<Vec<_>>()
+        );
+        assert!(third.part_of_tmdb_season);
+        assert!(first.part_of_tmdb_season);
+        assert_eq!(first.episodes, vec![(1, 1)]);
+        assert_eq!(
+            first
+                .ids
+                .tmdb,
+            None
+        );
     }
 
     fn the_wire_episode(episode: i64) -> RemoteWatch {

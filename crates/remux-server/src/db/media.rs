@@ -4085,6 +4085,27 @@ impl Media {
         .await?)
     }
 
+    /// Whether TMDB season `tmdb_season` of `series_id` is shown cut into
+    /// several seasons: an episode of it is shown in another season than
+    /// `season_id`.
+    pub async fn tmdb_season_is_cut(
+        db: &SqlitePool,
+        series_id: Uuid,
+        season_id: Uuid,
+        tmdb_season: i64,
+    ) -> Result<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM media WHERE kind = 'episode' \
+             AND grandparent_id = ? AND parent_id IS NOT ? \
+             AND COALESCE(json_extract(external_ids, '$.tmdb_season'), parent_idx) = ?)",
+        )
+        .bind(series_id)
+        .bind(season_id)
+        .bind(tmdb_season)
+        .fetch_one(db)
+        .await?)
+    }
+
     /// [`Self::find_episode_id`] for every episode of `series_ids` at once,
     /// keyed by `(series, season, episode)`.
     pub async fn episode_ids_by_number(
