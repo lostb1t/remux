@@ -232,6 +232,36 @@ fn ip_is_never_a_media_source(ip: IpAddr) -> bool {
     }
 }
 
+/// A non-success HTTP status from an upstream read, kept typed instead of a
+/// bare message so callers can tell a fragment the live window has dropped
+/// (404/410) from a retryable failure (5xx, network).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct UpstreamStatus(pub http::StatusCode);
+
+impl UpstreamStatus {
+    /// Whether the upstream no longer has the document at all: an expired
+    /// live window answers 404 (or 410), and the fragment cannot come back.
+    pub(crate) fn is_gone(self) -> bool {
+        matches!(self.0, http::StatusCode::NOT_FOUND | http::StatusCode::GONE)
+    }
+}
+
+impl std::fmt::Display for UpstreamStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "upstream status {}", self.0)
+    }
+}
+
+impl std::error::Error for UpstreamStatus {}
+
+/// The upstream status behind an error from [`HlsUpstream::get`], if the
+/// failure was an HTTP status rather than a network or parsing error.
+pub(crate) fn upstream_status(error: &anyhow::Error) -> Option<UpstreamStatus> {
+    error
+        .downcast_ref::<UpstreamStatus>()
+        .copied()
+}
+
 impl HlsUpstream {
     pub(crate) fn new(
         master_url: &str,
@@ -306,7 +336,7 @@ impl HlsUpstream {
                 continue;
             }
             if !status.is_success() {
-                return Err(anyhow!("upstream status {status}"));
+                return Err(UpstreamStatus(status).into());
             }
             let body = read_capped(response, max_bytes).await?;
             return Ok(HlsDocument { body, url });
