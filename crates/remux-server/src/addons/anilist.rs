@@ -418,7 +418,10 @@ fn played_entries(mappings: &Mappings, target: &MediaTrackerTarget) -> Vec<(i64,
             found = mappings.entry_episode(Provider::Tmdb, show, season, episode);
         }
         (db::MediaKind::Season, Some(season), Some(last)) => {
-            for episode in 1..=last {
+            for episode in target
+                .first_episode
+                .unwrap_or(1)..=last
+            {
                 for (id, n) in
                     mappings.entry_episode(Provider::Tmdb, show, season, episode)
                 {
@@ -1158,6 +1161,7 @@ mod tests {
             series: None,
             season: None,
             episode: None,
+            first_episode: None,
             runtime_secs: None,
         };
         if kind == db::MediaKind::Series {
@@ -1483,6 +1487,31 @@ mod tests {
             .await
             .unwrap();
         second.assert_hits(1);
+    }
+
+    /// A season cut out of a longer TMDB season reaches only the entries of
+    /// its own run: Re:ZERO's second season, TMDB's S1E26-38, is the second
+    /// entry alone, where all of TMDB's season 1 would be both.
+    #[test]
+    fn a_cut_season_reaches_only_the_entries_of_its_run() {
+        let mappings = Mappings::from_json(
+            mappings_json()
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap();
+        let mut whole = rezero(1, 38);
+        whole.kind = db::MediaKind::Season;
+        let cut = MediaTrackerTarget {
+            first_episode: Some(26),
+            ..whole.clone()
+        };
+
+        assert_eq!(
+            played_entries(&mappings, &whole),
+            [(21355, 25), (108632, 13)]
+        );
+        assert_eq!(played_entries(&mappings, &cut), [(108632, 13)]);
     }
 
     /// Re:ZERO's second season, episode 5, as TMDB numbers it: season 1,

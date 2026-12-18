@@ -323,6 +323,32 @@ fn history_items(target: &MediaTrackerTarget) -> MediaTrackerResult<serde_json::
         db::MediaKind::Series if has_trakt_ids(&target.ids) => {
             Ok(serde_json::json!({ "shows": [{ "ids": ids() }] }))
         }
+        // A season cut out of a longer TMDB season is that season's run of
+        // episodes on Trakt.
+        db::MediaKind::Season
+            if target
+                .first_episode
+                .is_some() =>
+        {
+            let (Some(series), Some(season), Some(first), Some(last)) = (
+                target
+                    .series
+                    .as_deref()
+                    .filter(|s| has_trakt_ids(&s.ids)),
+                target.season,
+                target.first_episode,
+                target.episode,
+            ) else {
+                return Err(unmatchable());
+            };
+            let episodes: Vec<serde_json::Value> = (first..=last)
+                .map(|number| serde_json::json!({ "number": number }))
+                .collect();
+            Ok(serde_json::json!({ "shows": [{
+                "ids": trakt_ids(&series.ids),
+                "seasons": [{ "number": season, "episodes": episodes }],
+            }] }))
+        }
         db::MediaKind::Season if has_trakt_ids(&target.ids) => {
             Ok(serde_json::json!({ "seasons": [{ "ids": ids() }] }))
         }
@@ -718,11 +744,15 @@ impl MediaTrackerAddon for TraktAddon {
                 self.scrobble(access_token, Stop, item, progress)
                     .await
             }
-            // Trakt names a season only by its own ids. One without them
-            // reaches trackers through its series for providers that key on
-            // the show, and stays a no-op here, as before.
+            // Trakt names a season by its own ids, or a cut one by its
+            // episodes. One without either reaches trackers through its
+            // series for providers that key on the show, and stays a no-op
+            // here, as before.
             MediaTrackerEvent::MarkPlayed | MediaTrackerEvent::MarkUnplayed
                 if target.kind == db::MediaKind::Season
+                    && target
+                        .first_episode
+                        .is_none()
                     && !has_trakt_ids(&target.ids) =>
             {
                 Ok(())
@@ -1620,6 +1650,7 @@ mod tests {
             series: None,
             season: None,
             episode: None,
+            first_episode: None,
             runtime_secs,
         }
     }
@@ -1641,6 +1672,7 @@ mod tests {
             })),
             season: Some(1),
             episode: Some(3),
+            first_episode: None,
             runtime_secs: Some(3000),
         }
     }
@@ -1841,6 +1873,37 @@ mod tests {
             .unwrap();
 
         any.assert_hits(0);
+    }
+
+    /// A season cut out of a longer TMDB season (Jujutsu Kaisen's second,
+    /// TMDB's S1E25-47) has no ids of its own: it is marked as its run of
+    /// episodes in TMDB's season.
+    #[test]
+    fn a_cut_season_is_sent_as_its_episodes() {
+        let season = MediaTrackerTarget {
+            kind: db::MediaKind::Season,
+            ids: db::ExternalIds::default(),
+            season: Some(1),
+            first_episode: Some(25),
+            episode: Some(47),
+            ..episode()
+        };
+
+        let body = history_items(&season).unwrap();
+
+        let episodes = &body["shows"][0]["seasons"][0]["episodes"];
+        assert_eq!(body["shows"][0]["ids"]["tvdb"], 81189);
+        assert_eq!(body["shows"][0]["seasons"][0]["number"], 1);
+        assert_eq!(
+            episodes
+                .as_array()
+                .map(Vec::len),
+            Some(23)
+        );
+        assert_eq!(
+            (&episodes[0]["number"], &episodes[22]["number"]),
+            (&json!(25), &json!(47))
+        );
     }
 
     #[tokio::test]

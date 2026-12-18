@@ -180,6 +180,11 @@ pub struct MediaTrackerTarget {
     /// episode in the library, so a provider that numbers seasons
     /// differently can tell which of its episodes the season holds.
     pub episode: Option<i64>,
+    /// For a season Remux shows cut out of a longer TMDB season, the number
+    /// of its first episode there; `season` and `episode` then name that
+    /// TMDB season and the cut's last episode. Such a season has no TMDB
+    /// season of its own, so `ids` is empty.
+    pub first_episode: Option<i64>,
     /// Seconds, when known. Providers that track progress as a percentage
     /// need it to turn a position into one.
     pub runtime_secs: Option<i64>,
@@ -629,6 +634,7 @@ mod tests {
             series: None,
             season: None,
             episode: None,
+            first_episode: None,
             runtime_secs: None,
         }
     }
