@@ -30,6 +30,9 @@ pub struct EpgProgram {
     pub season: Option<i64>,
     /// Episode from `<episode-num system="xmltv_ns">`, counted from 1.
     pub episode: Option<i64>,
+    /// Every `<category>`, in order, each once (case aside): the programme's
+    /// genres, as Jellyfin's XMLTV reader keeps them.
+    pub categories: Vec<String>,
 }
 
 impl EpgProgram {
@@ -200,14 +203,25 @@ pub fn parse_xmltv<R: std::io::BufRead, F: FnMut(XmltvItem)>(
                         prog.title = text;
                     } else if in_desc {
                         prog.description = Some(text);
-                    } else if in_category
-                        && prog
+                    } else if in_category {
+                        let category = text.trim();
+                        if !category.is_empty()
+                            && !prog
+                                .categories
+                                .iter()
+                                .any(|c| c.eq_ignore_ascii_case(category))
+                        {
+                            prog.categories
+                                .push(category.to_string());
+                        }
+                        if prog
                             .program_kind
                             .is_none()
-                    {
-                        let kind = parse_program_kind(&text);
-                        debug!(category = %text, matched = ?kind, "xmltv category");
-                        prog.program_kind = kind;
+                        {
+                            let kind = parse_program_kind(&text);
+                            debug!(category = %text, matched = ?kind, "xmltv category");
+                            prog.program_kind = kind;
+                        }
                     }
                 }
             }
@@ -392,6 +406,31 @@ mod tests {
             }]
         );
         assert_eq!(programmes, vec!["News"]);
+    }
+
+    #[test]
+    fn keeps_every_category_once_and_the_first_kind_it_can_read() {
+        let xml = r#"<?xml version="1.0"?><tv>
+<programme start="20261217171000 +0000" channel="tv2sport2.no"><title>Elkjoep-ligaen: Runar - Kolstad</title><category>Sports</category><category>Handball</category><category> handball </category><category></category><category>Sports event</category></programme>
+<programme start="20261217180000 +0000" channel="nrk1.no"><title>Dagsrevyen</title></programme>
+</tv>"#;
+        let mut programmes = Vec::new();
+        parse_xmltv(xml.as_bytes(), |item| {
+            if let XmltvItem::Programme(p) = item {
+                programmes.push(p);
+            }
+        })
+        .unwrap();
+        assert_eq!(
+            programmes[0].categories,
+            vec!["Sports", "Handball", "Sports event"]
+        );
+        assert_eq!(programmes[0].program_kind, Some(ProgramKind::Sports));
+        assert!(
+            programmes[1]
+                .categories
+                .is_empty()
+        );
     }
 
     #[test]
