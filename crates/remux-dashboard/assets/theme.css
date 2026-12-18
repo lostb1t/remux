@@ -1357,6 +1357,13 @@ html, body {
   margin: 0;
   line-height: 1.5;
 }
+.field-hint a {
+  color: var(--primary);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  overflow-wrap: anywhere;
+}
+.field-hint a:hover { color: var(--primary-hover); }
 
 /* ── Wizard ──────────────────────────────────────────────────────── */
 .wizard-page {
