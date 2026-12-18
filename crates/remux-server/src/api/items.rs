@@ -5199,6 +5199,42 @@ fn segments_to_dtos(
         .collect()
 }
 
+/// The release whose segments `/MediaSegments` answers with for `item_id`:
+/// the one this user's playback session for the item is playing (this
+/// device's first), as `StreamService::played_release` finds it, which covers
+/// auto-play and a fallback to another release; else the release PlaybackInfo
+/// last gave this device for it (`device_stream`). `None` when neither is
+/// known, or the session only names the item itself.
+fn segment_release(
+    ctx: &crate::AppContext,
+    device_id: &str,
+    user_id: Uuid,
+    item_id: Uuid,
+) -> Option<Uuid> {
+    ctx.sessions
+        .get_all()
+        .into_iter()
+        .filter(|s| {
+            s.item_id == item_id && (s.device_id == device_id || s.user_id == user_id)
+        })
+        .max_by_key(|s| (s.device_id == device_id, s.last_activity))
+        .and_then(|s| {
+            StreamService::played_release(
+                ctx,
+                &s.play_session_id,
+                s.item_id,
+                s.media_source_id
+                    .as_deref(),
+            )
+        })
+        .filter(|release| *release != item_id)
+        .or_else(|| {
+            ctx.store
+                .get::<Uuid>(crate::store_keys::device_stream(item_id, device_id))
+                .map(|id| *id)
+        })
+}
+
 #[get("/mediasegments/{id}")]
 pub async fn media_segments(
     session: auth::AuthSession,
@@ -5235,19 +5271,18 @@ pub async fn media_segments(
         )
         .await;
 
-    // The release this device was given for the item (PlaybackInfo's pick, or
-    // the version it chose), so the segments are that file's and not another
-    // cut's.
-    let release = state
-        .ctx
-        .store
-        .get::<Uuid>(crate::store_keys::device_stream(
-            media.id,
-            &session
-                .device
-                .id,
-        ))
-        .map(|id| *id);
+    // The release being played, so the segments are that file's and not
+    // another cut's.
+    let release = segment_release(
+        &state.ctx,
+        &session
+            .device
+            .id,
+        session
+            .user
+            .id,
+        media.id,
+    );
     let segs = state
         .ctx
         .addons
@@ -5267,6 +5302,62 @@ pub async fn media_segments(
 mod tests {
     use crate::ids::{ItemId, StreamGroupId, UserId};
     use std::collections::HashMap;
+
+    /// Segments follow the release being played: auto-play (the session
+    /// names the item, PlaybackInfo's pick is kept per session), a version the
+    /// device chose (`device_stream`), and nothing known.
+    #[tokio::test]
+    async fn segments_come_from_the_release_being_played() {
+        use crate::playback_session::PlaybackSession;
+        use uuid::Uuid;
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let (film, user) = (Uuid::new_v4(), Uuid::new_v4());
+        let (picked, chosen) = (Uuid::new_v4(), Uuid::new_v4());
+        let day = std::time::Duration::from_secs(24 * 3600);
+
+        // Nothing known: the title's segments, as before.
+        assert_eq!(super::segment_release(ctx, "tv", user, film), None);
+
+        // A version the device chose, with no session playing.
+        ctx.store
+            .save(crate::store_keys::device_stream(film, "tv"), chosen, day);
+        assert_eq!(super::segment_release(ctx, "tv", user, film), Some(chosen));
+
+        // Auto-play: the session reports the item as its source, and
+        // PlaybackInfo's pick for that session is the release playing.
+        let mut playing =
+            PlaybackSession::playing_for_test("ps-auto", film, Some(film.to_string()));
+        playing.device_id = "tv".into();
+        playing.user_id = user;
+        ctx.sessions
+            .insert(playing)
+            .await;
+        assert_eq!(
+            super::segment_release(ctx, "tv", user, film),
+            Some(chosen),
+            "a session that only names the item falls back to the device's release"
+        );
+        ctx.store
+            .save(
+                crate::store_keys::session_selected_stream("ps-auto", film),
+                picked,
+                day,
+            );
+        assert_eq!(super::segment_release(ctx, "tv", user, film), Some(picked));
+
+        // The same user on another device, and another user, for the item.
+        assert_eq!(
+            super::segment_release(ctx, "phone", user, film),
+            Some(picked)
+        );
+        assert_eq!(
+            super::segment_release(ctx, "phone", Uuid::new_v4(), film),
+            None
+        );
+    }
 
     #[test]
     fn batch_delete_refuses_the_watchlist_playlist() {
