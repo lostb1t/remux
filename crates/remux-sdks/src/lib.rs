@@ -1,5 +1,6 @@
 extern crate self as remux_sdks;
 
+pub mod anibridge;
 pub mod anilist;
 pub mod cinemeta;
 pub mod deezer;
