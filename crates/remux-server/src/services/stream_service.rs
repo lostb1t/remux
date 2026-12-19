@@ -1546,6 +1546,7 @@ impl StreamService {
         specific_requested: bool,
         stream_id: Uuid,
         effective_stream_id: Uuid,
+        answered_source_id: Option<Uuid>,
     ) {
         let source_id = match &self.group {
             Some((gid, _, _)) => *gid,
@@ -1575,6 +1576,26 @@ impl StreamService {
                     crate::store_keys::session_selected_stream(
                         play_session_id,
                         self.item_id,
+                    ),
+                    effective_stream_id,
+                    std::time::Duration::from_secs(24 * 3600),
+                );
+        }
+        // The answered source's TranscodingUrl and DirectStreamUrl carry its
+        // own id (a stream group's, when the item was asked for), and the HLS
+        // and stream endpoints look the selection up by it. Without this they
+        // fall back to the group's top stream, which may be the one whose
+        // probe failed.
+        if let Some(answered) = answered_source_id
+            && answered != source_id
+            && answered != self.item_id
+        {
+            self.ctx
+                .store
+                .save(
+                    crate::store_keys::session_selected_stream(
+                        play_session_id,
+                        answered,
                     ),
                     effective_stream_id,
                     std::time::Duration::from_secs(24 * 3600),
@@ -3104,6 +3125,7 @@ mod tests {
             false,
             dead.id,
             alive.id,
+            None,
         );
         assert_eq!(
             StreamService::selected_stream_for(ctx, "psid-fallback", owner.id),
@@ -3111,7 +3133,14 @@ mod tests {
         );
         // First source probed fine: the item id still maps to it, so the
         // stream request can't drift to a different (unprobed) source.
-        service.save_selected_stream("psid-clean", "device-a", false, dead.id, dead.id);
+        service.save_selected_stream(
+            "psid-clean",
+            "device-a",
+            false,
+            dead.id,
+            dead.id,
+            None,
+        );
         assert_eq!(
             StreamService::selected_stream_for(ctx, "psid-clean", owner.id),
             Some(dead.id)
@@ -3119,13 +3148,21 @@ mod tests {
         // Two devices of one user auto-playing the same item can be given
         // different versions; a session-less request from each must get its
         // own, not whichever PlaybackInfo answered last.
-        service.save_selected_stream("psid-tv", "device-tv", false, dead.id, dead.id);
+        service.save_selected_stream(
+            "psid-tv",
+            "device-tv",
+            false,
+            dead.id,
+            dead.id,
+            None,
+        );
         service.save_selected_stream(
             "psid-phone",
             "device-phone",
             false,
             alive.id,
             alive.id,
+            None,
         );
         assert_eq!(
             StreamService::selected_stream_id(
@@ -3196,6 +3233,7 @@ mod tests {
             true,
             dead.id,
             alive.id,
+            None,
         );
         assert_eq!(
             StreamService::selected_stream_for(ctx, "psid-specific", dead.id),
@@ -3228,6 +3266,7 @@ mod tests {
             true,
             dead.id,
             dead.id,
+            None,
         );
         assert_eq!(
             StreamService::device_selected_stream_for(
@@ -3472,6 +3511,7 @@ mod tests {
             selection.specific_requested,
             dead.id,
             alive.id,
+            None,
         );
         assert_eq!(
             StreamService::selected_stream_for(ctx, "psid-grouped", owner.id),
@@ -3502,6 +3542,7 @@ mod tests {
             selection.specific_requested,
             dead.id,
             alive.id,
+            None,
         );
         assert_eq!(
             StreamService::selected_stream_for(ctx, "psid-group-request", group_a),

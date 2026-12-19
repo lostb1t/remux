@@ -1231,6 +1231,9 @@ async fn items_playbackinfo_inner(
             specific_stream_requested,
             extras.stream_id,
             extras.effective_stream_id,
+            media_sources
+                .get(selected_idx)
+                .map(|source| source.id),
         );
         selection.remember_release(&state.ctx, &extras.effective_release);
     }
@@ -4934,7 +4937,7 @@ mod tests {
             stream_filter: None,
             user_id: Some(device.user_id),
         })
-        .save_selected_stream("running", &device.id, false, playing, playing);
+        .save_selected_stream("running", &device.id, false, playing, playing, None);
 
         let ask = async || {
             let resp = server
@@ -7154,6 +7157,168 @@ mod tests {
             "source Path must reference the Blu-ray stream ({}), got: {path}",
             bluray_stream.id
         );
+    }
+
+    /// Auto-play of an item with a stream group: the group's top release fails
+    /// its probe and PlaybackInfo falls over to the next one. The source's
+    /// TranscodingUrl still names the group, so the stream it points at must
+    /// serve the fallback, not the release whose probe failed.
+    #[tokio::test]
+    async fn test_group_source_url_serves_the_probe_fallback() {
+        use crate::db;
+        use remux_sdks::remux::{
+            FilterMatchMode, SetOp, StreamFilter, StreamResolution, StreamRule,
+        };
+
+        let (server, guard, token) = authenticated_server().await;
+        let auth = auth_header_with_token(&token);
+        let ctx = &guard.0;
+        let now = chrono::Utc::now().naive_utc();
+
+        let group = db::StreamGroup::create(
+            &ctx.db,
+            "1080p",
+            StreamFilter {
+                match_mode: FilterMatchMode::All,
+                rules: vec![StreamRule::Resolution {
+                    op: SetOp::In,
+                    values: vec![StreamResolution::R1080p],
+                }],
+            },
+            0,
+        )
+        .await
+        .unwrap();
+
+        let mut movie = db::Media {
+            title: "Test Movie".to_string(),
+            kind: db::MediaKind::Movie,
+            external_ids: db::ExternalIds {
+                imdb: db::NonEmptyString::try_new("tt9999998").ok(),
+                ..Default::default()
+            },
+            created_at: now,
+            updated_at: now,
+            ..Default::default()
+        };
+        movie.id = uuid::Uuid::from(&movie.media_id_raw());
+        movie
+            .save(&ctx.db)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE media SET streams_refreshed_at = ? WHERE id = ?")
+            .bind(now)
+            .bind(movie.id)
+            .execute(&ctx.db)
+            .await
+            .unwrap();
+
+        // The top release is the one whose probe failed; the second one is
+        // the fallback PlaybackInfo answered with.
+        let dir = tempfile::tempdir().unwrap();
+        let mut streams = Vec::new();
+        for (idx, name) in [
+            "TestMovie.2026.1080p.WEB-DL.H264.mkv",
+            "TestMovie.2026.1080p.WEBRip.H264.mkv",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let path = dir
+                .path()
+                .join(name);
+            let body: &[u8] = if idx == 0 {
+                b"not a video"
+            } else {
+                super::NO_STREAMS_VIDEO
+            };
+            tokio::fs::write(&path, body)
+                .await
+                .unwrap();
+            let mut stream = crate::integration_test::insert_test_source(ctx).await;
+            stream.title = name.to_string();
+            let info = stream
+                .stream_info
+                .as_mut()
+                .unwrap();
+            info.descriptor = crate::stream::StreamDescriptor::Local(path);
+            info.filename = Some(name.to_string());
+            stream
+                .save(&ctx.db)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE media SET parent_id = ?, idx = ? WHERE id = ?")
+                .bind(movie.id)
+                .bind(idx as i64)
+                .bind(stream.id)
+                .execute(&ctx.db)
+                .await
+                .unwrap();
+            if idx == 0 {
+                sqlx::query("UPDATE media SET probe_data = NULL WHERE id = ?")
+                    .bind(stream.id)
+                    .execute(&ctx.db)
+                    .await
+                    .unwrap();
+            }
+            streams.push(stream);
+        }
+
+        // Recorded the way PlaybackInfo records a fallback, without running
+        // ffprobe (CI has none): auto-play of the item, answered with a source
+        // whose URLs carry the group id.
+        let device = db::auth::Device::get_by_access_token(&ctx.db, &token)
+            .await
+            .unwrap()
+            .unwrap();
+        let play_session_id = "group-fallback";
+        crate::services::stream_service::StreamService::new(
+            crate::services::stream_service::StreamServiceConfig {
+                ctx: ctx.clone(),
+                item_id: movie.id,
+                requested_id: None,
+                show_ungrouped: true,
+                stream_filter: None,
+                user_id: Some(device.user_id),
+            },
+        )
+        .save_selected_stream(
+            play_session_id,
+            &device.id,
+            false,
+            streams[0].id,
+            streams[1].id,
+            Some(group.id),
+        );
+        let source_id = group.id;
+
+        // The URL as given, and as Android TV asks on auto-play: with the
+        // item id as MediaSourceId.
+        for (asked, media_source_id) in
+            [("the group id", source_id), ("the item id", movie.id)]
+        {
+            let response = server
+                .get(&format!(
+                    "/videos/{}/stream?MediaSourceId={}&PlaySessionId={}&Static=true",
+                    movie.id, media_source_id, play_session_id
+                ))
+                .add_header(
+                    http::header::AUTHORIZATION,
+                    HeaderValue::from_str(&auth).unwrap(),
+                )
+                .await;
+            response.assert_status_ok();
+            assert!(
+                response.as_bytes() == super::NO_STREAMS_VIDEO,
+                "asked by {asked}, the stream must be the release PlaybackInfo described, got {:?}",
+                String::from_utf8_lossy(
+                    &response.as_bytes()[..response
+                        .as_bytes()
+                        .len()
+                        .min(32)]
+                )
+            );
+        }
     }
 
     /// When the client POSTs an explicit `AudioStreamIndex`, language preference
