@@ -2822,7 +2822,13 @@ pub(crate) const SUBTITLE_SEGMENT_LENGTH_SECS: i64 = 30;
 /// One `#EXT-X-MEDIA:TYPE=SUBTITLES` line per rendition the session
 /// carries, in rendition order. Empty when the session has none
 /// (live, burn-in, no selected text track, or renditions disabled).
-fn subtitle_rendition_media_lines(session: &TranscodeSession) -> String {
+fn subtitle_rendition_media_lines(
+    session: &TranscodeSession,
+    advertise: bool,
+) -> String {
+    if !advertise {
+        return String::new();
+    }
     let mut out = String::new();
     // NAMEs must be unique within the group (HLS spec); two tracks
     // can share a display title after sanitisation.
@@ -2941,6 +2947,17 @@ pub fn generate_subtitle_playlist(
 }
 
 pub fn generate_master_playlist(session: &TranscodeSession) -> String {
+    generate_master_playlist_with(session, true)
+}
+
+/// [`generate_master_playlist`], with the rendition advertisement decided by
+/// the current request: a session keeps its renditions for in-flight
+/// playlists, but a master refetched without an Hls trigger must not list
+/// them.
+pub fn generate_master_playlist_with(
+    session: &TranscodeSession,
+    advertise_subtitles: bool,
+) -> String {
     use remux_sdks::remux::VideoRangeType;
 
     let play_session_id = &session.id;
@@ -3086,7 +3103,7 @@ pub fn generate_master_playlist(session: &TranscodeSession) -> String {
         "generating master HLS playlist"
     );
 
-    let subtitle_media = subtitle_rendition_media_lines(session);
+    let subtitle_media = subtitle_rendition_media_lines(session, advertise_subtitles);
     let subtitles_attr = if subtitle_media.is_empty() {
         ""
     } else {

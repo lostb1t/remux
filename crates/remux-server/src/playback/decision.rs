@@ -768,8 +768,16 @@ fn subtitle_hls_method(
     if is_live {
         return None;
     }
-    // -1 is the client's "off": no rendition, and no session to force.
-    let idx = effective_sub_idx.filter(|&index| index >= 0)?;
+    // -1 is the client's "off": no rendition, and no session to force. An
+    // explicit Hls request with no index is still a rendition request (the
+    // master lists every text track DEFAULT=NO); the image/extraction checks
+    // below need an index and are skipped for it.
+    let idx = match effective_sub_idx {
+        None if explicit_hls => return Some(api::SubtitleDeliveryMethod::Hls),
+        None => return None,
+        Some(index) if index < 0 => return None,
+        Some(index) => index,
+    };
     if let Some(stream) = source
         .media_streams
         .iter()

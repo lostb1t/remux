@@ -1043,8 +1043,22 @@ pub async fn master_hls_video(
     let session_read = session
         .read()
         .await;
-    let master_playlist =
-        crate::playback::engine::generate_master_playlist(&session_read);
+    // Renditions stay on the session for in-flight playlists, but this
+    // request may only be shown them when it asks: the method on the URL or
+    // WebVTT/Hls in the profile.
+    let advertise_subtitles = q.subtitle_method
+        == Some(api::SubtitleDeliveryMethod::Hls)
+        || crate::device_profile::profile_declares_subtitle_codec(
+            auth.device
+                .parsed_device_profile()
+                .as_ref(),
+            &crate::device_profile::SubtitleCodec::WebVtt,
+            Some(api::SubtitleDeliveryMethod::Hls),
+        );
+    let master_playlist = crate::playback::engine::generate_master_playlist_with(
+        &session_read,
+        advertise_subtitles,
+    );
     Ok(Response::builder()
         .status(StatusCode::OK)
         .header("Content-Type", "application/vnd.apple.mpegurl")
@@ -1462,10 +1476,9 @@ async fn update_subtitle_rendition_selection(
             .subtitle_renditions
             .is_empty()
             || (raw_index.is_none()
-                && (explicit_hls
-                    || session_read
-                        .subtitle_rendition_default
-                        .is_none())
+                && session_read
+                    .subtitle_rendition_default
+                    .is_none()
                 && !session_read.burn_subtitle
                 && !session_read.is_live);
         if nothing_to_do {
@@ -1488,15 +1501,11 @@ async fn update_subtitle_rendition_selection(
         session.subtitle_rendition_default = None;
         return;
     }
-    // No Hls request or profile on this refetch: stop marking a DEFAULT the
-    // client no longer asked for. The renditions stay because an in-flight
-    // rendition playlist may still be playing.
-    if !explicit_hls {
-        session.subtitle_rendition_default = None;
-    }
-    // A refetch that omits the index (clients rebuild URLs in
-    // various shapes) must not clobber an existing selection.
+    // No index on this request: nothing is DEFAULT, even under an Hls
+    // trigger (Jellyfin's isDefault is index equality). Renditions stay
+    // because an in-flight rendition playlist may still be playing.
     if raw_index.is_none() {
+        session.subtitle_rendition_default = None;
         return;
     }
     session.subtitle_stream_index = raw_index;
@@ -1734,9 +1743,11 @@ async fn subtitle_renditions_for(
                 cues_load_lock: tokio::sync::Mutex::new(()),
             }));
         }
-    } else if let Some(probe) = probe {
-        // No saved routes (no PlaybackInfo ran for this device):
-        // probe-present external tracks still qualify.
+    }
+    if let Some(probe) = probe {
+        // Probe-present external tracks still qualify, merged after the
+        // saved routes (deduped by index): an empty saved set clears stale
+        // add-on routes, not a track the client is actually shown.
         for stream in &probe.media_streams {
             if !matches!(stream.type_, api::MediaStreamType::Subtitle)
                 || !stream.is_external
