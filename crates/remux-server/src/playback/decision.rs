@@ -412,11 +412,9 @@ fn build_video_transcode(
                 source,
                 effective_sub_idx,
                 &cfg.device_profile,
-                cfg.encoding_cfg
-                    .enable_hls_subtitle_renditions
-                    .unwrap_or(true),
                 cfg.is_live,
                 allow_subtitle_extraction,
+                q.subtitle_method == Some(api::SubtitleDeliveryMethod::Hls),
             )
         });
     let (video_codec, audio_codec) = (codecs.video, codecs.audio);
@@ -437,6 +435,7 @@ fn build_video_transcode(
                     .ok()
             })
             .is_some_and(|codec| codec.is_hevc());
+    let wants_hls_subtitles = subtitle_method == Some(api::SubtitleDeliveryMethod::Hls);
     let trans_profile = cfg
         .device_profile
         .as_ref()
@@ -514,6 +513,14 @@ fn build_video_transcode(
             )
         })
         .unwrap_or_else(|| ("ts".to_string(), "hls".to_string()));
+    // No HLS output means no master for a rendition: never put
+    // SubtitleMethod=Hls on a progressive /stream URL.
+    let subtitle_method =
+        if wants_hls_subtitles && !protocol.eq_ignore_ascii_case("hls") {
+            None
+        } else {
+            subtitle_method
+        };
     // HLS segments go in the container the client's HLS profiles prefer, the
     // way Jellyfin picks it, and the session is told on the URL.
     let segment_container = protocol
@@ -742,25 +749,27 @@ fn subtitle_burn_method(
 }
 
 /// Whether the transcoding URL should ask for HLS subtitle renditions
-/// instead of leaving the subtitle to sidecar delivery: the device
-/// profile declares WebVTT with the `Hls` method, a text subtitle is
-/// selected, renditions are enabled, and this is not a live stream
-/// (rendition playlists are static VOD, as in Jellyfin). External
-/// tracks qualify too — their cues are sliced from the fetched file
-/// like embedded ones. Only consulted when no burn-in was granted,
-/// so burn-in (the `Encode` method above) keeps precedence.
+/// instead of leaving the subtitle to sidecar delivery: a text subtitle
+/// is selected, this is not a live stream (rendition playlists are static
+/// VOD, as in Jellyfin), and the client asked for it either with an
+/// explicit `Hls` method or by declaring WebVTT with the `Hls` method in
+/// its device profile. External tracks qualify too — their cues are
+/// sliced from the fetched file like embedded ones. Only consulted when
+/// no burn-in was granted, so burn-in (the `Encode` method above) keeps
+/// precedence.
 fn subtitle_hls_method(
     source: &api::MediaSourceInfo,
     effective_sub_idx: Option<i64>,
     device_profile: &Option<api::DeviceProfile>,
-    renditions_enabled: bool,
     is_live: bool,
     allow_extraction: bool,
+    explicit_hls: bool,
 ) -> Option<api::SubtitleDeliveryMethod> {
-    if !renditions_enabled || is_live {
+    if is_live {
         return None;
     }
-    let idx = effective_sub_idx?;
+    // -1 is the client's "off": no rendition, and no session to force.
+    let idx = effective_sub_idx.filter(|&index| index >= 0)?;
     if let Some(stream) = source
         .media_streams
         .iter()
@@ -792,6 +801,15 @@ fn subtitle_hls_method(
     // Session creation re-checks the resolved track before offering
     // it, so emitting Hls here cannot promise a rendition that
     // cannot be built for embedded tracks — those were found above.
+    //
+    // An explicit `SubtitleMethod=Hls` is Jellyfin's request trigger on
+    // its own (`DynamicHlsHelper.AddSubtitles`): the client already said
+    // it renders WebVTT in the manifest, so the profile's declaration is
+    // not required again. The profile stays the trigger for clients that
+    // only declared the capability.
+    if explicit_hls {
+        return Some(api::SubtitleDeliveryMethod::Hls);
+    }
     crate::device_profile::profile_declares_subtitle_codec(
         device_profile.as_ref(),
         &SubtitleCodec::WebVtt,
@@ -815,7 +833,6 @@ pub(crate) fn apply_subtitle_delivery(
     device_profile: &Option<api::DeviceProfile>,
     subtitle_mode: EmbeddedSubtitleHandling,
     allow_extraction: bool,
-    renditions_enabled: bool,
     is_live: bool,
 ) {
     let source_id = source.id;
@@ -889,7 +906,6 @@ pub(crate) fn apply_subtitle_delivery(
                     .as_deref()
                     .unwrap_or(""),
             )
-            && renditions_enabled
             && source
                 .transcoding_sub_protocol
                 .eq_ignore_ascii_case("hls")
@@ -2010,7 +2026,6 @@ mod tests {
             &Some(profile),
             EmbeddedSubtitleHandling::Burn,
             true,
-            true,
             false,
         );
         for stream in &source.media_streams {
@@ -2036,34 +2051,46 @@ mod tests {
         let mut source = make_subtitle_source("subrip", "hdmv_pgs_subtitle");
         // Embedded text, extraction allowed → Hls.
         assert_eq!(
-            subtitle_hls_method(&source, Some(0), &profile, true, false, true),
+            subtitle_hls_method(&source, Some(0), &profile, false, true, false),
             Some(api::SubtitleDeliveryMethod::Hls)
         );
         // Embedded text, extraction gated off → nothing (the session
         // could not build the rendition the URL would promise).
         assert_eq!(
-            subtitle_hls_method(&source, Some(0), &profile, true, false, false),
+            subtitle_hls_method(&source, Some(0), &profile, false, false, false),
             None
         );
         // Image track selected → nothing.
         assert_eq!(
-            subtitle_hls_method(&source, Some(1), &profile, true, false, true),
+            subtitle_hls_method(&source, Some(1), &profile, false, true, false),
             None
         );
-        // Live and disabled → nothing.
+        // Live → nothing.
         assert_eq!(
-            subtitle_hls_method(&source, Some(0), &profile, true, true, true),
-            None
-        );
-        assert_eq!(
-            subtitle_hls_method(&source, Some(0), &profile, false, false, true),
+            subtitle_hls_method(&source, Some(0), &profile, true, true, false),
             None
         );
         // Index not in the pre-injection list (an injected add-on
         // external): the profile alone decides.
         assert_eq!(
-            subtitle_hls_method(&source, Some(99), &profile, true, false, true),
+            subtitle_hls_method(&source, Some(99), &profile, false, true, false),
             Some(api::SubtitleDeliveryMethod::Hls)
+        );
+        // An explicit Hls request needs no profile declaration: the request
+        // itself is Jellyfin's trigger.
+        assert_eq!(
+            subtitle_hls_method(&source, Some(0), &None, false, true, true),
+            Some(api::SubtitleDeliveryMethod::Hls)
+        );
+        // No profile and no explicit request: nothing asks for Hls.
+        assert_eq!(
+            subtitle_hls_method(&source, Some(0), &None, false, true, false),
+            None
+        );
+        // -1 is "off", not an unknown track: no rendition.
+        assert_eq!(
+            subtitle_hls_method(&source, Some(-1), &profile, false, true, false),
+            None
         );
         // External image sidecar mislabelled webvtt by codec: the path
         // guard keeps it out even though the found-branch sees text.
@@ -2079,7 +2106,7 @@ mod tests {
                 ..Default::default()
             });
         assert_eq!(
-            subtitle_hls_method(&source, Some(2), &profile, true, false, true),
+            subtitle_hls_method(&source, Some(2), &profile, false, true, false),
             None
         );
     }
@@ -2116,7 +2143,6 @@ mod tests {
             &profile,
             EmbeddedSubtitleHandling::Burn,
             true,
-            true,
             false,
         );
         let text = &source.media_streams[0];
@@ -2137,29 +2163,6 @@ mod tests {
             image_sidecar.delivery_method,
             Some(api::SubtitleDeliveryMethod::External),
             "a .sup sidecar mislabelled webvtt keeps sidecar delivery"
-        );
-
-        // Renditions disabled: the same profile gets sidecars again.
-        let mut source = make_subtitle_source("subrip", "hdmv_pgs_subtitle");
-        source.transcoding_sub_protocol = "hls".to_string();
-        apply_subtitle_delivery(
-            &mut source,
-            Uuid::new_v4(),
-            "tok",
-            &profile,
-            EmbeddedSubtitleHandling::Burn,
-            true,
-            false,
-            false,
-        );
-        assert_eq!(
-            source.media_streams[0].delivery_method,
-            Some(api::SubtitleDeliveryMethod::External)
-        );
-        assert!(
-            source.media_streams[0]
-                .delivery_url
-                .is_some()
         );
     }
 
@@ -2190,7 +2193,6 @@ mod tests {
             &Some(profile),
             EmbeddedSubtitleHandling::Burn,
             true,
-            true,
             false,
         );
         assert_eq!(
@@ -2215,7 +2217,6 @@ mod tests {
             "tok",
             &None,
             EmbeddedSubtitleHandling::Burn,
-            true,
             true,
             false,
         );
@@ -2247,7 +2248,6 @@ mod tests {
             &None,
             EmbeddedSubtitleHandling::Burn,
             false,
-            true,
             false,
         );
         let text = &source.media_streams[0];
@@ -2273,7 +2273,6 @@ mod tests {
             &None,
             EmbeddedSubtitleHandling::Strip,
             false,
-            true,
             false,
         );
         for stream in &source.media_streams {
@@ -2299,7 +2298,6 @@ mod tests {
             &None,
             EmbeddedSubtitleHandling::Strip,
             false,
-            true,
             false,
         );
         let text = &source.media_streams[0];

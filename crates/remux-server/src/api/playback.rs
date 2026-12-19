@@ -1067,9 +1067,6 @@ async fn items_playbackinfo_inner(
             &cfg.device_profile,
             cfg.subtitle_mode,
             allow_subtitle_extraction,
-            cfg.encoding_cfg
-                .enable_hls_subtitle_renditions
-                .unwrap_or(true),
             cfg.is_live,
         );
 
@@ -1221,10 +1218,6 @@ async fn items_playbackinfo_inner(
     // streams it could see, so the advertised method and the
     // negotiated transcoding URL method agree.
     if !cfg.is_live
-        && cfg
-            .encoding_cfg
-            .enable_hls_subtitle_renditions
-            .unwrap_or(true)
         && crate::device_profile::profile_declares_subtitle_codec(
             device_profile.as_ref(),
             &crate::device_profile::SubtitleCodec::WebVtt,

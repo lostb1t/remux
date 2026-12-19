@@ -1018,14 +1018,6 @@ pub struct EncodingOptions {
     /// the client never sees them.
     #[default(Some(EmbeddedSubtitleHandling::Burn))]
     pub subtitle_mode: Option<EmbeddedSubtitleHandling>,
-    /// Serve text subtitles as HLS subtitle renditions
-    /// (`EXT-X-MEDIA:TYPE=SUBTITLES` with segmented WebVTT) on transcoded
-    /// HLS sessions, so players that render subtitles themselves (AirPlay /
-    /// Cast receivers, browser players) can show them without a subtitle
-    /// burn-in re-encode. Live sessions and sessions burning a subtitle
-    /// never carry renditions. Defaults to true.
-    #[default(Some(true))]
-    pub enable_hls_subtitle_renditions: Option<bool>,
 }
 
 // --- Embedded subtitle handling ---
@@ -2583,6 +2575,12 @@ pub struct PlaybackInfoQuery {
     pub allow_video_stream_copy: Option<bool>,
     pub allow_audio_stream_copy: Option<bool>,
     pub always_burn_in_subtitle_when_transcoding: Option<bool>,
+    /// A client that knows it needs subtitles inside the manifest (an
+    /// external renderer, say) asks for Hls delivery up front. Jellyfin has
+    /// no such field on its PlaybackInfo request; it is additive and ignored
+    /// when absent. It shapes the transcoding URL and the master's renditions;
+    /// the MediaStreams delivery methods stay profile-driven, as in Jellyfin.
+    pub subtitle_method: Option<SubtitleDeliveryMethod>,
     pub device_profile: Option<DeviceProfile>,
 }
 

@@ -2097,7 +2097,6 @@ async fn subtitles_stream_inner(
                             // numbering for the subtitle endpoint; its
                             // transcoding_sub_protocol is unset, so the
                             // Hls branch stays inert here either way.
-                            true,
                             false,
                         );
                         probe
@@ -4446,23 +4445,6 @@ mod tests {
                 "https://sub.test/b1.srt",
                 "https://sub.test/b2.srt",
                 "https://sub.test/hi.srt",
-    fn cues_parse_from_srt_with_indices_and_multiline_text() {
-        let cues = parse_subtitle_cues(
-            b"1\n00:00:01,000 --> 00:00:02,500\nHello\nworld\n\n2\n00:00:03,000 --> 00:00:03,500\nNext\n",
-        );
-        assert_eq!(
-            cues,
-            vec![
-                SubtitleCue {
-                    start_ms: 1000,
-                    end_ms: 2500,
-                    text: "Hello\nworld".into(),
-                },
-                SubtitleCue {
-                    start_ms: 3000,
-                    end_ms: 3500,
-                    text: "Next".into(),
-                },
             ]
         );
     }
@@ -4601,6 +4583,31 @@ mod tests {
                 .contains("Backup line"),
             "expected backup English subtitle when #1 returned 404, got: {}",
             resp.text()
+        );
+    }
+
+    #[test]
+    fn cues_parse_from_srt_with_indices_and_multiline_text() {
+        let cues = parse_subtitle_cues(
+            b"1\n00:00:01,000 --> 00:00:02,500\nHello\nworld\n\n2\n00:00:03,000 --> 00:00:03,500\nNext\n",
+        );
+        assert_eq!(
+            cues,
+            vec![
+                SubtitleCue {
+                    start_ms: 1000,
+                    end_ms: 2500,
+                    text: "Hello\nworld".into(),
+                },
+                SubtitleCue {
+                    start_ms: 3000,
+                    end_ms: 3500,
+                    text: "Next".into(),
+                },
+            ]
+        );
+    }
+
     #[test]
     fn cues_parse_from_webvtt_with_identifier_and_settings() {
         let cues = parse_subtitle_cues(

@@ -175,9 +175,6 @@ async fn create_hls_session(
     let rendition_selected = q
         .subtitle_stream_index
         .filter(|&index| index >= 0);
-    let renditions_enabled = encoding_opts_hls
-        .enable_hls_subtitle_renditions
-        .unwrap_or(true);
     let segment_length = q
         .segment_length
         .map_or_else(|| default_segment_length(&video_codec), |secs| secs as u32);
@@ -234,7 +231,6 @@ async fn create_hls_session(
                 rendition_selected,
                 burn_subtitle,
                 existing_read.is_live,
-                renditions_enabled,
             )
             .is_some()
                 && !existing_read.subtitle_renditions_attempted
@@ -248,7 +244,6 @@ async fn create_hls_session(
                 q,
                 burn_subtitle,
                 client_profile_early.as_ref(),
-                &encoding_opts_hls,
             )
             .await;
         }
@@ -263,7 +258,6 @@ async fn create_hls_session(
             subtitle_method_hls || profile_hls,
             rendition_selected,
             q.subtitle_stream_index,
-            renditions_enabled,
         )
         .await;
         existing
@@ -756,7 +750,6 @@ async fn create_hls_session(
                 is_live,
                 runtime_ticks,
                 client_profile_early.as_ref(),
-                &encoding_opts_hls,
             )
             .await;
         let session = TranscodeSession::new(
@@ -1344,35 +1337,23 @@ async fn restart_on_audio_switch(
 
 /// Whether this session should carry HLS subtitle renditions, and
 /// which rendition (if any) it marks `DEFAULT=YES`. Following
-/// Jellyfin: renditions when the negotiated method is `Hls`
-/// (explicitly requested or declared by the device profile), with
-/// `DEFAULT` only then and only on the selected track. Remux's
-/// analogue of Jellyfin's per-profile `EnableSubtitlesInManifest`
-/// opt-in is the server-wide `enable_hls_subtitle_renditions`
-/// EncodingOptions flag (default on): with it, a subtitle the user
-/// selected in their client also triggers renditions, all
-/// `DEFAULT=NO`, so players that never asked simply don't select
-/// them. Never for live (rendition playlists are static VOD),
-/// never alongside burn-in (the track is already in the picture),
-/// never when disabled in EncodingOptions.
+/// Jellyfin: renditions only when the client asked for them, either
+/// with an explicit `Hls` method or by declaring WebVTT with the
+/// `Hls` method in its device profile. `DEFAULT` is set only on the
+/// selected track under those triggers. Never for live (rendition
+/// playlists are static VOD), never alongside burn-in (the track is
+/// already in the picture).
 fn subtitle_rendition_plan(
     method_hls: bool,
     profile_hls: bool,
     selected: Option<i32>,
     burn_subtitle: bool,
     is_live: bool,
-    enabled: bool,
 ) -> Option<Option<i32>> {
-    if burn_subtitle || is_live || !enabled {
+    if burn_subtitle || is_live {
         return None;
     }
-    if method_hls || profile_hls {
-        return Some(selected);
-    }
-    // Manifest-triggered (see the doc comment): a subtitle the user
-    // picked in their client is offered as a rendition too, but
-    // nothing is marked default — the player picks.
-    selected.map(|_| None)
+    (method_hls || profile_hls).then_some(selected)
 }
 
 /// Build renditions onto a live session that was created before
@@ -1389,7 +1370,6 @@ async fn gain_subtitle_renditions_in_place(
     q: &api::HlsVideoQuery,
     burn_subtitle: bool,
     client_profile: Option<&remux_sdks::remux::DeviceProfile>,
-    encoding_opts: &api::EncodingOptions,
 ) {
     let (media_source_id, is_live, runtime_ticks) = {
         let session_read = session
@@ -1434,7 +1414,6 @@ async fn gain_subtitle_renditions_in_place(
         is_live,
         runtime_ticks,
         client_profile,
-        encoding_opts,
     )
     .await;
     let mut session = session
@@ -1471,7 +1450,6 @@ async fn update_subtitle_rendition_selection(
     explicit_hls: bool,
     selected: Option<i32>,
     raw_index: Option<i32>,
-    renditions_enabled: bool,
 ) {
     // Fast path: most master refetches change no rendition state
     // (no renditions yet, or an index-less refetch, which never
@@ -1484,7 +1462,10 @@ async fn update_subtitle_rendition_selection(
             .subtitle_renditions
             .is_empty()
             || (raw_index.is_none()
-                && renditions_enabled
+                && (explicit_hls
+                    || session_read
+                        .subtitle_rendition_default
+                        .is_none())
                 && !session_read.burn_subtitle
                 && !session_read.is_live);
         if nothing_to_do {
@@ -1494,15 +1475,6 @@ async fn update_subtitle_rendition_selection(
     let mut session = session
         .write()
         .await;
-    if !renditions_enabled {
-        // The operator kill-switch wins mid-session too: drop the
-        // renditions so the next master fetch stops advertising them.
-        session
-            .subtitle_renditions
-            .clear();
-        session.subtitle_rendition_default = None;
-        return;
-    }
     if session
         .subtitle_renditions
         .is_empty()
@@ -1515,6 +1487,12 @@ async fn update_subtitle_rendition_selection(
     if session.burn_subtitle || session.is_live {
         session.subtitle_rendition_default = None;
         return;
+    }
+    // No Hls request or profile on this refetch: stop marking a DEFAULT the
+    // client no longer asked for. The renditions stay because an in-flight
+    // rendition playlist may still be playing.
+    if !explicit_hls {
+        session.subtitle_rendition_default = None;
     }
     // A refetch that omits the index (clients rebuild URLs in
     // various shapes) must not clobber an existing selection.
@@ -1559,7 +1537,6 @@ async fn subtitle_renditions_for(
     is_live: bool,
     runtime_ticks: i64,
     client_profile: Option<&remux_sdks::remux::DeviceProfile>,
-    encoding_opts: &api::EncodingOptions,
 ) -> (
     Vec<Arc<SubtitleRendition>>,
     Option<i32>,
@@ -1588,9 +1565,6 @@ async fn subtitle_renditions_for(
         selected,
         burn_subtitle,
         is_live,
-        encoding_opts
-            .enable_hls_subtitle_renditions
-            .unwrap_or(true),
     ) else {
         // No plan wanted renditions at creation: not attempted, so a
         // later request that does want them may rebuild this session
@@ -3751,43 +3725,38 @@ mod tests {
     fn subtitle_rendition_plan_matches_jellyfin_trigger_semantics() {
         // Explicit Hls method: renditions on, selected track is DEFAULT.
         assert_eq!(
-            super::subtitle_rendition_plan(true, false, Some(2), false, false, true),
+            super::subtitle_rendition_plan(true, false, Some(2), false, false),
             Some(Some(2))
         );
         // Profile-declared Hls is the same method negotiated earlier.
         assert_eq!(
-            super::subtitle_rendition_plan(false, true, Some(2), false, false, true),
+            super::subtitle_rendition_plan(false, true, Some(2), false, false),
             Some(Some(2))
         );
-        // Manifest-triggered (a subtitle picked, no Hls method): renditions
-        // on, but nothing is DEFAULT — the player picks.
+        // A subtitle picked without an Hls method or profile declaration is
+        // not a rendition request: the client may still render a sidecar.
         assert_eq!(
-            super::subtitle_rendition_plan(false, false, Some(2), false, false, true),
-            Some(None)
+            super::subtitle_rendition_plan(false, false, Some(2), false, false),
+            None
         );
         // Nothing picked and no Hls method: no renditions.
         assert_eq!(
-            super::subtitle_rendition_plan(false, false, None, false, false, true),
+            super::subtitle_rendition_plan(false, false, None, false, false),
             None
         );
-        // The -1 "off" sentinel is filtered by callers before the
-        // plan, so it reads as no selection here.
+        // Hls requested without a selected track: renditions are still
+        // offered, all DEFAULT=NO, and the player picks.
         assert_eq!(
-            super::subtitle_rendition_plan(false, false, None, false, false, true),
-            None
+            super::subtitle_rendition_plan(true, false, None, false, false),
+            Some(None)
         );
-        // Live and burned-in sessions never carry renditions, and the
-        // operator kill-switch wins over every trigger.
+        // Live and burned-in sessions never carry renditions.
         assert_eq!(
-            super::subtitle_rendition_plan(true, true, Some(2), false, true, true),
-            None
-        );
-        assert_eq!(
-            super::subtitle_rendition_plan(true, true, Some(2), true, false, true),
+            super::subtitle_rendition_plan(true, true, Some(2), false, true),
             None
         );
         assert_eq!(
-            super::subtitle_rendition_plan(true, true, Some(2), false, false, false),
+            super::subtitle_rendition_plan(true, true, Some(2), true, false),
             None
         );
     }
@@ -4415,6 +4384,15 @@ mod tests {
             (drift - 30 * 90_000).abs() <= 90_000,
             "map drift {drift}: seg0={seg0} seg1={seg1}"
         );
+        // Evidence for the TS map decision: with copied video the first
+        // segment's PTS is the source start plus the ~1.48 s mux delay, not
+        // Jellyfin's legacy 900000 (10 s). fMP4 is 0 by `-start_at_zero`; a
+        // seek adds at most the keyframe landing delta.
+        let first_map = map_offset(&seg0);
+        assert!(
+            first_map > 0 && first_map < 900_000,
+            "seg0 map {first_map} should be the TS mux delay, not 900000: {seg0}"
+        );
         assert!(map_offset(&seg0) > 0, "seg0: {seg0}");
         assert!(!seg1.contains("Last window"), "{seg1}");
 
@@ -4838,6 +4816,57 @@ mod tests {
             None,
             None,
         )
+    }
+
+    #[tokio::test]
+    async fn losing_the_hls_trigger_clears_the_default_but_keeps_renditions() {
+        use crate::playback::session::{SubtitleRendition, SubtitleRenditionSource};
+
+        let dir = std::env::temp_dir()
+            .join(format!("remux-hls-default-{}", std::process::id()));
+        let session = transcode_for_test(&dir, None);
+        {
+            let mut held = session
+                .write()
+                .await;
+            held.subtitle_renditions = vec![std::sync::Arc::new(SubtitleRendition {
+                stream_index: 2,
+                language: Some("eng".to_string()),
+                title: "English".to_string(),
+                is_forced: false,
+                source: SubtitleRenditionSource::Embedded { stream_index: 2 },
+                cues: tokio::sync::OnceCell::new(),
+                cues_failed_at: Default::default(),
+                cues_load_lock: Default::default(),
+            })];
+            held.subtitle_rendition_default = Some(2);
+        }
+        // A master refetch with no Hls request/profile and no index: the
+        // rendition may still be in flight, but DEFAULT must stop
+        // auto-enabling it.
+        super::update_subtitle_rendition_selection(&session, false, None, None).await;
+        {
+            let held = session
+                .read()
+                .await;
+            assert_eq!(held.subtitle_rendition_default, None);
+            assert_eq!(
+                held.subtitle_renditions
+                    .len(),
+                1,
+                "in-flight rendition kept"
+            );
+        }
+        // Asking again with an index marks the selected track DEFAULT.
+        super::update_subtitle_rendition_selection(&session, true, Some(2), Some(2))
+            .await;
+        assert_eq!(
+            session
+                .read()
+                .await
+                .subtitle_rendition_default,
+            Some(2)
+        );
     }
 
     #[tokio::test]
