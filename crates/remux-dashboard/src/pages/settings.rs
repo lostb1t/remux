@@ -1,4 +1,4 @@
-use super::{stream_sorting_description, DEVICE_SORTING_HINT};
+use super::{DEVICE_SORTING_HINT, stream_sorting_description};
 use crate::{
     components::{Card, ErrorAlert, FormActions, LoadingText, SuccessAlert, ToggleRow},
     state::AppState,

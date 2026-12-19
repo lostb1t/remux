@@ -2575,6 +2575,12 @@ pub struct PlaybackInfoQuery {
     pub allow_video_stream_copy: Option<bool>,
     pub allow_audio_stream_copy: Option<bool>,
     pub always_burn_in_subtitle_when_transcoding: Option<bool>,
+    /// A client that knows it needs subtitles inside the manifest (an
+    /// external renderer, say) asks for Hls delivery up front. Jellyfin has
+    /// no such field on its PlaybackInfo request; it is additive and ignored
+    /// when absent. It shapes the transcoding URL and the master's renditions;
+    /// the MediaStreams delivery methods stay profile-driven, as in Jellyfin.
+    pub subtitle_method: Option<SubtitleDeliveryMethod>,
     pub device_profile: Option<DeviceProfile>,
 }
 
@@ -6168,6 +6174,17 @@ pub struct HlsVideoQuery {
     pub segment_container: Option<String>,
     pub segment_length: Option<i32>,
     pub start_time_ticks: Option<i64>,
+    /// Start of the subtitle segment being requested, as Jellyfin's
+    /// `StartPositionTicks` on the subtitle stream endpoint.
+    pub start_position_ticks: Option<i64>,
+    /// End of the subtitle segment being requested, as Jellyfin's
+    /// `EndPositionTicks` (informational; the window comes from the start).
+    pub end_position_ticks: Option<i64>,
+    /// Jellyfin's `CopyTimestamps` on the subtitle stream endpoint.
+    pub copy_timestamps: Option<bool>,
+    /// Jellyfin's `AddVttTimeMap`: serve a rendition segment with an
+    /// `X-TIMESTAMP-MAP` header instead of a full subtitle file.
+    pub add_vtt_time_map: Option<bool>,
     pub max_width: Option<i32>,
     pub max_height: Option<i32>,
     pub video_bit_rate: Option<i32>,
