@@ -1,7 +1,7 @@
 use anyhow::anyhow;
 use axum::{
     body::Body,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     response::IntoResponse,
 };
 use axum_anyhow::ApiResult as Result;
@@ -794,6 +794,7 @@ pub async fn subtitles_stream(
         String,
         String,
     )>,
+    Query(q): Query<api::HlsVideoQuery>,
 ) -> Result<impl IntoResponse> {
     subtitles_stream_inner(
         state,
@@ -802,6 +803,7 @@ pub async fn subtitles_stream(
         media_source_id,
         stream_index,
         format,
+        q,
     )
     .await
 }
@@ -819,6 +821,7 @@ pub async fn subtitles_stream_tickless(
         i64,
         String,
     )>,
+    Query(q): Query<api::HlsVideoQuery>,
 ) -> Result<impl IntoResponse> {
     subtitles_stream_inner(
         state,
@@ -827,6 +830,7 @@ pub async fn subtitles_stream_tickless(
         media_source_id,
         stream_index,
         format,
+        q,
     )
     .await
 }
@@ -1850,7 +1854,16 @@ async fn subtitles_stream_inner(
     media_source_id: Uuid,
     stream_index: i64,
     format: String,
+    q: api::HlsVideoQuery,
 ) -> Result<Response<Body>> {
+    // Jellyfin serves HLS subtitle rendition segments through this same
+    // endpoint (`stream.vtt?AddVttTimeMap=true&StartPositionTicks=...`).
+    if let Some(response) =
+        crate::api::hls::serve_rendition_segment(&state, stream_index, &format, &q)
+            .await
+    {
+        return Ok(response);
+    }
     let session = match session {
         Ok(session) => session,
         Err(e) => {

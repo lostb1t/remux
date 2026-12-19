@@ -2862,9 +2862,11 @@ fn subtitle_rendition_media_lines(
             name = format!("{name} ({suffix})");
         }
         out.push_str(&format!(
-            "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"{name}\",DEFAULT={},FORCED={},AUTOSELECT=YES,URI=\"subs/{ordinal}/subtitles.m3u8?PlaySessionId={}\"{language}\n",
+            "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"{name}\",DEFAULT={},FORCED={},AUTOSELECT=YES,URI=\"{}/subtitles/{}/subtitles.m3u8?SegmentLength={SUBTITLE_SEGMENT_LENGTH_SECS}&PlaySessionId={}\"{language}\n",
             if default { "YES" } else { "NO" },
             if rendition.is_forced { "YES" } else { "NO" },
+            session.media_source_id,
+            rendition.stream_index,
             session.id,
         ));
     }
@@ -2908,12 +2910,12 @@ pub(crate) fn subtitle_segment_window(
 /// `api::hls`); the numbering is purely positional.
 pub fn generate_subtitle_playlist(
     session: &TranscodeSession,
-    ordinal: usize,
+    stream_index: i32,
 ) -> Option<String> {
-    if session
+    if !session
         .subtitle_renditions
-        .get(ordinal)
-        .is_none()
+        .iter()
+        .any(|rendition| rendition.stream_index == stream_index)
     {
         return None;
     }
@@ -2935,10 +2937,9 @@ pub fn generate_subtitle_playlist(
     );
     for index in 0..total {
         let (start, end) = subtitle_segment_window(session.runtime_ticks, index)?;
-        let _ = start;
         let duration_secs = (end - start) as f64 / 10_000_000.0;
         buf.push_str(&format!(
-            "#EXTINF:{duration_secs:.6},\nseg_{index:05}.vtt?PlaySessionId={}\n",
+            "#EXTINF:{duration_secs:.6},\nstream.vtt?CopyTimestamps=true&AddVttTimeMap=true&StartPositionTicks={start}&EndPositionTicks={end}&PlaySessionId={}\n",
             session.id
         ));
     }
@@ -4318,14 +4319,15 @@ mod tests {
         ];
         session.subtitle_rendition_default = Some(2);
         let playlist = generate_master_playlist(&session);
+        let source = session.media_source_id;
         assert!(
-            playlist.contains(
-                "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"English  SDH\",DEFAULT=YES,FORCED=NO,AUTOSELECT=YES,URI=\"subs/0/subtitles.m3u8?PlaySessionId=play-session\",LANGUAGE=\"eng\""
-            ),
+            playlist.contains(&format!(
+                "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"English  SDH\",DEFAULT=YES,FORCED=NO,AUTOSELECT=YES,URI=\"{source}/subtitles/2/subtitles.m3u8?SegmentLength=30&PlaySessionId=play-session\",LANGUAGE=\"eng\""
+            )),
             "playlist: {playlist}"
         );
         assert!(
-            playlist.contains("DEFAULT=NO,FORCED=YES,AUTOSELECT=YES,URI=\"subs/1/subtitles.m3u8?PlaySessionId=play-session\",LANGUAGE=\"spa\""),
+            playlist.contains(&format!("DEFAULT=NO,FORCED=YES,AUTOSELECT=YES,URI=\"{source}/subtitles/3/subtitles.m3u8?SegmentLength=30&PlaySessionId=play-session\",LANGUAGE=\"spa\"")),
             "playlist: {playlist}"
         );
         assert!(
@@ -4354,7 +4356,7 @@ mod tests {
                 cues_failed_at: tokio::sync::Mutex::new(None),
                 cues_load_lock: tokio::sync::Mutex::new(()),
             })];
-        let playlist = generate_subtitle_playlist(&session, 0).unwrap();
+        let playlist = generate_subtitle_playlist(&session, 2).unwrap();
         assert!(playlist.starts_with("#EXTM3U\n#EXT-X-VERSION:3\n"));
         assert_eq!(
             playlist
@@ -4362,13 +4364,11 @@ mod tests {
                 .count(),
             5
         );
-        assert!(
-            playlist.contains(
-                "#EXTINF:5.000000,\nseg_00004.vtt?PlaySessionId=play-session"
-            )
-        );
+        assert!(playlist.contains(
+            "#EXTINF:5.000000,\nstream.vtt?CopyTimestamps=true&AddVttTimeMap=true&StartPositionTicks=1200000000&EndPositionTicks=1250000000&PlaySessionId=play-session"
+        ));
         assert!(playlist.ends_with("#EXT-X-ENDLIST\n"));
-        assert_eq!(generate_subtitle_playlist(&session, 1), None);
+        assert_eq!(generate_subtitle_playlist(&session, 3), None);
 
         assert_eq!(
             subtitle_segment_window(125 * 10_000_000, 0),

@@ -2168,10 +2168,10 @@ fn subtitle_session(
 /// HLS subtitle rendition playlist for one of the session's tracks
 /// (Jellyfin precedent: static 30s WebVTT segments over the whole
 /// runtime; see `engine::generate_subtitle_playlist`).
-#[get("/videos/{id}/subs/{ordinal}/subtitles.m3u8")]
+#[get("/videos/{id}/{media_source_id}/subtitles/{index}/subtitles.m3u8")]
 pub async fn hls_subtitle_playlist(
     State(state): State<AppState>,
-    Path((_id, ordinal)): Path<(Uuid, usize)>,
+    Path((_id, _media_source_id, index)): Path<(Uuid, Uuid, i32)>,
     Query(q): Query<api::HlsVideoQuery>,
 ) -> Result<Response<Body>> {
     let Some((psid, session)) = subtitle_session(&state, &q) else {
@@ -2185,7 +2185,7 @@ pub async fn hls_subtitle_playlist(
         let session_read = session
             .read()
             .await;
-        crate::playback::engine::generate_subtitle_playlist(&session_read, ordinal)
+        crate::playback::engine::generate_subtitle_playlist(&session_read, index)
     };
     match playlist {
         Some(body) => Ok(Response::builder()
@@ -2198,26 +2198,24 @@ pub async fn hls_subtitle_playlist(
     }
 }
 
-/// One WebVTT rendition segment: the cues overlapping this
-/// segment's window of the source timeline (see
-/// `conversions`/`api::subtitles::render_vtt_segment` for the
-/// slicing rules and timestamp-map semantics).
-#[get("/videos/{id}/subs/{ordinal}/{segment_file}")]
-pub async fn hls_subtitle_segment(
-    State(state): State<AppState>,
-    Path((_id, ordinal, segment_file)): Path<(Uuid, usize, String)>,
-    Query(q): Query<api::HlsVideoQuery>,
-) -> Result<Response<Body>> {
-    let Some((psid, session)) = subtitle_session(&state, &q) else {
-        return Ok(not_found_response());
-    };
+/// One WebVTT rendition segment, served through Jellyfin's subtitle stream
+/// endpoint (`.../subtitles/{index}/stream.vtt?AddVttTimeMap=true&...`).
+/// Returns `None` when this is not a rendition segment request, so the
+/// normal subtitle extraction path can handle it.
+pub(crate) async fn serve_rendition_segment(
+    state: &AppState,
+    stream_index: i64,
+    format: &str,
+    q: &api::HlsVideoQuery,
+) -> Option<Response<Body>> {
+    if q.add_vtt_time_map != Some(true) || !format.eq_ignore_ascii_case("vtt") {
+        return None;
+    }
+    let (psid, session) = subtitle_session(state, q)?;
     state
         .ctx
         .sessions
         .ping(&psid);
-    let Some(index) = parse_subtitle_segment_file(&segment_file) else {
-        return Ok(not_found_response());
-    };
     // Clone everything the handler needs out of the session lock:
     // cue loading and timestamp probing await, and must not hold it.
     let (
@@ -2230,7 +2228,6 @@ pub async fn hls_subtitle_segment(
         segment_length,
         use_fmp4,
         output_dir,
-        _start_time_secs,
         offset_cache,
         probe_lock,
         playlist_cache,
@@ -2238,13 +2235,11 @@ pub async fn hls_subtitle_segment(
         let session_read = session
             .read()
             .await;
-        let Some(rendition) = session_read
+        let rendition = session_read
             .subtitle_renditions
-            .get(ordinal)
-            .cloned()
-        else {
-            return Ok(not_found_response());
-        };
+            .iter()
+            .find(|rendition| i64::from(rendition.stream_index) == stream_index)
+            .cloned()?;
         (
             rendition,
             session_read
@@ -2261,7 +2256,6 @@ pub async fn hls_subtitle_segment(
             session_read
                 .output_dir
                 .clone(),
-            session_read.start_time_secs,
             session_read
                 .subtitle_offset_cache
                 .clone(),
@@ -2273,13 +2267,17 @@ pub async fn hls_subtitle_segment(
                 .clone(),
         )
     };
+    let Some(index) = subtitle_segment_index(q.start_position_ticks, runtime_ticks)
+    else {
+        return Some(not_found_response());
+    };
     let Some((window_start_ticks, window_end_ticks)) =
         crate::playback::engine::subtitle_segment_window(runtime_ticks, index)
     else {
-        return Ok(not_found_response());
+        return Some(not_found_response());
     };
     let cues = match load_rendition_cues(
-        &state,
+        state,
         &rendition,
         probe.as_deref(),
         &input_url,
@@ -2291,7 +2289,7 @@ pub async fn hls_subtitle_segment(
         Ok(cues) => cues,
         Err(error) => {
             warn!(%error, item_id = %item_id, stream_index = rendition.stream_index, "subtitle rendition unavailable");
-            return Ok(not_found_response());
+            return Some(not_found_response());
         }
     };
     // A seek restart during the cue load above starts a new run
@@ -2318,28 +2316,36 @@ pub async fn hls_subtitle_segment(
         window_end_ticks / 10_000,
         offset,
     );
-    Ok(Response::builder()
-        .status(StatusCode::OK)
-        .header("Content-Type", "text/vtt; charset=utf-8")
-        // Segment bytes can change across seek restarts (a new
-        // timestamp map under the same URL), like A/V segments: never
-        // let a cache pin a stale or fallback-offset segment.
-        .header("Cache-Control", "no-cache")
-        .body(Body::from(body))
-        .unwrap())
+    Some(
+        Response::builder()
+            .status(StatusCode::OK)
+            .header("Content-Type", "text/vtt; charset=utf-8")
+            // Segment bytes can change across seek restarts (a new
+            // timestamp map under the same URL), like A/V segments: never
+            // let a cache pin a stale or fallback-offset segment.
+            .header("Cache-Control", "no-cache")
+            .body(Body::from(body))
+            .unwrap(),
+    )
 }
 
-/// `seg_{:05}.vtt` as generated by `engine::generate_subtitle_playlist`,
-/// parsed strictly: the rendition routes take a client-supplied
-/// filename, unlike the A/V segment routes' lax handling.
-fn parse_subtitle_segment_file(segment_file: &str) -> Option<i64> {
-    let digits = segment_file
-        .strip_prefix("seg_")?
-        .strip_suffix(".vtt")?;
-    let index: i64 = digits
-        .parse()
-        .ok()?;
-    (index >= 0 && segment_file == format!("seg_{index:05}.vtt")).then_some(index)
+/// Segment index from Jellyfin's `StartPositionTicks` on the subtitle
+/// stream endpoint, checked against the 30s grid the playlist was
+/// generated from.
+fn subtitle_segment_index(
+    start_position_ticks: Option<i64>,
+    runtime_ticks: i64,
+) -> Option<i64> {
+    let start = start_position_ticks?;
+    if start < 0 {
+        return None;
+    }
+    let segment_ticks =
+        crate::playback::engine::SUBTITLE_SEGMENT_LENGTH_SECS * 10_000_000;
+    let index = start.div_euclid(segment_ticks);
+    let (window_start, _) =
+        crate::playback::engine::subtitle_segment_window(runtime_ticks, index)?;
+    (window_start == start).then_some(index)
 }
 
 fn external_cue_cache_key(descriptor: &crate::stream::StreamDescriptor) -> String {
@@ -4306,8 +4312,17 @@ mod tests {
             .await;
         master.assert_status_ok();
         let master = master.text();
+        // Jellyfin's shape: the media source id, the subtitle stream index
+        // (not the rendition ordinal), and the playlist query.
+        let source_id = ctx
+            .sessions
+            .get_transcode(psid)
+            .expect("session")
+            .read()
+            .await
+            .media_source_id;
         assert!(
-            master.contains("#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"English\",DEFAULT=YES,FORCED=NO,AUTOSELECT=YES,URI=\"subs/0/subtitles.m3u8?PlaySessionId=hls-subs-rendition\",LANGUAGE=\"eng\""),
+            master.contains(&format!("#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"English\",DEFAULT=YES,FORCED=NO,AUTOSELECT=YES,URI=\"{source_id}/subtitles/2/subtitles.m3u8?SegmentLength=30&PlaySessionId=hls-subs-rendition\",LANGUAGE=\"eng\"")),
             "master: {master}"
         );
         assert!(master.contains(",SUBTITLES=\"subs\""), "master: {master}");
@@ -4322,34 +4337,42 @@ mod tests {
             .await
             .assert_status_ok();
 
-        // The rendition playlist covers 65s in 30s + 30s + 5s segments.
+        // The rendition playlist covers 65s in 30s + 30s + 5s segments,
+        // each pointing at Jellyfin's Stream.vtt with its window start.
         let playlist = server
             .get(&format!(
-                "/videos/{}/subs/0/subtitles.m3u8?PlaySessionId={psid}",
+                "/videos/{}/{source_id}/subtitles/2/subtitles.m3u8?PlaySessionId={psid}",
                 media.id
             ))
             .add_header(http::header::AUTHORIZATION, auth.clone())
             .await;
         playlist.assert_status_ok();
         let playlist = playlist.text();
-        assert!(playlist.contains("seg_00000.vtt"), "{playlist}");
         assert!(
-            playlist.contains("#EXTINF:5.000000,\nseg_00002.vtt"),
+            playlist.contains(
+                "stream.vtt?CopyTimestamps=true&AddVttTimeMap=true&StartPositionTicks=0&EndPositionTicks=300000000"
+            ),
+            "{playlist}"
+        );
+        assert!(
+            playlist.contains(
+                "#EXTINF:5.000000,\nstream.vtt?CopyTimestamps=true&AddVttTimeMap=true&StartPositionTicks=600000000&EndPositionTicks=650000000"
+            ),
             "{playlist}"
         );
 
         macro_rules! fetch_segment {
-            ($name:literal) => {
+            ($start:expr, $end:expr) => {
                 server
                     .get(&format!(
-                        "/videos/{}/subs/0/{}?PlaySessionId={psid}",
-                        media.id, $name
+                        "/videos/{}/{source_id}/subtitles/2/stream.vtt?CopyTimestamps=true&AddVttTimeMap=true&StartPositionTicks={}&EndPositionTicks={}&PlaySessionId={psid}",
+                        media.id, $start, $end
                     ))
                     .add_header(http::header::AUTHORIZATION, auth.clone())
                     .await
             };
         }
-        let seg0 = fetch_segment!("seg_00000.vtt");
+        let seg0 = fetch_segment!(0, 300_000_000);
         seg0.assert_status_ok();
         let seg0 = seg0.text();
         assert!(seg0.contains("X-TIMESTAMP-MAP=MPEGTS:"), "{seg0}");
@@ -4360,7 +4383,7 @@ mod tests {
         );
         assert!(!seg0.contains("Second window"), "{seg0}");
 
-        let seg1 = fetch_segment!("seg_00001.vtt");
+        let seg1 = fetch_segment!(300_000_000, 600_000_000);
         seg1.assert_status_ok();
         let seg1 = seg1.text();
         assert!(
@@ -4407,17 +4430,20 @@ mod tests {
         assert!(map_offset(&seg0) > 0, "seg0: {seg0}");
         assert!(!seg1.contains("Last window"), "{seg1}");
 
-        let seg2 = fetch_segment!("seg_00002.vtt");
+        let seg2 = fetch_segment!(600_000_000, 650_000_000);
         seg2.assert_status_ok();
         assert!(
             seg2.text()
                 .contains("Last window")
         );
 
-        for name in ["seg_00003.vtt", "bogus.vtt"] {
+        for (name, start, end) in [
+            ("stream.vtt", 900_000_000i64, 930_000_000i64),
+            ("bogus.vtt", 0, 30_000_000),
+        ] {
             server
                 .get(&format!(
-                    "/videos/{}/subs/0/{name}?PlaySessionId={psid}",
+                    "/videos/{}/{source_id}/subtitles/2/{name}?CopyTimestamps=true&AddVttTimeMap=true&StartPositionTicks={start}&EndPositionTicks={end}&PlaySessionId={psid}",
                     media.id
                 ))
                 .add_header(http::header::AUTHORIZATION, auth.clone())
