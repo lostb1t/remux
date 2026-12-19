@@ -4,7 +4,7 @@ use remux_sdks::remux::{
     EmbeddedSubtitleHandling, MediaSourceInfo, MediaStream, MediaStreamType,
     ProfileCondition, ProfileConditionProperty, ProfileConditionType,
     SortMediaSourcesMode, SubtitleDeliveryMethod, TranscodeReason, TranscodeReasons,
-    TranscodingProfile, TranscodingProtocol, VideoContainer, VideoRangeType,
+    TranscodingProfile, VideoContainer, VideoRangeType,
 };
 
 pub trait DeviceProfileExt {
@@ -220,18 +220,15 @@ impl DeviceProfileExt for DeviceProfile {
     fn video_transcoding_profile(&self) -> Option<&TranscodingProfile> {
         let is_video =
             |p: &&TranscodingProfile| matches!(p.type_, Some(DlnaProfileType::Video));
-        // Prefer HTTP progressive over HLS: clients like Streamyfin hardcode
-        // contentType "video/mp4", so an HLS URL causes the Chromecast to reject.
+        // The client's own order decides, as in Jellyfin: StreamBuilder ranks
+        // the transcoding profiles by codec compatibility and keeps the
+        // client's order for ties. Cast senders list HLS first, and HLS is the
+        // seekable path: its playlist spans the whole title and its segments
+        // keep the item's timestamps, while a progressive transcode started at
+        // a resume position restarts the timeline at zero.
         self.transcoding_profiles
             .iter()
-            .find(|p| {
-                is_video(p) && matches!(p.protocol, Some(TranscodingProtocol::Http))
-            })
-            .or_else(|| {
-                self.transcoding_profiles
-                    .iter()
-                    .find(|p| is_video(p))
-            })
+            .find(|p| is_video(p))
     }
 
     fn audio_transcoding_profile(&self) -> Option<&TranscodingProfile> {
@@ -1853,8 +1850,8 @@ mod tests {
         DlnaProfileType, EmbeddedSubtitleHandling, MediaSourceInfo, MediaStream,
         MediaStreamType, ProfileCondition, ProfileConditionProperty,
         ProfileConditionType, SortMediaSourcesMode, SubtitleDeliveryMethod,
-        SubtitleProfile, TranscodeReason, TranscodeReasons, VideoCodec, VideoContainer,
-        VideoRangeType,
+        SubtitleProfile, TranscodeReason, TranscodeReasons, TranscodingProfile,
+        TranscodingProtocol, VideoCodec, VideoContainer, VideoRangeType,
     };
 
     #[test]
@@ -1870,6 +1867,50 @@ mod tests {
         assert_eq!(
             profile.subtitle_delivery_method("hdmv_pgs_subtitle"),
             Some(SubtitleDeliveryMethod::External)
+        );
+    }
+
+    /// Jellyfin keeps the client's transcoding profile order on a codec tie.
+    /// Cast senders list HLS first; picking a later HTTP profile would hand
+    /// the receiver a progressive stream whose seek restarts the timeline.
+    #[test]
+    fn video_transcoding_profile_keeps_the_client_order() {
+        let video = |protocol, container| TranscodingProfile {
+            type_: Some(DlnaProfileType::Video),
+            protocol: Some(protocol),
+            container: Some(container),
+            ..Default::default()
+        };
+        let profile = DeviceProfile {
+            transcoding_profiles: vec![
+                video(TranscodingProtocol::Hls, VideoContainer::Ts),
+                video(TranscodingProtocol::Http, VideoContainer::Mp4),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            profile
+                .video_transcoding_profile()
+                .and_then(|p| p
+                    .protocol
+                    .clone()),
+            Some(TranscodingProtocol::Hls)
+        );
+
+        let http_only = DeviceProfile {
+            transcoding_profiles: vec![video(
+                TranscodingProtocol::Http,
+                VideoContainer::Mp4,
+            )],
+            ..Default::default()
+        };
+        assert_eq!(
+            http_only
+                .video_transcoding_profile()
+                .and_then(|p| p
+                    .protocol
+                    .clone()),
+            Some(TranscodingProtocol::Http)
         );
     }
 
