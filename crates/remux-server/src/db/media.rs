@@ -1290,6 +1290,13 @@ pub struct ExternalIds {
     pub imdb: Option<NonEmptyString>,
     pub tmdb: Option<i64>,
     pub tvdb: Option<i64>,
+    /// An episode's season and number in TMDB's own seasons. Remux can show
+    /// an episode elsewhere (a long run TMDB keeps as one season, shown in
+    /// the seasons it aired in), while trackers, their id mappings, TMDB
+    /// itself and remuxdb name it as TMDB does. Set on every TMDB episode,
+    /// also where the two agree, so a stored one can't go stale.
+    pub tmdb_season: Option<i64>,
+    pub tmdb_episode: Option<i64>,
     pub kitsu: Option<i64>,
     pub deezer_artist: Option<i64>,
     pub deezer_album: Option<i64>,
@@ -1646,6 +1653,8 @@ impl ExternalIds {
         merge_option(&mut self.imdb, &source.imdb, replace);
         merge_option(&mut self.tmdb, &source.tmdb, replace);
         merge_option(&mut self.tvdb, &source.tvdb, replace);
+        merge_option(&mut self.tmdb_season, &source.tmdb_season, replace);
+        merge_option(&mut self.tmdb_episode, &source.tmdb_episode, replace);
         merge_option(&mut self.kitsu, &source.kitsu, replace);
         merge_option(&mut self.deezer_artist, &source.deezer_artist, replace);
         merge_option(&mut self.deezer_album, &source.deezer_album, replace);
@@ -4045,8 +4054,25 @@ impl Media {
             .collect()
     }
 
-    /// The episode at `season`/`episode` of `series_id`, by number alone.
-    /// Importers use it once they have matched the series by its ids.
+    /// An episode's season and number as TMDB has it, which is how trackers
+    /// name it: where it is shown, unless it is shown in another season than
+    /// TMDB's (see [`ExternalIds::tmdb_season`]).
+    pub fn tmdb_numbers(&self) -> Option<(i64, i64)> {
+        self.external_ids
+            .tmdb_season
+            .zip(
+                self.external_ids
+                    .tmdb_episode,
+            )
+            .or_else(|| {
+                self.parent_idx
+                    .zip(self.idx)
+            })
+    }
+
+    /// The episode at `season`/`episode` of `series_id`, by number alone, as
+    /// TMDB numbers it (see [`Self::tmdb_numbers`]). Importers use it once
+    /// they have matched the series by its ids.
     pub async fn find_episode_id(
         db: &SqlitePool,
         series_id: Uuid,
@@ -4055,12 +4081,34 @@ impl Media {
     ) -> Result<Option<Uuid>> {
         Ok(sqlx::query_scalar(
             "SELECT id FROM media WHERE kind = 'episode' AND grandparent_id = ? \
-             AND parent_idx = ? AND idx = ? LIMIT 1",
+             AND COALESCE(json_extract(external_ids, '$.tmdb_season'), parent_idx) = ? \
+             AND COALESCE(json_extract(external_ids, '$.tmdb_episode'), idx) = ? LIMIT 1",
         )
         .bind(series_id)
         .bind(season)
         .bind(episode)
         .fetch_optional(db)
+        .await?)
+    }
+
+    /// Whether TMDB season `tmdb_season` of `series_id` is shown cut into
+    /// several seasons: an episode of it is shown in another season than
+    /// `season_id`.
+    pub async fn tmdb_season_is_cut(
+        db: &SqlitePool,
+        series_id: Uuid,
+        season_id: Uuid,
+        tmdb_season: i64,
+    ) -> Result<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM media WHERE kind = 'episode' \
+             AND grandparent_id = ? AND parent_id IS NOT ? \
+             AND COALESCE(json_extract(external_ids, '$.tmdb_season'), parent_idx) = ?)",
+        )
+        .bind(series_id)
+        .bind(season_id)
+        .bind(tmdb_season)
+        .fetch_one(db)
         .await?)
     }
 
@@ -4073,7 +4121,9 @@ impl Media {
         let mut out = HashMap::new();
         for chunk in series_ids.chunks(SQLITE_VAR_LIMIT) {
             let mut qb = sqlx::QueryBuilder::new(
-                "SELECT id, grandparent_id, parent_idx, idx FROM media \
+                "SELECT id, grandparent_id, \
+                 COALESCE(json_extract(external_ids, '$.tmdb_season'), parent_idx), \
+                 COALESCE(json_extract(external_ids, '$.tmdb_episode'), idx) FROM media \
                  WHERE kind = 'episode' AND parent_idx IS NOT NULL AND idx IS NOT NULL \
                  AND grandparent_id IN (",
             );
@@ -13549,6 +13599,48 @@ mod tests {
 
         assert_eq!(found, Some(episode.id));
         assert_eq!(other, None);
+    }
+
+    /// Importers name an episode as TMDB numbers it, so one shown in another
+    /// season (TMDB's S1E27, shown as S2E3) is found by TMDB's numbers only.
+    #[tokio::test]
+    async fn an_episode_shown_elsewhere_is_found_by_its_tmdb_numbers() {
+        let (_s, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let mut episode = crate::integration_test::seed_episode(ctx).await;
+        episode.parent_idx = Some(2);
+        episode.idx = Some(3);
+        episode
+            .external_ids
+            .tmdb_season = Some(1);
+        episode
+            .external_ids
+            .tmdb_episode = Some(27);
+        episode
+            .save(&ctx.db)
+            .await
+            .unwrap();
+        let series = episode
+            .grandparent_id
+            .unwrap();
+
+        let by_tmdb = super::Media::find_episode_id(&ctx.db, series, 1, 27)
+            .await
+            .unwrap();
+        let by_shown = super::Media::find_episode_id(&ctx.db, series, 2, 3)
+            .await
+            .unwrap();
+        let batched = super::Media::episode_ids_by_number(&ctx.db, &[series])
+            .await
+            .unwrap();
+
+        assert_eq!(episode.tmdb_numbers(), Some((1, 27)));
+        assert_eq!(by_tmdb, Some(episode.id));
+        assert_eq!(by_shown, None);
+        assert_eq!(batched.get(&(series, 1, 27)), Some(&episode.id));
+        assert_eq!(batched.get(&(series, 2, 3)), None);
     }
 
     #[tokio::test]

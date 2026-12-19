@@ -799,11 +799,15 @@ impl From<&sdks::tmdb::Episode> for db::Media {
                 .and_then(|o| db::NonEmptyString::try_new(o).ok()),
             idx: Some(ep.episode_number),
             parent_idx: Some(ep.season_number),
-            external_ids: tmdb_external_ids(
-                ep.id,
-                ep.external_ids
-                    .as_ref(),
-            ),
+            external_ids: db::ExternalIds {
+                tmdb_season: Some(ep.season_number),
+                tmdb_episode: Some(ep.episode_number),
+                ..tmdb_external_ids(
+                    ep.id,
+                    ep.external_ids
+                        .as_ref(),
+                )
+            },
             released_at: ep
                 .air_date
                 .and_then(|d| d.and_hms_opt(0, 0, 0)),
@@ -824,6 +828,166 @@ impl From<&sdks::tmdb::Episode> for db::Media {
         }
         media
     }
+}
+
+// ---------------------------------------------------------------------------
+// Seasons from TMDB's "Seasons" episode group
+// ---------------------------------------------------------------------------
+
+/// The seasons a series is shown in when TMDB keeps a run that aired as
+/// several seasons as one, and the series' "Seasons" episode group lists the
+/// seasons it aired in (TMDB's rule: anime without an official season
+/// number is one season). Entry `k` lists where TMDB has the episodes of
+/// shown season `k + 1`, in order. Specials stay as TMDB has them.
+///
+/// Episodes keep TMDB's order: a shown season is a run of one TMDB season,
+/// so only where seasons start changes. Every episode keeps its TMDB place
+/// (`ExternalIds::tmdb_season`), so trackers and lookups are not affected.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SeasonSplit {
+    seasons: Vec<Vec<(i64, i64)>>,
+}
+
+impl SeasonSplit {
+    /// The group's seasons, taken only when each lists episodes of one TMDB
+    /// season, together they list TMDB's regular episodes in TMDB's order,
+    /// each once, and at least one TMDB season is split. Episodes TMDB added
+    /// after the group's last one stay as TMDB has them: in the last shown
+    /// season while they are in its TMDB season, in their own season after.
+    /// Anything else, such as a group that reorders, merges or leaves out
+    /// episodes, keeps TMDB's seasons.
+    fn from_group(
+        seasons: &[sdks::tmdb::Season],
+        group: &sdks::tmdb::EpisodeGroup,
+    ) -> Option<Self> {
+        let regular: Vec<(i64, i64)> = seasons
+            .iter()
+            .filter(|s| s.season_number > 0)
+            .flat_map(|s| {
+                (1..=i64::from(
+                    s.episode_count
+                        .unwrap_or(0),
+                ))
+                    .map(move |e| (s.season_number, e))
+            })
+            .collect();
+        let mut parts: Vec<&sdks::tmdb::EpisodeGroupPart> = group
+            .groups
+            .iter()
+            .filter(|p| {
+                p.episodes
+                    .iter()
+                    .any(|e| e.season_number > 0)
+            })
+            .collect();
+        parts.sort_by_key(|p| p.order);
+        let mut split: Vec<Vec<(i64, i64)>> = Vec::with_capacity(parts.len());
+        for part in parts {
+            let mut episodes: Vec<&sdks::tmdb::EpisodeGroupEpisode> = part
+                .episodes
+                .iter()
+                .collect();
+            episodes.sort_by_key(|e| e.order);
+            let numbers: Vec<(i64, i64)> = episodes
+                .iter()
+                .map(|e| (e.season_number, e.episode_number))
+                .collect();
+            if numbers
+                .iter()
+                .any(|(s, _)| *s != numbers[0].0)
+            {
+                return None;
+            }
+            split.push(numbers);
+        }
+        let covered = split
+            .iter()
+            .map(Vec::len)
+            .sum::<usize>();
+        if covered == 0
+            || !split
+                .iter()
+                .flatten()
+                .eq(regular[..covered.min(regular.len())].iter())
+        {
+            return None;
+        }
+        for &(season, episode) in &regular[covered..] {
+            match split.last_mut() {
+                Some(last) if last[0].0 == season => last.push((season, episode)),
+                _ => split.push(vec![(season, episode)]),
+            }
+        }
+        let regular_seasons = seasons
+            .iter()
+            .filter(|s| {
+                s.season_number > 0
+                    && s.episode_count
+                        .unwrap_or(0)
+                        > 0
+            })
+            .count();
+        (split.len() > regular_seasons).then_some(Self { seasons: split })
+    }
+
+    /// How many regular seasons the series is shown in.
+    fn len(&self) -> usize {
+        self.seasons
+            .len()
+    }
+
+    /// Where TMDB has the episodes of shown `season`, in order.
+    fn season(&self, season: i64) -> Option<&[(i64, i64)]> {
+        let index = usize::try_from(season.checked_sub(1)?).ok()?;
+        self.seasons
+            .get(index)
+            .map(Vec::as_slice)
+    }
+
+    /// The TMDB season shown `season` comes from, and whether it is all of
+    /// it: shown alone, it keeps that season's ids and text.
+    fn tmdb_season(&self, season: i64) -> Option<(i64, bool)> {
+        let tmdb = self.season(season)?[0].0;
+        let parts = self
+            .seasons
+            .iter()
+            .filter(|s| s[0].0 == tmdb)
+            .count();
+        Some((tmdb, parts == 1))
+    }
+}
+
+/// A day: groups change rarely, and a change only moves where episodes are
+/// shown, which the next refresh picks up.
+const EPISODE_GROUP_TTL: Duration = Duration::from_secs(86400);
+
+/// The series' seasons as its "Seasons" episode group splits them, or `None`
+/// when it has no such group or none fits (see [`SeasonSplit::from_group`]).
+/// The group list comes with the series' details; only a series that has
+/// one costs a call, cached for a day. A failed call keeps TMDB's seasons.
+async fn season_split(
+    client: &sdks::RestClient<sdks::BearerAuth>,
+    series: &SeriesSeasons,
+) -> Option<SeasonSplit> {
+    for id in &series.seasons_groups {
+        let group = match client
+            .execute_arc(
+                sdks::tmdb::EpisodeGroupEndpoint { id: id.clone() }
+                    .with_cache(EPISODE_GROUP_TTL),
+            )
+            .await
+        {
+            Ok(group) => group,
+            Err(error) => {
+                debug!(group = %id, %error, "TMDB episode group unavailable");
+                continue;
+            }
+        };
+        if let Some(split) = SeasonSplit::from_group(&series.seasons, &group) {
+            return Some(split);
+        }
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -910,24 +1074,105 @@ async fn tmdb_series_seasons(
         return Ok(None);
     };
     let (client, config) = tmdb_client_from_ctx(ctx).await?;
-    let seasons =
-        series_seasons(&client, tmdb_id, config.preferred_metadata_language).await?;
+    let tmdb_series = series_seasons(
+        &client,
+        tmdb_id,
+        config
+            .preferred_metadata_language
+            .clone(),
+    )
+    .await?;
     // Fetched once here, before the seasons below list their episodes
     // concurrently and would each miss the cache at the same time.
     cinemeta_episodes(series, ctx).await;
+    let split = season_split(&client, &tmdb_series).await;
 
     let series_key = series.series_canonical_key();
+    let shown = |s: &sdks::tmdb::Season, number: i64| {
+        let mut stub = db::Media::from(s);
+        stub.idx = Some(number);
+        stub.title = crate::addons::season_title(number);
+        stub.id = db::Media::season_id(&series_key, number);
+        stub.parent_id = Some(series.id);
+        stub.grandparent_id = Some(series.id);
+        stub
+    };
 
-    let seasons: Vec<db::Media> = seasons
-        .iter()
-        .map(|s| {
-            let mut stub = db::Media::from(s);
-            stub.id = db::Media::season_id(&series_key, s.season_number);
-            stub.parent_id = Some(series.id);
-            stub.grandparent_id = Some(series.id);
-            stub
-        })
-        .collect::<Vec<_>>();
+    // A part of a TMDB season starts the day its first episode aired. Set
+    // here, not only by the season's own refresh: the part can take over the
+    // row of a season that had another date.
+    let mut aired = HashMap::new();
+    if let Some(split) = &split {
+        for number in 1..=split.len() as i64 {
+            let Some((tmdb, false)) = split.tmdb_season(number) else {
+                continue;
+            };
+            let first = split
+                .season(number)
+                .and_then(<[_]>::first)
+                .map(|&(_, e)| e);
+            if let (Some(first), Ok(season)) = (
+                first,
+                localized_season(
+                    &client,
+                    tmdb_id,
+                    tmdb,
+                    config
+                        .preferred_metadata_language
+                        .clone(),
+                )
+                .await,
+            ) {
+                let date = season
+                    .episodes
+                    .as_deref()
+                    .unwrap_or_default()
+                    .iter()
+                    .find(|e| e.episode_number == first)
+                    .and_then(|e| e.air_date)
+                    .and_then(|d| d.and_hms_opt(0, 0, 0));
+                aired.insert(number, date);
+            }
+        }
+    }
+
+    let seasons: Vec<db::Media> = match &split {
+        Some(split) => {
+            let specials = tmdb_series
+                .seasons
+                .iter()
+                .filter(|s| s.season_number == 0)
+                .map(|s| shown(s, 0));
+            let regular = (1..=split.len() as i64).filter_map(|number| {
+                let (tmdb, whole) = split.tmdb_season(number)?;
+                let source = tmdb_series
+                    .seasons
+                    .iter()
+                    .find(|s| s.season_number == tmdb)?;
+                let mut stub = shown(source, number);
+                // A part of a TMDB season has no TMDB season of its own.
+                if !whole {
+                    let date = aired
+                        .get(&number)
+                        .copied()
+                        .flatten();
+                    stub.description = None;
+                    stub.released_at = date;
+                    stub.digital_released_at = date;
+                    stub.external_ids = db::ExternalIds::default();
+                }
+                Some(stub)
+            });
+            specials
+                .chain(regular)
+                .collect()
+        }
+        None => tmdb_series
+            .seasons
+            .iter()
+            .map(|s| shown(s, s.season_number))
+            .collect(),
+    };
 
     if seasons.is_empty() {
         Ok(None)
@@ -956,13 +1201,25 @@ async fn tmdb_season_episodes(
     };
     let (client, config) = tmdb_client_from_ctx(ctx).await?;
     let preferred_language = config.preferred_metadata_language;
-    let season_details = localized_season(
-        &client,
-        series_tmdb_id,
-        season_number as i64,
-        preferred_language,
-    )
-    .await?;
+    // A season the series' "Seasons" group cuts out of a TMDB season lists
+    // the episodes of that season it holds. Everything below works in TMDB's
+    // numbers; the episodes take their shown place last.
+    let split =
+        match series_seasons(&client, series_tmdb_id, preferred_language.clone()).await
+        {
+            Ok(series) => season_split(&client, &series).await,
+            Err(error) => {
+                debug!(series_tmdb_id, %error, "TMDB season list unavailable");
+                None
+            }
+        };
+    let shown = split
+        .as_ref()
+        .and_then(|split| split.season(season_number));
+    let tmdb_season = shown.map_or(season_number, |numbers| numbers[0].0);
+    let season_details =
+        localized_season(&client, series_tmdb_id, tmdb_season, preferred_language)
+            .await?;
 
     let anchor = gp.series_canonical_key();
     let mut episodes: Vec<db::Media> = season_details
@@ -970,6 +1227,11 @@ async fn tmdb_season_episodes(
         .as_deref()
         .unwrap_or_default()
         .iter()
+        .filter(|ep| {
+            shown.is_none_or(|numbers| {
+                numbers.contains(&(ep.season_number, ep.episode_number))
+            })
+        })
         .map(|ep| {
             let mut stub = db::Media::from(ep);
             stub.id =
@@ -979,8 +1241,7 @@ async fn tmdb_season_episodes(
             stub
         })
         .collect::<Vec<_>>();
-    add_episode_external_ids(&client, series_tmdb_id, season_number, &mut episodes)
-        .await;
+    add_episode_external_ids(&client, series_tmdb_id, tmdb_season, &mut episodes).await;
     if let (Some(cinemeta), Some(imdb)) = (
         cinemeta_episodes(gp, ctx).await,
         gp.external_ids
@@ -989,12 +1250,44 @@ async fn tmdb_season_episodes(
     ) {
         add_stremio_ids(&cinemeta, imdb, &mut episodes);
     }
+    if let Some(numbers) = shown {
+        place_in_shown_season(&mut episodes, numbers, &anchor, season_number);
+    }
 
     if episodes.is_empty() {
         Ok(None)
     } else {
         Ok(Some(episodes))
     }
+}
+
+/// Moves a TMDB season's episodes to shown `season`, which holds the
+/// episodes at `numbers` (TMDB's places, in order), numbered from 1. Their
+/// TMDB place stays in `ExternalIds::tmdb_season`.
+fn place_in_shown_season(
+    episodes: &mut Vec<db::Media>,
+    numbers: &[(i64, i64)],
+    anchor: &str,
+    season: i64,
+) {
+    for episode in episodes.iter_mut() {
+        let Some(place) = episode
+            .tmdb_numbers()
+            .and_then(|n| {
+                numbers
+                    .iter()
+                    .position(|shown| *shown == n)
+            })
+        else {
+            continue;
+        };
+        let number = place as i64 + 1;
+        episode.parent_idx = Some(season);
+        episode.idx = Some(number);
+        episode.id = db::Media::episode_id(anchor, season, number);
+        episode.parent_id = Some(db::Media::season_id(anchor, season));
+    }
+    episodes.sort_by_key(|e| e.idx);
 }
 
 /// The most [`SEASONS`] holds, in episodes for a season and in seasons for a
@@ -1007,7 +1300,7 @@ enum Held {
     /// A season with its episodes.
     Season(Arc<sdks::tmdb::Season>),
     /// A series' season list, from its detail call.
-    SeriesSeasons(Arc<Vec<sdks::tmdb::Season>>),
+    SeriesSeasons(Arc<SeriesSeasons>),
 }
 
 impl Held {
@@ -1017,7 +1310,9 @@ impl Held {
                 .episodes
                 .as_ref()
                 .map_or(0, Vec::len),
-            Self::SeriesSeasons(seasons) => seasons.len(),
+            Self::SeriesSeasons(series) => series
+                .seasons
+                .len(),
         }
     }
 }
@@ -1080,17 +1375,50 @@ fn series_seasons_key(
         .to_string()
 }
 
+/// What a series' detail answer says about its seasons: TMDB's season list,
+/// and the episode groups that may show them otherwise (see
+/// [`SeasonSplit`]).
+#[derive(Debug, Default)]
+struct SeriesSeasons {
+    seasons: Vec<sdks::tmdb::Season>,
+    /// The ids of the series' episode groups named "Seasons".
+    seasons_groups: Vec<String>,
+}
+
+impl From<&sdks::tmdb::Series> for SeriesSeasons {
+    fn from(tv: &sdks::tmdb::Series) -> Self {
+        Self {
+            seasons: tv
+                .seasons
+                .clone(),
+            seasons_groups: tv
+                .episode_groups
+                .iter()
+                .flat_map(|groups| &groups.results)
+                .filter(|g| {
+                    g.name
+                        .trim()
+                        .eq_ignore_ascii_case("seasons")
+                })
+                .map(|g| {
+                    g.id.clone()
+                })
+                .collect(),
+        }
+    }
+}
+
 /// Holds the season list of a full series detail answer, so the series tree
 /// and the season refreshes that follow need no detail call of their own.
 fn remember_series_seasons(
     client: &sdks::RestClient<sdks::BearerAuth>,
     tmdb_id: i64,
     language: Option<String>,
-    seasons: &[sdks::tmdb::Season],
+    tv: &sdks::tmdb::Series,
 ) {
     SEASONS.insert(
         series_seasons_key(client, tmdb_id, language),
-        Held::SeriesSeasons(Arc::new(seasons.to_vec())),
+        Held::SeriesSeasons(Arc::new(SeriesSeasons::from(tv))),
     );
 }
 
@@ -1100,17 +1428,19 @@ async fn series_seasons(
     client: &sdks::RestClient<sdks::BearerAuth>,
     tmdb_id: i64,
     language: Option<String>,
-) -> Result<Arc<Vec<sdks::tmdb::Season>>, sdks::ClientError> {
+) -> Result<Arc<SeriesSeasons>, sdks::ClientError> {
     let key = series_seasons_key(client, tmdb_id, language.clone());
-    if let Some(Held::SeriesSeasons(seasons)) = SEASONS.get(&key) {
-        return Ok(seasons);
+    if let Some(Held::SeriesSeasons(series)) = SEASONS.get(&key) {
+        return Ok(series);
     }
     let tv = client
-        .execute(sdks::tmdb::SeriesEndpoint::new(tmdb_id, language))
+        .execute(
+            sdks::tmdb::SeriesEndpoint::new(tmdb_id, language).with_episode_groups(),
+        )
         .await?;
-    let seasons = Arc::new(tv.seasons);
-    SEASONS.insert(key, Held::SeriesSeasons(Arc::clone(&seasons)));
-    Ok(seasons)
+    let series = Arc::new(SeriesSeasons::from(&tv));
+    SEASONS.insert(key, Held::SeriesSeasons(Arc::clone(&series)));
+    Ok(series)
 }
 
 /// A season in the metadata language. TMDB answers an episode nobody
@@ -2139,7 +2469,8 @@ async fn fetch_tmdb_meta(
                         .as_deref(),
                 ))
                 .with_translations()
-                .with_aggregate_credits();
+                .with_aggregate_credits()
+                .with_episode_groups();
                 let tv_details = client
                     .execute(endpoint.with_cache(Duration::from_secs(360)))
                     .await?;
@@ -2151,7 +2482,7 @@ async fn fetch_tmdb_meta(
                     config
                         .preferred_metadata_language
                         .clone(),
-                    &tv_details.seasons,
+                    &tv_details,
                 );
                 let tmdb_ext = tv_details
                     .external_ids
@@ -2405,10 +2736,9 @@ async fn fetch_tmdb_meta(
         db::MediaKind::Episode => {
             let series_tmdb_id =
                 MediaResolveService::stored_series_tmdb_id(media, ctx).await?;
-            let season_number = media.parent_idx;
-            let episode_number = media.idx;
-            if let (Some(tmdb_id), Some(s_n), Some(e_n)) =
-                (series_tmdb_id, season_number, episode_number)
+            // TMDB knows the episode by its own numbers, wherever it is shown.
+            if let (Some(tmdb_id), Some((s_n, e_n))) =
+                (series_tmdb_id, media.tmdb_numbers())
             {
                 // Use the SeasonEndpoint (already cached from get_tree) instead of
                 // a separate per-episode EpisodeEndpoint call.
@@ -2433,7 +2763,11 @@ async fn fetch_tmdb_meta(
                 else {
                     return Ok(None);
                 };
-                let mut patch = db::Media::from(ep);
+                let mut patch = db::Media {
+                    parent_idx: media.parent_idx,
+                    idx: media.idx,
+                    ..db::Media::from(ep)
+                };
                 let credits = episode_credits(ep);
                 if !credits
                     .cast
@@ -2560,28 +2894,28 @@ async fn fetch_tmdb_season_meta(
 ) -> Result<Option<db::Media>> {
     let series_tmdb_id = MediaResolveService::stored_series_tmdb_id(media, ctx).await?;
 
-    let (Some(tmdb_id), Some(season_idx)) = (series_tmdb_id, media.idx) else {
+    let (Some(tmdb_id), Some(shown_idx)) = (series_tmdb_id, media.idx) else {
         return Ok(None);
     };
+    let language = config
+        .preferred_metadata_language
+        .clone();
+    let series = series_seasons(client, tmdb_id, language.clone()).await?;
+    // A season shown in another place than TMDB's (see `SeasonSplit`) takes
+    // its TMDB season's metadata, or, cut out of one, what fits a part.
+    let split = season_split(client, &series).await;
+    let part = split
+        .as_ref()
+        .and_then(|split| split.season(shown_idx));
+    let (season_idx, whole) = split
+        .as_ref()
+        .and_then(|split| split.tmdb_season(shown_idx))
+        .unwrap_or((shown_idx, true));
     let langs = translation_languages(ctx, config).await;
     // Independent requests run concurrently, so one season costs one round trip.
-    let (seasons, season_ids, in_languages) = futures::join!(
-        series_seasons(
-            client,
-            tmdb_id,
-            config
-                .preferred_metadata_language
-                .clone(),
-        ),
+    let (season_ids, in_languages) = futures::join!(
         // The season call its episodes read too, which carries the ids.
-        localized_season(
-            client,
-            tmdb_id,
-            season_idx,
-            config
-                .preferred_metadata_language
-                .clone(),
-        ),
+        localized_season(client, tmdb_id, season_idx, language),
         futures::future::join_all(
             langs
                 .iter()
@@ -2593,8 +2927,8 @@ async fn fetch_tmdb_season_meta(
                 })
         ),
     );
-    let seasons = seasons?;
-    let season_data = seasons
+    let season_data = series
+        .seasons
         .iter()
         .find(|s| s.season_number == season_idx);
     let Some(season) = season_data else {
@@ -2605,9 +2939,29 @@ async fn fetch_tmdb_season_meta(
     // which the tree already set and this answer should not overwrite.
     let mut patch = db::Media {
         title: String::new(),
+        idx: Some(shown_idx),
         ..db::Media::from(season)
     };
     match season_ids {
+        // A part of a TMDB season shows that season's poster, and the day its
+        // first episode aired. TMDB's text and ids belong to the whole season.
+        Ok(localized) if !whole => {
+            let aired = part
+                .and_then(<[_]>::first)
+                .and_then(|&(_, first)| {
+                    localized
+                        .episodes
+                        .as_deref()?
+                        .iter()
+                        .find(|e| e.episode_number == first)?
+                        .air_date
+                })
+                .and_then(|d| d.and_hms_opt(0, 0, 0));
+            patch.description = None;
+            patch.external_ids = db::ExternalIds::default();
+            patch.released_at = aired;
+            patch.digital_released_at = aired;
+        }
         Ok(localized) => patch
             .external_ids
             .merge(
@@ -2620,7 +2974,10 @@ async fn fetch_tmdb_season_meta(
                 true,
             ),
         Err(error) => {
-            warn!(%error, series_id = tmdb_id, season = season_idx, "TMDB season external IDs unavailable")
+            warn!(%error, series_id = tmdb_id, season = season_idx, "TMDB season external IDs unavailable");
+            if !whole {
+                return Ok(None);
+            }
         }
     }
     let server_poster = season
@@ -2637,19 +2994,29 @@ async fn fetch_tmdb_season_meta(
                 .translations
                 .push(db::TranslatedText {
                     language: lang.clone(),
-                    title: Some(
-                        season
-                            .name
-                            .clone(),
-                    ),
+                    title: renumbered_season_name(&season.name, season_idx, shown_idx),
                     description: season
                         .overview
-                        .clone(),
+                        .clone()
+                        .filter(|_| whole),
                     primary_image,
                 });
         }
     }
     Ok(Some(patch))
+}
+
+/// TMDB's name for season `from` in some language, for the season shown as
+/// `to`: "Staffel 1" becomes "Staffel 2". A name that doesn't end in its
+/// number ("Shibuya Incident") can't be renumbered and is left out.
+fn renumbered_season_name(name: &str, from: i64, to: i64) -> Option<String> {
+    if from == to {
+        return Some(name.to_string());
+    }
+    let prefix = name.strip_suffix(&from.to_string())?;
+    prefix
+        .ends_with(char::is_whitespace)
+        .then(|| format!("{prefix}{to}"))
 }
 
 // ---------------------------------------------------------------------------
@@ -3298,8 +3665,8 @@ async fn tmdb_remote_images(
         db::MediaKind::Episode => {
             let series_tmdb_id =
                 MediaResolveService::stored_series_tmdb_id(media, ctx).await?;
-            if let (Some(tmdb_id), Some(s_n), Some(e_n)) =
-                (series_tmdb_id, media.parent_idx, media.idx)
+            if let (Some(tmdb_id), Some((s_n, e_n))) =
+                (series_tmdb_id, media.tmdb_numbers())
             {
                 let mut endpoint = sdks::tmdb::EpisodeEndpoint::new(
                     tmdb_id,
@@ -3381,6 +3748,193 @@ async fn tmdb_remote_images(
 mod tests {
     use super::*;
     use remux_sdks::Endpoint;
+
+    /// TMDB's season list: `(season, episode count)`.
+    fn tmdb_seasons(seasons: &[(i64, u32)]) -> Vec<sdks::tmdb::Season> {
+        seasons
+            .iter()
+            .map(|&(season_number, count)| sdks::tmdb::Season {
+                id: season_number,
+                name: format!("Season {season_number}"),
+                season_number,
+                episode_count: Some(count),
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    /// A "Seasons" group whose parts list these `(season, episode)` places.
+    fn seasons_group(parts: &[Vec<(i64, i64)>]) -> sdks::tmdb::EpisodeGroup {
+        sdks::tmdb::EpisodeGroup {
+            id: "g".into(),
+            name: "Seasons".into(),
+            groups: parts
+                .iter()
+                .enumerate()
+                .map(|(order, episodes)| sdks::tmdb::EpisodeGroupPart {
+                    name: format!("Season {}", order + 1),
+                    order: order as i64,
+                    episodes: episodes
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &(season_number, episode_number))| {
+                            sdks::tmdb::EpisodeGroupEpisode {
+                                season_number,
+                                episode_number,
+                                order: i as i64,
+                            }
+                        })
+                        .collect(),
+                })
+                .collect(),
+        }
+    }
+
+    fn run(season: i64, episodes: std::ops::RangeInclusive<i64>) -> Vec<(i64, i64)> {
+        episodes
+            .map(|e| (season, e))
+            .collect()
+    }
+
+    /// Jujutsu Kaisen: TMDB keeps 59 episodes as season 1, the group has the
+    /// three seasons it aired in.
+    #[test]
+    fn a_long_tmdb_season_is_shown_in_the_groups_seasons() {
+        let split = SeasonSplit::from_group(
+            &tmdb_seasons(&[(0, 2), (1, 59)]),
+            &seasons_group(&[run(1, 1..=24), run(1, 25..=47), run(1, 48..=59)]),
+        )
+        .expect("the group splits season 1");
+
+        assert_eq!(split.len(), 3);
+        assert_eq!(
+            split
+                .season(2)
+                .unwrap()[2],
+            (1, 27)
+        );
+        assert_eq!(split.tmdb_season(3), Some((1, false)));
+        assert_eq!(split.season(0), None);
+        assert_eq!(split.season(4), None);
+    }
+
+    /// Only a group that just cuts TMDB's seasons is taken: one that merges
+    /// seasons, reorders or leaves out episodes, or splits nothing, keeps
+    /// TMDB's seasons.
+    #[test]
+    fn a_group_that_does_more_than_cut_seasons_is_not_taken() {
+        let four = tmdb_seasons(&[(1, 12), (2, 12), (3, 12), (4, 12)]);
+        let merged = seasons_group(&[
+            run(1, 1..=12),
+            run(2, 1..=12),
+            [run(3, 1..=12), run(4, 1..=12)].concat(),
+        ]);
+        assert_eq!(SeasonSplit::from_group(&four, &merged), None);
+
+        let one = tmdb_seasons(&[(1, 24)]);
+        let mut reordered = run(1, 1..=24);
+        reordered.swap(0, 1);
+        let reordered =
+            seasons_group(&[reordered[..12].to_vec(), reordered[12..].to_vec()]);
+        assert_eq!(SeasonSplit::from_group(&one, &reordered), None);
+
+        let gap = seasons_group(&[run(1, 1..=12), run(1, 14..=24)]);
+        assert_eq!(SeasonSplit::from_group(&one, &gap), None);
+
+        let more = seasons_group(&[run(1, 1..=12), run(1, 13..=25)]);
+        assert_eq!(SeasonSplit::from_group(&one, &more), None);
+
+        let same = seasons_group(&[run(1, 1..=24)]);
+        assert_eq!(SeasonSplit::from_group(&one, &same), None);
+    }
+
+    /// A part holding only specials is left to TMDB's season 0.
+    #[test]
+    fn a_specials_part_does_not_count() {
+        let split = SeasonSplit::from_group(
+            &tmdb_seasons(&[(0, 1), (1, 24)]),
+            &seasons_group(&[vec![(0, 1)], run(1, 1..=12), run(1, 13..=24)]),
+        )
+        .expect("the group splits season 1");
+
+        assert_eq!(split.len(), 2);
+        assert_eq!(
+            split
+                .season(1)
+                .unwrap()[0],
+            (1, 1)
+        );
+    }
+
+    /// Episodes TMDB lists past the group's last one stay as TMDB has them,
+    /// so a running season is not put back together each week until the
+    /// group catches up: in the last shown season while they are in its TMDB
+    /// season, and a new TMDB season after it as its own.
+    #[test]
+    fn episodes_the_group_does_not_list_yet_stay_as_tmdb_has_them() {
+        let split = SeasonSplit::from_group(
+            &tmdb_seasons(&[(1, 59), (2, 12)]),
+            &seasons_group(&[run(1, 1..=24), run(1, 25..=47)]),
+        )
+        .expect("the group splits season 1");
+
+        assert_eq!(split.len(), 3);
+        assert_eq!(
+            split
+                .season(2)
+                .map(<[_]>::len),
+            Some(35)
+        );
+        assert_eq!(split.tmdb_season(3), Some((2, true)));
+    }
+
+    #[test]
+    fn a_shown_season_takes_tmdbs_name_renumbered() {
+        assert_eq!(
+            renumbered_season_name("Staffel 1", 1, 2).as_deref(),
+            Some("Staffel 2")
+        );
+        assert_eq!(
+            renumbered_season_name("Season 1", 1, 1).as_deref(),
+            Some("Season 1")
+        );
+        assert_eq!(renumbered_season_name("Season 11", 1, 2), None);
+        assert_eq!(renumbered_season_name("Shibuya Incident", 1, 2), None);
+    }
+
+    /// A cut season's episodes are numbered from 1 there and keep where TMDB
+    /// has them.
+    #[test]
+    fn episodes_move_to_their_shown_season() {
+        let episode = |number: i64| {
+            db::Media::from(&sdks::tmdb::Episode {
+                season_number: 1,
+                episode_number: number,
+                ..Default::default()
+            })
+        };
+        let mut episodes = vec![episode(26), episode(25), episode(48)];
+
+        place_in_shown_season(&mut episodes, &run(1, 25..=47), "tmdb:95479", 2);
+
+        let places: Vec<_> = episodes
+            .iter()
+            .map(|e| (e.parent_idx, e.idx, e.tmdb_numbers()))
+            .collect();
+        assert_eq!(
+            places,
+            [
+                (Some(2), Some(1), Some((1, 25))),
+                (Some(2), Some(2), Some((1, 26))),
+                (Some(1), Some(48), Some((1, 48))),
+            ]
+        );
+        assert_eq!(episodes[0].id, db::Media::episode_id("tmdb:95479", 2, 1));
+        assert_eq!(
+            episodes[0].parent_id,
+            Some(db::Media::season_id("tmdb:95479", 2))
+        );
+    }
 
     #[test]
     fn episodes_get_the_stremio_id_of_their_tvdb_numbering() {

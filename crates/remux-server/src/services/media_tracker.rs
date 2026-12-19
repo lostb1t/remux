@@ -22,6 +22,14 @@ use crate::{
 };
 
 fn describe(media: &db::Media, series: Option<&db::Media>) -> MediaTrackerTarget {
+    // Trackers name an episode as TMDB numbers it, wherever it is shown.
+    let (season, episode) = match media.kind {
+        db::MediaKind::Season => (media.idx, None),
+        db::MediaKind::Episode => media
+            .tmdb_numbers()
+            .unzip(),
+        _ => (media.parent_idx, media.idx),
+    };
     MediaTrackerTarget {
         kind: media
             .kind
@@ -36,20 +44,23 @@ fn describe(media: &db::Media, series: Option<&db::Media>) -> MediaTrackerTarget
             .external_ids
             .clone(),
         series: series.map(|s| Box::new(describe(s, None))),
-        season: media.parent_idx,
-        episode: media.idx,
+        season,
+        episode,
+        first_episode: None,
         runtime_secs: media.runtime,
     }
 }
 
-/// The series an episode hangs off. The ancestor walk follows `parent_id`, so
-/// an episode saved without a season row above it falls back to the
-/// `grandparent_id` its row names, which `Media::validate` requires of it.
+/// The series an episode or season hangs off, so a provider that keys on the
+/// show (plus season number) can name a whole season too. The ancestor walk
+/// follows `parent_id`, so an episode saved without a season row above it
+/// falls back to the `grandparent_id` its row names, which `Media::validate`
+/// requires of it.
 pub(crate) async fn series_of(
     ctx: &AppContext,
     media: &db::Media,
 ) -> Result<Option<db::Media>> {
-    if media.kind != db::MediaKind::Episode {
+    if !matches!(media.kind, db::MediaKind::Episode | db::MediaKind::Season) {
         return Ok(None);
     }
     if let Some(series) = db::Media::get_ancestors(&ctx.db, &media.id)
@@ -80,7 +91,10 @@ pub async fn resolve_target(
     // or Kitsu error must not hold up an event that was already deliverable, so
     // it is surfaced below only if it turns out to be why nothing matched.
     let mut completion_err: Option<Error> = None;
-    if let Some(series) = series.as_mut() {
+    if let Some(series) = series
+        .as_mut()
+        .filter(|_| media.kind == db::MediaKind::Episode)
+    {
         if let Err(e) = crate::services::MediaResolveService::complete_episode_ids(
             media, series, ctx,
         )
@@ -90,7 +104,38 @@ pub async fn resolve_target(
         }
     }
 
-    let target = describe(media, series.as_ref());
+    let mut target = describe(media, series.as_ref());
+    if media.kind == db::MediaKind::Season {
+        // Named by its episodes' TMDB numbers, like an episode.
+        let episodes = media
+            .episodes(&ctx.db)
+            .await?;
+        let numbers: Vec<(i64, i64)> = episodes
+            .iter()
+            .filter_map(db::Media::tmdb_numbers)
+            .collect();
+        target.episode = numbers
+            .iter()
+            .map(|&(_, e)| e)
+            .max();
+        if let (Some(&(season, first)), Some(series)) = (
+            numbers
+                .iter()
+                .min(),
+            series.as_ref(),
+        ) && numbers
+            .iter()
+            .all(|&(s, _)| s == season)
+        {
+            target.season = Some(season);
+            if db::Media::tmdb_season_is_cut(&ctx.db, series.id, media.id, season)
+                .await?
+            {
+                target.first_episode = Some(first);
+                target.ids = db::ExternalIds::default();
+            }
+        }
+    }
     if !target.is_matchable() {
         if let Some(e) = completion_err {
             return Err(e);
@@ -1051,6 +1096,50 @@ mod tests {
             .id
     }
 
+    /// A provider that keys on the show plus numbers can then name a whole
+    /// season, even when the season row carries no ids of its own.
+    #[tokio::test]
+    async fn a_season_carries_its_series_and_its_number() {
+        let (_s, guard) = new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let episode = crate::integration_test::seed_episode_with(
+            ctx,
+            db::ExternalIds {
+                tmdb: Some(1438),
+                ..Default::default()
+            },
+        )
+        .await;
+        let mut season = db::Media::get_by_id(
+            &ctx.db,
+            &episode
+                .parent_id
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        let target = resolve_target(ctx, &mut season)
+            .await
+            .unwrap()
+            .expect("a season is matchable through its series");
+
+        assert_eq!(target.kind, db::MediaKind::Season);
+        // Its number, and how far the library's copy of it goes.
+        assert_eq!((target.season, target.episode), (Some(1), Some(1)));
+        assert_eq!(
+            target
+                .series
+                .unwrap()
+                .ids
+                .tmdb,
+            Some(1438)
+        );
+    }
+
     /// The walk to the series follows `parent_id`, which an episode saved
     /// without a season row above it does not have.
     #[tokio::test]
@@ -1711,6 +1800,145 @@ mod tests {
             stored
                 .last_success_at
                 .is_some()
+        );
+    }
+
+    /// Trackers name episodes as TMDB numbers them, so an episode shown in
+    /// another season than TMDB's is sent, and matched on import, by TMDB's
+    /// numbers, not its shown ones.
+    #[tokio::test]
+    async fn an_episode_shown_elsewhere_is_named_where_tmdb_has_it() {
+        let (_s, guard) = new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let mut episode = crate::integration_test::seed_episode(ctx).await;
+        episode.parent_idx = Some(2);
+        episode.idx = Some(3);
+        episode
+            .external_ids
+            .tmdb_season = Some(1);
+        episode
+            .external_ids
+            .tmdb_episode = Some(27);
+        episode
+            .save(&ctx.db)
+            .await
+            .unwrap();
+        let user = test_user(ctx).await;
+
+        let target = describe(&episode, None);
+        let shown = apply_remote_watches(
+            ctx,
+            &user,
+            &[remote(
+                db::ExternalIds {
+                    tvdb: Some(79126),
+                    ..Default::default()
+                },
+                Some(2),
+                Some(3),
+            )],
+        )
+        .await
+        .unwrap();
+        let tmdb = apply_remote_watches(ctx, &user, &[the_wire_episode(27)])
+            .await
+            .unwrap();
+
+        assert_eq!((target.season, target.episode), (Some(1), Some(27)));
+        assert_eq!((shown.unmatched, shown.marked_played), (1, 0));
+        assert_eq!((tmdb.unmatched, tmdb.marked_played), (0, 1));
+    }
+
+    /// A season cut out of a longer TMDB season is named by its run there,
+    /// and carries no ids, which would name the whole TMDB season. The
+    /// season it was cut from is cut too, though its numbers look whole.
+    #[tokio::test]
+    async fn a_cut_season_is_named_by_its_run_in_tmdbs_season() {
+        let (_s, guard) = new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let first = crate::integration_test::seed_episode_with(
+            ctx,
+            db::ExternalIds {
+                tmdb: Some(95479),
+                ..Default::default()
+            },
+        )
+        .await;
+        let mut first_season = db::Media::get_by_id(
+            &ctx.db,
+            &first
+                .parent_id
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        first_season
+            .external_ids
+            .tmdb = Some(130000);
+        first_season
+            .save(&ctx.db)
+            .await
+            .unwrap();
+        let mut second_season = db::Media {
+            title: "Season 2".into(),
+            kind: db::MediaKind::Season,
+            parent_id: first.grandparent_id,
+            grandparent_id: first.grandparent_id,
+            idx: Some(2),
+            ..Default::default()
+        };
+        second_season
+            .save(&ctx.db)
+            .await
+            .unwrap();
+        for (number, tmdb) in [(1, 25), (2, 26)] {
+            let mut episode = db::Media {
+                title: format!("Episode {tmdb}"),
+                kind: db::MediaKind::Episode,
+                parent_id: Some(second_season.id),
+                grandparent_id: first.grandparent_id,
+                parent_idx: Some(2),
+                idx: Some(number),
+                external_ids: db::ExternalIds {
+                    tmdb_season: Some(1),
+                    tmdb_episode: Some(tmdb),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            episode
+                .save(&ctx.db)
+                .await
+                .unwrap();
+        }
+
+        let second = resolve_target(ctx, &mut second_season)
+            .await
+            .unwrap()
+            .expect("a season is matchable through its series");
+        let first = resolve_target(ctx, &mut first_season)
+            .await
+            .unwrap()
+            .expect("a season is matchable through its series");
+
+        assert_eq!(
+            (second.season, second.first_episode, second.episode),
+            (Some(1), Some(25), Some(26))
+        );
+        assert_eq!(
+            (first.season, first.first_episode, first.episode),
+            (Some(1), Some(1), Some(1))
+        );
+        assert_eq!(
+            first
+                .ids
+                .tmdb,
+            None
         );
     }
 

@@ -6,6 +6,12 @@
 //! anibridge mappings to the TMDB (or, failing that, TVDB) season and
 //! episodes it covers. The file is fetched when first needed and checked for
 //! a newer copy at most once a day.
+//!
+//! Played episodes, seasons and series go back as list progress, looked up
+//! by their TMDB numbers. AniList keeps the dates: a new entry starts today,
+//! and an entry whose progress reaches the episode count is completed today.
+//! A new entry watched to its end is sent as completed, since AniList would
+//! start it as watching.
 
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
@@ -19,19 +25,25 @@ use remux_sdks::{
 use serde::{Deserialize, Serialize};
 use std::{sync::Arc, time::Duration};
 use tokio::{sync::Mutex, time::Instant};
-use tracing::warn;
+use tracing::{debug, warn};
 use uuid::Uuid;
 
 use super::{
     AddonCapabilities, AddonKind, AddonMetadata, AddonPreset, AddonPresetRegistration,
     media_tracker::{
         AuthFlow, MediaTrackerAddon, MediaTrackerCapabilities, MediaTrackerCredentials,
-        MediaTrackerCtx, MediaTrackerError, MediaTrackerEvent, MediaTrackerResult,
-        MediaTrackerTarget, RemoteHistory, RemoteWatch, SyncDirection,
+        MediaTrackerCtx, MediaTrackerError, MediaTrackerEvent, MediaTrackerEventKind,
+        MediaTrackerResult, MediaTrackerTarget, RemoteHistory, RemoteWatch,
+        SyncDirection,
     },
 };
 use crate::db;
 
+/// A finished episode, and a season or series marked played.
+const PUSHED_EVENTS: [MediaTrackerEventKind; 2] = [
+    MediaTrackerEventKind::PlaybackStop,
+    MediaTrackerEventKind::MarkPlayed,
+];
 /// The mappings are rebuilt daily; asking more often finds nothing new.
 const MAPPINGS_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -181,6 +193,9 @@ pub struct AniListAddon {
     client: RestClient<anilist::AniListAuth>,
     mappings_url: String,
     mappings: Mutex<Option<CachedMappings>>,
+    /// Held while one event reads and writes entries, so two played
+    /// episodes of one entry cannot both read the old progress.
+    pushing: Mutex<()>,
 }
 
 impl AniListAddon {
@@ -197,6 +212,7 @@ impl AniListAddon {
                 .with_shared_rate_limit(rate_limit),
             mappings_url: mappings_url.to_string(),
             mappings: Mutex::new(None),
+            pushing: Mutex::new(()),
         })
     }
 
@@ -249,6 +265,52 @@ impl AniListAddon {
                     .map_or("answered 304 unasked".into(), |e| e.to_string())
             ))),
         }
+    }
+
+    /// Raises the entry's progress to `episode`, capped at the episode
+    /// count. Progress never goes down, and a completed entry is left alone;
+    /// a rewatch counts on as AniList keeps it. Only an entry set aside
+    /// (planned, paused, dropped) has its status sent, so it becomes
+    /// watching again, and a new entry watched to its end, which AniList
+    /// would otherwise start as watching.
+    async fn push_progress(
+        &self,
+        access_token: &str,
+        media_id: i64,
+        episode: i64,
+    ) -> MediaTrackerResult<()> {
+        use MediaListStatus::{
+            Completed, Current, Dropped, Paused, Planning, Repeating,
+        };
+        let media =
+            anilist::query(&self.client, anilist::media_entry(access_token, media_id))
+                .await
+                .map_err(map_err)?
+                .media
+                .ok_or_else(|| {
+                    MediaTrackerError::permanent(format!(
+                        "AniList has no anime {media_id}"
+                    ))
+                })?;
+        let progress = media
+            .episodes
+            .map_or(episode, |total| episode.min(total));
+        let status = match media.media_list_entry {
+            None => (media.episodes == Some(progress)).then_some(Completed),
+            Some(entry) if progress <= entry.progress => return Ok(()),
+            Some(entry) => match entry.status {
+                Some(Completed) => return Ok(()),
+                Some(Planning | Paused | Dropped) => Some(Current),
+                Some(Current | Repeating) | None => None,
+            },
+        };
+        anilist::query(
+            &self.client,
+            anilist::save_entry(access_token, media_id, progress, status),
+        )
+        .await
+        .map_err(map_err)?;
+        Ok(())
     }
 
     async fn viewer(&self, access_token: &str) -> MediaTrackerResult<anilist::Viewer> {
@@ -325,6 +387,72 @@ fn watched_episodes(
     }
 }
 
+/// The entries a played item reaches, each with the item's last episode in
+/// it: one episode, a whole season, or the whole series. The item is looked
+/// up by its TMDB numbers, which the target carries; TVDB's would be a
+/// guess, since a season number can mean another run there (Bleach's season
+/// 2 is Thousand-Year Blood War on TMDB, the original series on TVDB). An
+/// episode that would be two entries sends nothing.
+fn played_entries(mappings: &Mappings, target: &MediaTrackerTarget) -> Vec<(i64, i64)> {
+    let series = match target.kind {
+        db::MediaKind::Series => Some(target),
+        _ => target
+            .series
+            .as_deref(),
+    };
+    let Some(show) = series.and_then(|s| {
+        s.ids
+            .tmdb
+    }) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    match (
+        target
+            .kind
+            .clone(),
+        target.season,
+        target.episode,
+    ) {
+        (db::MediaKind::Episode, Some(season), Some(episode)) => {
+            found = mappings.entry_episode(Provider::Tmdb, show, season, episode);
+        }
+        (db::MediaKind::Season, Some(season), Some(last)) => {
+            for episode in target
+                .first_episode
+                .unwrap_or(1)..=last
+            {
+                for (id, n) in
+                    mappings.entry_episode(Provider::Tmdb, show, season, episode)
+                {
+                    push_max(&mut found, id, n);
+                }
+            }
+        }
+        (db::MediaKind::Series, ..) => {
+            found = mappings.entry_last_episodes(Provider::Tmdb, show);
+        }
+        _ => {}
+    }
+    found.sort_unstable();
+    if target.kind == db::MediaKind::Episode && found.len() > 1 {
+        debug!(title = %target.title, ?found, "episode maps to several AniList entries, sending nothing");
+        return Vec::new();
+    }
+    found
+}
+
+/// Adds `(id, episode)`, keeping only the highest episode per entry.
+fn push_max(found: &mut Vec<(i64, i64)>, id: i64, episode: i64) {
+    match found
+        .iter_mut()
+        .find(|(seen, _)| *seen == id)
+    {
+        Some((_, best)) => *best = (*best).max(episode),
+        None => found.push((id, episode)),
+    }
+}
+
 /// One watched series episode, named as the mappings name it.
 fn remote_watch(
     entry: &MediaListEntry,
@@ -383,7 +511,9 @@ impl MediaTrackerAddon for AniListAddon {
                 kind: AddonOptionType::Password,
             }],
             history_import: true,
-            watch_state_sync: SyncDirection::Pull,
+            watch_state_sync: SyncDirection::Both,
+            supported_events: PUSHED_EVENTS.to_vec(),
+            default_event_filter: PUSHED_EVENTS.to_vec(),
             ..Default::default()
         }
     }
@@ -427,18 +557,46 @@ impl MediaTrackerAddon for AniListAddon {
         Ok(creds.clone())
     }
 
+    /// Each entry the played item reaches goes up to the item's last episode
+    /// in it. Imported plays never get here: an import emits no events.
     async fn on_event(
         &self,
         event: &MediaTrackerEvent,
-        _target: &MediaTrackerTarget,
-        _creds: &MediaTrackerCredentials,
+        target: &MediaTrackerTarget,
+        creds: &MediaTrackerCredentials,
         _ctx: &MediaTrackerCtx,
     ) -> MediaTrackerResult<()> {
-        Err(MediaTrackerError::unsupported(
-            &event
-                .kind()
-                .to_string(),
-        ))
+        match event {
+            MediaTrackerEvent::PlaybackStop { played: true, .. }
+            | MediaTrackerEvent::MarkPlayed => {}
+            MediaTrackerEvent::PlaybackStop { .. } => return Ok(()),
+            other => {
+                return Err(MediaTrackerError::unsupported(
+                    &other
+                        .kind()
+                        .to_string(),
+                ));
+            }
+        }
+        let access_token = AniListCredentials::parse(creds)?.access_token;
+        let mappings = self
+            .mappings()
+            .await?;
+        let _one_at_a_time = self
+            .pushing
+            .lock()
+            .await;
+        // One entry AniList refuses does not hold back the others.
+        let mut failed = None;
+        for (media_id, episode) in played_entries(&mappings, target) {
+            if let Err(e) = self
+                .push_progress(&access_token, media_id, episode)
+                .await
+            {
+                failed.get_or_insert(e);
+            }
+        }
+        failed.map_or(Ok(()), Err)
     }
 
     /// When any anime entry last changed.
@@ -522,16 +680,39 @@ mod tests {
                 "tmdb_show:95479:s2": { "1-23": "1-23" },
                 "tvdb_show:377543:s2": { "1-23": "1-23" }
             },
-            "anilist:151807": { "tvdb_show:389597:s1": { "1-12": "1-12" } }
+            "anilist:151807": { "tvdb_show:389597:s1": { "1-12": "1-12" } },
+            // Solo Leveling's second season: TMDB counts on in season 1
+            // (where the first season has no mapping), TVDB starts season 2.
+            "anilist:176496": {
+                "tmdb_show:127532:s1": { "1-13": "13-25" },
+                "tvdb_show:389597:s2": { "1-13": "1-13" }
+            },
+            // Re:ZERO and its second season: TMDB counts on in season 1,
+            // TVDB starts season 2.
+            "anilist:21355": {
+                "tmdb_show:65942:s1": { "1-25": "1-25" },
+                "tvdb_show:305089:s1": { "1-25": "1-25" }
+            },
+            "anilist:108632": {
+                "tmdb_show:65942:s1": { "1-13": "26-38" },
+                "tvdb_show:305089:s2": { "1-13": "1-13" }
+            }
         })
     }
 
     fn serve_mappings(server: &MockServer) -> httpmock::Mock<'_> {
+        serve_these_mappings(server, mappings_json())
+    }
+
+    fn serve_these_mappings(
+        server: &MockServer,
+        mappings: serde_json::Value,
+    ) -> httpmock::Mock<'_> {
         server.mock(|when, then| {
             when.path("/mappings.json");
             then.status(200)
                 .header("etag", "\"v1\"")
-                .body(mappings_json().to_string());
+                .body(mappings.to_string());
         })
     }
 
@@ -593,6 +774,8 @@ mod tests {
             .capabilities();
         assert_eq!(caps.auth_flow, AuthFlow::Token);
         assert!(caps.history_import);
+        assert_eq!(caps.watch_state_sync, SyncDirection::Both);
+        assert_eq!(caps.default_event_filter, caps.supported_events);
         let field = &caps.connect_fields[0];
         assert_eq!(field.id, "token");
         assert!(
@@ -960,6 +1143,472 @@ mod tests {
                 .map(|t| t.date()),
             chrono::NaiveDate::from_ymd_opt(2024, 1, 1)
         );
+    }
+
+    fn jjk(
+        kind: db::MediaKind,
+        season: Option<i64>,
+        episode: Option<i64>,
+    ) -> MediaTrackerTarget {
+        let show = MediaTrackerTarget {
+            kind: db::MediaKind::Series,
+            title: "Jujutsu Kaisen".into(),
+            year: Some(2020),
+            ids: db::ExternalIds {
+                tmdb: Some(95479),
+                ..Default::default()
+            },
+            series: None,
+            season: None,
+            episode: None,
+            first_episode: None,
+            runtime_secs: None,
+        };
+        if kind == db::MediaKind::Series {
+            return show;
+        }
+        MediaTrackerTarget {
+            kind,
+            title: "Episode".into(),
+            ids: db::ExternalIds::default(),
+            series: Some(Box::new(show)),
+            season,
+            episode,
+            ..jjk(db::MediaKind::Series, None, None)
+        }
+    }
+
+    /// AniList's answer for one anime and the user's entry for it.
+    fn serve_entry(
+        server: &MockServer,
+        media_id: i64,
+        episodes: i64,
+        entry: serde_json::Value,
+    ) -> httpmock::Mock<'_> {
+        server.mock(|when, then| {
+            when.method(POST)
+                .body_contains("mediaListEntry")
+                .body_contains(format!("\"id\":{media_id}"));
+            then.status(200)
+                .json_body(json!({ "data": { "Media": {
+                    "id": media_id, "episodes": episodes, "mediaListEntry": entry
+                } } }));
+        })
+    }
+
+    fn saved() -> serde_json::Value {
+        json!({ "data": { "SaveMediaListEntry": { "id": 1, "status": "CURRENT", "progress": 1 } } })
+    }
+
+    fn sends_no_status(req: &httpmock::prelude::HttpMockRequest) -> bool {
+        let body: serde_json::Value = serde_json::from_slice(
+            req.body
+                .as_deref()
+                .unwrap_or_default(),
+        )
+        .unwrap_or_default();
+        body["variables"]
+            .get("status")
+            .is_none()
+    }
+
+    #[tokio::test]
+    async fn a_finished_episode_raises_progress_and_revives_a_paused_entry() {
+        let server = MockServer::start();
+        serve_mappings(&server);
+        serve_entry(
+            &server,
+            145064,
+            23,
+            json!({ "status": "PAUSED", "progress": 3 }),
+        );
+        let save = server.mock(|when, then| {
+            when.method(POST)
+                .body_contains("SaveMediaListEntry")
+                .json_body_partial(
+                    json!({ "variables": { "mediaId": 145064, "progress": 6, "status": "CURRENT" } })
+                        .to_string(),
+                );
+            then.status(200)
+                .json_body(saved());
+        });
+
+        addon(&server)
+            .on_event(
+                &MediaTrackerEvent::PlaybackStop {
+                    position_ticks: 0,
+                    played: true,
+                },
+                &jjk(db::MediaKind::Episode, Some(2), Some(6)),
+                &creds(None),
+                &ctx(),
+            )
+            .await
+            .unwrap();
+
+        save.assert();
+    }
+
+    #[tokio::test]
+    async fn progress_never_goes_down_and_finished_entries_are_left_alone() {
+        let server = MockServer::start();
+        serve_mappings(&server);
+        serve_entry(
+            &server,
+            145064,
+            23,
+            json!({ "status": "CURRENT", "progress": 10 }),
+        );
+        serve_entry(
+            &server,
+            113415,
+            24,
+            json!({ "status": "COMPLETED", "progress": 24 }),
+        );
+        let save = server.mock(|when, then| {
+            when.method(POST)
+                .body_contains("SaveMediaListEntry");
+            then.status(200)
+                .json_body(saved());
+        });
+        let addon = addon(&server);
+
+        for target in [
+            jjk(db::MediaKind::Episode, Some(2), Some(6)),
+            jjk(db::MediaKind::Episode, Some(1), Some(5)),
+        ] {
+            addon
+                .on_event(
+                    &MediaTrackerEvent::MarkPlayed,
+                    &target,
+                    &creds(None),
+                    &ctx(),
+                )
+                .await
+                .unwrap();
+        }
+        // An abandoned playback is not a watch: nothing is asked at all.
+        addon
+            .on_event(
+                &MediaTrackerEvent::PlaybackStop {
+                    position_ticks: 0,
+                    played: false,
+                },
+                &jjk(db::MediaKind::Episode, Some(2), Some(20)),
+                &creds(None),
+                &ctx(),
+            )
+            .await
+            .unwrap();
+
+        save.assert_hits(0);
+    }
+
+    /// A rewatch counts on like a first watch, with its status kept.
+    #[tokio::test]
+    async fn a_rewatch_counts_on() {
+        let server = MockServer::start();
+        serve_mappings(&server);
+        serve_entry(
+            &server,
+            113415,
+            24,
+            json!({ "status": "REPEATING", "progress": 2 }),
+        );
+        let save = server.mock(|when, then| {
+            when.method(POST)
+                .body_contains("SaveMediaListEntry")
+                .json_body_partial(
+                    json!({ "variables": { "mediaId": 113415, "progress": 5 } })
+                        .to_string(),
+                )
+                .matches(sends_no_status);
+            then.status(200)
+                .json_body(saved());
+        });
+
+        addon(&server)
+            .on_event(
+                &MediaTrackerEvent::MarkPlayed,
+                &jjk(db::MediaKind::Episode, Some(1), Some(5)),
+                &creds(None),
+                &ctx(),
+            )
+            .await
+            .unwrap();
+
+        save.assert_hits(1);
+    }
+
+    /// Two played episodes of one entry are sent one after the other, so
+    /// the second reads what the first wrote.
+    #[tokio::test]
+    async fn events_read_and_write_one_at_a_time() {
+        let server = MockServer::start();
+        serve_mappings(&server);
+        serve_entry(
+            &server,
+            145064,
+            23,
+            json!({ "status": "CURRENT", "progress": 0 }),
+        );
+        server.mock(|when, then| {
+            when.method(POST)
+                .body_contains("SaveMediaListEntry");
+            then.status(200)
+                .delay(Duration::from_millis(300))
+                .json_body(saved());
+        });
+        let addon = addon(&server);
+        let creds = creds(None);
+        // Warm the mappings so only the pushes are timed.
+        addon
+            .mappings()
+            .await
+            .unwrap();
+        let (five, eight) = (
+            jjk(db::MediaKind::Episode, Some(2), Some(5)),
+            jjk(db::MediaKind::Episode, Some(2), Some(8)),
+        );
+
+        let tctx = ctx();
+        let started = Instant::now();
+        let (a, b) = tokio::join!(
+            addon.on_event(&MediaTrackerEvent::MarkPlayed, &five, &creds, &tctx),
+            addon.on_event(&MediaTrackerEvent::MarkPlayed, &eight, &creds, &tctx),
+        );
+
+        a.unwrap();
+        b.unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(600));
+    }
+
+    /// An entry AniList does not know fails the event, but the season's
+    /// other entries are still raised.
+    #[tokio::test]
+    async fn one_unknown_entry_does_not_hold_back_the_others() {
+        let server = MockServer::start();
+        serve_mappings(&server);
+        server.mock(|when, then| {
+            when.method(POST)
+                .body_contains("mediaListEntry")
+                .body_contains("\"id\":21355");
+            then.status(200)
+                .json_body(json!({
+                    "data": { "Media": null },
+                    "errors": [{ "message": "Not Found.", "status": 404 }]
+                }));
+        });
+        serve_entry(&server, 108632, 13, json!(null));
+        let save = server.mock(|when, then| {
+            when.method(POST)
+                .body_contains("SaveMediaListEntry")
+                .json_body_partial(
+                    json!({ "variables": { "mediaId": 108632, "progress": 13 } })
+                        .to_string(),
+                );
+            then.status(200)
+                .json_body(saved());
+        });
+        // Re:ZERO's first two entries, as a library numbering like TMDB
+        // holds them in one 38-episode season.
+        let mut season = rezero(1, 38);
+        season.kind = db::MediaKind::Season;
+
+        let err = addon(&server)
+            .on_event(
+                &MediaTrackerEvent::MarkPlayed,
+                &season,
+                &creds(None),
+                &ctx(),
+            )
+            .await
+            .unwrap_err();
+
+        assert!(!err.is_retryable());
+        save.assert_hits(1);
+    }
+
+    /// A whole season takes each entry in it to its last episode, capped at
+    /// what AniList counts. AniList starts a new entry as watching whatever
+    /// its progress, so one watched to its end is sent as completed.
+    #[tokio::test]
+    async fn a_played_season_or_series_sets_each_entry_to_its_last_episode() {
+        let server = MockServer::start();
+        serve_mappings(&server);
+        serve_entry(&server, 113415, 12, json!(null));
+        serve_entry(
+            &server,
+            145064,
+            23,
+            json!({ "status": "PLANNING", "progress": 0 }),
+        );
+        let first = server.mock(|when, then| {
+            when.method(POST)
+                .body_contains("SaveMediaListEntry")
+                .json_body_partial(
+                    json!({ "variables": { "mediaId": 113415, "progress": 12, "status": "COMPLETED" } })
+                        .to_string(),
+                );
+            then.status(200)
+                .json_body(saved());
+        });
+        let second = server.mock(|when, then| {
+            when.method(POST)
+                .body_contains("SaveMediaListEntry")
+                .json_body_partial(
+                    json!({ "variables": { "mediaId": 145064, "progress": 23, "status": "CURRENT" } })
+                        .to_string(),
+                );
+            then.status(200)
+                .json_body(saved());
+        });
+        let addon = addon(&server);
+
+        addon
+            .on_event(
+                &MediaTrackerEvent::MarkPlayed,
+                &jjk(db::MediaKind::Season, Some(1), Some(24)),
+                &creds(None),
+                &ctx(),
+            )
+            .await
+            .unwrap();
+        first.assert_hits(1);
+        second.assert_hits(0);
+
+        addon
+            .on_event(
+                &MediaTrackerEvent::MarkPlayed,
+                &jjk(db::MediaKind::Series, None, None),
+                &creds(None),
+                &ctx(),
+            )
+            .await
+            .unwrap();
+        second.assert_hits(1);
+    }
+
+    /// A season cut out of a longer TMDB season reaches only the entries of
+    /// its own run: Re:ZERO's second season, TMDB's S1E26-38, is the second
+    /// entry alone, where all of TMDB's season 1 would be both.
+    #[test]
+    fn a_cut_season_reaches_only_the_entries_of_its_run() {
+        let mappings = Mappings::from_json(
+            mappings_json()
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap();
+        let mut whole = rezero(1, 38);
+        whole.kind = db::MediaKind::Season;
+        let cut = MediaTrackerTarget {
+            first_episode: Some(26),
+            ..whole.clone()
+        };
+
+        assert_eq!(
+            played_entries(&mappings, &whole),
+            [(21355, 25), (108632, 13)]
+        );
+        assert_eq!(played_entries(&mappings, &cut), [(108632, 13)]);
+    }
+
+    /// Re:ZERO's second season, episode 5, as TMDB numbers it: season 1,
+    /// episode 30.
+    fn rezero(season: i64, episode: i64) -> MediaTrackerTarget {
+        let mut target = jjk(db::MediaKind::Episode, Some(season), Some(episode));
+        let series = target
+            .series
+            .as_mut()
+            .unwrap();
+        series.title = "Re:ZERO".into();
+        series.ids = db::ExternalIds {
+            tmdb: Some(65942),
+            tvdb: Some(305089),
+            ..Default::default()
+        };
+        target
+    }
+
+    #[tokio::test]
+    async fn an_episode_is_looked_up_by_its_tmdb_numbers() {
+        let server = MockServer::start();
+        serve_mappings(&server);
+        serve_entry(&server, 108632, 13, json!(null));
+        let save = server.mock(|when, then| {
+            when.method(POST)
+                .body_contains("SaveMediaListEntry")
+                .json_body_partial(
+                    json!({ "variables": { "mediaId": 108632, "progress": 5 } })
+                        .to_string(),
+                );
+            then.status(200)
+                .json_body(saved());
+        });
+
+        addon(&server)
+            .on_event(
+                &MediaTrackerEvent::MarkPlayed,
+                &rezero(1, 30),
+                &creds(None),
+                &ctx(),
+            )
+            .await
+            .unwrap();
+
+        save.assert_hits(1);
+    }
+
+    /// TVDB's numbering is not consulted: Bleach's TMDB season 2 is
+    /// Thousand-Year Blood War, while TVDB's season 2 is the original run.
+    #[tokio::test]
+    async fn tvdb_numbering_is_not_guessed() {
+        let server = MockServer::start();
+        serve_these_mappings(
+            &server,
+            json!({
+                "$meta": { "schema_version": "3.0.3" },
+                "anilist:269": { "tvdb_show:74796:s2": { "21-41": "1-21" } },
+                "anilist:116674": {
+                    "tmdb_show:30984:s2": { "1-13": "1-13" },
+                    "tvdb_show:74796:s17": { "1-13": "1-13" }
+                }
+            }),
+        );
+        serve_entry(&server, 116674, 13, json!(null));
+        let save = server.mock(|when, then| {
+            when.method(POST)
+                .body_contains("SaveMediaListEntry")
+                .json_body_partial(
+                    json!({ "variables": { "mediaId": 116674, "progress": 1 } })
+                        .to_string(),
+                );
+            then.status(200)
+                .json_body(saved());
+        });
+        let mut bleach = jjk(db::MediaKind::Episode, Some(2), Some(1));
+        bleach
+            .series
+            .as_mut()
+            .unwrap()
+            .ids = db::ExternalIds {
+            tmdb: Some(30984),
+            tvdb: Some(74796),
+            ..Default::default()
+        };
+
+        addon(&server)
+            .on_event(
+                &MediaTrackerEvent::MarkPlayed,
+                &bleach,
+                &creds(None),
+                &ctx(),
+            )
+            .await
+            .unwrap();
+
+        save.assert_hits(1);
     }
 
     #[test]

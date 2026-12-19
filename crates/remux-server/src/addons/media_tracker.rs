@@ -169,10 +169,22 @@ pub struct MediaTrackerTarget {
     pub title: String,
     pub year: Option<i32>,
     pub ids: db::ExternalIds,
-    /// Set for episodes: the parent series' title, year and ids.
+    /// Set for episodes and seasons: the parent series' title, year and ids.
     pub series: Option<Box<MediaTrackerTarget>>,
+    /// For an episode its season's number, for a season its own. An episode
+    /// is named as TMDB numbers it (`ExternalIds::tmdb_season`), which is
+    /// how trackers and id mappings name it, whatever season Remux shows it
+    /// in.
     pub season: Option<i64>,
+    /// For an episode its number, as TMDB has it. For a season the number of its last
+    /// episode in the library, so a provider that numbers seasons
+    /// differently can tell which of its episodes the season holds.
     pub episode: Option<i64>,
+    /// For a season Remux shows cut out of a longer TMDB season, the number
+    /// of its first episode there; `season` and `episode` then name that
+    /// TMDB season and the cut's last episode. Such a season has no TMDB
+    /// season of its own, so `ids` is empty.
+    pub first_episode: Option<i64>,
     /// Seconds, when known. Providers that track progress as a percentage
     /// need it to turn a position into one.
     pub runtime_secs: Option<i64>,
@@ -622,6 +634,7 @@ mod tests {
             series: None,
             season: None,
             episode: None,
+            first_episode: None,
             runtime_secs: None,
         }
     }
