@@ -2891,8 +2891,8 @@ fn sanitize_hls_attr_value(value: &str) -> String {
 pub(crate) fn subtitle_segment_window(
     runtime_ticks: i64,
     index: i64,
+    segment_ticks: i64,
 ) -> Option<(i64, i64)> {
-    let segment_ticks = SUBTITLE_SEGMENT_LENGTH_SECS * 10_000_000;
     if runtime_ticks <= 0 || index < 0 || segment_ticks <= 0 {
         return None;
     }
@@ -2907,10 +2907,12 @@ pub(crate) fn subtitle_segment_window(
 /// segments of `SUBTITLE_SEGMENT_LENGTH_SECS` over the session's
 /// runtime, mirroring Jellyfin's `GetSubtitlePlaylist`. Segment
 /// *n* is served by slicing the track's cues over its window (see
-/// `api::hls`); the numbering is purely positional.
+/// `api::hls`), and the playlist names each window by its
+/// `StartPositionTicks`, Jellyfin's shape.
 pub fn generate_subtitle_playlist(
     session: &TranscodeSession,
     stream_index: i32,
+    segment_ticks: i64,
 ) -> Option<String> {
     if !session
         .subtitle_renditions
@@ -2919,7 +2921,6 @@ pub fn generate_subtitle_playlist(
     {
         return None;
     }
-    let segment_ticks = SUBTITLE_SEGMENT_LENGTH_SECS * 10_000_000;
     if session.runtime_ticks <= 0 || segment_ticks <= 0 {
         return None;
     }
@@ -2932,11 +2933,13 @@ pub fn generate_subtitle_playlist(
                 .rem_euclid(segment_ticks)
                 != 0,
         );
+    let target_duration = (segment_ticks + 9_999_999) / 10_000_000;
     let mut buf = format!(
-        "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:{SUBTITLE_SEGMENT_LENGTH_SECS}\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n"
+        "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:{target_duration}\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n"
     );
     for index in 0..total {
-        let (start, end) = subtitle_segment_window(session.runtime_ticks, index)?;
+        let (start, end) =
+            subtitle_segment_window(session.runtime_ticks, index, segment_ticks)?;
         let duration_secs = (end - start) as f64 / 10_000_000.0;
         buf.push_str(&format!(
             "#EXTINF:{duration_secs:.6},\nstream.vtt?CopyTimestamps=true&AddVttTimeMap=true&StartPositionTicks={start}&EndPositionTicks={end}&PlaySessionId={}\n",
@@ -4356,7 +4359,7 @@ mod tests {
                 cues_failed_at: tokio::sync::Mutex::new(None),
                 cues_load_lock: tokio::sync::Mutex::new(()),
             })];
-        let playlist = generate_subtitle_playlist(&session, 2).unwrap();
+        let playlist = generate_subtitle_playlist(&session, 2, 300_000_000).unwrap();
         assert!(playlist.starts_with("#EXTM3U\n#EXT-X-VERSION:3\n"));
         assert_eq!(
             playlist
@@ -4368,18 +4371,21 @@ mod tests {
             "#EXTINF:5.000000,\nstream.vtt?CopyTimestamps=true&AddVttTimeMap=true&StartPositionTicks=1200000000&EndPositionTicks=1250000000&PlaySessionId=play-session"
         ));
         assert!(playlist.ends_with("#EXT-X-ENDLIST\n"));
-        assert_eq!(generate_subtitle_playlist(&session, 3), None);
+        assert_eq!(generate_subtitle_playlist(&session, 3, 300_000_000), None);
 
         assert_eq!(
-            subtitle_segment_window(125 * 10_000_000, 0),
+            subtitle_segment_window(125 * 10_000_000, 0, 300_000_000),
             Some((0, 300_000_000))
         );
         assert_eq!(
-            subtitle_segment_window(125 * 10_000_000, 4),
+            subtitle_segment_window(125 * 10_000_000, 4, 300_000_000),
             Some((1_200_000_000, 1_250_000_000))
         );
-        assert_eq!(subtitle_segment_window(125 * 10_000_000, 5), None);
-        assert_eq!(subtitle_segment_window(0, 0), None);
+        assert_eq!(
+            subtitle_segment_window(125 * 10_000_000, 5, 300_000_000),
+            None
+        );
+        assert_eq!(subtitle_segment_window(0, 0, 300_000_000), None);
     }
 
     #[test]

@@ -16,6 +16,18 @@ use crate::{
     db::auth, playback::engine::ffmpeg_http_input_args,
 };
 
+/// Query parameters Jellyfin sends on the subtitle stream endpoint. Kept
+/// narrow (not the full HLS query) so a malformed HLS-only parameter cannot
+/// reject an ordinary subtitle request.
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub(crate) struct SubtitleStreamQuery {
+    pub start_position_ticks: Option<i64>,
+    pub end_position_ticks: Option<i64>,
+    pub add_vtt_time_map: Option<bool>,
+    pub play_session_id: Option<String>,
+}
+
 /// The cache storage codec for a requested text subtitle format: ASS/SSA requests
 /// get a native ASS cache (styled dialogue preserved), everything else the SRT
 /// cache that VTT/JSON conversions are built on.
@@ -787,14 +799,14 @@ pub(crate) async fn ensure_subtitle_cached(
 pub async fn subtitles_stream(
     State(state): State<AppState>,
     session: std::result::Result<auth::AuthSession, axum_anyhow::ApiError>,
-    Path((item_id, media_source_id, stream_index, _start_ticks, format)): Path<(
+    Path((item_id, media_source_id, stream_index, start_ticks, format)): Path<(
         Uuid,
         Uuid,
         i64,
-        String,
+        i64,
         String,
     )>,
-    Query(q): Query<api::HlsVideoQuery>,
+    Query(q): Query<SubtitleStreamQuery>,
 ) -> Result<impl IntoResponse> {
     subtitles_stream_inner(
         state,
@@ -804,6 +816,7 @@ pub async fn subtitles_stream(
         stream_index,
         format,
         q,
+        start_ticks,
     )
     .await
 }
@@ -821,7 +834,7 @@ pub async fn subtitles_stream_tickless(
         i64,
         String,
     )>,
-    Query(q): Query<api::HlsVideoQuery>,
+    Query(q): Query<SubtitleStreamQuery>,
 ) -> Result<impl IntoResponse> {
     subtitles_stream_inner(
         state,
@@ -831,6 +844,7 @@ pub async fn subtitles_stream_tickless(
         stream_index,
         format,
         q,
+        0,
     )
     .await
 }
@@ -1854,13 +1868,19 @@ async fn subtitles_stream_inner(
     media_source_id: Uuid,
     stream_index: i64,
     format: String,
-    q: api::HlsVideoQuery,
+    q: SubtitleStreamQuery,
+    path_start_ticks: i64,
 ) -> Result<Response<Body>> {
     // Jellyfin serves HLS subtitle rendition segments through this same
     // endpoint (`stream.vtt?AddVttTimeMap=true&StartPositionTicks=...`).
-    if let Some(response) =
-        crate::api::hls::serve_rendition_segment(&state, stream_index, &format, &q)
-            .await
+    if let Some(response) = crate::api::hls::serve_rendition_segment(
+        &state,
+        stream_index,
+        &format,
+        &q,
+        path_start_ticks,
+    )
+    .await
     {
         return Ok(response);
     }

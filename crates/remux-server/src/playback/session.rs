@@ -208,8 +208,8 @@ pub enum SubtitleRenditionSource {
 /// One text subtitle track offered as an HLS subtitle rendition
 /// (`EXT-X-MEDIA:TYPE=SUBTITLES`) on a transcode session. Built at
 /// session creation from the probe and the device's sidecar routes;
-/// the list order is the rendition order in the master playlist and
-/// the ordinal used in rendition URLs.
+/// the list order is the rendition order in the master playlist, and
+/// each entry's `stream_index` is what rendition URLs name.
 pub struct SubtitleRendition {
     /// Client-facing stream index, matching the track the client
     /// selected by index (for `DEFAULT` marking and selection updates).

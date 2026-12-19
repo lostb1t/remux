@@ -2171,7 +2171,7 @@ fn subtitle_session(
 #[get("/videos/{id}/{media_source_id}/subtitles/{index}/subtitles.m3u8")]
 pub async fn hls_subtitle_playlist(
     State(state): State<AppState>,
-    Path((_id, _media_source_id, index)): Path<(Uuid, Uuid, i32)>,
+    Path((_id, media_source_id, index)): Path<(Uuid, Uuid, i32)>,
     Query(q): Query<api::HlsVideoQuery>,
 ) -> Result<Response<Body>> {
     let Some((psid, session)) = subtitle_session(&state, &q) else {
@@ -2181,11 +2181,23 @@ pub async fn hls_subtitle_playlist(
         .ctx
         .sessions
         .ping(&psid);
+    let segment_ticks = i64::from(
+        q.segment_length
+            .unwrap_or(crate::playback::engine::SUBTITLE_SEGMENT_LENGTH_SECS as i32)
+            .max(1),
+    ) * 10_000_000;
     let playlist = {
         let session_read = session
             .read()
             .await;
-        crate::playback::engine::generate_subtitle_playlist(&session_read, index)
+        if media_source_id != session_read.media_source_id {
+            return Ok(not_found_response());
+        }
+        crate::playback::engine::generate_subtitle_playlist(
+            &session_read,
+            index,
+            segment_ticks,
+        )
     };
     match playlist {
         Some(body) => Ok(Response::builder()
@@ -2206,16 +2218,29 @@ pub(crate) async fn serve_rendition_segment(
     state: &AppState,
     stream_index: i64,
     format: &str,
-    q: &api::HlsVideoQuery,
+    q: &crate::api::subtitles::SubtitleStreamQuery,
+    path_start_ticks: i64,
 ) -> Option<Response<Body>> {
     if q.add_vtt_time_map != Some(true) || !format.eq_ignore_ascii_case("vtt") {
         return None;
     }
-    let (psid, session) = subtitle_session(state, q)?;
+    // A rendition segment names its session; once the client asks for a
+    // time map, a missing session is a 404, not a fall-through to the
+    // full subtitle file.
+    let psid = q
+        .play_session_id
+        .as_deref()?;
+    let Some(session) = state
+        .ctx
+        .sessions
+        .get_transcode(psid)
+    else {
+        return Some(not_found_response());
+    };
     state
         .ctx
         .sessions
-        .ping(&psid);
+        .ping(psid);
     // Clone everything the handler needs out of the session lock:
     // cue loading and timestamp probing await, and must not hold it.
     let (
@@ -2235,11 +2260,14 @@ pub(crate) async fn serve_rendition_segment(
         let session_read = session
             .read()
             .await;
-        let rendition = session_read
+        let Some(rendition) = session_read
             .subtitle_renditions
             .iter()
             .find(|rendition| i64::from(rendition.stream_index) == stream_index)
-            .cloned()?;
+            .cloned()
+        else {
+            return Some(not_found_response());
+        };
         (
             rendition,
             session_read
@@ -2267,15 +2295,27 @@ pub(crate) async fn serve_rendition_segment(
                 .clone(),
         )
     };
-    let Some(index) = subtitle_segment_index(q.start_position_ticks, runtime_ticks)
-    else {
+    // Jellyfin slices any [start, end) window; the path form of the start
+    // ticks (GetSubtitleWithTicks) is the fallback when the query omits it.
+    let window_start_ticks = q
+        .start_position_ticks
+        .or(Some(path_start_ticks))?;
+    if window_start_ticks < 0 || window_start_ticks >= runtime_ticks {
         return Some(not_found_response());
-    };
-    let Some((window_start_ticks, window_end_ticks)) =
-        crate::playback::engine::subtitle_segment_window(runtime_ticks, index)
-    else {
+    }
+    // `CopyTimestamps` is what the map expresses: cues are rebased to the
+    // window and X-TIMESTAMP-MAP carries the anchor.
+    let window_end_ticks = q
+        .end_position_ticks
+        .unwrap_or_else(|| {
+            (window_start_ticks
+                + crate::playback::engine::SUBTITLE_SEGMENT_LENGTH_SECS * 10_000_000)
+                .min(runtime_ticks)
+        })
+        .min(runtime_ticks);
+    if window_end_ticks <= window_start_ticks {
         return Some(not_found_response());
-    };
+    }
     let cues = match load_rendition_cues(
         state,
         &rendition,
@@ -2332,22 +2372,6 @@ pub(crate) async fn serve_rendition_segment(
 /// Segment index from Jellyfin's `StartPositionTicks` on the subtitle
 /// stream endpoint, checked against the 30s grid the playlist was
 /// generated from.
-fn subtitle_segment_index(
-    start_position_ticks: Option<i64>,
-    runtime_ticks: i64,
-) -> Option<i64> {
-    let start = start_position_ticks?;
-    if start < 0 {
-        return None;
-    }
-    let segment_ticks =
-        crate::playback::engine::SUBTITLE_SEGMENT_LENGTH_SECS * 10_000_000;
-    let index = start.div_euclid(segment_ticks);
-    let (window_start, _) =
-        crate::playback::engine::subtitle_segment_window(runtime_ticks, index)?;
-    (window_start == start).then_some(index)
-}
-
 fn external_cue_cache_key(descriptor: &crate::stream::StreamDescriptor) -> String {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -4368,7 +4392,6 @@ mod tests {
                         "/videos/{}/{source_id}/subtitles/2/stream.vtt?CopyTimestamps=true&AddVttTimeMap=true&StartPositionTicks={}&EndPositionTicks={}&PlaySessionId={psid}",
                         media.id, $start, $end
                     ))
-                    .add_header(http::header::AUTHORIZATION, auth.clone())
                     .await
             };
         }
