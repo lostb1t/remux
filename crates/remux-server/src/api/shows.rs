@@ -64,6 +64,103 @@ pub async fn shows_seasons(
     })))
 }
 
+const EPISODES_MAX_STREAM_ENRICH: usize = 50;
+const EPISODES_STREAM_FETCH_CONCURRENCY: usize = 4;
+const EPISODES_STREAM_FETCH_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(5);
+const EPISODES_STREAM_FETCH_TOTAL_DEADLINE: std::time::Duration =
+    std::time::Duration::from_secs(10);
+
+#[derive(Clone, Copy)]
+struct EpisodeStreamEnrichOptions {
+    max_enrich: usize,
+    per_episode_timeout: std::time::Duration,
+    total_deadline: std::time::Duration,
+}
+
+impl Default for EpisodeStreamEnrichOptions {
+    fn default() -> Self {
+        Self {
+            max_enrich: EPISODES_MAX_STREAM_ENRICH,
+            per_episode_timeout: EPISODES_STREAM_FETCH_TIMEOUT,
+            total_deadline: EPISODES_STREAM_FETCH_TOTAL_DEADLINE,
+        }
+    }
+}
+
+async fn enrich_episodes_with_streams(
+    state: AppState,
+    user: &db::User,
+    device: &auth::Device,
+    mut episodes: Vec<api::BaseItemDto>,
+    fields: Option<&[api::ItemFields]>,
+    options: EpisodeStreamEnrichOptions,
+) -> Vec<api::BaseItemDto> {
+    use futures::stream::{self, StreamExt};
+
+    let tail = if episodes.len() > options.max_enrich {
+        episodes.split_off(options.max_enrich)
+    } else {
+        Vec::new()
+    };
+    let deadline = tokio::time::Instant::now() + options.total_deadline;
+
+    let mut enriched: Vec<api::BaseItemDto> = stream::iter(episodes)
+        .map(|fallback| {
+            let state = state.clone();
+            async move {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    return fallback;
+                }
+                match tokio::time::timeout(
+                    options
+                        .per_episode_timeout
+                        .min(remaining),
+                    super::items::item_for_user(
+                        state,
+                        user,
+                        device,
+                        fallback.id,
+                        fields,
+                        true,
+                    ),
+                )
+                .await
+                {
+                    Ok(Ok(Some(enriched))) => enriched,
+                    Ok(Ok(None)) => {
+                        tracing::debug!(
+                            episode_id = %fallback.id,
+                            "episode stream enrichment returned None; falling back to DB item"
+                        );
+                        fallback
+                    }
+                    Ok(Err(err)) => {
+                        tracing::debug!(
+                            episode_id = %fallback.id,
+                            error = ?err,
+                            "episode stream enrichment failed; falling back to DB item"
+                        );
+                        fallback
+                    }
+                    Err(_) => {
+                        tracing::debug!(
+                            episode_id = %fallback.id,
+                            "episode stream enrichment timed out; falling back to DB item"
+                        );
+                        fallback
+                    }
+                }
+            }
+        })
+        .buffered(EPISODES_STREAM_FETCH_CONCURRENCY)
+        .collect()
+        .await;
+    enriched.extend(tail);
+    enriched
+}
+
 #[get("/shows/{id}/episodes")]
 pub async fn shows_episodes(
     State(state): State<AppState>,
@@ -132,8 +229,43 @@ pub async fn shows_episodes(
             }
         }
     }
-    let items = get_items(state.clone(), &user, &session.device, q.clone(), true)
-        .await?
+    let want_episode_streams = q
+        .fields
+        .as_deref()
+        .is_some_and(|fields| fields.contains(&api::ItemFields::MediaSources))
+        && !session
+            .device
+            .jellyfin_client()
+            .hide_sources();
+    let items = if want_episode_streams {
+        let base = get_items(state.clone(), &user, &session.device, q.clone(), true)
+            .await?
+            .build(
+                &state
+                    .ctx
+                    .db,
+            )
+            .await;
+        let enriched = enrich_episodes_with_streams(
+            state.clone(),
+            &user,
+            &session.device,
+            base.items,
+            q.fields
+                .as_deref(),
+            EpisodeStreamEnrichOptions::default(),
+        )
+        .await;
+        super::items::ItemsQueryResultBuilder::with_dtos(
+            &user,
+            &session.device,
+            enriched,
+            base.total_count,
+        )
+        .with_fields(
+            q.fields
+                .clone(),
+        )
         .with_permissions()
         .with_client_patches()
         .build(
@@ -141,7 +273,19 @@ pub async fn shows_episodes(
                 .ctx
                 .db,
         )
-        .await;
+        .await
+    } else {
+        get_items(state.clone(), &user, &session.device, q.clone(), true)
+            .await?
+            .with_permissions()
+            .with_client_patches()
+            .build(
+                &state
+                    .ctx
+                    .db,
+            )
+            .await
+    };
 
     Ok(Json(serde_json::json!({
         "Items": items.serialized_items(),
@@ -817,6 +961,345 @@ pub(crate) mod test {
     use super::*;
     use chrono::{NaiveDate, NaiveDateTime};
     use sqlx::SqlitePool;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    async fn spawn_stub_stream_addon(
+        delay: std::time::Duration,
+    ) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+        use axum::{Json, Router, extract::Path, routing::get};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_state = calls.clone();
+
+        let app = Router::new()
+            .route(
+                "/manifest.json",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "id": "test.stub.episodes",
+                        "version": "1.0.0",
+                        "name": "Stub Episode Addon",
+                        "description": "Stub",
+                        "resources": ["stream"],
+                        "types": ["series"],
+                        "idPrefixes": ["tt"],
+                        "catalogs": []
+                    }))
+                }),
+            )
+            .route(
+                "/stream/series/{id}",
+                get(move |Path(id): Path<String>| {
+                    let calls = calls_state.clone();
+                    async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        if !delay.is_zero() {
+                            tokio::time::sleep(delay).await;
+                        }
+                        let ep_tag = id.trim_end_matches(".json");
+                        Json(serde_json::json!({
+                            "streams": [{
+                                "name": "Stub",
+                                "title": format!("1080p {ep_tag}"),
+                                "url": format!("http://127.0.0.1:9/video/{ep_tag}.mkv")
+                            }]
+                        }))
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let addr = listener
+            .local_addr()
+            .unwrap();
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .await
+                .unwrap();
+        });
+        (format!("http://{addr}/manifest.json"), calls, handle)
+    }
+
+    async fn register_stub_addon(ctx: &crate::AppContext, manifest_url: &str) {
+        let now = chrono::Utc::now().naive_utc();
+        crate::addons::Addon {
+            id: uuid::Uuid::new_v4(),
+            name: "Stub Episode Addon".to_string(),
+            preset: crate::addons::AddonPresetRef {
+                kind: "stremio".to_string(),
+                config: serde_json::json!({ "manifest_url": manifest_url }).into(),
+            },
+            resources: vec![remux_sdks::stremio::ResourceType::Stream],
+            types: None,
+            enabled: true,
+            priority: 0,
+            system: false,
+            is_default: true,
+            http_redirect_stream: false,
+            subtitle_extraction: false,
+            probe_on_scan: false,
+            service_filter: vec![],
+            created_at: now,
+            updated_at: now,
+        }
+        .insert(&ctx.db)
+        .await
+        .unwrap();
+        ctx.addons
+            .reload(&ctx.db, &ctx.config)
+            .await
+            .unwrap();
+    }
+
+    async fn seed_series_with_episodes(
+        db: &SqlitePool,
+        episode_count: i64,
+    ) -> (db::Media, Vec<db::Media>) {
+        let now = chrono::Utc::now().naive_utc();
+        let past = now - chrono::Duration::days(30);
+        let mut series = db::Media {
+            title: "Episode Streams Show".to_string(),
+            kind: db::MediaKind::Series,
+            external_ids: db::ExternalIds {
+                imdb: Some(
+                    db::NonEmptyString::try_new("tt4920001".to_string()).unwrap(),
+                ),
+                tmdb: Some(4920001),
+                ..Default::default()
+            },
+            created_at: past,
+            updated_at: past,
+            released_at: Some(past),
+            ..Default::default()
+        };
+        series
+            .save(db)
+            .await
+            .unwrap();
+
+        let mut season = db::Media {
+            title: "Season 1".to_string(),
+            kind: db::MediaKind::Season,
+            parent_id: Some(series.id),
+            grandparent_id: Some(series.id),
+            idx: Some(1),
+            created_at: past,
+            updated_at: past,
+            ..Default::default()
+        };
+        season
+            .save(db)
+            .await
+            .unwrap();
+
+        let mut episodes = Vec::with_capacity(episode_count as usize);
+        for idx in 1..=episode_count {
+            let mut ep = db::Media {
+                title: format!("Episode {idx}"),
+                kind: db::MediaKind::Episode,
+                parent_id: Some(season.id),
+                grandparent_id: Some(series.id),
+                idx: Some(idx),
+                parent_idx: Some(1),
+                created_at: past,
+                updated_at: past,
+                released_at: Some(past),
+                ..Default::default()
+            };
+            ep.save(db)
+                .await
+                .unwrap();
+            episodes.push(ep);
+        }
+        (series, episodes)
+    }
+
+    #[tokio::test]
+    async fn shows_episodes_loads_streams_only_when_media_sources_requested() {
+        let (server, ctx, token) =
+            crate::integration_test::authenticated_server().await;
+        let auth = crate::integration_test::auth_header_with_token(&token);
+        let (manifest_url, calls, _handle) =
+            spawn_stub_stream_addon(std::time::Duration::ZERO).await;
+        register_stub_addon(&ctx.0, &manifest_url).await;
+        let (series, episodes) = seed_series_with_episodes(
+            &ctx.0
+                .db,
+            2,
+        )
+        .await;
+
+        // Without Fields=MediaSources: 0 addon calls.
+        let resp_no_sources = server
+            .get(&format!(
+                "/shows/{}/episodes",
+                series
+                    .id
+                    .simple()
+            ))
+            .add_header(
+                http::header::AUTHORIZATION,
+                http::HeaderValue::from_str(&auth).unwrap(),
+            )
+            .await;
+        resp_no_sources.assert_status_ok();
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // With Fields=MediaSources: 1 fetch per episode, order preserved, MediaSources populated.
+        let resp_with_sources = server
+            .get(&format!(
+                "/shows/{}/episodes?Fields=MediaSources",
+                series
+                    .id
+                    .simple()
+            ))
+            .add_header(
+                http::header::AUTHORIZATION,
+                http::HeaderValue::from_str(&auth).unwrap(),
+            )
+            .await;
+        resp_with_sources.assert_status_ok();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let body: serde_json::Value = resp_with_sources.json();
+        let items = body["Items"]
+            .as_array()
+            .unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(
+            items[0]["Id"],
+            episodes[0]
+                .id
+                .simple()
+                .to_string()
+        );
+        assert_eq!(
+            items[1]["Id"],
+            episodes[1]
+                .id
+                .simple()
+                .to_string()
+        );
+        assert!(
+            !items[0]["MediaSources"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "first episode must have MediaSources"
+        );
+        assert!(
+            !items[1]["MediaSources"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "second episode must have MediaSources"
+        );
+    }
+
+    #[tokio::test]
+    async fn shows_episodes_media_sources_keeps_all_episodes_and_caps_enrichment() {
+        let (server, ctx, token) =
+            crate::integration_test::authenticated_server().await;
+        let auth = crate::integration_test::auth_header_with_token(&token);
+        let (manifest_url, calls, _handle) =
+            spawn_stub_stream_addon(std::time::Duration::ZERO).await;
+        register_stub_addon(&ctx.0, &manifest_url).await;
+        let (series, _episodes) = seed_series_with_episodes(
+            &ctx.0
+                .db,
+            55,
+        )
+        .await;
+
+        let resp = server
+            .get(&format!(
+                "/shows/{}/episodes?Fields=MediaSources",
+                series
+                    .id
+                    .simple()
+            ))
+            .add_header(
+                http::header::AUTHORIZATION,
+                http::HeaderValue::from_str(&auth).unwrap(),
+            )
+            .await;
+        resp.assert_status_ok();
+        let body: serde_json::Value = resp.json();
+        assert_eq!(body["TotalRecordCount"], 55);
+        assert_eq!(
+            body["Items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            55
+        );
+        let fetched = calls.load(Ordering::SeqCst);
+        assert!(
+            fetched > 0 && fetched <= 50,
+            "expected 1..=50 addon calls, got {fetched}"
+        );
+    }
+
+    #[tokio::test]
+    async fn shows_episodes_stream_timeout_falls_back_to_db_item() {
+        let (_server, ctx, _token) =
+            crate::integration_test::authenticated_server().await;
+        let (manifest_url, calls, _handle) =
+            spawn_stub_stream_addon(std::time::Duration::from_secs(2)).await;
+        register_stub_addon(&ctx.0, &manifest_url).await;
+        let (_series, episodes) = seed_series_with_episodes(
+            &ctx.0
+                .db,
+            1,
+        )
+        .await;
+
+        let user = db::User::get_by_username(
+            &ctx.0
+                .db,
+            "test",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let device = auth::Device::default();
+        let tasks = crate::tasks::TaskService::new(
+            ctx.0
+                .clone(),
+        )
+        .await
+        .unwrap();
+        let state = AppState {
+            ctx: ctx
+                .0
+                .clone(),
+            tasks,
+        };
+        let dto =
+            api::db_media_to_item(episodes[0].clone(), false, &Default::default());
+        let fallback_id = dto.id;
+
+        let start = std::time::Instant::now();
+        let result = enrich_episodes_with_streams(
+            state,
+            &user,
+            &device,
+            vec![dto],
+            Some(&[api::ItemFields::MediaSources]),
+            EpisodeStreamEnrichOptions {
+                max_enrich: 50,
+                per_episode_timeout: std::time::Duration::from_millis(150),
+                total_deadline: std::time::Duration::from_millis(300),
+            },
+        )
+        .await;
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].id, fallback_id);
+    }
 
     async fn test_db() -> SqlitePool {
         let db = db::connect("sqlite::memory:", 10_000)
