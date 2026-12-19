@@ -8442,6 +8442,33 @@ impl Media {
         Ok(state)
     }
 
+    /// The season and number of each episode of this season or series
+    /// released by `threshold`, as [`Self::mark_played`] marks them, in order.
+    pub async fn released_episode_numbers(
+        &self,
+        db: &SqlitePool,
+        threshold: Option<chrono::NaiveDateTime>,
+    ) -> Result<Vec<(i64, i64)>> {
+        let column = match self.kind {
+            MediaKind::Season => "parent_id",
+            MediaKind::Series => "grandparent_id",
+            _ => return Ok(Vec::new()),
+        };
+        let mut qb = sqlx::QueryBuilder::new(format!(
+            "SELECT parent_idx, idx FROM media WHERE {column} = "
+        ));
+        qb.push_bind(self.id);
+        qb.push(" AND kind = 'episode' AND parent_idx IS NOT NULL AND idx IS NOT NULL");
+        if let Some(t) = threshold {
+            push_release_date_filter(&mut qb, "media", t, true);
+        }
+        qb.push(" ORDER BY parent_idx, idx");
+        Ok(qb
+            .build_query_as()
+            .fetch_all(db)
+            .await?)
+    }
+
     pub async fn mark_played(
         &self,
         db: &SqlitePool,
@@ -13521,6 +13548,64 @@ pub(crate) fn build_genre_relations_from_names(
 
 #[cfg(test)]
 mod tests {
+
+    /// A season or series reports only its released episodes, as marking it
+    /// played marks only those.
+    #[tokio::test]
+    async fn released_episode_numbers_leave_out_what_has_not_aired() {
+        let (_s, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let aired = crate::integration_test::seed_episode(ctx).await;
+        let now = chrono::Utc::now().naive_utc();
+        let mut released = aired.clone();
+        released.released_at = Some(now - chrono::Duration::days(7));
+        released.digital_released_at = released.released_at;
+        released
+            .save(&ctx.db)
+            .await
+            .unwrap();
+        let mut upcoming = super::Media {
+            id: Uuid::new_v4(),
+            title: "Next week".into(),
+            idx: Some(2),
+            released_at: Some(now + chrono::Duration::days(7)),
+            digital_released_at: Some(now + chrono::Duration::days(7)),
+            ..aired.clone()
+        };
+        upcoming
+            .save(&ctx.db)
+            .await
+            .unwrap();
+        let season = super::Media::get_by_id(
+            &ctx.db,
+            &aired
+                .parent_id
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let series = super::Media::get_by_id(
+            &ctx.db,
+            &aired
+                .grandparent_id
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        for item in [&season, &series] {
+            assert_eq!(
+                item.released_episode_numbers(&ctx.db, Some(now))
+                    .await
+                    .unwrap(),
+                vec![(1, 1)]
+            );
+        }
+    }
     #[tokio::test]
     async fn find_episode_id_matches_by_series_season_and_episode_number() {
         let (_s, guard) = crate::integration_test::new_test_server()

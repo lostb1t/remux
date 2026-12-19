@@ -23,7 +23,7 @@ use remux_sdks::{
     remux::{AddonOption, AddonOptionType},
 };
 use serde::{Deserialize, Serialize};
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::{sync::Mutex, time::Instant};
 use tracing::{debug, warn};
 use uuid::Uuid;
@@ -193,9 +193,11 @@ pub struct AniListAddon {
     client: RestClient<anilist::AniListAuth>,
     mappings_url: String,
     mappings: Mutex<Option<CachedMappings>>,
-    /// Held while one event reads and writes entries, so two played
-    /// episodes of one entry cannot both read the old progress.
-    pushing: Mutex<()>,
+    /// One lock per AniList user, held while one of their events reads and
+    /// writes entries, so two played episodes of one entry cannot both read
+    /// the old progress. Per user, so one user's long push waiting on the
+    /// rate limit does not hold up the others.
+    pushing: Mutex<HashMap<i64, Arc<Mutex<()>>>>,
 }
 
 impl AniListAddon {
@@ -212,7 +214,7 @@ impl AniListAddon {
                 .with_shared_rate_limit(rate_limit),
             mappings_url: mappings_url.to_string(),
             mappings: Mutex::new(None),
-            pushing: Mutex::new(()),
+            pushing: Mutex::new(HashMap::new()),
         })
     }
 
@@ -388,11 +390,11 @@ fn watched_episodes(
 }
 
 /// The entries a played item reaches, each with the item's last episode in
-/// it: one episode, a whole season, or the whole series. The item is looked
-/// up by its TMDB numbers, which are the ones Remux shows; TVDB's would be a
-/// guess, since a season number can mean another run there (Bleach's season
-/// 2 is Thousand-Year Blood War on TMDB, the original series on TVDB). An
-/// episode that would be two entries sends nothing.
+/// it: one episode, or each released episode of a season or series. The item
+/// is looked up by its TMDB numbers, which are the ones Remux shows; TVDB's
+/// would be a guess, since a season number can mean another run there
+/// (Bleach's season 2 is Thousand-Year Blood War on TMDB, the original series
+/// on TVDB). An episode that would be two entries sends nothing.
 fn played_entries(mappings: &Mappings, target: &MediaTrackerTarget) -> Vec<(i64, i64)> {
     let series = match target.kind {
         db::MediaKind::Series => Some(target),
@@ -417,17 +419,16 @@ fn played_entries(mappings: &Mappings, target: &MediaTrackerTarget) -> Vec<(i64,
         (db::MediaKind::Episode, Some(season), Some(episode)) => {
             found = mappings.entry_episode(Provider::Tmdb, show, season, episode);
         }
-        (db::MediaKind::Season, Some(season), Some(last)) => {
-            for episode in 1..=last {
+        // Only the episodes marking it played marked, so a season still
+        // airing does not reach AniList as finished.
+        (db::MediaKind::Season | db::MediaKind::Series, ..) => {
+            for &(season, episode) in &target.episodes {
                 for (id, n) in
                     mappings.entry_episode(Provider::Tmdb, show, season, episode)
                 {
                     push_max(&mut found, id, n);
                 }
             }
-        }
-        (db::MediaKind::Series, ..) => {
-            found = mappings.entry_last_episodes(Provider::Tmdb, show);
         }
         _ => {}
     }
@@ -575,12 +576,19 @@ impl MediaTrackerAddon for AniListAddon {
                 ));
             }
         }
-        let access_token = AniListCredentials::parse(creds)?.access_token;
+        let creds = AniListCredentials::parse(creds)?;
+        let access_token = creds.access_token;
         let mappings = self
             .mappings()
             .await?;
-        let _one_at_a_time = self
-            .pushing
+        let lock = Arc::clone(
+            self.pushing
+                .lock()
+                .await
+                .entry(creds.user_id)
+                .or_default(),
+        );
+        let _one_at_a_time = lock
             .lock()
             .await;
         // One entry AniList refuses does not hold back the others.
@@ -1158,11 +1166,19 @@ mod tests {
             series: None,
             season: None,
             episode: None,
+            episodes: Vec::new(),
             runtime_secs: None,
         };
         if kind == db::MediaKind::Series {
             return show;
         }
+        // A season holds its episodes up to `episode`, all of them released.
+        let episodes = match (kind.clone(), season, episode) {
+            (db::MediaKind::Season, Some(s), Some(last)) => (1..=last)
+                .map(|e| (s, e))
+                .collect(),
+            _ => Vec::new(),
+        };
         MediaTrackerTarget {
             kind,
             title: "Episode".into(),
@@ -1170,6 +1186,7 @@ mod tests {
             series: Some(Box::new(show)),
             season,
             episode,
+            episodes,
             ..jjk(db::MediaKind::Series, None, None)
         }
     }
@@ -1410,6 +1427,9 @@ mod tests {
         // holds them in one 38-episode season.
         let mut season = rezero(1, 38);
         season.kind = db::MediaKind::Season;
+        season.episodes = (1..=38)
+            .map(|e| (1, e))
+            .collect();
 
         let err = addon(&server)
             .on_event(
@@ -1473,16 +1493,113 @@ mod tests {
         first.assert_hits(1);
         second.assert_hits(0);
 
+        // The whole series: its released episodes, season by season.
+        let mut series = jjk(db::MediaKind::Series, None, None);
+        series.episodes = (1..=24)
+            .map(|e| (1, e))
+            .chain((1..=23).map(|e| (2, e)))
+            .collect();
         addon
             .on_event(
                 &MediaTrackerEvent::MarkPlayed,
-                &jjk(db::MediaKind::Series, None, None),
+                &series,
                 &creds(None),
                 &ctx(),
             )
             .await
             .unwrap();
         second.assert_hits(1);
+    }
+
+    /// A season still airing goes as far as its released episodes: progress
+    /// stops there and the entry is not completed.
+    #[tokio::test]
+    async fn a_season_still_airing_sends_only_its_released_episodes() {
+        let server = MockServer::start();
+        serve_mappings(&server);
+        serve_entry(&server, 145064, 23, json!(null));
+        let save = server.mock(|when, then| {
+            when.method(POST)
+                .body_contains("SaveMediaListEntry")
+                .json_body_partial(
+                    json!({ "variables": { "mediaId": 145064, "progress": 5 } })
+                        .to_string(),
+                )
+                .matches(sends_no_status);
+            then.status(200)
+                .json_body(saved());
+        });
+        // Season 2 has 23 episodes listed, 5 of them released.
+        let mut season = jjk(db::MediaKind::Season, Some(2), Some(5));
+        season.episodes = (1..=5)
+            .map(|e| (2, e))
+            .collect();
+
+        addon(&server)
+            .on_event(
+                &MediaTrackerEvent::MarkPlayed,
+                &season,
+                &creds(None),
+                &ctx(),
+            )
+            .await
+            .unwrap();
+
+        save.assert_hits(1);
+    }
+
+    /// Each user has a lock of their own: one user's push waiting does not
+    /// hold up another user's.
+    #[tokio::test]
+    async fn one_users_push_does_not_wait_for_anothers() {
+        let server = MockServer::start();
+        serve_mappings(&server);
+        serve_entry(
+            &server,
+            113415,
+            24,
+            json!({ "status": "CURRENT", "progress": 1 }),
+        );
+        let save = server.mock(|when, then| {
+            when.method(POST)
+                .body_contains("SaveMediaListEntry");
+            then.status(200)
+                .json_body(saved());
+        });
+        let addon = addon(&server);
+        let other_user = AniListCredentials {
+            access_token: "other".into(),
+            user_id: 43,
+            expires_at: None,
+        }
+        .store();
+        // User 42 is in the middle of a push.
+        let held = Arc::clone(
+            addon
+                .pushing
+                .lock()
+                .await
+                .entry(42)
+                .or_default(),
+        );
+        let _busy = held
+            .lock()
+            .await;
+
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            addon.on_event(
+                &MediaTrackerEvent::MarkPlayed,
+                &jjk(db::MediaKind::Episode, Some(1), Some(2)),
+                &other_user,
+                &ctx(),
+            ),
+        )
+        .await
+        .expect("another user's push must not wait")
+        .unwrap();
+
+        save.assert_hits(1);
     }
 
     /// Re:ZERO's second season, episode 5, as TMDB numbers it: season 1,

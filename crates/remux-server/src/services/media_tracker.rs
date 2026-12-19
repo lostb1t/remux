@@ -44,6 +44,7 @@ fn describe(media: &db::Media, series: Option<&db::Media>) -> MediaTrackerTarget
             db::MediaKind::Season => None,
             _ => media.idx,
         },
+        episodes: Vec::new(),
         runtime_secs: media.runtime,
     }
 }
@@ -102,13 +103,22 @@ pub async fn resolve_target(
     }
 
     let mut target = describe(media, series.as_ref());
-    if media.kind == db::MediaKind::Season {
-        target.episode = media
-            .episodes(&ctx.db)
-            .await?
-            .iter()
-            .filter_map(|e| e.idx)
-            .max();
+    if matches!(media.kind, db::MediaKind::Season | db::MediaKind::Series) {
+        // Only what marking it played marks: a season still airing must not
+        // reach the tracker as finished.
+        let threshold = db::Settings::get_config_or_default(&ctx.db)
+            .await
+            .release_date_threshold();
+        target.episodes = media
+            .released_episode_numbers(&ctx.db, threshold)
+            .await?;
+        if media.kind == db::MediaKind::Season {
+            target.episode = target
+                .episodes
+                .iter()
+                .map(|&(_, e)| e)
+                .max();
+        }
     }
     if !target.is_matchable() {
         if let Some(e) = completion_err {
@@ -1086,6 +1096,24 @@ mod tests {
             },
         )
         .await;
+        // Episode 1 aired last week, episode 2 airs next week.
+        let now = chrono::Utc::now().naive_utc();
+        let mut aired = episode.clone();
+        aired.released_at = Some(now - chrono::Duration::days(7));
+        aired
+            .save(&ctx.db)
+            .await
+            .unwrap();
+        let mut upcoming = db::Media {
+            id: uuid::Uuid::new_v4(),
+            idx: Some(2),
+            released_at: Some(now + chrono::Duration::days(7)),
+            ..aired.clone()
+        };
+        upcoming
+            .save(&ctx.db)
+            .await
+            .unwrap();
         let mut season = db::Media::get_by_id(
             &ctx.db,
             &episode
@@ -1102,8 +1130,10 @@ mod tests {
             .expect("a season is matchable through its series");
 
         assert_eq!(target.kind, db::MediaKind::Season);
-        // Its number, and how far the library's copy of it goes.
+        // Its number, and how far its released episodes go: not to the one
+        // that hasn't aired.
         assert_eq!((target.season, target.episode), (Some(1), Some(1)));
+        assert_eq!(target.episodes, vec![(1, 1)]);
         assert_eq!(
             target
                 .series

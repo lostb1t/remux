@@ -1620,6 +1620,7 @@ mod tests {
             series: None,
             season: None,
             episode: None,
+            episodes: Vec::new(),
             runtime_secs,
         }
     }
@@ -1641,6 +1642,7 @@ mod tests {
             })),
             season: Some(1),
             episode: Some(3),
+            episodes: Vec::new(),
             runtime_secs: Some(3000),
         }
     }
