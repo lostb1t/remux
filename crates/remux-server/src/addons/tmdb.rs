@@ -266,6 +266,256 @@ impl SearchAddon for TmdbAddon {
         };
         Ok((person_credit_stubs(&credits), titles))
     }
+
+    async fn genre_page(
+        &self,
+        kind: &db::MediaKind,
+        genre: &str,
+        page: u32,
+        ctx: &AppContext,
+    ) -> Result<Option<super::GenrePage>> {
+        tmdb_genre_page(kind, genre, page, ctx).await
+    }
+
+    async fn years_page(
+        &self,
+        kind: &db::MediaKind,
+        first: i32,
+        last: i32,
+        page: u32,
+        ctx: &AppContext,
+    ) -> Result<Option<super::GenrePage>> {
+        tmdb_years_page(kind, first, last, page, ctx).await
+    }
+}
+
+/// Titles with fewer votes stay out of a genre's remote titles: TMDB files
+/// many near-empty entries under every genre.
+const GENRE_MIN_VOTES: u32 = 10;
+
+/// TMDB serves no discover page after this one, of this many titles each.
+const TMDB_LAST_DISCOVER_PAGE: u32 = 500;
+const TMDB_PAGE_SIZE: usize = 20;
+
+/// Page `page` of TMDB's released, non-adult `kind` titles in `genre`, the
+/// most popular first, or `None` when TMDB has no such genre for `kind`.
+async fn tmdb_genre_page(
+    kind: &db::MediaKind,
+    genre: &str,
+    page: u32,
+    ctx: &AppContext,
+) -> Result<Option<super::GenrePage>> {
+    let list_kind = match kind {
+        db::MediaKind::Movie => sdks::tmdb::GenreListKind::Movie,
+        db::MediaKind::Series => sdks::tmdb::GenreListKind::Tv,
+        _ => return Ok(None),
+    };
+    let config = crate::db::Settings::get_config(&ctx.db).await?;
+    let client = tmdb_client(
+        config.get_tmdb_key(),
+        &ctx.config
+            .tmdb_base_url,
+    )?;
+    let language = config
+        .preferred_metadata_language
+        .clone();
+    let Some(genre_id) =
+        tmdb_genre_id(&client, list_kind, genre, language.as_deref()).await?
+    else {
+        return Ok(None);
+    };
+    let today = chrono::Utc::now()
+        .date_naive()
+        .format("%Y-%m-%d")
+        .to_string();
+    let query = sdks::tmdb::DiscoverQuery {
+        language,
+        sort_by: Some("popularity.desc".into()),
+        page: Some(page),
+        with_genres: Some(genre_id.to_string()),
+        vote_count_gte: Some(GENRE_MIN_VOTES),
+        include_adult: Some(false),
+        ..Default::default()
+    };
+    let query = match list_kind {
+        sdks::tmdb::GenreListKind::Movie => sdks::tmdb::DiscoverQuery {
+            primary_release_date_lte: Some(today),
+            ..query
+        },
+        sdks::tmdb::GenreListKind::Tv => sdks::tmdb::DiscoverQuery {
+            first_air_date_lte: Some(today),
+            ..query
+        },
+    };
+    tmdb_discover_stub_page(&client, list_kind, query, page)
+        .await
+        .map(Some)
+}
+
+/// Page `page` of TMDB's non-adult `kind` titles first released from `first`
+/// to `last` (years, both included) and by today, the most popular first,
+/// with as many votes as a genre's remote titles need. `None` for a kind TMDB
+/// doesn't list.
+async fn tmdb_years_page(
+    kind: &db::MediaKind,
+    first: i32,
+    last: i32,
+    page: u32,
+    ctx: &AppContext,
+) -> Result<Option<super::GenrePage>> {
+    let list_kind = match kind {
+        db::MediaKind::Movie => sdks::tmdb::GenreListKind::Movie,
+        db::MediaKind::Series => sdks::tmdb::GenreListKind::Tv,
+        _ => return Ok(None),
+    };
+    let today = chrono::Utc::now().date_naive();
+    let Some(from) = chrono::NaiveDate::from_ymd_opt(first, 1, 1) else {
+        return Ok(None);
+    };
+    let to = chrono::NaiveDate::from_ymd_opt(last, 12, 31)
+        .map_or(today, |end| end.min(today));
+    if from > to {
+        return Ok(None);
+    }
+    let config = crate::db::Settings::get_config(&ctx.db).await?;
+    let client = tmdb_client(
+        config.get_tmdb_key(),
+        &ctx.config
+            .tmdb_base_url,
+    )?;
+    let (from, to) = (
+        from.format("%Y-%m-%d")
+            .to_string(),
+        to.format("%Y-%m-%d")
+            .to_string(),
+    );
+    let query = sdks::tmdb::DiscoverQuery {
+        language: config
+            .preferred_metadata_language
+            .clone(),
+        sort_by: Some("popularity.desc".into()),
+        page: Some(page),
+        vote_count_gte: Some(GENRE_MIN_VOTES),
+        include_adult: Some(false),
+        ..Default::default()
+    };
+    let query = match list_kind {
+        sdks::tmdb::GenreListKind::Movie => sdks::tmdb::DiscoverQuery {
+            primary_release_date_gte: Some(from),
+            primary_release_date_lte: Some(to),
+            ..query
+        },
+        sdks::tmdb::GenreListKind::Tv => sdks::tmdb::DiscoverQuery {
+            first_air_date_gte: Some(from),
+            first_air_date_lte: Some(to),
+            ..query
+        },
+    };
+    tmdb_discover_stub_page(&client, list_kind, query, page)
+        .await
+        .map(Some)
+}
+
+/// One page of a TMDB discover query, as remote stubs.
+async fn tmdb_discover_stub_page(
+    client: &sdks::RestClient<sdks::BearerAuth>,
+    list_kind: sdks::tmdb::GenreListKind,
+    query: sdks::tmdb::DiscoverQuery,
+    page: u32,
+) -> Result<super::GenrePage> {
+    let (items, total_pages, total_results) = match list_kind {
+        sdks::tmdb::GenreListKind::Movie => {
+            let resp = client
+                .execute(sdks::tmdb::DiscoverMovieEndpoint { query })
+                .await?;
+            let items = resp
+                .results
+                .into_iter()
+                .map(movie_result_to_stub)
+                .collect::<Vec<_>>();
+            (items, resp.total_pages, resp.total_results)
+        }
+        sdks::tmdb::GenreListKind::Tv => {
+            let resp = client
+                .execute(sdks::tmdb::DiscoverTvEndpoint { query })
+                .await?;
+            let items = resp
+                .results
+                .into_iter()
+                .map(series_result_to_stub)
+                .collect::<Vec<_>>();
+            (items, resp.total_pages, resp.total_results)
+        }
+    };
+    let last_page = total_pages.min(TMDB_LAST_DISCOVER_PAGE);
+    Ok(super::GenrePage {
+        items,
+        has_more: page < last_page,
+        total: (total_results as usize).min(last_page as usize * TMDB_PAGE_SIZE),
+    })
+}
+
+/// TMDB's id for the `kind` genre named `genre`, matched without regard to
+/// case in the server's metadata language and then in English, since the
+/// library's genre names come from either.
+async fn tmdb_genre_id(
+    client: &sdks::RestClient<sdks::BearerAuth>,
+    kind: sdks::tmdb::GenreListKind,
+    genre: &str,
+    language: Option<&str>,
+) -> Result<Option<u64>> {
+    let mut languages = vec!["en".to_string()];
+    if let Some(language) = language.filter(|l| !l.starts_with("en")) {
+        languages.insert(0, language.to_string());
+    }
+    // Then, for a show, the name TMDB's TV list gives the same genre.
+    let mut names = vec![(genre, languages)];
+    if kind == sdks::tmdb::GenreListKind::Tv {
+        if let Some(alias) = tmdb_tv_genre_alias(genre) {
+            names.push((alias, vec!["en".to_string()]));
+        }
+    }
+    for (name, languages) in names {
+        for language in languages {
+            let list = client
+                .execute_arc(
+                    sdks::tmdb::GenreListEndpoint { kind, language }
+                        .with_cache(Duration::from_secs(86400)),
+                )
+                .await?;
+            if let Some(found) = list
+                .genres
+                .iter()
+                .find(|g| {
+                    g.name
+                        .to_lowercase()
+                        == name.to_lowercase()
+                })
+            {
+                return Ok(Some(found.id));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// TMDB's English name for a show genre that other sources name apart:
+/// TheTVDB, and TMDB's own movie list, say "Action", "Science Fiction" or
+/// "Children" where TMDB's TV list has "Action & Adventure", "Sci-Fi &
+/// Fantasy" or "Kids". Only the same genre under another name: a show genre
+/// TMDB's TV list doesn't have at all (Thriller, Horror, Anime) has none.
+fn tmdb_tv_genre_alias(genre: &str) -> Option<&'static str> {
+    match genre
+        .to_lowercase()
+        .as_str()
+    {
+        "action" | "adventure" => Some("Action & Adventure"),
+        "science fiction" | "sci-fi" | "fantasy" => Some("Sci-Fi & Fantasy"),
+        "war" | "politics" => Some("War & Politics"),
+        "children" => Some("Kids"),
+        "talk show" => Some("Talk"),
+        _ => None,
+    }
 }
 
 /// A credit's title, keyed by the id its stub gets.
@@ -4730,6 +4980,159 @@ mod tests {
             )]
         );
         translated_season.assert_hits(1);
+    }
+
+    /// A genre page asks TMDB for the genre's released, non-adult titles with
+    /// enough votes, most popular first, finding the genre by name whatever
+    /// its case; a genre TMDB doesn't have for the kind is no page at all.
+    #[tokio::test]
+    async fn years_pages_list_a_decades_titles_by_popularity() {
+        let tmdb = httpmock::MockServer::start();
+        let discover = tmdb.mock(|when, then| {
+            when.path("/discover/movie")
+                .query_param("primary_release_date.gte", "1920-01-01")
+                .query_param("primary_release_date.lte", "1929-12-31")
+                .query_param("sort_by", "popularity.desc")
+                .query_param("page", "1")
+                .query_param("vote_count.gte", "10")
+                .query_param("include_adult", "false");
+            then.status(200)
+                .json_body(serde_json::json!({
+                    "page": 1,
+                    "total_pages": 2,
+                    "total_results": 27,
+                    "results": [
+                        { "id": 19, "title": "Metropolis", "release_date": "1927-01-10" }
+                    ]
+                }));
+        });
+        let guard = ctx_with_tmdb(&tmdb).await;
+        let ctx = &guard.0;
+
+        let page = tmdb_years_page(&db::MediaKind::Movie, 1920, 1929, 1, ctx)
+            .await
+            .unwrap()
+            .unwrap();
+        discover.assert_hits(1);
+        assert_eq!(page.items[0].title, "Metropolis");
+        assert_eq!(
+            page.items[0]
+                .external_ids
+                .tmdb,
+            Some(19),
+            "a stub, so opening it imports it"
+        );
+        assert!(page.has_more);
+        assert_eq!(page.total, 27);
+        // A decade that hasn't started, and a kind TMDB doesn't list.
+        assert!(
+            tmdb_years_page(&db::MediaKind::Movie, 2990, 2999, 1, ctx)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            tmdb_years_page(&db::MediaKind::Episode, 1920, 1929, 1, ctx)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn genre_pages_list_released_titles_by_popularity() {
+        let tmdb = httpmock::MockServer::start();
+        // The SDK's HTTP cache is process-wide and keyed on the url, and
+        // httpmock reuses its servers' ports, so every test that reads the
+        // English TV genre list answers with the same list.
+        tmdb.mock(|when, then| {
+            when.path("/genre/tv/list");
+            then.status(200)
+                .json_body(serde_json::json!({
+                    "genres": [
+                        { "id": 37, "name": "Western" },
+                        { "id": 10764, "name": "Reality" },
+                        { "id": 10765, "name": "Sci-Fi & Fantasy" }
+                    ]
+                }));
+        });
+        let discover = tmdb.mock(|when, then| {
+            when.path("/discover/tv")
+                .query_param("with_genres", "10764")
+                .query_param("sort_by", "popularity.desc")
+                .query_param("page", "2")
+                .query_param("vote_count.gte", "10")
+                .query_param("include_adult", "false")
+                .query_param_exists("first_air_date.lte");
+            then.status(200)
+                .json_body(serde_json::json!({
+                    "page": 2,
+                    "total_pages": 3,
+                    "total_results": 41,
+                    "results": [
+                        { "id": 2000, "name": "Below Deck", "first_air_date": "2013-07-01" }
+                    ]
+                }));
+        });
+        let guard = ctx_with_tmdb(&tmdb).await;
+        let ctx = &guard.0;
+
+        let page = tmdb_genre_page(&db::MediaKind::Series, "reality", 2, ctx)
+            .await
+            .unwrap()
+            .unwrap();
+        discover.assert_hits(1);
+        assert_eq!(page.items[0].title, "Below Deck");
+        assert_eq!(
+            page.items[0]
+                .external_ids
+                .tmdb,
+            Some(2000),
+            "a stub, so opening it imports it"
+        );
+        assert!(page.has_more);
+        assert_eq!(page.total, 41);
+
+        assert!(
+            tmdb_genre_page(&db::MediaKind::Series, "Musical", 1, ctx)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        // TheTVDB's name for a genre TMDB's TV list pairs with another.
+        let science_fiction = tmdb.mock(|when, then| {
+            when.path("/discover/tv")
+                .query_param("with_genres", "10765")
+                .query_param("page", "1");
+            then.status(200)
+                .json_body(serde_json::json!({
+                    "page": 1,
+                    "total_pages": 1,
+                    "total_results": 1,
+                    "results": [
+                        { "id": 2001, "name": "Severance", "first_air_date": "2022-02-18" }
+                    ]
+                }));
+        });
+        let page = tmdb_genre_page(&db::MediaKind::Series, "Science Fiction", 1, ctx)
+            .await
+            .unwrap()
+            .unwrap();
+        science_fiction.assert_hits(1);
+        assert_eq!(page.items[0].title, "Severance");
+        // A genre TMDB's TV list has under no name: no page, as before.
+        assert!(
+            tmdb_genre_page(&db::MediaKind::Series, "Thriller", 1, ctx)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            tmdb_genre_page(&db::MediaKind::Episode, "Reality", 1, ctx)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     // The SDK's HTTP cache is process-wide and keyed on the url, and httpmock
