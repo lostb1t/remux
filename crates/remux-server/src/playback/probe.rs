@@ -50,6 +50,59 @@ fn ffprobe_args(
 }
 
 #[cfg(test)]
+mod embedded_cover_tests {
+    use super::*;
+
+    fn stream(
+        index: i64,
+        codec: &str,
+        attached: bool,
+        filename: Option<&str>,
+    ) -> FfprobeStream {
+        serde_json::from_value(serde_json::json!({
+            "index": index,
+            "codec_type": "video",
+            "codec_name": codec,
+            "disposition": { "attached_pic": i64::from(attached) },
+            "tags": filename.map_or_else(|| serde_json::json!({}), |f| serde_json::json!({ "filename": f })),
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn picks_a_cover_named_attachment_over_the_first_picture() {
+        let streams = [
+            stream(0, "h264", false, None),
+            stream(1, "png", true, Some("back.png")),
+            stream(2, "mjpeg", true, Some("Cover.jpg")),
+        ];
+        assert_eq!(
+            EmbeddedCover::pick(&streams),
+            Some(EmbeddedCover {
+                stream_index: 2,
+                ext: "jpg"
+            })
+        );
+        assert_eq!(
+            EmbeddedCover::pick(&streams[..2]),
+            Some(EmbeddedCover {
+                stream_index: 1,
+                ext: "png"
+            })
+        );
+    }
+
+    #[test]
+    fn ignores_video_and_unknown_image_codecs() {
+        let streams = [
+            stream(0, "h264", false, None),
+            stream(1, "bmp", true, Some("cover.bmp")),
+        ];
+        assert_eq!(EmbeddedCover::pick(&streams), None);
+    }
+}
+
+#[cfg(test)]
 mod extension_retry_tests {
     #[test]
     fn retries_hls_probe_when_extension_validation_rejects_a_proxy_segment() {
@@ -515,6 +568,8 @@ struct FfprobeFormat {
     format_name: Option<String>,
     bit_rate: Option<String>,
     size: Option<String>,
+    #[serde(default)]
+    tags: HashMap<String, String>,
 }
 
 fn parse_frame_rate(s: &str) -> Option<f64> {
@@ -743,16 +798,27 @@ fn run_ffprobe(
     args: &[String],
     deadline: Option<std::time::Instant>,
 ) -> Result<std::process::Output> {
+    run_tool("ffprobe", &crate::tools::ffprobe(), args, deadline)
+}
+
+/// Runs `bin` (`name` in errors) to completion, killing it once `deadline`
+/// passes.
+fn run_tool(
+    name: &str,
+    bin: &str,
+    args: &[String],
+    deadline: Option<std::time::Instant>,
+) -> Result<std::process::Output> {
     use std::{io::Read, process::Stdio};
 
-    let mut child = std::process::Command::new(crate::tools::ffprobe())
+    let mut child = std::process::Command::new(bin)
         .args(args)
         .hide_console()
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| anyhow!("Failed to run ffprobe: {}", e))?;
+        .map_err(|e| anyhow!("Failed to run {}: {}", name, e))?;
 
     fn drain<R: Read + Send + 'static>(
         pipe: Option<R>,
@@ -800,7 +866,7 @@ fn run_ffprobe(
             stdout,
             stderr,
         }),
-        None => Err(anyhow!("ffprobe timed out")),
+        None => Err(anyhow!("{} timed out", name)),
     }
 }
 
@@ -818,6 +884,120 @@ pub fn probe_media_with(
     headers: Option<&str>,
     timeout: Option<std::time::Duration>,
 ) -> Result<(api::MediaSourceInfo, MediaSegments)> {
+    probe_media_embedded(url, headers, timeout)
+        .map(|(info, segments, _)| (info, segments))
+}
+
+/// What a container says about its content besides its streams: the format
+/// tags (`title`, `synopsis`, …) and its embedded cover art.
+#[derive(Debug, Clone, Default)]
+pub struct EmbeddedInfo {
+    pub tags: HashMap<String, String>,
+    pub cover: Option<EmbeddedCover>,
+}
+
+/// An attached picture: an MP4 `covr` or an MKV image attachment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmbeddedCover {
+    pub stream_index: i64,
+    /// File extension for the image codec (`jpg`, `png`, `webp`).
+    pub ext: &'static str,
+}
+
+impl EmbeddedCover {
+    fn ext_for(codec: &str) -> Option<&'static str> {
+        match codec {
+            "mjpeg" | "jpeg" => Some("jpg"),
+            "png" => Some("png"),
+            "webp" => Some("webp"),
+            _ => None,
+        }
+    }
+
+    /// The best attached picture: one named `cover*` or `poster*`, else the
+    /// first.
+    fn pick(streams: &[FfprobeStream]) -> Option<Self> {
+        let named_cover = |s: &FfprobeStream| {
+            s.tags
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("filename"))
+                .map(|(_, v)| v.to_ascii_lowercase())
+                .is_some_and(|name| {
+                    name.starts_with("cover") || name.starts_with("poster")
+                })
+        };
+        let pictures: Vec<(&FfprobeStream, &'static str)> = streams
+            .iter()
+            .filter(|s| {
+                s.disposition
+                    .attached_pic
+                    != 0
+            })
+            .filter_map(|s| {
+                Self::ext_for(
+                    s.codec_name
+                        .as_deref()?,
+                )
+                .map(|ext| (s, ext))
+            })
+            .collect();
+        pictures
+            .iter()
+            .find(|(s, _)| named_cover(s))
+            .or_else(|| pictures.first())
+            .map(|(s, ext)| Self {
+                stream_index: s.index,
+                ext,
+            })
+    }
+}
+
+/// Copies the attached picture at `stream_index` out of `url` unchanged.
+pub fn extract_cover(
+    url: &str,
+    headers: Option<&str>,
+    stream_index: i64,
+    timeout: Option<std::time::Duration>,
+) -> Result<Vec<u8>> {
+    let deadline = timeout.map(|t| std::time::Instant::now() + t);
+    let mut args: Vec<String> = vec!["-v".into(), "error".into(), "-nostdin".into()];
+    if let Some(headers) = headers {
+        args.extend(["-headers".into(), headers.into()]);
+    }
+    args.extend([
+        "-i".into(),
+        url.into(),
+        "-map".into(),
+        format!("0:{stream_index}"),
+        "-c".into(),
+        "copy".into(),
+        "-frames:v".into(),
+        "1".into(),
+        "-f".into(),
+        "image2pipe".into(),
+        "pipe:1".into(),
+    ]);
+    let output = run_tool("ffmpeg", &crate::tools::ffmpeg(), &args, deadline)?;
+    if !output
+        .status
+        .success()
+        || output
+            .stdout
+            .is_empty()
+    {
+        let shown = redact_url(url);
+        let stderr = String::from_utf8_lossy(&output.stderr).replace(url, &shown);
+        return Err(anyhow!("cover extraction failed for {}: {}", shown, stderr));
+    }
+    Ok(output.stdout)
+}
+
+/// As [`probe_media_with`], plus the container's tags and cover art.
+pub fn probe_media_embedded(
+    url: &str,
+    headers: Option<&str>,
+    timeout: Option<std::time::Duration>,
+) -> Result<(api::MediaSourceInfo, MediaSegments, EmbeddedInfo)> {
     let shown = redact_url(url);
     debug!(url = %shown, "probing media");
     let deadline = timeout.map(|t| std::time::Instant::now() + t);
@@ -1314,6 +1494,12 @@ pub fn probe_media_with(
     // facts that derivation builds on.
 
     let segments = chapters_to_segments(&probe.chapters);
+    let embedded = EmbeddedInfo {
+        cover: EmbeddedCover::pick(&probe.streams),
+        tags: probe
+            .format
+            .tags,
+    };
 
     Ok((
         api::MediaSourceInfo {
@@ -1330,6 +1516,7 @@ pub fn probe_media_with(
             ..Default::default()
         },
         segments,
+        embedded,
     ))
 }
 

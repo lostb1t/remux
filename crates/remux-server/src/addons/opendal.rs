@@ -14,11 +14,16 @@ use tracing::{debug, info, warn};
 use super::{
     AddonCapabilities, AddonKind, AddonMetadata, AddonOption, AddonOptionType,
     AddonPreset, AddonPresetRegistration, AddonSelectOption, CatalogAddon, CatalogInfo,
-    IndexAddon, MediaKind, ProgressReporter, ResourceType, StreamAddon, SubtitleAddon,
-    SubtitleInfo, SubtitleQuery, TreeAddon,
+    IndexAddon, MediaKind, MetaAddon, ProgressReporter, ResourceType, StreamAddon,
+    SubtitleAddon, SubtitleInfo, SubtitleQuery, TreeAddon,
 };
 use crate::{
-    AppContext, addons::Addon, common, db, sdks, services::MediaResolveService,
+    AppContext,
+    addons::Addon,
+    common, db,
+    local_meta::{self, LocalMeta, SidecarFormat},
+    sdks,
+    services::MediaResolveService,
     tasks::LibraryChange,
 };
 
@@ -85,6 +90,280 @@ fn media_kind_option() -> AddonOption {
     }
 }
 
+/// What a scan does with a movie or episode file that has no TMDB/IMDb match.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    strum_macros::Display,
+    strum_macros::EnumString,
+)]
+#[strum(serialize_all = "snake_case")]
+pub enum LocalMetadataMode {
+    /// Skip the file.
+    #[default]
+    Off,
+    /// Index the file under a local identity derived from its path.
+    Fallback,
+    /// As `Fallback`, and the sidecars also describe files that have a match.
+    Prefer,
+}
+
+impl LocalMetadataMode {
+    fn from_cfg(cfg: &serde_json::Value) -> Self {
+        cfg["local_metadata"]
+            .as_str()
+            .and_then(|s| {
+                s.parse()
+                    .ok()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The configured mode, which only local video libraries honour.
+    fn for_addon(
+        is_local: bool,
+        media_kind: OpendalKind,
+        cfg: &serde_json::Value,
+    ) -> Self {
+        if !is_local || media_kind == OpendalKind::Track {
+            Self::Off
+        } else {
+            Self::from_cfg(cfg)
+        }
+    }
+}
+
+/// Whether unmatched files are also described by their own tags and cover
+/// art. Needs `local_metadata` on.
+fn embedded_metadata_for(
+    local_mode: LocalMetadataMode,
+    cfg: &serde_json::Value,
+) -> bool {
+    local_mode != LocalMetadataMode::Off
+        && cfg["embedded_metadata"].as_bool() == Some(true)
+}
+
+fn local_metadata_option() -> AddonOption {
+    AddonOption {
+        id: "local_metadata".to_string(),
+        name: "Unmatched Files".to_string(),
+        description: Some(
+            "Movies and episodes with no TMDB or IMDb match are skipped. \
+             \"Add with local metadata\" indexes them under their folder and file names instead. \
+             \"Prefer local metadata\" also lets the sidecars describe matched files; move this \
+             addon above TMDB in the addon list so its fields win."
+                .to_string(),
+        ),
+        required: false,
+        default: Some(serde_json::Value::String(
+            LocalMetadataMode::Off.to_string(),
+        )),
+        kind: AddonOptionType::Select {
+            options: vec![
+                AddonSelectOption {
+                    label: "Skip".to_string(),
+                    value: LocalMetadataMode::Off.to_string(),
+                },
+                AddonSelectOption {
+                    label: "Add with local metadata".to_string(),
+                    value: LocalMetadataMode::Fallback.to_string(),
+                },
+                AddonSelectOption {
+                    label: "Prefer local metadata".to_string(),
+                    value: LocalMetadataMode::Prefer.to_string(),
+                },
+            ],
+        },
+    }
+}
+
+fn sidecar_format_option() -> AddonOption {
+    AddonOption {
+        id: "sidecar_format".to_string(),
+        name: "Sidecar Metadata".to_string(),
+        description: Some(
+            "Where unmatched files get their titles, plots, dates and genres: the NFO \
+             or .plexmatch files next to them."
+                .to_string(),
+        ),
+        required: false,
+        default: Some(serde_json::Value::String(
+            SidecarFormat::default().to_string(),
+        )),
+        kind: AddonOptionType::Select {
+            options: [
+                (SidecarFormat::Kodi, "Kodi (NFO)"),
+                (SidecarFormat::Jellyfin, "Emby/Jellyfin (NFO)"),
+                (SidecarFormat::Plex, "Plex (.plexmatch)"),
+                (SidecarFormat::None, "None"),
+            ]
+            .into_iter()
+            .map(|(format, label)| AddonSelectOption {
+                label: label.to_string(),
+                value: format.to_string(),
+            })
+            .collect(),
+        },
+    }
+}
+
+fn embedded_metadata_option() -> AddonOption {
+    AddonOption {
+        id: "embedded_metadata".to_string(),
+        name: "Embedded Metadata".to_string(),
+        description: Some(
+            "Also read unmatched files' own tags (title, plot, date, genre) and cover art. \
+             Sidecar values win. Each file is probed once, and again when it changes."
+                .to_string(),
+        ),
+        required: false,
+        default: Some(serde_json::Value::Bool(false)),
+        kind: AddonOptionType::Boolean,
+    }
+}
+
+/// Prefix of every local identity this addon mints.
+fn local_key_prefix(addon_id: Uuid) -> String {
+    format!("opendal:{addon_id}:")
+}
+
+/// Local identity of an unmatched movie: its path without the extension, so a
+/// sidecar subtitle (`{dir}/{stem}.en.srt`) derives the same key as its video.
+fn local_movie_key(addon_id: Uuid, dir: &str, stem: &str) -> String {
+    format!("{}movie:{dir}/{stem}", local_key_prefix(addon_id))
+}
+
+/// Local identity of an unmatched series: the series folder (the first folder
+/// below the scanned directory), or for files directly in that directory their
+/// parsed series title.
+fn local_series_key(
+    addon_id: Uuid,
+    scan_base: &str,
+    rel_components: &[&str],
+    title: &str,
+) -> String {
+    let folder = match rel_components {
+        [series_dir, _, ..] => *series_dir,
+        _ => title,
+    };
+    format!(
+        "{}series:{}/{folder}",
+        local_key_prefix(addon_id),
+        scan_base.trim_end_matches('/')
+    )
+}
+
+/// Whether `media` is known only under an opendal local identity: no provider
+/// id, so a remote addon has nothing to look it up by.
+pub(crate) fn is_local_only(media: &db::Media) -> bool {
+    let ext = match media.kind {
+        db::MediaKind::Season | db::MediaKind::Episode => media
+            .grandparent
+            .as_deref()
+            .map(|gp| &gp.external_ids),
+        _ => Some(&media.external_ids),
+    };
+    ext.is_some_and(|ext| {
+        ext.imdb
+            .is_none()
+            && ext
+                .tmdb
+                .is_none()
+            && ext
+                .tvdb
+                .is_none()
+            && ext
+                .custom_stremio_id
+                .as_deref()
+                .is_some_and(|id| id.starts_with("opendal:"))
+    })
+}
+
+/// Dates for an item known only under a local identity: its premiere, or its
+/// earliest episode's, and as the digital release that same date or, with
+/// none, now. The file is on disk, so it is available; an item with no date
+/// would be hidden as unreleased.
+fn mark_available(media: &mut db::Media, earliest: Option<&str>) {
+    if media
+        .released_at
+        .is_none()
+    {
+        media.released_at = earliest
+            .and_then(local_meta::nfo::parse_date)
+            .and_then(|d| d.and_hms_opt(0, 0, 0));
+    }
+    media.digital_released_at = media
+        .released_at
+        .or_else(|| Some(Utc::now().naive_utc()));
+}
+
+/// SQL for the earliest premiere date among the grouped files' metadata; its
+/// one parameter says whether embedded metadata counts.
+const EARLIEST_PREMIERE_SQL: &str = "MIN(COALESCE(json_extract(local_meta, '$.premiered'), \
+     CASE WHEN ? THEN json_extract(embedded_meta, '$.premiered') END))";
+
+/// The part of a file's stored sidecar metadata that describes an item of
+/// `kind`: the file's own for a movie or episode, its series' or season's
+/// otherwise. `None` when the sidecars say nothing about it.
+fn item_meta(meta: LocalMeta, kind: &db::MediaKind) -> Option<LocalMeta> {
+    let item = match kind {
+        db::MediaKind::Series => meta
+            .series
+            .map(|s| *s)?,
+        db::MediaKind::Season => LocalMeta {
+            title: meta.season_title,
+            images: meta.season_images,
+            ..Default::default()
+        },
+        _ => LocalMeta {
+            series: None,
+            season_title: None,
+            season_images: Vec::new(),
+            ..meta
+        },
+    };
+    (!item.is_empty()).then_some(item)
+}
+
+/// Path components of `rel_path` below `scan_dir`, the configured directory it
+/// was listed from (`/` for local roots), file name last.
+fn scan_components<'a>(rel_path: &'a str, scan_dir: &str) -> Vec<&'a str> {
+    let rel = rel_path.trim_matches('/');
+    let base = scan_dir.trim_matches('/');
+    let rel = if base.is_empty() {
+        rel
+    } else {
+        rel.strip_prefix(base)
+            .map(|r| r.trim_start_matches('/'))
+            .unwrap_or(rel)
+    };
+    rel.split('/')
+        .filter(|c| !c.is_empty())
+        .collect()
+}
+
+/// Season and episode of a year-numbered episode code (`S2026E91`), which the
+/// filename parser does not recognise.
+fn year_season_episode(stem: &str) -> Option<(i64, i64)> {
+    static RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"(?i)(?:^|[^a-z0-9])s((?:19|20)\d\d)[ ._-]?e(\d{1,4})(?:[^0-9]|$)")
+            .unwrap()
+    });
+    let caps = RE.captures(stem)?;
+    Some((
+        caps[1]
+            .parse()
+            .ok()?,
+        caps[2]
+            .parse()
+            .ok()?,
+    ))
+}
+
 fn cfg_paths_local(cfg: &serde_json::Value) -> Result<Vec<String>> {
     if let Some(arr) = cfg["paths"].as_array() {
         let v: Vec<String> = arr
@@ -147,6 +426,7 @@ impl AddonPreset for OpendalLocalPreset {
                 AddonMetadata::simple_resource(ResourceType::Stream),
                 AddonMetadata::simple_resource(ResourceType::Catalog),
                 AddonMetadata::simple_resource(ResourceType::Subtitles),
+                AddonMetadata::simple_resource(ResourceType::Meta),
             ],
             supported_types: vec![
                 MediaKind::Movie,
@@ -172,6 +452,9 @@ impl AddonPreset for OpendalLocalPreset {
                     default: None,
                     kind: AddonOptionType::StringList,
                 },
+                local_metadata_option(),
+                sidecar_format_option(),
+                embedded_metadata_option(),
             ],
         }
     }
@@ -197,6 +480,11 @@ impl AddonPreset for OpendalLocalPreset {
             operator: Arc::new(operator),
             root: first,
             backend: "local".to_string(),
+            local_mode: LocalMetadataMode::for_addon(true, media_kind, cfg),
+            embedded: embedded_metadata_for(
+                LocalMetadataMode::for_addon(true, media_kind, cfg),
+                cfg,
+            ),
             media_kind,
         });
         Ok(AddonCapabilities {
@@ -205,6 +493,7 @@ impl AddonPreset for OpendalLocalPreset {
             stream: Some(addon.clone()),
             tree: Some(addon.clone()),
             index: Some(addon.clone()),
+            meta: Some(addon.clone()),
             subtitle: Some(addon),
             ..Default::default()
         })
@@ -335,6 +624,8 @@ impl AddonPreset for OpendalWebdavPreset {
             operator: Arc::new(operator),
             root: endpoint.to_string(),
             backend: "webdav".to_string(),
+            local_mode: LocalMetadataMode::Off,
+            embedded: false,
             media_kind,
         });
         Ok(AddonCapabilities {
@@ -343,6 +634,7 @@ impl AddonPreset for OpendalWebdavPreset {
             stream: Some(addon.clone()),
             tree: Some(addon.clone()),
             index: Some(addon.clone()),
+            meta: Some(addon.clone()),
             subtitle: Some(addon),
             ..Default::default()
         })
@@ -364,6 +656,9 @@ pub struct OpendalAddon {
     root: String,
     backend: String,
     media_kind: OpendalKind,
+    local_mode: LocalMetadataMode,
+    /// Unmatched files' `embedded_meta` fills what their sidecars leave out.
+    embedded: bool,
 }
 
 #[derive(sqlx::FromRow)]
@@ -384,6 +679,153 @@ pub struct OpendalFile {
     pub size: Option<i64>,
     #[sqlx(default)]
     pub probe_data: Option<sqlx::types::Json<crate::api::MediaSourceInfo>>,
+    #[sqlx(default)]
+    pub local_meta: Option<sqlx::types::Json<LocalMeta>>,
+    #[sqlx(default)]
+    pub embedded_meta: Option<sqlx::types::Json<LocalMeta>>,
+}
+
+impl OpendalAddon {
+    /// A file's metadata: its sidecars', with its embedded tags filling the
+    /// gaps when the file has no match and `embedded_metadata` is on.
+    fn file_meta(
+        &self,
+        unmatched: bool,
+        sidecar: Option<sqlx::types::Json<LocalMeta>>,
+        embedded: Option<sqlx::types::Json<LocalMeta>>,
+    ) -> Option<LocalMeta> {
+        LocalMeta::merged(sidecar, embedded.filter(|_| self.embedded && unmatched))
+    }
+
+    /// The local identity this addon gave `media`, if any.
+    fn own_local_key<'a>(&self, media: &'a db::Media) -> Option<&'a str> {
+        media
+            .external_ids
+            .custom_stremio_id
+            .as_deref()
+            .filter(|id| id.starts_with(&local_key_prefix(self.addon_id)))
+    }
+
+    /// Column and value that select the files of a movie or series: its IMDb
+    /// id, or the local identity this addon gave it.
+    fn files_key<'a>(&self, media: &'a db::Media) -> Option<(&'static str, &'a str)> {
+        if let Some(imdb) = media
+            .external_ids
+            .imdb
+            .as_deref()
+        {
+            return Some(("imdb_id", imdb));
+        }
+        self.own_local_key(media)
+            .map(|key| ("local_key", key))
+    }
+
+    /// Movies or series this addon indexed under a local identity.
+    async fn local_catalog_items(
+        &self,
+        ctx: &AppContext,
+        file_kind: &str,
+        kind: db::MediaKind,
+    ) -> Result<Vec<db::Media>> {
+        // Every episode row of a series carries the same series metadata, so
+        // any one of them will do.
+        #[allow(clippy::type_complexity)]
+        let rows: Vec<(
+            String,
+            Option<String>,
+            Option<sqlx::types::Json<LocalMeta>>,
+            Option<sqlx::types::Json<LocalMeta>>,
+            Option<String>,
+        )> = sqlx::query_as(&format!(
+                "SELECT local_key, MIN(title), MAX(local_meta), MAX(embedded_meta), {EARLIEST_PREMIERE_SQL} \
+                 FROM opendal_files \
+                 WHERE addon_id = ? AND media_kind = ? AND imdb_id IS NULL AND local_key IS NOT NULL \
+                 GROUP BY local_key",
+            ))
+            .bind(self.embedded)
+            .bind(self.addon_id)
+            .bind(file_kind)
+            .fetch_all(&ctx.db)
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(key, title, meta, embedded, earliest)| {
+                let mut media = db::Media {
+                    id: common::stable_media_uuid(&kind, &key),
+                    title: title.unwrap_or_default(),
+                    kind: kind.clone(),
+                    external_ids: db::ExternalIds {
+                        custom_stremio_id: Some(key),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                if let Some(meta) = self
+                    .file_meta(true, meta, embedded)
+                    .and_then(|m| item_meta(m, &kind))
+                {
+                    meta.apply_to(&mut media);
+                }
+                mark_available(&mut media, earliest.as_deref());
+                media
+            })
+            .collect())
+    }
+
+    /// The movie or series that owns `media`: itself, or a season's or
+    /// episode's series.
+    fn owner_of(media: &db::Media) -> Option<&db::Media> {
+        match media.kind {
+            db::MediaKind::Movie | db::MediaKind::Series => Some(media),
+            db::MediaKind::Season | db::MediaKind::Episode => media
+                .grandparent
+                .as_deref(),
+            _ => None,
+        }
+    }
+
+    /// The stored metadata of a movie, series, season or episode whose files
+    /// this addon indexed: under a local identity, or (in `prefer` mode)
+    /// under its IMDb id.
+    async fn local_meta_of(
+        &self,
+        ctx: &AppContext,
+        media: &db::Media,
+    ) -> Result<Option<LocalMeta>> {
+        let (season, episode) = match media.kind {
+            db::MediaKind::Season => (media.idx, None),
+            db::MediaKind::Episode => (media.parent_idx, media.idx),
+            _ => (None, None),
+        };
+        let Some((column, key)) = Self::owner_of(media).and_then(|o| self.files_key(o))
+        else {
+            return Ok(None);
+        };
+        #[allow(clippy::type_complexity)]
+        let row: Option<(
+            Option<sqlx::types::Json<LocalMeta>>,
+            Option<sqlx::types::Json<LocalMeta>>,
+        )> = sqlx::query_as(&format!(
+            "SELECT local_meta, embedded_meta FROM opendal_files \
+             WHERE addon_id = ? AND {column} = ? AND media_kind IN ('movie', 'episode') \
+               AND (local_meta IS NOT NULL OR embedded_meta IS NOT NULL) \
+               AND (? IS NULL OR season = ?) AND (? IS NULL OR episode = ?) \
+             ORDER BY path LIMIT 1"
+        ))
+        .bind(self.addon_id)
+        .bind(key)
+        .bind(season)
+        .bind(season)
+        .bind(episode)
+        .bind(episode)
+        .fetch_optional(&ctx.db)
+        .await?;
+        Ok(row
+            .and_then(|(sidecar, embedded)| {
+                self.file_meta(column == "local_key", sidecar, embedded)
+            })
+            .and_then(|m| item_meta(m, &media.kind)))
+    }
 }
 
 impl OpendalAddon {
@@ -438,6 +880,10 @@ impl AddonKind for OpendalAddon {
         // The subtitle files next to the videos (see `SubtitleAddon::supports`).
         if matches!(self.media_kind, OpendalKind::Movie | OpendalKind::Episode) {
             resources.push(make_ref(ResourceType::Subtitles));
+        }
+        // Only items indexed under a local identity have metadata here.
+        if self.local_mode != LocalMetadataMode::Off {
+            resources.push(make_ref(ResourceType::Meta));
         }
         Ok(Some((resources, vec![media_type])))
     }
@@ -497,6 +943,10 @@ impl CatalogAddon for OpendalAddon {
                     },
                     ..Default::default()
                 })
+                .chain(
+                    self.local_catalog_items(ctx, "episode", db::MediaKind::Series)
+                        .await?,
+                )
                 .collect()
             }
             OpendalKind::Track => {
@@ -619,6 +1069,10 @@ impl CatalogAddon for OpendalAddon {
                     },
                     ..Default::default()
                 })
+                .chain(
+                    self.local_catalog_items(ctx, "movie", db::MediaKind::Movie)
+                        .await?,
+                )
                 .collect()
             }
         };
@@ -683,9 +1137,8 @@ impl SubtitleAddon for OpendalAddon {
         match self.media_kind {
             OpendalKind::Movie => {
                 media.kind == db::MediaKind::Movie
-                    && media
-                        .external_ids
-                        .imdb
+                    && self
+                        .files_key(media)
                         .is_some()
             }
             OpendalKind::Episode => {
@@ -693,9 +1146,8 @@ impl SubtitleAddon for OpendalAddon {
                     && media
                         .grandparent
                         .as_deref()
-                        .map_or(false, |gp| {
-                            gp.external_ids
-                                .imdb
+                        .is_some_and(|gp| {
+                            self.files_key(gp)
                                 .is_some()
                         })
             }
@@ -710,14 +1162,10 @@ impl SubtitleAddon for OpendalAddon {
         db: &sqlx::SqlitePool,
     ) -> Result<Vec<SubtitleInfo>> {
         let files: Vec<OpendalFile> = if self.media_kind == OpendalKind::Episode {
-            let Some(imdb_id) = media
+            let Some((column, key)) = media
                 .grandparent
                 .as_deref()
-                .and_then(|gp| {
-                    gp.external_ids
-                        .imdb
-                        .as_deref()
-                })
+                .and_then(|gp| self.files_key(gp))
             else {
                 return Ok(vec![]);
             };
@@ -727,33 +1175,29 @@ impl SubtitleAddon for OpendalAddon {
             let episode = media
                 .idx
                 .unwrap_or(0);
-            sqlx::query_as(
+            sqlx::query_as(&format!(
                 "SELECT path, name, title, imdb_id, season, episode, track_number, year, size \
                  FROM opendal_files \
                  WHERE addon_id = ? AND media_kind = 'subtitle' \
-                 AND imdb_id = ? AND season = ? AND episode = ?",
-            )
+                 AND {column} = ? AND season = ? AND episode = ?"
+            ))
             .bind(self.addon_id)
-            .bind(imdb_id)
+            .bind(key)
             .bind(season)
             .bind(episode)
             .fetch_all(db)
             .await?
         } else {
-            let Some(imdb_id) = media
-                .external_ids
-                .imdb
-                .as_deref()
-            else {
+            let Some((column, key)) = self.files_key(media) else {
                 return Ok(vec![]);
             };
-            sqlx::query_as(
+            sqlx::query_as(&format!(
                 "SELECT path, name, title, imdb_id, season, episode, track_number, year, size \
                  FROM opendal_files \
-                 WHERE addon_id = ? AND media_kind = 'subtitle' AND imdb_id = ?",
-            )
+                 WHERE addon_id = ? AND media_kind = 'subtitle' AND {column} = ?"
+            ))
             .bind(self.addon_id)
-            .bind(imdb_id)
+            .bind(key)
             .fetch_all(db)
             .await?
         };
@@ -786,9 +1230,8 @@ impl StreamAddon for OpendalAddon {
         match self.media_kind {
             OpendalKind::Movie => {
                 media.kind == db::MediaKind::Movie
-                    && media
-                        .external_ids
-                        .imdb
+                    && self
+                        .files_key(media)
                         .is_some()
             }
             OpendalKind::Episode => {
@@ -796,9 +1239,8 @@ impl StreamAddon for OpendalAddon {
                     && media
                         .grandparent
                         .as_deref()
-                        .map_or(false, |gp| {
-                            gp.external_ids
-                                .imdb
+                        .is_some_and(|gp| {
+                            self.files_key(gp)
                                 .is_some()
                         })
             }
@@ -856,33 +1298,25 @@ impl StreamAddon for OpendalAddon {
             .fetch_all(&ctx.db)
             .await?
         } else {
-            let imdb_id = if self.media_kind == OpendalKind::Episode {
+            let files_key = if self.media_kind == OpendalKind::Episode {
                 media
                     .grandparent
                     .as_deref()
-                    .and_then(|gp| {
-                        gp.external_ids
-                            .imdb
-                            .as_deref()
-                    })
+                    .and_then(|gp| self.files_key(gp))
             } else {
-                media
-                    .external_ids
-                    .imdb
-                    .as_deref()
+                self.files_key(media)
             };
-            let imdb_id = match imdb_id {
-                Some(id) => id,
-                None => return Ok(vec![]),
+            let Some((column, key)) = files_key else {
+                return Ok(vec![]);
             };
-            sqlx::query_as(
+            sqlx::query_as(&format!(
                 "SELECT path, name, title, imdb_id, season, episode, track_number, year, size, probe_data \
                  FROM opendal_files \
-                 WHERE addon_id = ? AND media_kind = ? AND imdb_id = ?",
-            )
+                 WHERE addon_id = ? AND media_kind = ? AND {column} = ?"
+            ))
             .bind(self.addon_id)
             .bind(self.media_kind.as_ref())
-            .bind(imdb_id)
+            .bind(key)
             .fetch_all(&ctx.db)
             .await?
         };
@@ -1020,6 +1454,34 @@ impl StreamAddon for OpendalAddon {
 }
 
 #[async_trait]
+impl MetaAddon for OpendalAddon {
+    async fn supports(&self, media: &db::Media) -> bool {
+        Self::owner_of(media).is_some_and(|m| {
+            (is_local_only(m)
+                && self
+                    .own_local_key(m)
+                    .is_some())
+                || (self.local_mode == LocalMetadataMode::Prefer
+                    && m.external_ids
+                        .imdb
+                        .is_some())
+        })
+    }
+
+    async fn meta_fetch(
+        &self,
+        media: &db::Media,
+        ctx: &AppContext,
+        _config: &crate::api::ServerConfiguration,
+    ) -> Result<Option<db::Media>> {
+        Ok(self
+            .local_meta_of(ctx, media)
+            .await?
+            .map(|meta| meta.patch_for(media)))
+    }
+}
+
+#[async_trait]
 impl TreeAddon for OpendalAddon {
     fn supports(&self, root: &db::Media) -> bool {
         self.media_kind == OpendalKind::Episode
@@ -1037,21 +1499,24 @@ impl TreeAddon for OpendalAddon {
 
         match root.kind {
             db::MediaKind::Series => {
-                let Some(imdb_id) = root
-                    .external_ids
-                    .imdb
-                    .as_deref()
-                else {
+                let Some((column, series_key)) = self.files_key(root) else {
                     return Ok(None);
                 };
-                let season_nums: Vec<i64> = sqlx::query_scalar(
-                    "SELECT DISTINCT season FROM opendal_files \
+                #[allow(clippy::type_complexity)]
+                let season_nums: Vec<(
+                    i64,
+                    Option<sqlx::types::Json<LocalMeta>>,
+                    Option<String>,
+                )> = sqlx::query_as(&format!(
+                    "SELECT season, MAX(local_meta), {EARLIEST_PREMIERE_SQL} \
+                     FROM opendal_files \
                      WHERE addon_id = ? AND media_kind = 'episode' \
-                       AND imdb_id = ? AND season IS NOT NULL \
-                     ORDER BY season",
-                )
+                       AND {column} = ? AND season IS NOT NULL \
+                     GROUP BY season ORDER BY season"
+                ))
+                .bind(self.embedded)
                 .bind(self.addon_id)
-                .bind(imdb_id)
+                .bind(series_key)
                 .fetch_all(&ctx.db)
                 .await?;
 
@@ -1062,19 +1527,32 @@ impl TreeAddon for OpendalAddon {
                 let gp_box = Some(Arc::new(root.clone()));
                 let seasons = season_nums
                     .into_iter()
-                    .map(|s| db::Media {
-                        id: common::get_stable_uuid(format!(
-                            "season:{}:{}",
-                            imdb_id, s
-                        )),
-                        title: crate::addons::season_title(s),
-                        kind: db::MediaKind::Season,
-                        parent_id: Some(root.id),
-                        grandparent_id: Some(root.id),
-                        idx: Some(s),
-                        parent_idx: Some(s),
-                        grandparent: gp_box.clone(),
-                        ..Default::default()
+                    .map(|(s, meta, earliest)| {
+                        let mut season = db::Media {
+                            id: common::get_stable_uuid(format!(
+                                "season:{}:{}",
+                                series_key, s
+                            )),
+                            title: crate::addons::season_title(s),
+                            kind: db::MediaKind::Season,
+                            parent_id: Some(root.id),
+                            grandparent_id: Some(root.id),
+                            idx: Some(s),
+                            parent_idx: Some(s),
+                            grandparent: gp_box.clone(),
+                            ..Default::default()
+                        };
+                        // Every episode row of a season carries the same season
+                        // metadata, so any one of them will do.
+                        if let Some(meta) =
+                            meta.and_then(|m| item_meta(m.0, &db::MediaKind::Season))
+                        {
+                            meta.apply_to(&mut season);
+                        }
+                        if column == "local_key" {
+                            mark_available(&mut season, earliest.as_deref());
+                        }
+                        season
                     })
                     .collect();
 
@@ -1107,11 +1585,7 @@ impl TreeAddon for OpendalAddon {
                 let Some(gp) = gp else {
                     return Ok(None);
                 };
-                let Some(series_imdb) = gp
-                    .external_ids
-                    .imdb
-                    .as_deref()
-                else {
+                let Some((column, series_key)) = self.files_key(&gp) else {
                     return Ok(None);
                 };
                 let Some(season_num) = root.idx else {
@@ -1121,16 +1595,16 @@ impl TreeAddon for OpendalAddon {
                     .parent_id
                     .unwrap_or(root.id);
 
-                let files: Vec<OpendalFile> = sqlx::query_as(
+                let files: Vec<OpendalFile> = sqlx::query_as(&format!(
                     "SELECT path, name, title, imdb_id, season, episode, \
-                            track_number, year, size \
+                            track_number, year, size, local_meta, embedded_meta \
                      FROM opendal_files \
                      WHERE addon_id = ? AND media_kind = 'episode' \
-                       AND imdb_id = ? AND season = ? \
-                     ORDER BY episode",
-                )
+                       AND {column} = ? AND season = ? \
+                     ORDER BY episode"
+                ))
                 .bind(self.addon_id)
-                .bind(series_imdb)
+                .bind(series_key)
                 .bind(season_num)
                 .fetch_all(&ctx.db)
                 .await?;
@@ -1147,10 +1621,10 @@ impl TreeAddon for OpendalAddon {
                         // episode name via refresh_meta (which apply_title_format then wraps).
                         let title = String::new();
                         let descriptor = self.descriptor_for(&f.path);
-                        Some(db::Media {
+                        let mut episode = db::Media {
                             id: common::get_stable_uuid(format!(
                                 "episode:{}:{}:{}",
-                                series_imdb, season_num, ep_num
+                                series_key, season_num, ep_num
                             )),
                             title,
                             kind: db::MediaKind::Episode,
@@ -1169,7 +1643,18 @@ impl TreeAddon for OpendalAddon {
                                 ..Default::default()
                             }),
                             ..Default::default()
-                        })
+                        };
+                        if let Some(meta) = self.file_meta(
+                            column == "local_key",
+                            f.local_meta,
+                            f.embedded_meta,
+                        ) {
+                            meta.apply_to(&mut episode);
+                        }
+                        if column == "local_key" {
+                            mark_available(&mut episode, None);
+                        }
+                        Some(episode)
                     })
                     .collect();
 
@@ -1187,6 +1672,36 @@ impl TreeAddon for OpendalAddon {
 
 const SUBTITLE_EXTENSIONS: &[&str] = &["srt", "ass", "ssa", "vtt", "sub", "sup"];
 
+/// Title of an unmatched series from its folder name, when it has one.
+fn local_series_title(rel_components: &[&str]) -> Option<String> {
+    let [series_dir, _, ..] = rel_components else {
+        return None;
+    };
+    let series_dir = without_id_tags(series_dir);
+    let parsed = common::hunch().run(&series_dir);
+    Some(
+        parsed
+            .title()
+            .filter(|t| !t.is_empty())
+            .unwrap_or(&series_dir)
+            .to_string(),
+    )
+}
+
+/// `name` without its Jellyfin `[tmdbid-…]` and Plex `{tmdb-…}` id tags, for
+/// title parsing, which would otherwise keep a tag that follows no year.
+fn without_id_tags(name: &str) -> String {
+    static RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(
+            r"(?i)\s*(?:\[(?:tmdb|imdb|tvdb)(?:id)?-[^\]]*\]|\{(?:tmdb|imdb|tvdb)(?:id)?-[^}]*\})",
+        )
+        .unwrap()
+    });
+    RE.replace_all(name, "")
+        .trim()
+        .to_string()
+}
+
 /// Extract the file stem (filename without the last extension).
 fn stem_without_ext(name: &str) -> &str {
     match name.rsplit_once('.') {
@@ -1199,7 +1714,8 @@ fn stem_without_ext(name: &str) -> &str {
 /// series addon can share one root that holds both. A series addon leaves out a
 /// file with neither a season nor an episode number (a movie: it could never be
 /// matched to an episode, but its title would still add a series to the
-/// catalog); a movie addon leaves out a file with both (an episode).
+/// catalog); a movie addon leaves out a file with both (an episode). A year used
+/// as the season (`S2026E12`) and an air date also number an episode.
 fn is_other_kind(media_kind: OpendalKind, name: &str) -> bool {
     let stem = std::path::Path::new(name)
         .file_stem()
@@ -1214,15 +1730,18 @@ fn is_other_kind(media_kind: OpendalKind, name: &str) -> bool {
                 && parsed
                     .episode()
                     .is_none()
+                && year_season_episode(stem).is_none()
+                && air_date_in(stem).is_none()
         }
         OpendalKind::Movie => {
             let parsed = common::hunch().run(stem);
-            parsed
+            (parsed
                 .season()
                 .is_some()
                 && parsed
                     .episode()
-                    .is_some()
+                    .is_some())
+                || year_season_episode(stem).is_some()
         }
         OpendalKind::Track | OpendalKind::Subtitle => false,
     }
@@ -1331,19 +1850,7 @@ fn music_layout(
     rel_path: &str,
     scan_dir: &str,
 ) -> (Option<String>, Option<String>, Option<i64>) {
-    let rel = rel_path.trim_matches('/');
-    let base = scan_dir.trim_matches('/');
-    let rel = if base.is_empty() {
-        rel
-    } else {
-        rel.strip_prefix(base)
-            .map(|r| r.trim_start_matches('/'))
-            .unwrap_or(rel)
-    };
-    let mut dirs: Vec<&str> = rel
-        .split('/')
-        .filter(|c| !c.is_empty())
-        .collect();
+    let mut dirs = scan_components(rel_path, scan_dir);
     dirs.pop(); // the file itself
 
     static DISC_DIR: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
@@ -1379,11 +1886,16 @@ struct PendingSub {
     dir: String,
     path: String,
     name: String,
+    /// Its local identity, for when no video is beside it.
+    local_key: Option<String>,
 }
 
 /// What the scan knows about an identified video, to hand on to its subtitles.
+#[derive(Clone)]
 struct IndexedVideo {
-    imdb_id: String,
+    row_id: Uuid,
+    imdb_id: Option<String>,
+    local_key: Option<String>,
     title: Option<String>,
     season: Option<i64>,
     episode: Option<i64>,
@@ -1395,6 +1907,35 @@ fn parent_dir(entry_rel: &str) -> String {
     entry_rel
         .rsplit_once('/')
         .map_or_else(String::new, |(dir, _)| dir.to_string())
+}
+
+/// The stored state of an indexed video, once its sidecars have been applied.
+async fn reread_video(ctx: &AppContext, row_id: Uuid) -> Result<Option<IndexedVideo>> {
+    let row: Option<(
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+    )> = sqlx::query_as(
+        "SELECT imdb_id, local_key, title, season, episode, year \
+         FROM opendal_files WHERE id = ?",
+    )
+    .bind(row_id)
+    .fetch_optional(&ctx.db)
+    .await?;
+    Ok(row.map(
+        |(imdb_id, local_key, title, season, episode, year)| IndexedVideo {
+            row_id,
+            imdb_id,
+            local_key,
+            title,
+            season,
+            episode,
+            year,
+        },
+    ))
 }
 
 async fn scan_addon(
@@ -1412,8 +1953,25 @@ async fn scan_addon(
         .preset
         .kind
         == "opendal-local";
+    let local_mode = LocalMetadataMode::for_addon(is_local, media_kind, cfg);
+    let sidecar_format = if local_mode == LocalMetadataMode::Off {
+        SidecarFormat::None
+    } else {
+        SidecarFormat::from_cfg(cfg)
+    };
+    let embedded = embedded_metadata_for(local_mode, cfg);
+    if local_mode != LocalMetadataMode::Prefer {
+        // Sidecar metadata of matched files is only read in `prefer` mode.
+        sqlx::query(
+            "UPDATE opendal_files SET local_meta = NULL \
+             WHERE addon_id = ? AND local_key IS NULL AND local_meta IS NOT NULL",
+        )
+        .bind(addon.id)
+        .execute(&ctx.db)
+        .await?;
+    }
 
-    info!(addon = %addon.name, kind = %addon.preset.kind, media_kind = %media_kind, "opendal: scanning");
+    info!(addon = %addon.name, kind = %addon.preset.kind, media_kind = %media_kind, %local_mode, "opendal: scanning");
 
     let is_media_ext: fn(&str) -> bool = if media_kind == OpendalKind::Track {
         |ext| {
@@ -1457,27 +2015,34 @@ async fn scan_addon(
     // With probing off, existing probe data is kept, but it must still be dropped
     // when its file changes, so changes are tracked while any probe data remains.
     let track_probes = probe_on_scan
+        || embedded
         || sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS(SELECT 1 FROM opendal_files WHERE addon_id = ? AND probe_data IS NOT NULL)",
         )
         .bind(addon.id)
         .fetch_one(&ctx.db)
         .await?;
-    let known_probes: std::collections::HashMap<Uuid, (Option<String>, bool)> =
-        if track_probes {
-            sqlx::query_as::<_, (Uuid, Option<String>, bool)>(
-                "SELECT id, probe_version, probe_data IS NOT NULL FROM opendal_files WHERE addon_id = ?",
+    // Per row: the probed version, and whether probe data and embedded
+    // metadata are stored.
+    #[allow(clippy::type_complexity)]
+    let known_probes: std::collections::HashMap<
+        Uuid,
+        (Option<String>, bool, bool),
+    > = if track_probes {
+        sqlx::query_as::<_, (Uuid, Option<String>, bool, bool)>(
+                "SELECT id, probe_version, probe_data IS NOT NULL, embedded_meta IS NOT NULL \
+                 FROM opendal_files WHERE addon_id = ?",
             )
             .bind(addon.id)
             .fetch_all(&ctx.db)
             .await?
             .into_iter()
-            .map(|(id, version, has)| (id, (version, has)))
+            .map(|(id, version, has, has_embedded)| (id, (version, has, has_embedded)))
             .collect()
-        } else {
-            Default::default()
-        };
-    let webdav_probe = if probe_on_scan && !is_local {
+    } else {
+        Default::default()
+    };
+    let webdav_probe = if (probe_on_scan || embedded) && !is_local {
         WebdavProbeBase::from_cfg(cfg)
     } else {
         None
@@ -1487,6 +2052,10 @@ async fn scan_addon(
     let mut videos: std::collections::HashMap<(String, String), IndexedVideo> =
         Default::default();
     let mut pending_subs: Vec<PendingSub> = Vec::new();
+    let mut air_dates = AirDateMemo::default();
+    // Videos whose sidecars gave no episode numbers: dropped, with their subtitles.
+    let mut unnumbered: std::collections::HashSet<Uuid> = Default::default();
+    let scan_started = Utc::now().naive_utc();
 
     // Debrid-style WebDAV shares only ever add folders, so a folder that has not
     // changed since it was indexed is not walked again. This is opt-in
@@ -1514,6 +2083,15 @@ async fn scan_addon(
                 .trim_matches('/')
                 .to_string()
         };
+        // Local identities are anchored here: the root for local scans, the
+        // listed sub-path for WebDAV.
+        let scan_base = if path_prefix.is_empty() {
+            list_from.as_str()
+        } else {
+            path_prefix.as_str()
+        };
+        let mut sidecars = SidecarIndex::default();
+        let mut local_rows: Vec<LocalRow> = Vec::new();
         let (mut single, mut lister) = match open_scan_source(
             &operator,
             &list_from,
@@ -1583,11 +2161,36 @@ async fn scan_addon(
             // Subtitle files are linked to their video once the whole listing
             // has been seen, whatever order the two were listed in.
             if SUBTITLE_EXTENSIONS.contains(&ext.as_str()) {
+                // The identity it falls back to when no video is beside it.
+                let local_key = (local_mode != LocalMetadataMode::Off).then(|| {
+                    let stem = stem_without_ext(name);
+                    let (base_stem, _, _, _) = split_subtitle_stem(&stem);
+                    if media_kind == OpendalKind::Episode {
+                        let title_stem = without_id_tags(&base_stem);
+                        let parsed = common::hunch().run(&title_stem);
+                        local_series_key(
+                            addon.id,
+                            scan_base,
+                            &scan_components(&entry_rel, &list_from),
+                            parsed
+                                .title()
+                                .unwrap_or(title_stem.as_str()),
+                        )
+                    } else {
+                        local_movie_key(addon.id, &parent_dir(&path), &base_stem)
+                    }
+                });
                 pending_subs.push(PendingSub {
                     dir: parent_dir(&path),
                     path,
                     name: name.to_string(),
+                    local_key,
                 });
+                continue;
+            }
+
+            if sidecar_format != SidecarFormat::None && is_sidecar_name(&name, &ext) {
+                sidecars.insert(&entry_rel, entry.metadata());
                 continue;
             }
 
@@ -1675,7 +2278,14 @@ async fn scan_addon(
                 continue;
             }
 
-            if is_other_kind(media_kind, name) {
+            // An unnumbered file in a series addon may still be numbered by its
+            // sidecars; one that is not is dropped once they have been read.
+            let sidecars_may_number = media_kind == OpendalKind::Episode
+                && sidecar_format != SidecarFormat::None;
+            // Such a file may be a movie sharing the root, so its title is not
+            // searched for.
+            let numbered_only_by_sidecars = is_other_kind(media_kind, name);
+            if numbered_only_by_sidecars && !sidecars_may_number {
                 debug!(path, kind = %media_kind, "opendal: video is not of this addon's kind, skipping");
                 continue;
             }
@@ -1714,6 +2324,11 @@ async fn scan_addon(
 
             let jellyfin_ids = db::ExternalIds::from_path(&path);
 
+            let mut local_key: Option<String> = None;
+            // For a file matched by a title search: the local identity it
+            // takes if its NFO says it is not on a provider.
+            let mut demote_key: Option<String> = None;
+            let mut match_attempted_at: Option<chrono::NaiveDateTime> = None;
             let (title, season, episode, track_number, year, imdb_id) = match media_kind
             {
                 OpendalKind::Track => {
@@ -1740,13 +2355,18 @@ async fn scan_addon(
                     (Some(title), None, None, track_number, None, None)
                 }
                 OpendalKind::Episode => {
-                    let parsed = common::hunch().run(&stem);
-                    let season = parsed
-                        .season()
-                        .map(|s| s as i64);
-                    let episode = parsed
-                        .episode()
-                        .map(|e| e as i64);
+                    let title_stem = without_id_tags(&stem);
+                    let parsed = common::hunch().run(&title_stem);
+                    let (season, episode) = year_season_episode(&stem)
+                        .map(|(s, e)| (Some(s), Some(e)))
+                        .unwrap_or((
+                            parsed
+                                .season()
+                                .map(|s| s as i64),
+                            parsed
+                                .episode()
+                                .map(|e| e as i64),
+                        ));
 
                     // When the filename starts with the episode code (e.g. "S01E07 - Title"),
                     // hunch finds no title before it and returns None. In that case the series
@@ -1766,16 +2386,18 @@ async fn scan_addon(
                             .trim_end_matches('/')
                             .contains('/') =>
                         {
-                            let series_dir = entry_rel
-                                .trim_end_matches('/')
-                                .split('/')
-                                .next()
-                                .unwrap_or(entry_rel);
-                            let dir_parsed = common::hunch().run(series_dir);
+                            let series_dir = without_id_tags(
+                                entry_rel
+                                    .trim_end_matches('/')
+                                    .split('/')
+                                    .next()
+                                    .unwrap_or(entry_rel),
+                            );
+                            let dir_parsed = common::hunch().run(&series_dir);
                             let title = dir_parsed
                                 .title()
                                 .filter(|t| !t.is_empty())
-                                .unwrap_or(series_dir)
+                                .unwrap_or(&series_dir)
                                 .to_string();
                             let year = dir_parsed
                                 .year()
@@ -1786,108 +2408,132 @@ async fn scan_addon(
                             let year = parsed
                                 .year()
                                 .map(|y| y as i64);
-                            (stem.clone(), year)
+                            (title_stem.clone(), year)
                         }
                     };
 
-                    let existing_imdb =
-                        fetch_existing_imdb(ctx, addon.id, &stored_path).await?;
-                    let imdb_id = if let Some(id) = existing_imdb {
-                        Some(id)
-                    } else if !jellyfin_ids.is_empty() {
-                        if let Some(client) = tmdb {
-                            resolve_path_ids(
-                                &mut path_id_memo,
-                                &jellyfin_ids,
-                                true,
-                                client,
-                            )
-                            .await
+                    let matched =
+                        if numbered_only_by_sidecars && jellyfin_ids.is_empty() {
+                            FileMatch {
+                                imdb_id: None,
+                                attempted_at: None,
+                            }
                         } else {
-                            jellyfin_ids
-                                .imdb
-                                .clone()
-                                .map(Into::into)
-                        }
-                    } else {
-                        if let Some(client) = tmdb {
-                            MediaResolveService::resolve_imdb_from_search(
-                                client,
+                            match_file(
+                                ctx,
+                                addon.id,
+                                &stored_path,
+                                &jellyfin_ids,
                                 &clean_title,
                                 None,
                                 true,
+                                tmdb,
+                                &mut path_id_memo,
                             )
-                            .await
-                            .map(Into::into)
-                        } else {
-                            None
+                            .await?
+                        };
+                    match_attempted_at = matched.attempted_at;
+                    let (season, episode) =
+                        match (&matched.imdb_id, tmdb, air_date_in(&stem)) {
+                            (Some(imdb), Some(client), Some(date)) => air_dates
+                                .numbers(client, imdb, date)
+                                .await
+                                .map_or((season, episode), |(s, e)| (Some(s), Some(e))),
+                            _ => (season, episode),
+                        };
+                    let title = if matched
+                        .imdb_id
+                        .is_some()
+                    {
+                        if jellyfin_ids.is_empty() && sidecar_format.reads_nfo() {
+                            demote_key = Some(local_series_key(
+                                addon.id,
+                                scan_base,
+                                &scan_components(&entry_rel, &list_from),
+                                &clean_title,
+                            ));
                         }
+                        clean_title
+                    } else if local_mode == LocalMetadataMode::Off
+                        // Sidecars may still number the episode.
+                        || ((season.is_none() || episode.is_none())
+                            && sidecar_format == SidecarFormat::None)
+                    {
+                        debug!(path, title = %clean_title, "opendal: no IMDB id, skipping");
+                        // Not seen, so a row an earlier scan stored under a
+                        // local identity is pruned.
+                        seen_ids.pop();
+                        continue;
+                    } else {
+                        let rel = scan_components(&entry_rel, &list_from);
+                        local_key = Some(local_series_key(
+                            addon.id,
+                            scan_base,
+                            &rel,
+                            &clean_title,
+                        ));
+                        local_series_title(&rel).unwrap_or(clean_title)
                     };
 
-                    if imdb_id.is_none() {
-                        debug!(path, title = %clean_title, "opendal: no IMDB id, skipping");
-                        continue;
-                    }
-
-                    (Some(clean_title), season, episode, None, year, imdb_id)
+                    (Some(title), season, episode, None, year, matched.imdb_id)
                 }
                 _ => {
                     // movie
-                    let parsed = common::hunch().run(&stem);
+                    let title_stem = without_id_tags(&stem);
+                    let parsed = common::hunch().run(&title_stem);
                     let year = parsed
                         .year()
                         .map(|y| y as i64);
                     let clean_title =
-                        movie_title_from_stem(&stem, parsed.title(), year);
+                        movie_title_from_stem(&title_stem, parsed.title(), year);
 
-                    let existing_imdb =
-                        fetch_existing_imdb(ctx, addon.id, &stored_path).await?;
-                    let imdb_id = if let Some(id) = existing_imdb {
-                        Some(id)
-                    } else if !jellyfin_ids.is_empty() {
-                        if let Some(client) = tmdb {
-                            resolve_path_ids(
-                                &mut path_id_memo,
-                                &jellyfin_ids,
-                                false,
-                                client,
-                            )
-                            .await
-                        } else {
-                            jellyfin_ids
-                                .imdb
-                                .clone()
-                                .map(Into::into)
+                    let matched = match_file(
+                        ctx,
+                        addon.id,
+                        &stored_path,
+                        &jellyfin_ids,
+                        &clean_title,
+                        year,
+                        false,
+                        tmdb,
+                        &mut path_id_memo,
+                    )
+                    .await?;
+                    match_attempted_at = matched.attempted_at;
+                    if matched
+                        .imdb_id
+                        .is_some()
+                    {
+                        if jellyfin_ids.is_empty() && sidecar_format.reads_nfo() {
+                            demote_key = Some(local_movie_key(
+                                addon.id,
+                                &parent_dir(&path),
+                                &stem,
+                            ));
                         }
                     } else {
-                        if let Some(client) = tmdb {
-                            MediaResolveService::resolve_imdb_from_search(
-                                client,
-                                &clean_title,
-                                year,
-                                false,
-                            )
-                            .await
-                            .map(Into::into)
-                        } else {
-                            None
+                        if local_mode == LocalMetadataMode::Off {
+                            debug!(path, title = %clean_title, "opendal: no IMDB id, skipping");
+                            // Not seen, so a row an earlier scan stored under a
+                            // local identity is pruned.
+                            seen_ids.pop();
+                            continue;
                         }
-                    };
-
-                    if imdb_id.is_none() {
-                        debug!(path, title = %clean_title, "opendal: no IMDB id, skipping");
-                        continue;
+                        local_key =
+                            Some(local_movie_key(addon.id, &parent_dir(&path), &stem));
                     }
 
-                    (Some(clean_title), None, None, None, year, imdb_id)
+                    (Some(clean_title), None, None, None, year, matched.imdb_id)
                 }
             };
 
-            if let Some(imdb) = imdb_id.as_deref() {
+            if imdb_id.is_some() || local_key.is_some() {
                 videos.insert(
                     (parent_dir(&path), stem.to_lowercase()),
                     IndexedVideo {
-                        imdb_id: imdb.to_string(),
+                        row_id,
+                        imdb_id: imdb_id.clone(),
+                        local_key: local_key.clone(),
                         title: title.clone(),
                         season,
                         episode,
@@ -1936,8 +2582,8 @@ async fn scan_addon(
 
             let insert_result = sqlx::query(
                 "INSERT INTO opendal_files \
-                 (id, addon_id, media_kind, path, name, title, imdb_id, season, episode, track_number, year, size, scanned_at, artist, album, disc_number) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                 (id, addon_id, media_kind, path, name, title, imdb_id, season, episode, track_number, year, size, scanned_at, artist, album, disc_number, local_key, match_attempted_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
                  ON CONFLICT(id) DO UPDATE SET \
                    path = excluded.path, \
                    name = excluded.name, media_kind = excluded.media_kind, \
@@ -1948,7 +2594,10 @@ async fn scan_addon(
                    year = excluded.year, size = excluded.size, scanned_at = excluded.scanned_at, \
                    artist = excluded.artist, album = excluded.album, \
                    disc_number = excluded.disc_number, \
-                   probe_data = CASE WHEN ? IS NOT NULL AND ? IS NOT opendal_files.probe_version THEN NULL ELSE opendal_files.probe_data END",
+                   local_key = excluded.local_key, \
+                   match_attempted_at = excluded.match_attempted_at, \
+                   probe_data = CASE WHEN ? IS NOT NULL AND ? IS NOT opendal_files.probe_version THEN NULL ELSE opendal_files.probe_data END, \
+                   embedded_meta = CASE WHEN ? IS NOT NULL AND ? IS NOT opendal_files.probe_version THEN NULL ELSE opendal_files.embedded_meta END",
             )
             .bind(row_id)
             .bind(addon.id)
@@ -1966,6 +2615,10 @@ async fn scan_addon(
             .bind(artist.as_deref())
             .bind(album.as_deref())
             .bind(disc_number)
+            .bind(local_key.as_deref())
+            .bind(match_attempted_at)
+            .bind(probe_version.as_deref())
+            .bind(probe_version.as_deref())
             .bind(probe_version.as_deref())
             .bind(probe_version.as_deref())
             .execute(&ctx.db)
@@ -1985,13 +2638,38 @@ async fn scan_addon(
             match insert_result {
                 Ok(_) => {
                     upserted += 1;
+                    // Only unmatched files are described by their own tags.
+                    let wants_embedded = embedded && local_key.is_some();
+                    if local_key.is_some()
+                        || demote_key.is_some()
+                        || (local_mode == LocalMetadataMode::Prefer
+                            && imdb_id.is_some())
+                    {
+                        local_rows.push(LocalRow {
+                            id: row_id,
+                            series_dir: (media_kind == OpendalKind::Episode)
+                                .then(|| series_dir_of(&entry_rel, &list_from))
+                                .flatten(),
+                            rel: entry_rel
+                                .trim_matches('/')
+                                .to_string(),
+                            local_key,
+                            demote_key,
+                            season,
+                            episode,
+                            searched: match_attempted_at
+                                .is_some_and(|at| at >= scan_started),
+                        });
+                    }
                     let unchanged = known_probes
                         .get(&row_id)
-                        .is_some_and(|(old_version, has_probe)| {
-                            *has_probe && *old_version == probe_version
+                        .is_some_and(|(old_version, has_probe, has_embedded)| {
+                            *has_probe
+                                && *old_version == probe_version
+                                && (*has_embedded || !wants_embedded)
                         });
-                    if let Some(version) =
-                        probe_version.filter(|_| probe_on_scan && !unchanged)
+                    if let Some(version) = probe_version
+                        .filter(|_| (probe_on_scan || wants_embedded) && !unchanged)
                     {
                         let target = if stored_path.starts_with("http://")
                             || stored_path.starts_with("https://")
@@ -2003,6 +2681,7 @@ async fn scan_addon(
                                     .into(),
                                 headers: None,
                                 version: version.clone(),
+                                embedded: false,
                             })
                         } else if is_local {
                             Some(ProbeJob {
@@ -2012,13 +2691,17 @@ async fn scan_addon(
                                     .into(),
                                 headers: None,
                                 version: version.clone(),
+                                embedded: false,
                             })
                         } else {
                             webdav_probe
                                 .as_ref()
                                 .map(|base| base.job(row_id, &entry_rel, version))
                         };
-                        probe_jobs.extend(target);
+                        probe_jobs.extend(target.map(|job| ProbeJob {
+                            embedded: wants_embedded,
+                            ..job
+                        }));
                     }
                 }
                 Err(sqlx::Error::Database(e)) if e.is_unique_violation() => {
@@ -2031,134 +2714,184 @@ async fn scan_addon(
                 Err(e) => return Err(e.into()),
             }
         }
+
+        if local_mode != LocalMetadataMode::Off {
+            let unnumbered_here = apply_sidecars(
+                ctx,
+                tmdb,
+                addon.id,
+                media_kind == OpendalKind::Episode,
+                local_mode == LocalMetadataMode::Prefer,
+                sidecar_format,
+                &operator,
+                &sidecars,
+                local_rows,
+                &mut path_id_memo,
+            )
+            .await?;
+            if !unnumbered_here.is_empty() {
+                seen_ids.retain(|id| !unnumbered_here.contains(id));
+                unnumbered.extend(unnumbered_here);
+            }
+        }
     }
 
     // Link each subtitle to the video beside it (same folder, same name up to
     // its language/flag suffixes), which has already been identified. Only a
     // subtitle with no such video falls back to identifying itself.
-    for PendingSub { dir, path, name } in pending_subs {
+    for PendingSub {
+        dir,
+        path,
+        name,
+        local_key: fallback_key,
+    } in pending_subs
+    {
         let stem = stem_without_ext(&name);
         let (base_stem, _, _, _) = split_subtitle_stem(&stem);
         // The video next to it already has the ids: no second lookup.
         let sibling = videos
             .get(&(dir.clone(), stem.to_lowercase()))
             .or_else(|| videos.get(&(dir.clone(), base_stem.to_lowercase())));
+        // Its sidecars may have renumbered or re-identified the video since.
+        let sibling = match sibling {
+            Some(video) if unnumbered.contains(&video.row_id) => continue,
+            Some(video) if local_mode != LocalMetadataMode::Off => {
+                reread_video(ctx, video.row_id).await?
+            }
+            Some(video) => Some(video.clone()),
+            None => None,
+        };
         let jellyfin_ids = db::ExternalIds::from_path(&path);
         let parsed = common::hunch().run(&base_stem);
 
-        let (imdb_id, season, episode, year, title_str) = if let Some(video) = sibling {
-            (
-                Some(
+        let (imdb_id, local_key, season, episode, year, title_str) =
+            if let Some(video) = sibling {
+                (
+                    video.imdb_id,
+                    video.local_key,
+                    video.season,
+                    video.episode,
+                    video.year,
                     video
-                        .imdb_id
-                        .clone(),
-                ),
-                video.season,
-                video.episode,
-                video.year,
-                video
-                    .title
-                    .clone()
-                    .unwrap_or_else(|| base_stem.clone()),
-            )
-        } else {
-            match media_kind {
-                OpendalKind::Episode => {
-                    let season = parsed
-                        .season()
-                        .map(|s| s as i64);
-                    let episode = parsed
-                        .episode()
-                        .map(|e| e as i64);
-                    let year = parsed
-                        .year()
-                        .map(|y| y as i64);
-                    let clean_title = parsed
-                        .title()
-                        .unwrap_or(base_stem.as_str())
-                        .to_string();
-                    let existing_imdb =
-                        fetch_existing_imdb(ctx, addon.id, &path).await?;
-                    let imdb_id = if let Some(id) = existing_imdb {
-                        Some(id)
-                    } else if !jellyfin_ids.is_empty() {
-                        if let Some(client) = tmdb {
-                            resolve_path_ids(
-                                &mut path_id_memo,
-                                &jellyfin_ids,
-                                true,
-                                client,
-                            )
-                            .await
+                        .title
+                        .unwrap_or_else(|| base_stem.clone()),
+                )
+            } else {
+                match media_kind {
+                    OpendalKind::Episode => {
+                        let season = parsed
+                            .season()
+                            .map(|s| s as i64);
+                        let episode = parsed
+                            .episode()
+                            .map(|e| e as i64);
+                        let year = parsed
+                            .year()
+                            .map(|y| y as i64);
+                        let clean_title = parsed
+                            .title()
+                            .unwrap_or(base_stem.as_str())
+                            .to_string();
+                        let existing_imdb =
+                            fetch_existing_imdb(ctx, addon.id, &path).await?;
+                        let imdb_id = if let Some(id) = existing_imdb {
+                            Some(id)
+                        } else if !jellyfin_ids.is_empty() {
+                            if let Some(client) = tmdb {
+                                resolve_path_ids(
+                                    &mut path_id_memo,
+                                    &jellyfin_ids,
+                                    true,
+                                    client,
+                                )
+                                .await
+                            } else {
+                                jellyfin_ids
+                                    .imdb
+                                    .clone()
+                                    .map(Into::into)
+                            }
                         } else {
-                            jellyfin_ids
-                                .imdb
-                                .clone()
+                            if let Some(client) = tmdb {
+                                MediaResolveService::resolve_imdb_from_search(
+                                    client,
+                                    &clean_title,
+                                    None,
+                                    true,
+                                )
+                                .await
                                 .map(Into::into)
-                        }
-                    } else {
-                        if let Some(client) = tmdb {
-                            MediaResolveService::resolve_imdb_from_search(
-                                client,
-                                &clean_title,
-                                None,
-                                true,
-                            )
-                            .await
-                            .map(Into::into)
+                            } else {
+                                None
+                            }
+                        };
+                        let (season, episode) =
+                            match (&imdb_id, tmdb, air_date_in(&base_stem)) {
+                                (Some(imdb), Some(client), Some(date)) => air_dates
+                                    .numbers(client, imdb, date)
+                                    .await
+                                    .map_or((season, episode), |(s, e)| {
+                                        (Some(s), Some(e))
+                                    }),
+                                _ => (season, episode),
+                            };
+                        let local_key = imdb_id
+                            .is_none()
+                            .then_some(fallback_key)
+                            .flatten();
+                        (imdb_id, local_key, season, episode, year, clean_title)
+                    }
+                    _ => {
+                        let year = parsed
+                            .year()
+                            .map(|y| y as i64);
+                        let clean_title = parsed
+                            .title()
+                            .unwrap_or(base_stem.as_str())
+                            .to_string();
+                        let existing_imdb =
+                            fetch_existing_imdb(ctx, addon.id, &path).await?;
+                        let imdb_id = if let Some(id) = existing_imdb {
+                            Some(id)
+                        } else if !jellyfin_ids.is_empty() {
+                            if let Some(client) = tmdb {
+                                resolve_path_ids(
+                                    &mut path_id_memo,
+                                    &jellyfin_ids,
+                                    false,
+                                    client,
+                                )
+                                .await
+                            } else {
+                                jellyfin_ids
+                                    .imdb
+                                    .clone()
+                                    .map(Into::into)
+                            }
                         } else {
-                            None
-                        }
-                    };
-                    (imdb_id, season, episode, year, clean_title)
-                }
-                _ => {
-                    let year = parsed
-                        .year()
-                        .map(|y| y as i64);
-                    let clean_title = parsed
-                        .title()
-                        .unwrap_or(base_stem.as_str())
-                        .to_string();
-                    let existing_imdb =
-                        fetch_existing_imdb(ctx, addon.id, &path).await?;
-                    let imdb_id = if let Some(id) = existing_imdb {
-                        Some(id)
-                    } else if !jellyfin_ids.is_empty() {
-                        if let Some(client) = tmdb {
-                            resolve_path_ids(
-                                &mut path_id_memo,
-                                &jellyfin_ids,
-                                false,
-                                client,
-                            )
-                            .await
-                        } else {
-                            jellyfin_ids
-                                .imdb
-                                .clone()
+                            if let Some(client) = tmdb {
+                                MediaResolveService::resolve_imdb_from_search(
+                                    client,
+                                    &clean_title,
+                                    year,
+                                    false,
+                                )
+                                .await
                                 .map(Into::into)
-                        }
-                    } else {
-                        if let Some(client) = tmdb {
-                            MediaResolveService::resolve_imdb_from_search(
-                                client,
-                                &clean_title,
-                                year,
-                                false,
-                            )
-                            .await
-                            .map(Into::into)
-                        } else {
-                            None
-                        }
-                    };
-                    (imdb_id, None, None, year, clean_title)
+                            } else {
+                                None
+                            }
+                        };
+                        let local_key = imdb_id
+                            .is_none()
+                            .then_some(fallback_key)
+                            .flatten();
+                        (imdb_id, local_key, None, None, year, clean_title)
+                    }
                 }
-            }
-        };
+            };
 
-        if imdb_id.is_none() {
+        if imdb_id.is_none() && local_key.is_none() {
             info!(
                 path,
                 "opendal: subtitle has no IMDB id and no video beside it, skipping"
@@ -2173,14 +2906,15 @@ async fn scan_addon(
             .to_string();
         sqlx::query(
                     "INSERT INTO opendal_files \
-                     (id, addon_id, media_kind, path, name, title, imdb_id, season, episode, track_number, year, size, scanned_at) \
-                     VALUES (?, ?, 'subtitle', ?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?) \
+                     (id, addon_id, media_kind, path, name, title, imdb_id, season, episode, track_number, year, size, scanned_at, local_key) \
+                     VALUES (?, ?, 'subtitle', ?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?, ?) \
                      ON CONFLICT(id) DO UPDATE SET \
                        path = excluded.path, name = excluded.name, \
                        title = excluded.title, \
                        imdb_id = excluded.imdb_id, \
                        season = excluded.season, episode = excluded.episode, \
-                       year = excluded.year, scanned_at = excluded.scanned_at",
+                       year = excluded.year, scanned_at = excluded.scanned_at, \
+                       local_key = excluded.local_key",
                 )
                 .bind(sub_id)
                 .bind(addon.id)
@@ -2192,6 +2926,7 @@ async fn scan_addon(
                 .bind(episode)
                 .bind(year)
                 .bind(&now)
+                .bind(local_key.as_deref())
                 .execute(&ctx.db)
                 .await?;
 
@@ -2204,6 +2939,19 @@ async fn scan_addon(
     }
     let deleted = prune_stale_paths(ctx, addon.id, &seen_ids).await?;
     run_probe_jobs(ctx, addon, probe_jobs).await;
+    if local_mode != LocalMetadataMode::Off {
+        match local_meta::collect_art_garbage(
+            &ctx.db,
+            &ctx.config
+                .data_dir,
+        )
+        .await
+        {
+            Ok(0) => {}
+            Ok(n) => debug!(deleted = n, "opendal: removed unused artwork copies"),
+            Err(e) => warn!(error = %e, "opendal: failed to clean up artwork copies"),
+        }
+    }
 
     // Rows are only ever pruned or added (an upsert keeps the count), so
     // with nothing pruned an unchanged count means no file was added.
@@ -2254,6 +3002,8 @@ struct ProbeJob {
     input: remux_utils::Secret<String>,
     headers: Option<String>,
     version: String,
+    /// Also read the file's tags and cover art into `embedded_meta`.
+    embedded: bool,
 }
 
 struct WebdavProbeBase {
@@ -2300,13 +3050,15 @@ impl WebdavProbeBase {
                 .auth_header
                 .clone(),
             version,
+            embedded: false,
         }
     }
 }
 
 /// Probes the queued files a few at a time and stores each result on its
 /// `opendal_files` row. A failed probe is only logged: the row keeps no
-/// probe data and playback probes it on demand as before.
+/// probe data and playback probes it on demand as before. A job marked
+/// `embedded` also stores the file's tags and cover art as `embedded_meta`.
 async fn run_probe_jobs(ctx: &AppContext, addon: &Addon, jobs: Vec<ProbeJob>) {
     use futures::StreamExt;
     if jobs.is_empty() {
@@ -2319,20 +3071,60 @@ async fn run_probe_jobs(ctx: &AppContext, addon: &Addon, jobs: Vec<ProbeJob>) {
             .probe_timeout_secs
             .unwrap_or(20) as u64,
     );
+    let is_episode = addon
+        .preset
+        .config
+        .expose()["media_kind"]
+        .as_str()
+        == Some("episode");
+    let art_dir = local_meta::local_art_dir(
+        &ctx.config
+            .data_dir,
+    );
     let mut stored = 0usize;
     let mut results = futures::stream::iter(jobs)
         .map(|job| async move {
+            let embedded = job.embedded;
             let handle = tokio::task::spawn_blocking(move || {
-                crate::playback::probe::probe_media_with(
-                    job.input
-                        .expose(),
-                    job.headers
-                        .as_deref(),
-                    Some(probe_timeout),
-                )
+                let input = job
+                    .input
+                    .expose();
+                let headers = job
+                    .headers
+                    .as_deref();
+                let (info, segments, found) =
+                    crate::playback::probe::probe_media_embedded(
+                        input,
+                        headers,
+                        Some(probe_timeout),
+                    )?;
+                let cover = found
+                    .cover
+                    .as_ref()
+                    .filter(|_| embedded)
+                    .and_then(|cover| {
+                        crate::playback::probe::extract_cover(
+                            input,
+                            headers,
+                            cover.stream_index,
+                            Some(probe_timeout),
+                        )
+                        .inspect_err(
+                            |e| debug!(error = %e, "opendal: cover extraction failed"),
+                        )
+                        .ok()
+                        .map(|bytes| (cover.ext, bytes))
+                    });
+                anyhow::Ok((info, segments, found.tags, cover))
             });
-            let probed = match tokio::time::timeout(probe_timeout, handle).await {
-                Ok(Ok(Ok((mut info, segments)))) => {
+            // An embedded job may run ffmpeg after ffprobe, each under the timeout.
+            let budget = if embedded {
+                probe_timeout * 2
+            } else {
+                probe_timeout
+            };
+            let probed = match tokio::time::timeout(budget, handle).await {
+                Ok(Ok(Ok((mut info, segments, tags, cover)))) => {
                     if info
                         .video_stream()
                         .is_none()
@@ -2345,7 +3137,7 @@ async fn run_probe_jobs(ctx: &AppContext, addon: &Addon, jobs: Vec<ProbeJob>) {
                         if !segments.is_empty() {
                             info.segments = Some(segments);
                         }
-                        Some(info)
+                        Some((info, embedded.then_some((tags, cover))))
                     }
                 }
                 Ok(Ok(Err(e))) => {
@@ -2368,12 +3160,43 @@ async fn run_probe_jobs(ctx: &AppContext, addon: &Addon, jobs: Vec<ProbeJob>) {
         .next()
         .await
     {
-        let Some(info) = probed else { continue };
+        let Some((info, embedded)) = probed else {
+            continue;
+        };
+        let embedded_meta = match embedded {
+            Some((tags, cover)) => {
+                let mut meta = local_meta::embedded::from_tags(&tags, is_episode);
+                if let Some((ext, bytes)) = cover {
+                    match local_meta::store_art(
+                        &art_dir,
+                        &format!("cover.{ext}"),
+                        &bytes,
+                    )
+                    .await
+                    {
+                        Ok(path) => meta
+                            .images
+                            .push(local_meta::LocalImage {
+                                kind: db::ImageKind::Primary,
+                                path,
+                                source: Some(format!("embedded|{version}")),
+                            }),
+                        Err(e) => {
+                            warn!(error = %e, "opendal: failed to store cover art")
+                        }
+                    }
+                }
+                Some(sqlx::types::Json(meta))
+            }
+            None => None,
+        };
         match sqlx::query(
-            "UPDATE opendal_files SET probe_data = ?, probe_version = ? WHERE id = ?",
+            "UPDATE opendal_files SET probe_data = ?, probe_version = ?, \
+             embedded_meta = COALESCE(?, embedded_meta) WHERE id = ?",
         )
         .bind(sqlx::types::Json(&info))
         .bind(version)
+        .bind(embedded_meta)
         .bind(row_id)
         .execute(&ctx.db)
         .await
@@ -2742,6 +3565,168 @@ fn build_webdav_operator(cfg: &serde_json::Value) -> Result<opendal::Operator> {
     Ok(opendal::Operator::new(builder)?.finish())
 }
 
+/// The air date in a daily show's file name (`Show - 2026-10-11 - …`).
+fn air_date_in(stem: &str) -> Option<chrono::NaiveDate> {
+    static RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"(?:^|[^0-9])((?:19|20)[0-9]{2})[-._ ]([0-9]{2})[-._ ]([0-9]{2})(?:[^0-9]|$)")
+            .unwrap()
+    });
+    let caps = RE.captures(stem)?;
+    chrono::NaiveDate::from_ymd_opt(
+        caps[1]
+            .parse()
+            .ok()?,
+        caps[2]
+            .parse()
+            .ok()?,
+        caps[3]
+            .parse()
+            .ok()?,
+    )
+}
+
+/// How long fetched TMDB season listings are reused across scans.
+const AIR_DATE_CACHE_TTL: Duration = Duration::from_secs(6 * 3600);
+
+/// TMDB episode numbers by air date, for matched episodes whose file name
+/// carries a date. TVDB (which Sonarr names daily shows by) and TMDB often
+/// number such seasons differently, by year or by series number; the air
+/// date is what both agree on. Fetched once per series and season per scan.
+#[derive(Default)]
+struct AirDateMemo {
+    /// IMDb id → TMDB id and each season's first air date.
+    series:
+        std::collections::HashMap<String, Option<(i64, Vec<(i64, chrono::NaiveDate)>)>>,
+    /// (TMDB id, season) → its episodes' air dates and numbers.
+    seasons: std::collections::HashMap<(i64, i64), Vec<(chrono::NaiveDate, i64)>>,
+}
+
+impl AirDateMemo {
+    /// TMDB's season and episode for the one episode of `imdb` that aired on
+    /// `date`; `None` when TMDB has none, or several, that day.
+    async fn numbers(
+        &mut self,
+        client: &sdks::RestClient<sdks::BearerAuth>,
+        imdb: &str,
+        date: chrono::NaiveDate,
+    ) -> Option<(i64, i64)> {
+        use sdks::CachedEndpoint;
+
+        if !self
+            .series
+            .contains_key(imdb)
+        {
+            let found = Self::fetch_series(client, imdb).await;
+            self.series
+                .insert(imdb.to_string(), found);
+        }
+        let (tmdb_id, season_starts) = self
+            .series
+            .get(imdb)?
+            .clone()?;
+        // The latest season that started by `date`, and the one before it for
+        // a season whose first episode TMDB dates late.
+        let mut candidates: Vec<i64> = season_starts
+            .iter()
+            .filter(|(n, start)| *n > 0 && *start <= date)
+            .map(|(n, _)| *n)
+            .collect();
+        candidates.sort_unstable();
+        let mut hits = Vec::new();
+        for season in candidates
+            .into_iter()
+            .rev()
+            .take(2)
+        {
+            if !self
+                .seasons
+                .contains_key(&(tmdb_id, season))
+            {
+                let endpoint = sdks::tmdb::SeasonEndpoint {
+                    series_id: tmdb_id,
+                    season_number: season,
+                    language: None,
+                    append_to_response: None,
+                };
+                let episodes = match client
+                    .execute(endpoint.with_cache(AIR_DATE_CACHE_TTL))
+                    .await
+                {
+                    Ok(s) => s
+                        .episodes
+                        .iter()
+                        .flatten()
+                        .filter_map(|e| {
+                            e.air_date
+                                .map(|d| (d, e.episode_number))
+                        })
+                        .collect(),
+                    Err(e) => {
+                        debug!(tmdb_id, season, error = %e, "opendal: TMDB season lookup failed");
+                        Vec::new()
+                    }
+                };
+                self.seasons
+                    .insert((tmdb_id, season), episodes);
+            }
+            hits.extend(
+                self.seasons[&(tmdb_id, season)]
+                    .iter()
+                    .filter(|(d, _)| *d == date)
+                    .map(|(_, e)| (season, *e)),
+            );
+        }
+        match hits.as_slice() {
+            [one] => Some(*one),
+            _ => None,
+        }
+    }
+
+    async fn fetch_series(
+        client: &sdks::RestClient<sdks::BearerAuth>,
+        imdb: &str,
+    ) -> Option<(i64, Vec<(i64, chrono::NaiveDate)>)> {
+        use sdks::CachedEndpoint;
+
+        let tmdb_id = MediaResolveService::find_tmdb_id_by(
+            imdb.to_string(),
+            "imdb_id",
+            true,
+            client,
+        )
+        .await
+        .ok()
+        .flatten()?;
+        let series = client
+            .execute(
+                sdks::tmdb::SeriesEndpoint {
+                    id: tmdb_id,
+                    language: None,
+                    include_image_language: None,
+                    include_video_language: None,
+                    append_to_response: Vec::new(),
+                }
+                .with_cache(AIR_DATE_CACHE_TTL),
+            )
+            .await
+            .inspect_err(
+                |e| debug!(tmdb_id, error = %e, "opendal: TMDB series lookup failed"),
+            )
+            .ok()?;
+        Some((
+            tmdb_id,
+            series
+                .seasons
+                .iter()
+                .filter_map(|s| {
+                    s.air_date
+                        .map(|d| (s.season_number, d))
+                })
+                .collect(),
+        ))
+    }
+}
+
 /// What this scan already learned about a path's tmdb/tvdb id, per kind. A
 /// show's folder id sits on every file under it, so without this a miss (say
 /// a series id sent to the movie endpoint) is asked again for every file.
@@ -2776,6 +3761,1021 @@ async fn resolve_path_ids(
     memo.0
         .insert(key, resolved.clone());
     resolved
+}
+
+/// What a previous scan stored for a path.
+#[derive(sqlx::FromRow, Default)]
+struct StoredMatch {
+    imdb_id: Option<String>,
+    local_key: Option<String>,
+    match_attempted_at: Option<chrono::NaiveDateTime>,
+}
+
+async fn fetch_stored_match(
+    ctx: &AppContext,
+    addon_id: Uuid,
+    path: &str,
+) -> Result<StoredMatch> {
+    Ok(sqlx::query_as(
+        "SELECT imdb_id, local_key, match_attempted_at FROM opendal_files \
+         WHERE addon_id = ? AND path = ?",
+    )
+    .bind(addon_id)
+    .bind(path)
+    .fetch_optional(&ctx.db)
+    .await?
+    .unwrap_or_default())
+}
+
+/// How long a file indexed under a local identity waits before its next TMDB
+/// lookup.
+fn unmatched_retry_after() -> chrono::Duration {
+    chrono::Duration::days(7)
+}
+
+struct FileMatch {
+    imdb_id: Option<String>,
+    /// When the last lookup that found nothing ran; `None` once matched.
+    attempted_at: Option<chrono::NaiveDateTime>,
+}
+
+/// IMDb id of a scanned file: the one stored for its path, else its
+/// Jellyfin-style path ids, else a TMDB title search. A file already indexed
+/// under a local identity is not looked up again until
+/// `unmatched_retry_after` has passed.
+#[allow(clippy::too_many_arguments)]
+async fn match_file(
+    ctx: &AppContext,
+    addon_id: Uuid,
+    lookup_path: &str,
+    path_ids: &db::ExternalIds,
+    title: &str,
+    search_year: Option<i64>,
+    is_tv: bool,
+    tmdb: &Option<sdks::RestClient<sdks::BearerAuth>>,
+    memo: &mut PathIdMemo,
+) -> Result<FileMatch> {
+    let stored = fetch_stored_match(ctx, addon_id, lookup_path).await?;
+    if stored
+        .imdb_id
+        .is_some()
+    {
+        return Ok(FileMatch {
+            imdb_id: stored.imdb_id,
+            attempted_at: None,
+        });
+    }
+    let now = Utc::now().naive_utc();
+    if let Some(at) = stored
+        .match_attempted_at
+        .filter(|at| {
+            stored
+                .local_key
+                .is_some()
+                && now - *at < unmatched_retry_after()
+        })
+    {
+        return Ok(FileMatch {
+            imdb_id: None,
+            attempted_at: Some(at),
+        });
+    }
+    let imdb_id = match tmdb {
+        Some(client) if !path_ids.is_empty() => {
+            resolve_path_ids(memo, path_ids, is_tv, client).await
+        }
+        None if !path_ids.is_empty() => path_ids
+            .imdb
+            .clone()
+            .map(Into::into),
+        Some(client) => MediaResolveService::resolve_imdb_from_search(
+            client,
+            title,
+            search_year,
+            is_tv,
+        )
+        .await
+        .map(Into::into),
+        None => None,
+    };
+    Ok(FileMatch {
+        attempted_at: imdb_id
+            .is_none()
+            .then_some(now),
+        imdb_id,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Sidecar metadata for files indexed under a local identity
+// ---------------------------------------------------------------------------
+
+/// Largest sidecar file that is read.
+const MAX_SIDECAR_BYTES: usize = 1 << 20;
+
+/// Largest artwork file that is copied.
+const MAX_ART_BYTES: usize = 32 << 20;
+
+/// NFO and `.plexmatch` files, and pictures that may be artwork.
+fn is_sidecar_name(name: &str, ext: &str) -> bool {
+    ext == "nfo"
+        || name.eq_ignore_ascii_case(".plexmatch")
+        || local_meta::artwork::is_image_ext(ext)
+}
+
+/// A sidecar file the walk passed.
+struct SidecarEntry {
+    rel: String,
+    /// Size and modified time as listed; `None` when the lister reports
+    /// neither (local scans).
+    listed: Option<(u64, Option<chrono::DateTime<Utc>>)>,
+}
+
+/// Sidecar files a scan walked past, by operator-relative path. Lookups ignore
+/// case, as Kodi, Jellyfin and Plex do.
+#[derive(Default)]
+struct SidecarIndex(std::collections::HashMap<String, SidecarEntry>);
+
+impl SidecarIndex {
+    fn insert(&mut self, rel: &str, meta: &opendal::Metadata) {
+        let rel = rel.trim_matches('/');
+        let listed = (meta.content_length() > 0
+            || meta
+                .last_modified()
+                .is_some())
+        .then(|| (meta.content_length(), meta.last_modified()));
+        self.0
+            .insert(
+                rel.to_lowercase(),
+                SidecarEntry {
+                    rel: rel.to_string(),
+                    listed,
+                },
+            );
+    }
+
+    fn entry(&self, dir: &str, name: &str) -> Option<&SidecarEntry> {
+        self.0
+            .get(&join_rel(dir, name).to_lowercase())
+    }
+
+    fn find(&self, dir: &str, name: &str) -> Option<&str> {
+        self.entry(dir, name)
+            .map(|e| {
+                e.rel
+                    .as_str()
+            })
+    }
+
+    /// The picture named `{base}.{ext}` in `dir`, trying each image extension.
+    fn find_image(&self, dir: &str, base: &str) -> Option<&SidecarEntry> {
+        local_meta::artwork::IMAGE_EXTENSIONS
+            .iter()
+            .find_map(|ext| self.entry(dir, &format!("{base}.{ext}")))
+    }
+}
+
+fn join_rel(dir: &str, name: &str) -> String {
+    if dir.is_empty() {
+        name.to_string()
+    } else {
+        format!("{dir}/{name}")
+    }
+}
+
+/// Operator-relative path of the series folder of an episode at `rel_path`:
+/// the first folder below the scanned directory. `None` for a file directly in
+/// that directory.
+fn series_dir_of(rel_path: &str, scan_dir: &str) -> Option<String> {
+    let below = scan_components(rel_path, scan_dir).len();
+    let all: Vec<&str> = rel_path
+        .split('/')
+        .filter(|c| !c.is_empty())
+        .collect();
+    (below >= 2).then(|| all[..=all.len() - below].join("/"))
+}
+
+/// A movie or episode file this scan indexed under a local identity.
+struct LocalRow {
+    id: Uuid,
+    /// Operator-relative path of the file.
+    rel: String,
+    series_dir: Option<String>,
+    /// `None` for a file with a match.
+    local_key: Option<String>,
+    /// The local identity a file matched by a title search takes when its
+    /// NFO says it is not on a provider.
+    demote_key: Option<String>,
+    season: Option<i64>,
+    episode: Option<i64>,
+    /// This scan looked the file up on TMDB (it was not throttled).
+    searched: bool,
+}
+
+/// Reads and parses sidecars, and copies artwork into the local-art store,
+/// each file once per scan.
+struct SidecarReader<'a> {
+    operator: &'a opendal::Operator,
+    index: &'a SidecarIndex,
+    format: SidecarFormat,
+    art_dir: std::path::PathBuf,
+    /// Store paths of the copies earlier scans made, by their `source`.
+    previous_art: std::collections::HashMap<String, String>,
+    nfo: std::collections::HashMap<String, Arc<Vec<local_meta::nfo::Nfo>>>,
+    plexmatch: std::collections::HashMap<String, Arc<local_meta::plexmatch::PlexMatch>>,
+    /// Copies made this scan, by the image's operator-relative path.
+    art: std::collections::HashMap<String, Option<(String, String)>>,
+}
+
+impl SidecarReader<'_> {
+    async fn read_limited(&self, rel: &str, limit: usize) -> Option<Vec<u8>> {
+        match self
+            .operator
+            .read(rel)
+            .await
+        {
+            Ok(buf) if buf.len() <= limit => Some(buf.to_vec()),
+            Ok(_) => {
+                debug!(path = rel, "opendal: sidecar too large, ignoring");
+                None
+            }
+            Err(e) => {
+                warn!(path = rel, error = %e, "opendal: failed to read sidecar");
+                None
+            }
+        }
+    }
+
+    async fn read(&self, rel: &str) -> Option<Vec<u8>> {
+        self.read_limited(rel, MAX_SIDECAR_BYTES)
+            .await
+    }
+
+    /// Store path and source of the copy of the image at `entry`, copying it
+    /// when it is new or changed.
+    async fn copy_art(&self, entry: &SidecarEntry) -> Option<(String, String)> {
+        let (len, modified) = match entry.listed {
+            Some(listed) => listed,
+            None => {
+                let meta = self
+                    .operator
+                    .stat(&entry.rel)
+                    .await
+                    .ok()?;
+                (meta.content_length(), meta.last_modified())
+            }
+        };
+        let source = format!(
+            "{}|{len}|{}",
+            entry.rel,
+            modified.map_or(0, |m| m.timestamp())
+        );
+        if let Some(path) = self
+            .previous_art
+            .get(&source)
+            .filter(|path| std::path::Path::new(path).exists())
+        {
+            return Some((path.clone(), source));
+        }
+        let bytes = self
+            .read_limited(&entry.rel, MAX_ART_BYTES)
+            .await?;
+        let path = local_meta::store_art(&self.art_dir, &entry.rel, &bytes)
+            .await
+            .inspect_err(|e| warn!(path = entry.rel, error = %e, "opendal: failed to copy artwork"))
+            .ok()?;
+        Some((path, source))
+    }
+
+    /// The artwork of `level`: the first local file found per image kind,
+    /// then the NFO's remote links for kinds still missing.
+    async fn artwork(
+        &mut self,
+        level: local_meta::artwork::ArtLevel,
+        stem: &str,
+        dirs: local_meta::artwork::ArtDirs<'_>,
+        links: impl Iterator<Item = &local_meta::nfo::NfoArt>,
+    ) -> Vec<local_meta::LocalImage> {
+        let mut images: Vec<local_meta::LocalImage> = Vec::new();
+        for candidate in local_meta::artwork::candidates(self.format, level, stem, dirs)
+        {
+            if images
+                .iter()
+                .any(|i| i.kind == candidate.kind)
+            {
+                continue;
+            }
+            let Some(entry) = self
+                .index
+                .find_image(&candidate.dir, &candidate.base)
+            else {
+                continue;
+            };
+            let copied = match self
+                .art
+                .get(&entry.rel)
+            {
+                Some(copied) => copied.clone(),
+                None => {
+                    let copied = self
+                        .copy_art(entry)
+                        .await;
+                    self.art
+                        .insert(
+                            entry
+                                .rel
+                                .clone(),
+                            copied.clone(),
+                        );
+                    copied
+                }
+            };
+            if let Some((path, source)) = copied {
+                images.push(local_meta::LocalImage {
+                    kind: candidate.kind,
+                    path,
+                    source: Some(source),
+                });
+            }
+        }
+        for link in links {
+            if !images
+                .iter()
+                .any(|i| i.kind == link.kind)
+            {
+                images.push(local_meta::LocalImage {
+                    kind: link.kind,
+                    path: link
+                        .url
+                        .clone(),
+                    source: None,
+                });
+            }
+        }
+        images
+    }
+
+    async fn nfo(
+        &mut self,
+        dir: &str,
+        name: &str,
+    ) -> Option<Arc<Vec<local_meta::nfo::Nfo>>> {
+        let rel = self
+            .index
+            .find(dir, name)?
+            .to_string();
+        if let Some(docs) = self
+            .nfo
+            .get(&rel)
+        {
+            return Some(docs.clone());
+        }
+        let docs = Arc::new(
+            self.read(&rel)
+                .await
+                .map(|bytes| local_meta::nfo::parse(&bytes))
+                .unwrap_or_default(),
+        );
+        self.nfo
+            .insert(rel, docs.clone());
+        Some(docs)
+    }
+
+    async fn plexmatch(
+        &mut self,
+        dir: &str,
+    ) -> Option<Arc<local_meta::plexmatch::PlexMatch>> {
+        let rel = self
+            .index
+            .find(dir, ".plexmatch")?
+            .to_string();
+        if let Some(pm) = self
+            .plexmatch
+            .get(&rel)
+        {
+            return Some(pm.clone());
+        }
+        let pm = Arc::new(
+            self.read(&rel)
+                .await
+                .map(|bytes| local_meta::plexmatch::parse(&bytes))
+                .unwrap_or_default(),
+        );
+        self.plexmatch
+            .insert(rel, pm.clone());
+        Some(pm)
+    }
+}
+
+/// What the sidecars say about one file: its metadata, the ids of its movie
+/// or series, and its episode numbers.
+struct SidecarFindings {
+    meta: LocalMeta,
+    ids: local_meta::SidecarIds,
+    season: Option<i64>,
+    episode: Option<i64>,
+}
+
+async fn movie_sidecars(
+    reader: &mut SidecarReader<'_>,
+    format: SidecarFormat,
+    row: &LocalRow,
+) -> SidecarFindings {
+    let dir = &*parent_dir(&row.rel);
+    let stem = stem_without_ext(
+        row.rel
+            .rsplit('/')
+            .next()
+            .unwrap_or_default(),
+    );
+    let mut meta = LocalMeta::default();
+    let mut links = Vec::new();
+    if format.reads_nfo() {
+        for name in [format!("{stem}.nfo"), "movie.nfo".to_string()] {
+            if let Some(docs) = reader
+                .nfo(dir, &name)
+                .await
+            {
+                if let Some(doc) =
+                    local_meta::nfo::first_of(&docs, local_meta::nfo::NfoKind::Movie)
+                {
+                    meta = doc
+                        .meta
+                        .clone();
+                    links = doc
+                        .art
+                        .clone();
+                    break;
+                }
+            }
+        }
+    }
+    meta.images = reader
+        .artwork(
+            local_meta::artwork::ArtLevel::Movie,
+            &stem,
+            local_meta::artwork::ArtDirs {
+                file_dir: dir,
+                series_dir: None,
+                season_dir: None,
+            },
+            links.iter(),
+        )
+        .await;
+    SidecarFindings {
+        ids: meta
+            .ids
+            .clone(),
+        meta,
+        season: None,
+        episode: None,
+    }
+}
+
+async fn episode_sidecars(
+    reader: &mut SidecarReader<'_>,
+    format: SidecarFormat,
+    row: &LocalRow,
+) -> SidecarFindings {
+    use local_meta::nfo::{self, NfoKind};
+
+    let dir = &*parent_dir(&row.rel);
+    let file_name = row
+        .rel
+        .rsplit('/')
+        .next()
+        .unwrap_or_default();
+    let stem = stem_without_ext(file_name);
+    // A season folder below the series folder, as opposed to an episode lying
+    // directly in the series folder.
+    let season_dir = row
+        .series_dir
+        .as_deref()
+        .filter(|series| *series != dir)
+        .map(|_| dir);
+
+    let mut series = LocalMeta::default();
+    let mut episode = LocalMeta::default();
+    let mut season_title = None;
+    let mut season = None;
+    let mut number = None;
+    let mut show_links: Vec<nfo::NfoArt> = Vec::new();
+    let mut episode_links: Vec<nfo::NfoArt> = Vec::new();
+
+    if format.reads_nfo() {
+        let mut named_seasons = Default::default();
+        if let Some(series_dir) = row
+            .series_dir
+            .as_deref()
+        {
+            if let Some(docs) = reader
+                .nfo(series_dir, "tvshow.nfo")
+                .await
+            {
+                if let Some(show) = nfo::first_of(&docs, NfoKind::TvShow) {
+                    series = show
+                        .meta
+                        .clone();
+                    named_seasons = show
+                        .named_seasons
+                        .clone();
+                    show_links = show
+                        .art
+                        .clone();
+                }
+            }
+        }
+        if let Some(docs) = reader
+            .nfo(dir, &format!("{stem}.nfo"))
+            .await
+        {
+            if let Some(ep) = nfo::episode(&docs) {
+                if series
+                    .title
+                    .is_none()
+                {
+                    series.title = ep
+                        .show_title
+                        .clone();
+                }
+                season = ep.season;
+                number = ep.episode;
+                episode_links = ep
+                    .art
+                    .clone();
+                episode = LocalMeta {
+                    // Ids in an episode NFO are the episode's, not the series'.
+                    ids: Default::default(),
+                    ..ep.meta
+                };
+            }
+        }
+        if format == SidecarFormat::Jellyfin {
+            if let Some(season_dir) = season_dir {
+                if let Some(docs) = reader
+                    .nfo(season_dir, "season.nfo")
+                    .await
+                {
+                    if let Some(doc) = nfo::first_of(&docs, NfoKind::Season) {
+                        season = season.or(doc.season);
+                        season_title = doc
+                            .meta
+                            .title
+                            .clone();
+                    }
+                }
+            }
+        }
+        if season_title.is_none() {
+            season_title = season
+                .or(row.season)
+                .and_then(|s| named_seasons.remove(&s));
+        }
+    }
+
+    if format == SidecarFormat::Plex {
+        let series_pm = match row
+            .series_dir
+            .as_deref()
+        {
+            Some(series_dir) => {
+                reader
+                    .plexmatch(series_dir)
+                    .await
+            }
+            None => None,
+        };
+        let season_pm = match season_dir {
+            Some(season_dir) => {
+                reader
+                    .plexmatch(season_dir)
+                    .await
+            }
+            None => None,
+        };
+        let folder_season = season_pm
+            .as_ref()
+            .and_then(|pm| pm.season);
+        let hint = season_pm
+            .as_ref()
+            .and_then(|pm| pm.episode_for(file_name))
+            .or_else(|| {
+                let series_dir = row
+                    .series_dir
+                    .as_deref()?;
+                let below = row
+                    .rel
+                    .strip_prefix(series_dir)?;
+                series_pm
+                    .as_ref()?
+                    .episode_for(below)
+            });
+        season = hint
+            .and_then(|h| h.season)
+            .or(folder_season);
+        number = hint.map(|h| h.episode);
+        if let Some(pm) = &series_pm {
+            series.title = pm
+                .title
+                .clone();
+            series.ids = pm
+                .ids
+                .clone();
+        }
+    }
+
+    use local_meta::artwork::{ArtDirs, ArtLevel};
+    let dirs = ArtDirs {
+        file_dir: dir,
+        series_dir: row
+            .series_dir
+            .as_deref(),
+        season_dir,
+    };
+    series.images = reader
+        .artwork(
+            ArtLevel::Series,
+            &stem,
+            dirs,
+            show_links
+                .iter()
+                .filter(|l| {
+                    l.season
+                        .is_none()
+                }),
+        )
+        .await;
+    let season_images = match season.or(row.season) {
+        Some(n) => {
+            reader
+                .artwork(
+                    ArtLevel::Season(n),
+                    &stem,
+                    dirs,
+                    show_links
+                        .iter()
+                        .filter(|l| l.season == Some(n)),
+                )
+                .await
+        }
+        None => Vec::new(),
+    };
+    episode.images = reader
+        .artwork(ArtLevel::Episode, &stem, dirs, episode_links.iter())
+        .await;
+
+    let ids = std::mem::take(&mut series.ids);
+    let meta = LocalMeta {
+        season_title,
+        season_images,
+        series: (!series.is_empty()).then(|| Box::new(series)),
+        ..episode
+    };
+    SidecarFindings {
+        meta,
+        ids,
+        season,
+        episode: number,
+    }
+}
+
+/// Whether a matched file's NFO (or its series' `tvshow.nfo`) says the item
+/// is not on a provider, so the title search that matched it was wrong.
+async fn is_off_provider(
+    reader: &mut SidecarReader<'_>,
+    row: &LocalRow,
+    is_tv: bool,
+) -> bool {
+    use local_meta::nfo::{self, NfoKind};
+
+    let dir = &*parent_dir(&row.rel);
+    let stem = stem_without_ext(
+        row.rel
+            .rsplit('/')
+            .next()
+            .unwrap_or_default(),
+    );
+    let own = reader
+        .nfo(dir, &format!("{stem}.nfo"))
+        .await;
+    if is_tv {
+        if own
+            .as_deref()
+            .and_then(|docs| nfo::episode(docs))
+            .is_some_and(|ep| ep.is_off_provider())
+        {
+            return true;
+        }
+        let Some(series_dir) = row
+            .series_dir
+            .as_deref()
+        else {
+            return false;
+        };
+        reader
+            .nfo(series_dir, "tvshow.nfo")
+            .await
+            .is_some_and(|docs| {
+                nfo::first_of(&docs, NfoKind::TvShow)
+                    .is_some_and(nfo::Nfo::is_off_provider)
+            })
+    } else {
+        let docs = match own {
+            Some(docs) => Some(docs),
+            None => {
+                reader
+                    .nfo(dir, "movie.nfo")
+                    .await
+            }
+        };
+        docs.is_some_and(|docs| {
+            nfo::first_of(&docs, NfoKind::Movie).is_some_and(nfo::Nfo::is_off_provider)
+        })
+    }
+}
+
+/// Moves a file a title search matched wrongly, and its subtitles, to its
+/// local identity `key`. Its next lookup waits the usual retry interval.
+async fn demote(ctx: &AppContext, row_id: Uuid, key: &str, is_tv: bool) -> Result<()> {
+    let Some((path, imdb, season, episode)): Option<(
+        String,
+        Option<String>,
+        Option<i64>,
+        Option<i64>,
+    )> = sqlx::query_as(
+        "SELECT path, imdb_id, season, episode FROM opendal_files WHERE id = ?",
+    )
+    .bind(row_id)
+    .fetch_optional(&ctx.db)
+    .await?
+    else {
+        return Ok(());
+    };
+    info!(
+        path,
+        imdb,
+        key,
+        "opendal: NFO says the file is not on a provider, using its local identity"
+    );
+    let now = Utc::now().naive_utc();
+    sqlx::query(
+        "UPDATE opendal_files SET imdb_id = NULL, local_key = ?, match_attempted_at = ? \
+         WHERE id = ?",
+    )
+    .bind(key)
+    .bind(now)
+    .bind(row_id)
+    .execute(&ctx.db)
+    .await?;
+    let Some(imdb) = imdb else {
+        return Ok(());
+    };
+    // A movie's subtitles share its path stem, an episode's its numbers.
+    let stem = path
+        .rsplit_once('.')
+        .map_or(path.as_str(), |(stem, _)| stem);
+    sqlx::query(
+        "UPDATE opendal_files SET imdb_id = NULL, local_key = ?, match_attempted_at = ? \
+         WHERE media_kind = 'subtitle' AND imdb_id = ? \
+           AND addon_id = (SELECT addon_id FROM opendal_files WHERE id = ?) \
+           AND CASE WHEN ? THEN season IS ? AND episode IS ? \
+                    ELSE substr(path, 1, length(?) + 1) = ? || '.' END",
+    )
+    .bind(key)
+    .bind(now)
+    .bind(&imdb)
+    .bind(row_id)
+    .bind(is_tv)
+    .bind(season)
+    .bind(episode)
+    .bind(stem)
+    .bind(stem)
+    .execute(&ctx.db)
+    .await?;
+    Ok(())
+}
+
+/// Applies the sidecars of the files this scan indexed under a local identity:
+/// stores their metadata, numbers episodes the file name couldn't, and moves a
+/// movie or series whose sidecars name a resolvable id to that IMDb id. In
+/// `prefer` mode the rows also include matched files, whose metadata is
+/// stored but whose ids and numbers are kept.
+/// Returns the episode rows that still have no season and episode number.
+#[allow(clippy::too_many_arguments)]
+async fn apply_sidecars(
+    ctx: &AppContext,
+    tmdb: &Option<sdks::RestClient<sdks::BearerAuth>>,
+    addon_id: Uuid,
+    is_tv: bool,
+    prefer: bool,
+    format: SidecarFormat,
+    operator: &opendal::Operator,
+    index: &SidecarIndex,
+    rows: Vec<LocalRow>,
+    memo: &mut PathIdMemo,
+) -> Result<Vec<Uuid>> {
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    // What the previous scan read: ids that are new since then are looked up
+    // even while the row's TMDB lookup is throttled, and unchanged artwork is
+    // not copied again.
+    let stored: Vec<(Uuid, sqlx::types::Json<LocalMeta>)> = sqlx::query_as(
+        "SELECT id, local_meta FROM opendal_files \
+         WHERE addon_id = ? AND local_meta IS NOT NULL",
+    )
+    .bind(addon_id)
+    .fetch_all(&ctx.db)
+    .await?;
+    let mut previous_art: std::collections::HashMap<String, String> =
+        Default::default();
+    let mut stored_ids: std::collections::HashMap<Uuid, local_meta::SidecarIds> =
+        Default::default();
+    for (id, meta) in stored {
+        let meta = meta.0;
+        for image in meta.all_images() {
+            if let Some(source) = &image.source {
+                previous_art.insert(
+                    source.clone(),
+                    image
+                        .path
+                        .clone(),
+                );
+            }
+        }
+        let ids = match meta.series {
+            Some(series) => series.ids,
+            None => meta.ids,
+        };
+        stored_ids.insert(id, ids);
+    }
+
+    let mut reader = SidecarReader {
+        operator,
+        index,
+        format,
+        art_dir: local_meta::local_art_dir(
+            &ctx.config
+                .data_dir,
+        ),
+        previous_art,
+        nfo: Default::default(),
+        plexmatch: Default::default(),
+        art: Default::default(),
+    };
+    let mut resolved: std::collections::HashMap<String, Option<String>> =
+        Default::default();
+    let mut unnumbered = Vec::new();
+
+    for row in &rows {
+        let demoted = match (&row.local_key, &row.demote_key) {
+            (None, Some(key)) if is_off_provider(&mut reader, row, is_tv).await => {
+                demote(ctx, row.id, key, is_tv).await?;
+                Some(key.clone())
+            }
+            _ => None,
+        };
+        if row
+            .local_key
+            .is_none()
+            && demoted.is_none()
+            && !prefer
+        {
+            continue;
+        }
+        let mut found = if is_tv {
+            episode_sidecars(&mut reader, format, row).await
+        } else {
+            movie_sidecars(&mut reader, format, row).await
+        };
+
+        let Some(local_key) = row
+            .local_key
+            .as_ref()
+            .or(demoted.as_ref())
+        else {
+            // A matched file keeps its ids, numbers and title.
+            let meta = (!found
+                .meta
+                .is_empty())
+            .then(|| sqlx::types::Json(&found.meta));
+            sqlx::query("UPDATE opendal_files SET local_meta = ? WHERE id = ?")
+                .bind(meta)
+                .bind(row.id)
+                .execute(&ctx.db)
+                .await?;
+            continue;
+        };
+        if !found
+            .ids
+            .is_empty()
+            && !resolved.contains_key(local_key)
+            && (row.searched
+                || stored_ids
+                    .get(&row.id)
+                    .is_none_or(|stored| *stored != found.ids))
+        {
+            let path_ids = found
+                .ids
+                .to_external_ids();
+            let imdb = match tmdb {
+                Some(client) => resolve_path_ids(memo, &path_ids, is_tv, client).await,
+                None => path_ids
+                    .imdb
+                    .map(Into::into),
+            };
+            resolved.insert(local_key.clone(), imdb);
+        }
+        let matched = resolved
+            .get(local_key)
+            .is_some_and(Option::is_some);
+
+        let season = found
+            .season
+            .or(row.season);
+        let episode = found
+            .episode
+            .or(row.episode);
+        if is_tv && (season.is_none() || episode.is_none()) {
+            unnumbered.push(row.id);
+            continue;
+        }
+        let title = if is_tv {
+            found
+                .meta
+                .series
+                .as_ref()
+                .and_then(|s| {
+                    s.title
+                        .clone()
+                })
+        } else {
+            found
+                .meta
+                .title
+                .clone()
+        };
+        // Stored with the ids, so the next scan can tell when they change.
+        if let Some(series) = found
+            .meta
+            .series
+            .as_mut()
+        {
+            series.ids = found
+                .ids
+                .clone();
+        } else if is_tv
+            && !found
+                .ids
+                .is_empty()
+        {
+            found
+                .meta
+                .series = Some(Box::new(LocalMeta {
+                ids: found
+                    .ids
+                    .clone(),
+                ..Default::default()
+            }));
+        }
+        let meta = ((prefer || !matched)
+            && !found
+                .meta
+                .is_empty())
+        .then(|| sqlx::types::Json(&found.meta));
+        sqlx::query(
+            "UPDATE opendal_files SET local_meta = ?, season = ?, episode = ?, \
+             title = COALESCE(?, title) WHERE id = ?",
+        )
+        .bind(meta)
+        .bind(season)
+        .bind(episode)
+        .bind(title)
+        .bind(row.id)
+        .execute(&ctx.db)
+        .await?;
+    }
+
+    for (local_key, imdb) in resolved {
+        let Some(imdb) = imdb else {
+            continue;
+        };
+        info!(local_key, imdb, "opendal: sidecar id matched a local item");
+        // Also moves the item's subtitles, which carry the same key.
+        sqlx::query(
+            "UPDATE opendal_files SET imdb_id = ?, local_key = NULL, \
+             match_attempted_at = NULL, local_meta = CASE WHEN ? THEN local_meta END \
+             WHERE addon_id = ? AND local_key = ?",
+        )
+        .bind(&imdb)
+        .bind(prefer)
+        .bind(addon_id)
+        .bind(&local_key)
+        .execute(&ctx.db)
+        .await?;
+    }
+
+    Ok(unnumbered)
 }
 
 async fn fetch_existing_imdb(
@@ -2884,6 +4884,8 @@ mod tests {
             root: String::new(),
             backend: backend.to_string(),
             media_kind: OpendalKind::Movie,
+            local_mode: LocalMetadataMode::Off,
+            embedded: false,
         };
         let url = "https://user:pass@host/strm/e/token";
         for backend in ["webdav", "local"] {
@@ -3097,6 +5099,8 @@ mod tests {
             root: base,
             backend: "webdav".to_string(),
             media_kind: OpendalKind::Movie,
+            local_mode: LocalMetadataMode::Off,
+            embedded: false,
         };
         let descriptor = crate::stream::StreamDescriptor::Opendal {
             addon_id: addon.addon_id,
@@ -3309,6 +5313,9 @@ mod tests {
             torrent_http_port: None,
             disable_dht: true,
             tmdb_base_url: tmdb.base_url(),
+            // Artwork copies go here, not into the real data directory.
+            data_dir: std::env::temp_dir()
+                .join(format!("remux-opendal-test-{}", Uuid::new_v4())),
             ..Default::default()
         })
         .await
@@ -3328,6 +5335,16 @@ mod tests {
         dir: &std::path::Path,
         media_kind: &str,
     ) -> (OpendalAddon, Addon) {
+        make_local_addon_with(ctx, dir, media_kind, serde_json::json!({})).await
+    }
+
+    /// `make_local_addon` with `extra` merged into the addon config.
+    async fn make_local_addon_with(
+        ctx: &AppContext,
+        dir: &std::path::Path,
+        media_kind: &str,
+        extra: serde_json::Value,
+    ) -> (OpendalAddon, Addon) {
         let addon_id = Uuid::new_v4();
         let root = dir
             .to_str()
@@ -3335,16 +5352,19 @@ mod tests {
             .to_string();
         let now = Utc::now().naive_utc();
 
+        let mut config = serde_json::json!({
+            "media_kind": media_kind,
+            "paths": [root],
+        });
+        if let (Some(cfg), Some(extra)) = (config.as_object_mut(), extra.as_object()) {
+            cfg.extend(extra.clone());
+        }
         let db_addon = Addon {
             id: addon_id,
             name: "test-local".to_string(),
             preset: AddonPresetRef {
                 kind: "opendal-local".to_string(),
-                config: serde_json::json!({
-                    "media_kind": media_kind,
-                    "paths": [root],
-                })
-                .into(),
+                config: config.into(),
             },
             resources: vec![ResourceType::Stream, ResourceType::Catalog],
             types: None,
@@ -3376,6 +5396,32 @@ mod tests {
             media_kind: media_kind
                 .parse()
                 .unwrap(),
+            local_mode: LocalMetadataMode::for_addon(
+                true,
+                media_kind
+                    .parse()
+                    .unwrap(),
+                db_addon
+                    .preset
+                    .config
+                    .expose(),
+            ),
+            embedded: embedded_metadata_for(
+                LocalMetadataMode::for_addon(
+                    true,
+                    media_kind
+                        .parse()
+                        .unwrap(),
+                    db_addon
+                        .preset
+                        .config
+                        .expose(),
+                ),
+                db_addon
+                    .preset
+                    .config
+                    .expose(),
+            ),
         };
 
         (addon_kind, db_addon)
@@ -5085,6 +7131,55 @@ mod tests {
                 f.rel_path, f.expected_imdb, f.expected_season, f.expected_episode
             );
         }
+    }
+
+    #[tokio::test]
+    async fn plex_brace_ids_in_paths_resolve() {
+        let dir = tempfile::tempdir().unwrap();
+        write_files(
+            dir.path(),
+            &[
+                ("Bleach {tvdb-74796}/Season 01/Bleach - S01E01.mkv", b"fake"),
+                (
+                    "Bleach {tvdb-74796}/Season 01/S01E02 - The Shinigami.mkv",
+                    b"fake",
+                ),
+            ],
+        );
+        let tmdb = httpmock::MockServer::start();
+        tmdb.mock(|when, then| {
+            when.path("/find/74796")
+                .query_param("external_source", "tvdb_id");
+            then.status(200)
+                .json_body(serde_json::json!({
+                    "tv_results": [{"id": 30984, "name": "Bleach"}],
+                    "movie_results": []
+                }));
+        });
+        register_all_shows(&tmdb);
+        let (ctx, _guard) = test_server_with_tmdb(&tmdb).await;
+        let (addon, db_addon) = make_local_addon(&ctx, dir.path(), "episode").await;
+        addon
+            .refresh_index(&ctx, &db_addon, noop_progress())
+            .await
+            .unwrap();
+
+        let rows: Vec<(Option<String>, Option<String>, Option<i64>)> = sqlx::query_as(
+            "SELECT imdb_id, title, episode FROM opendal_files \
+             WHERE addon_id = ? ORDER BY episode",
+        )
+        .bind(db_addon.id)
+        .fetch_all(&ctx.db)
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                (Some("tt0434665".into()), Some("Bleach".into()), Some(1)),
+                (Some("tt0434665".into()), Some("Bleach".into()), Some(2)),
+            ],
+            "the id tag is neither missed nor kept in the series title"
+        );
     }
 
     // A show's tmdb id sits on every file in its folder. Under a movie addon it
@@ -6937,5 +9032,1626 @@ mod tests {
         assert_eq!(index.unchanged_rows("Movies/A/", old), Some(vec![a_id]));
         assert_eq!(index.unchanged_rows("Movies/C/", old), None);
         assert_eq!(index.unchanged_rows("Movies/A/", None), None);
+    }
+
+    // -----------------------------------------------------------------------
+    // Unmatched files under a local identity (`local_metadata`)
+    // -----------------------------------------------------------------------
+
+    /// A TMDB mock whose searches find nothing.
+    fn tmdb_finding_nothing() -> httpmock::MockServer {
+        let tmdb = httpmock::MockServer::start();
+        tmdb.mock(|when, then| {
+            when.path_contains("/search/");
+            then.status(200)
+                .json_body(serde_json::json!({
+                    "page": 1,
+                    "results": [],
+                    "total_pages": 0,
+                    "total_results": 0
+                }));
+        });
+        tmdb
+    }
+
+    fn fallback_cfg() -> serde_json::Value {
+        serde_json::json!({ "local_metadata": "fallback" })
+    }
+
+    async fn file_count(ctx: &AppContext, addon_id: Uuid) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM opendal_files WHERE addon_id = ?")
+            .bind(addon_id)
+            .fetch_one(&ctx.db)
+            .await
+            .unwrap()
+    }
+
+    #[test]
+    fn titles_ignore_plex_id_tags() {
+        for (stem, expected) in [
+            ("The Matrix (1999) {tmdb-603}", "The Matrix"),
+            ("The Matrix {imdb-tt0133093}", "The Matrix"),
+            ("Some Film [tmdbid-603]", "Some Film"),
+        ] {
+            let stem = without_id_tags(stem);
+            let parsed = hunch::hunch(&stem);
+            let year = parsed
+                .year()
+                .map(|y| y as i64);
+            assert_eq!(
+                movie_title_from_stem(&stem, parsed.title(), year),
+                expected,
+                "{stem}"
+            );
+        }
+        assert_eq!(
+            local_series_title(&["Show (2005) {tvdb-81189}", "S01E01.mkv"]).as_deref(),
+            Some("Show")
+        );
+    }
+
+    #[test]
+    fn year_season_episode_codes() {
+        assert_eq!(
+            year_season_episode("Formula 1 - S2026E91 - Singapore Grand Prix - Race"),
+            Some((2026, 91))
+        );
+        assert_eq!(
+            year_season_episode("Formula.1.s2026.e07.Race"),
+            Some((2026, 7))
+        );
+        assert_eq!(year_season_episode("Show S01E02"), None);
+        assert_eq!(year_season_episode("XS2026E91"), None);
+        assert_eq!(year_season_episode("S2026E91234"), None);
+    }
+
+    #[tokio::test]
+    async fn unmatched_movie_is_skipped_by_default() {
+        let dir = tempfile::tempdir().unwrap();
+        write_files(
+            dir.path(),
+            &[("Home Videos/Birthday Party 2026.mkv", b"fake")],
+        );
+        let tmdb = tmdb_finding_nothing();
+        let (ctx, _guard) = test_server_with_tmdb(&tmdb).await;
+        let (addon, db_addon) = make_local_addon(&ctx, dir.path(), "movie").await;
+        addon
+            .refresh_index(&ctx, &db_addon, noop_progress())
+            .await
+            .unwrap();
+
+        assert_eq!(file_count(&ctx, db_addon.id).await, 0);
+    }
+
+    #[tokio::test]
+    async fn unmatched_movie_is_indexed_under_a_local_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        write_files(
+            dir.path(),
+            &[
+                ("Home Videos/Birthday Party 2026.mkv", b"fake"),
+                ("Home Videos/Birthday Party 2026.en.srt", b"sub"),
+            ],
+        );
+        let tmdb = tmdb_finding_nothing();
+        let (ctx, _guard) = test_server_with_tmdb(&tmdb).await;
+        let (addon, db_addon) =
+            make_local_addon_with(&ctx, dir.path(), "movie", fallback_cfg()).await;
+        addon
+            .refresh_index(&ctx, &db_addon, noop_progress())
+            .await
+            .unwrap();
+
+        let root = dir
+            .path()
+            .to_str()
+            .unwrap();
+        let key = local_movie_key(
+            db_addon.id,
+            &format!("{root}/Home Videos"),
+            "Birthday Party 2026",
+        );
+        let items: Vec<db::Media> = addon
+            .catalog_stream(&ctx, "files")
+            .await
+            .unwrap()
+            .unwrap()
+            .collect()
+            .await;
+        assert_eq!(items.len(), 1);
+        let movie = &items[0];
+        assert_eq!(movie.kind, db::MediaKind::Movie);
+        assert_eq!(
+            movie
+                .external_ids
+                .custom_stremio_id
+                .as_deref(),
+            Some(key.as_str())
+        );
+        assert_eq!(
+            movie.id,
+            common::stable_media_uuid(&db::MediaKind::Movie, &key)
+        );
+        assert_eq!(movie.title, "Birthday Party");
+        assert!(is_local_only(movie));
+        assert!(StreamAddon::supports(&addon, movie));
+
+        let streams = addon
+            .get_streams(movie, &ctx, None)
+            .await
+            .unwrap();
+        assert_eq!(streams.len(), 1);
+        assert!(
+            matches!(&streams[0].descriptor, StreamDescriptor::Local(p) if p.ends_with("Birthday Party 2026.mkv"))
+        );
+
+        let subs = addon
+            .subtitle_fetch(movie, &SubtitleQuery::default(), &ctx.db)
+            .await
+            .unwrap();
+        assert_eq!(subs.len(), 1);
+        assert_eq!(
+            subs[0]
+                .lang
+                .as_deref(),
+            Some("en")
+        );
+    }
+
+    #[tokio::test]
+    async fn unmatched_series_builds_a_local_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let race = "Formula 1/Season 2026/Formula 1 - S2026E91 - Singapore Grand Prix - Race - WEBDL-2160p [gofile] sportarr-ev-174552";
+        let race_mkv = format!("{race}.mkv");
+        let race_srt = format!("{race}.en.srt");
+        let race_nfo = format!("{race}.nfo");
+        write_files(
+            dir.path(),
+            &[
+                (race_mkv.as_str(), b"fake"),
+                (race_srt.as_str(), b"sub"),
+                (race_nfo.as_str(), b"<episodedetails/>"),
+                (
+                    "Formula 1/Season 2026/Formula 1 - S2026E90 - Singapore Grand Prix - Qualifying - WEBDL-2160p [gofile] sportarr-ev-174551.mkv",
+                    b"fake",
+                ),
+                (
+                    "Formula 1/Season 2025/Formula 1 - S2025E12 - Monaco Grand Prix - Race.mkv",
+                    b"fake",
+                ),
+            ],
+        );
+        let tmdb = tmdb_finding_nothing();
+        let (ctx, _guard) = test_server_with_tmdb(&tmdb).await;
+        let (addon, db_addon) =
+            make_local_addon_with(&ctx, dir.path(), "episode", fallback_cfg()).await;
+        addon
+            .refresh_index(&ctx, &db_addon, noop_progress())
+            .await
+            .unwrap();
+
+        let root = dir
+            .path()
+            .to_str()
+            .unwrap();
+        let key = format!("opendal:{}:series:{root}/Formula 1", db_addon.id);
+        let dbg: Vec<(
+            String,
+            Option<String>,
+            Option<String>,
+            Option<i64>,
+            Option<i64>,
+        )> = sqlx::query_as(
+            "SELECT path, imdb_id, local_key, season, episode FROM opendal_files",
+        )
+        .fetch_all(&ctx.db)
+        .await
+        .unwrap();
+        eprintln!("DBG rows {dbg:#?}");
+        let items: Vec<db::Media> = addon
+            .catalog_stream(&ctx, "files")
+            .await
+            .unwrap()
+            .unwrap()
+            .collect()
+            .await;
+        assert_eq!(items.len(), 1, "one series for the whole folder");
+        let series = &items[0];
+        assert_eq!(series.kind, db::MediaKind::Series);
+        assert_eq!(series.title, "Formula 1");
+        assert_eq!(
+            series
+                .external_ids
+                .custom_stremio_id
+                .as_deref(),
+            Some(key.as_str())
+        );
+        assert!(is_local_only(series));
+
+        let seasons = addon
+            .get_children(series, &ctx)
+            .await
+            .unwrap()
+            .expect("seasons");
+        let season_nums: Vec<i64> = seasons
+            .iter()
+            .filter_map(|s| s.idx)
+            .collect();
+        assert_eq!(season_nums, vec![2025, 2026]);
+
+        let season_2026 = seasons
+            .iter()
+            .find(|s| s.idx == Some(2026))
+            .unwrap();
+        let episodes = addon
+            .get_children(season_2026, &ctx)
+            .await
+            .unwrap()
+            .expect("episodes");
+        let episode_nums: Vec<i64> = episodes
+            .iter()
+            .filter_map(|e| e.idx)
+            .collect();
+        assert_eq!(episode_nums, vec![90, 91]);
+
+        let race_episode = episodes
+            .iter()
+            .find(|e| e.idx == Some(91))
+            .unwrap();
+        assert!(is_local_only(race_episode));
+        assert!(StreamAddon::supports(&addon, race_episode));
+        let streams = addon
+            .get_streams(race_episode, &ctx, None)
+            .await
+            .unwrap();
+        assert_eq!(streams.len(), 1);
+        assert!(
+            matches!(&streams[0].descriptor, StreamDescriptor::Local(p) if p.ends_with(&race_mkv))
+        );
+        let subs = addon
+            .subtitle_fetch(race_episode, &SubtitleQuery::default(), &ctx.db)
+            .await
+            .unwrap();
+        assert_eq!(subs.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn unmatched_file_is_looked_up_again_only_after_the_retry_interval() {
+        let dir = tempfile::tempdir().unwrap();
+        write_files(
+            dir.path(),
+            &[("Home Videos/Birthday Party 2026.mkv", b"fake")],
+        );
+        let tmdb = tmdb_finding_nothing();
+        let (ctx, _guard) = test_server_with_tmdb(&tmdb).await;
+        let (addon, db_addon) =
+            make_local_addon_with(&ctx, dir.path(), "movie", fallback_cfg()).await;
+        let attempted_at = || async {
+            sqlx::query_scalar::<_, chrono::NaiveDateTime>(
+                "SELECT match_attempted_at FROM opendal_files WHERE addon_id = ?",
+            )
+            .bind(db_addon.id)
+            .fetch_one(&ctx.db)
+            .await
+            .unwrap()
+        };
+
+        addon
+            .refresh_index(&ctx, &db_addon, noop_progress())
+            .await
+            .unwrap();
+        let first = attempted_at().await;
+        addon
+            .refresh_index(&ctx, &db_addon, noop_progress())
+            .await
+            .unwrap();
+        assert_eq!(attempted_at().await, first, "a recent miss is not retried");
+
+        let stale = Utc::now().naive_utc() - chrono::Duration::days(8);
+        sqlx::query(
+            "UPDATE opendal_files SET match_attempted_at = ? WHERE addon_id = ?",
+        )
+        .bind(stale)
+        .bind(db_addon.id)
+        .execute(&ctx.db)
+        .await
+        .unwrap();
+        addon
+            .refresh_index(&ctx, &db_addon, noop_progress())
+            .await
+            .unwrap();
+        assert!(attempted_at().await > stale, "an old miss is retried");
+    }
+
+    async fn scan_local(
+        dir: &std::path::Path,
+        media_kind: &str,
+        extra: serde_json::Value,
+    ) -> (
+        AppContext,
+        crate::integration_test::TestGuard,
+        httpmock::MockServer,
+        OpendalAddon,
+        Addon,
+    ) {
+        let tmdb = tmdb_finding_nothing();
+        let (ctx, guard) = test_server_with_tmdb(&tmdb).await;
+        let mut cfg = fallback_cfg();
+        if let (Some(cfg), Some(extra)) = (cfg.as_object_mut(), extra.as_object()) {
+            cfg.extend(extra.clone());
+        }
+        let (addon, db_addon) = make_local_addon_with(&ctx, dir, media_kind, cfg).await;
+        addon
+            .refresh_index(&ctx, &db_addon, noop_progress())
+            .await
+            .unwrap();
+        (ctx, guard, tmdb, addon, db_addon)
+    }
+
+    async fn catalog_items(addon: &OpendalAddon, ctx: &AppContext) -> Vec<db::Media> {
+        addon
+            .catalog_stream(ctx, "files")
+            .await
+            .unwrap()
+            .unwrap()
+            .collect()
+            .await
+    }
+
+    const SPORTARR_RACE_NFO: &[u8] =
+        b"\xEF\xBB\xBF<?xml version=\"1.0\" encoding=\"utf-8\"?>
+<episodedetails>
+  <title>Singapore Grand Prix - Race</title>
+  <showtitle>Formula 1</showtitle>
+  <season>2026</season>
+  <episode>91</episode>
+  <aired>2026-10-04</aired>
+  <plot>Round 18 at Marina Bay.</plot>
+  <genre>Motorsport</genre>
+  <uniqueid type=\"sportarr\" default=\"true\">ev-174552</uniqueid>
+</episodedetails>";
+
+    #[tokio::test]
+    async fn kodi_sidecars_describe_an_unmatched_series() {
+        let dir = tempfile::tempdir().unwrap();
+        let race = "Formula 1/Season 2026/Formula 1 - S2026E91 - Singapore Grand Prix - Race - WEBDL-2160p";
+        let race_mkv = format!("{race}.mkv");
+        let race_nfo = format!("{race}.nfo");
+        write_files(
+            dir.path(),
+            &[
+                (race_mkv.as_str(), b"fake"),
+                (race_nfo.as_str(), SPORTARR_RACE_NFO),
+                (
+                    "Formula 1/tvshow.nfo",
+                    b"<tvshow><title>Formula 1</title><plot>The pinnacle of motorsport.</plot>\
+                      <genre>Motorsport</genre><studio>FIA</studio>\
+                      <uniqueid type=\"sportarr\">lg-1</uniqueid>\
+                      <namedseason number=\"2026\">2026 World Championship</namedseason></tvshow>",
+                ),
+                // Numbered only by its NFO.
+                ("Formula 1/Season 2026/Singapore Sprint.mkv", b"fake"),
+                (
+                    "Formula 1/Season 2026/Singapore Sprint.nfo",
+                    b"<episodedetails><title>Sprint</title><season>2026</season><episode>89</episode></episodedetails>",
+                ),
+                // Numbered by nothing, so dropped.
+                ("Formula 1/Season 2026/Paddock Walk.mkv", b"fake"),
+            ],
+        );
+        let (ctx, _guard, _tmdb, addon, _db_addon) =
+            scan_local(dir.path(), "episode", serde_json::json!({})).await;
+
+        let items = catalog_items(&addon, &ctx).await;
+        assert_eq!(items.len(), 1);
+        let series = &items[0];
+        assert_eq!(series.title, "Formula 1");
+        assert_eq!(
+            series
+                .description
+                .as_deref()
+                .map(String::as_str),
+            Some("The pinnacle of motorsport.")
+        );
+        let rel_kinds: Vec<(db::MediaKind, &str)> = series
+            .relations
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|(_, m)| {
+                (
+                    m.kind
+                        .clone(),
+                    m.title
+                        .as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            rel_kinds,
+            vec![
+                (db::MediaKind::Genre, "Motorsport"),
+                (db::MediaKind::Studio, "FIA")
+            ]
+        );
+
+        let series_patch = addon
+            .meta_fetch(series, &ctx, &Default::default())
+            .await
+            .unwrap()
+            .expect("series meta");
+        assert_eq!(
+            series_patch
+                .description
+                .as_deref()
+                .map(String::as_str),
+            Some("The pinnacle of motorsport.")
+        );
+
+        let seasons = addon
+            .get_children(series, &ctx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(seasons.len(), 1);
+        assert_eq!(seasons[0].title, "2026 World Championship");
+
+        let episodes = addon
+            .get_children(&seasons[0], &ctx)
+            .await
+            .unwrap()
+            .unwrap();
+        let numbered: Vec<(Option<i64>, &str)> = episodes
+            .iter()
+            .map(|e| {
+                (
+                    e.idx,
+                    e.title
+                        .as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            numbered,
+            vec![
+                (Some(89), "Sprint"),
+                (Some(91), "Singapore Grand Prix - Race")
+            ]
+        );
+        let race_episode = &episodes[1];
+        assert_eq!(
+            race_episode
+                .description
+                .as_deref()
+                .map(String::as_str),
+            Some("Round 18 at Marina Bay.")
+        );
+        assert_eq!(
+            race_episode.released_at,
+            chrono::NaiveDate::from_ymd_opt(2026, 10, 4)
+                .and_then(|d| d.and_hms_opt(0, 0, 0))
+        );
+
+        assert!(MetaAddon::supports(&addon, race_episode).await);
+        let episode_patch = addon
+            .meta_fetch(race_episode, &ctx, &Default::default())
+            .await
+            .unwrap()
+            .expect("episode meta");
+        assert_eq!(episode_patch.title, "Singapore Grand Prix - Race");
+        let season_patch = addon
+            .meta_fetch(&seasons[0], &ctx, &Default::default())
+            .await
+            .unwrap()
+            .expect("season meta");
+        assert_eq!(season_patch.title, "2026 World Championship");
+    }
+
+    #[tokio::test]
+    async fn sidecar_formats_read_only_their_own_files() {
+        let dir = tempfile::tempdir().unwrap();
+        write_files(
+            dir.path(),
+            &[
+                ("Show/Season 1/Show - S01E01.mkv", b"fake"),
+                (
+                    "Show/Season 1/season.nfo",
+                    b"<season><title>The Beginning</title><seasonnumber>1</seasonnumber></season>",
+                ),
+                ("Show/Season 1/Bonus.mkv", b"fake"),
+                ("Show/.plexmatch", b"Title: Plex Show\nep: S01E02: Season 1/Bonus.mkv\n"),
+            ],
+        );
+
+        let (ctx, _guard, _tmdb, addon, _) = scan_local(
+            dir.path(),
+            "episode",
+            serde_json::json!({ "sidecar_format": "jellyfin" }),
+        )
+        .await;
+        let series = catalog_items(&addon, &ctx)
+            .await
+            .remove(0);
+        assert_eq!(series.title, "Show");
+        let seasons = addon
+            .get_children(&series, &ctx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(seasons[0].title, "The Beginning");
+        let episodes = addon
+            .get_children(&seasons[0], &ctx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(episodes.len(), 1, "Jellyfin does not read .plexmatch");
+
+        let (ctx, _guard, _tmdb, addon, _) = scan_local(
+            dir.path(),
+            "episode",
+            serde_json::json!({ "sidecar_format": "plex" }),
+        )
+        .await;
+        let series = catalog_items(&addon, &ctx)
+            .await
+            .remove(0);
+        assert_eq!(series.title, "Plex Show");
+        let seasons = addon
+            .get_children(&series, &ctx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            seasons[0].title, "Season 1",
+            "Plex does not read season.nfo"
+        );
+        let episodes: Vec<Option<i64>> = addon
+            .get_children(&seasons[0], &ctx)
+            .await
+            .unwrap()
+            .unwrap()
+            .iter()
+            .map(|e| e.idx)
+            .collect();
+        assert_eq!(episodes, vec![Some(1), Some(2)]);
+    }
+
+    #[tokio::test]
+    async fn an_nfo_id_moves_an_unmatched_movie_to_its_imdb_id() {
+        let dir = tempfile::tempdir().unwrap();
+        write_files(
+            dir.path(),
+            &[
+                ("Films/Some Film.mkv", b"fake"),
+                ("Films/Some Film.en.srt", b"sub"),
+                (
+                    "Films/Some Film.nfo",
+                    b"<movie><title>Some Film</title></movie>",
+                ),
+                ("Films/Other Film.mkv", b"fake"),
+            ],
+        );
+        let (ctx, _guard, _tmdb, addon, db_addon) =
+            scan_local(dir.path(), "movie", serde_json::json!({})).await;
+        let movie = catalog_items(&addon, &ctx)
+            .await
+            .into_iter()
+            .find(|m| m.title == "Some Film")
+            .unwrap();
+        assert!(is_local_only(&movie));
+
+        // An id added later is used even though the TMDB lookup is throttled.
+        write_files(
+            dir.path(),
+            &[(
+                "Films/Some Film.nfo",
+                b"<movie><title>Some Film</title><imdbid>tt0111161</imdbid></movie>",
+            )],
+        );
+        addon
+            .refresh_index(&ctx, &db_addon, noop_progress())
+            .await
+            .unwrap();
+        let items = catalog_items(&addon, &ctx).await;
+        let matched = items
+            .iter()
+            .find(|m| m.title == "Some Film")
+            .unwrap();
+        assert_eq!(
+            matched
+                .external_ids
+                .imdb
+                .as_ref()
+                .map(ToString::to_string)
+                .as_deref(),
+            Some("tt0111161")
+        );
+        assert!(
+            items
+                .iter()
+                .any(|m| m.title == "Other Film" && is_local_only(m)),
+            "a movie without ids stays local"
+        );
+        let subs = addon
+            .subtitle_fetch(matched, &SubtitleQuery::default(), &ctx.db)
+            .await
+            .unwrap();
+        assert_eq!(subs.len(), 1, "the subtitle moves with its movie");
+    }
+
+    fn image_path(media: &db::Media, kind: db::ImageKind) -> Option<String> {
+        media
+            .images
+            .get_path(kind)
+            .map(str::to_string)
+    }
+
+    #[tokio::test]
+    async fn movie_artwork_is_copied_into_the_local_art_store() {
+        let dir = tempfile::tempdir().unwrap();
+        write_files(
+            dir.path(),
+            &[
+                ("Films/Some Film.mkv", b"fake"),
+                ("Films/Some Film-poster.jpg", b"poster-1"),
+                ("Films/fanart.png", b"fanart"),
+                (
+                    "Films/Some Film.nfo",
+                    b"<movie><title>Some Film</title>\
+                      <thumb aspect=\"clearlogo\">https://img.example/logo.png</thumb>\
+                      <thumb aspect=\"poster\">https://img.example/poster.jpg</thumb></movie>",
+                ),
+            ],
+        );
+        let (ctx, _guard, _tmdb, addon, db_addon) =
+            scan_local(dir.path(), "movie", serde_json::json!({})).await;
+        let art_dir = local_meta::local_art_dir(
+            &ctx.config
+                .data_dir,
+        );
+
+        let movie = catalog_items(&addon, &ctx)
+            .await
+            .remove(0);
+        let poster = image_path(&movie, db::ImageKind::Primary).unwrap();
+        assert!(
+            poster.starts_with(
+                art_dir
+                    .to_str()
+                    .unwrap()
+            ),
+            "{poster}"
+        );
+        assert_eq!(std::fs::read(&poster).unwrap(), b"poster-1");
+        let fanart = image_path(&movie, db::ImageKind::Backdrop).unwrap();
+        assert!(fanart.ends_with(".png"));
+        assert_eq!(
+            image_path(&movie, db::ImageKind::Logo).as_deref(),
+            Some("https://img.example/logo.png"),
+            "an NFO link fills a kind with no local file"
+        );
+
+        addon
+            .refresh_index(&ctx, &db_addon, noop_progress())
+            .await
+            .unwrap();
+        let again = catalog_items(&addon, &ctx)
+            .await
+            .remove(0);
+        assert_eq!(image_path(&again, db::ImageKind::Primary).unwrap(), poster);
+
+        // A changed poster is a new copy, so a new image row and tag.
+        std::fs::write(
+            dir.path()
+                .join("Films/Some Film-poster.jpg"),
+            b"poster-2 longer",
+        )
+        .unwrap();
+        addon
+            .refresh_index(&ctx, &db_addon, noop_progress())
+            .await
+            .unwrap();
+        let changed = catalog_items(&addon, &ctx)
+            .await
+            .remove(0);
+        let new_poster = image_path(&changed, db::ImageKind::Primary).unwrap();
+        assert_ne!(new_poster, poster);
+        assert_eq!(std::fs::read(&new_poster).unwrap(), b"poster-2 longer");
+    }
+
+    #[tokio::test]
+    async fn series_season_and_episode_artwork() {
+        let dir = tempfile::tempdir().unwrap();
+        write_files(
+            dir.path(),
+            &[
+                ("Show/Season 01/Show - S01E01.mkv", b"fake"),
+                ("Show/Season 01/Show - S01E01-thumb.jpg", b"thumb"),
+                ("Show/poster.jpg", b"series-poster"),
+                ("Show/fanart.jpg", b"series-fanart"),
+                ("Show/season01-poster.jpg", b"season-poster"),
+            ],
+        );
+        let (ctx, _guard, _tmdb, addon, _) =
+            scan_local(dir.path(), "episode", serde_json::json!({})).await;
+        let read = |path: Option<String>| std::fs::read(path.unwrap()).unwrap();
+
+        let series = catalog_items(&addon, &ctx)
+            .await
+            .remove(0);
+        assert_eq!(
+            read(image_path(&series, db::ImageKind::Primary)),
+            b"series-poster"
+        );
+        assert_eq!(
+            read(image_path(&series, db::ImageKind::Backdrop)),
+            b"series-fanart"
+        );
+
+        let season = addon
+            .get_children(&series, &ctx)
+            .await
+            .unwrap()
+            .unwrap()
+            .remove(0);
+        assert_eq!(season.title, "Season 1");
+        assert_eq!(
+            read(image_path(&season, db::ImageKind::Primary)),
+            b"season-poster"
+        );
+        let season_patch = addon
+            .meta_fetch(&season, &ctx, &Default::default())
+            .await
+            .unwrap()
+            .expect("season meta");
+        assert_eq!(
+            read(image_path(&season_patch, db::ImageKind::Primary)),
+            b"season-poster"
+        );
+
+        let episode = addon
+            .get_children(&season, &ctx)
+            .await
+            .unwrap()
+            .unwrap()
+            .remove(0);
+        assert_eq!(read(image_path(&episode, db::ImageKind::Primary)), b"thumb");
+    }
+
+    #[tokio::test]
+    async fn unused_artwork_copies_are_collected() {
+        let tmdb = tmdb_finding_nothing();
+        let (ctx, _guard) = test_server_with_tmdb(&tmdb).await;
+        let art_dir = local_meta::local_art_dir(
+            &ctx.config
+                .data_dir,
+        );
+        std::fs::create_dir_all(&art_dir).unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+        let write = |name: &str, aged: bool| {
+            let path = art_dir.join(name);
+            std::fs::write(&path, b"x").unwrap();
+            if aged {
+                std::fs::File::options()
+                    .write(true)
+                    .open(&path)
+                    .unwrap()
+                    .set_modified(old)
+                    .unwrap();
+            }
+            path
+        };
+        let referenced = write("referenced.jpg", true);
+        let stale = write("stale.jpg", true);
+        let fresh = write("fresh.jpg", false);
+
+        let media_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO media (id, title, kind, created_at, updated_at) \
+             VALUES (?, 'stub', 'movie', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
+        )
+        .bind(media_id)
+        .execute(&ctx.db)
+        .await
+        .unwrap();
+        db::MediaImage::save(
+            &ctx.db,
+            media_id,
+            db::ImageKind::Primary,
+            referenced
+                .to_str()
+                .unwrap(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let deleted = local_meta::collect_art_garbage(
+            &ctx.db,
+            &ctx.config
+                .data_dir,
+        )
+        .await
+        .unwrap();
+        assert_eq!(deleted, 1);
+        assert!(referenced.exists());
+        assert!(!stale.exists());
+        assert!(
+            fresh.exists(),
+            "a copy a running scan may have just made is kept"
+        );
+    }
+
+    #[tokio::test]
+    async fn local_metadata_adds_the_meta_resource() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmdb = tmdb_finding_nothing();
+        let (ctx, _guard) = test_server_with_tmdb(&tmdb).await;
+        for (cfg, expected) in [(serde_json::json!({}), false), (fallback_cfg(), true)]
+        {
+            let (addon, _) =
+                make_local_addon_with(&ctx, dir.path(), "movie", cfg).await;
+            let (resources, _) = addon
+                .available_info()
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                resources
+                    .iter()
+                    .any(|r| r.name == ResourceType::Meta),
+                expected
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn turning_local_metadata_off_drops_unmatched_files() {
+        let dir = tempfile::tempdir().unwrap();
+        write_files(
+            dir.path(),
+            &[("Home Videos/Birthday Party 2026.mkv", b"fake")],
+        );
+        let tmdb = tmdb_finding_nothing();
+        let (ctx, _guard) = test_server_with_tmdb(&tmdb).await;
+        let (addon, mut db_addon) =
+            make_local_addon_with(&ctx, dir.path(), "movie", fallback_cfg()).await;
+        addon
+            .refresh_index(&ctx, &db_addon, noop_progress())
+            .await
+            .unwrap();
+        assert_eq!(file_count(&ctx, db_addon.id).await, 1);
+
+        let mut cfg = db_addon
+            .preset
+            .config
+            .expose()
+            .clone();
+        cfg["local_metadata"] = serde_json::json!("off");
+        db_addon
+            .preset
+            .config = cfg.into();
+        addon
+            .refresh_index(&ctx, &db_addon, noop_progress())
+            .await
+            .unwrap();
+        assert_eq!(file_count(&ctx, db_addon.id).await, 0);
+    }
+
+    #[tokio::test]
+    async fn prefer_mode_describes_matched_files_too() {
+        let dir = tempfile::tempdir().unwrap();
+        write_files(
+            dir.path(),
+            &[
+                (
+                    "Films/The Shawshank Redemption (1994) [imdbid-tt0111161]/The Shawshank Redemption (1994).mkv",
+                    b"fake",
+                ),
+                (
+                    "Films/The Shawshank Redemption (1994) [imdbid-tt0111161]/movie.nfo",
+                    b"<movie><title>Shawshank (Director's Notes)</title><plot>Curated.</plot></movie>",
+                ),
+            ],
+        );
+        let (ctx, _guard, _tmdb, addon, mut db_addon) = scan_local(
+            dir.path(),
+            "movie",
+            serde_json::json!({ "local_metadata": "prefer" }),
+        )
+        .await;
+        let movie = db::Media {
+            kind: db::MediaKind::Movie,
+            external_ids: db::ExternalIds {
+                imdb: db::NonEmptyString::try_new("tt0111161".to_string()).ok(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(MetaAddon::supports(&addon, &movie).await);
+        let patch = addon
+            .meta_fetch(&movie, &ctx, &Default::default())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(patch.title, "Shawshank (Director's Notes)");
+        assert_eq!(
+            patch
+                .description
+                .as_deref()
+                .map(String::as_str),
+            Some("Curated.")
+        );
+        assert!(
+            patch
+                .external_ids
+                .imdb
+                .is_none(),
+            "ids are never overridden"
+        );
+        let other = db::Media {
+            external_ids: db::ExternalIds {
+                imdb: db::NonEmptyString::try_new("tt0068646".to_string()).ok(),
+                ..Default::default()
+            },
+            ..movie.clone()
+        };
+        assert!(
+            addon
+                .meta_fetch(&other, &ctx, &Default::default())
+                .await
+                .unwrap()
+                .is_none(),
+            "a movie this addon has no files for gets nothing"
+        );
+
+        // Back in fallback mode, matched files lose their sidecar metadata.
+        let mut cfg = db_addon
+            .preset
+            .config
+            .expose()
+            .clone();
+        cfg["local_metadata"] = serde_json::json!("fallback");
+        db_addon
+            .preset
+            .config = cfg.into();
+        let addon = OpendalAddon {
+            local_mode: LocalMetadataMode::Fallback,
+            ..addon
+        };
+        assert!(!MetaAddon::supports(&addon, &movie).await);
+        addon
+            .refresh_index(&ctx, &db_addon, noop_progress())
+            .await
+            .unwrap();
+        let stored: Option<String> = sqlx::query_scalar(
+            "SELECT local_meta FROM opendal_files WHERE addon_id = ?",
+        )
+        .bind(db_addon.id)
+        .fetch_one(&ctx.db)
+        .await
+        .unwrap();
+        assert_eq!(stored, None);
+    }
+
+    /// A one-second MP4 with format tags and a JPEG cover; false without
+    /// ffmpeg.
+    fn make_tagged_mp4(path: &std::path::Path, cover: &[u8]) -> bool {
+        let ffmpeg = std::env::var("FFMPEG_PATH").unwrap_or_else(|_| "ffmpeg".into());
+        let cover_path = path.with_extension("cover.jpg");
+        let plain = path.with_extension("plain.mp4");
+        std::fs::write(&cover_path, cover).unwrap();
+        let ok = make_probeable_mp4(&plain)
+            && std::process::Command::new(&ffmpeg)
+                .args(["-v", "error", "-y", "-i"])
+                .arg(&plain)
+                .arg("-i")
+                .arg(&cover_path)
+                .args([
+                    "-map",
+                    "0",
+                    "-map",
+                    "1",
+                    "-c",
+                    "copy",
+                    "-disposition:v:1",
+                    "attached_pic",
+                    "-metadata",
+                    "title=Monaco Grand Prix",
+                    "-metadata",
+                    "synopsis=Race day.",
+                    "-metadata",
+                    "date=2026-06-07",
+                    "-metadata",
+                    "genre=Motorsport",
+                ])
+                .arg(path)
+                .status()
+                .is_ok_and(|s| s.success());
+        let _ = std::fs::remove_file(&cover_path);
+        let _ = std::fs::remove_file(&plain);
+        ok
+    }
+
+    #[tokio::test]
+    async fn embedded_tags_and_cover_describe_an_unmatched_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(
+            dir.path()
+                .join("Recordings"),
+        )
+        .unwrap();
+        // A real JPEG, so ffmpeg accepts it as a cover.
+        let cover_src = dir
+            .path()
+            .join("src.jpg");
+        let made_cover = std::process::Command::new(
+            std::env::var("FFMPEG_PATH").unwrap_or_else(|_| "ffmpeg".into()),
+        )
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=red:s=32x48",
+            "-frames:v",
+            "1",
+            "-y",
+        ])
+        .arg(&cover_src)
+        .status()
+        .is_ok_and(|s| s.success());
+        if !made_cover {
+            eprintln!("ffmpeg not available, skipping");
+            return;
+        }
+        let cover = std::fs::read(&cover_src).unwrap();
+        std::fs::remove_file(&cover_src).unwrap();
+        let video = dir
+            .path()
+            .join("Recordings/Some Recording.mp4");
+        if !make_tagged_mp4(&video, &cover) {
+            eprintln!("ffmpeg not available, skipping");
+            return;
+        }
+
+        let (ctx, _guard, _tmdb, addon, db_addon) = scan_local(
+            dir.path(),
+            "movie",
+            serde_json::json!({ "embedded_metadata": true }),
+        )
+        .await;
+        let movie = catalog_items(&addon, &ctx)
+            .await
+            .remove(0);
+        assert!(is_local_only(&movie));
+        assert_eq!(movie.title, "Monaco Grand Prix");
+        assert_eq!(
+            movie
+                .description
+                .as_deref()
+                .map(String::as_str),
+            Some("Race day.")
+        );
+        assert_eq!(
+            movie.released_at,
+            chrono::NaiveDate::from_ymd_opt(2026, 6, 7)
+                .and_then(|d| d.and_hms_opt(0, 0, 0))
+        );
+        let poster = image_path(&movie, db::ImageKind::Primary).unwrap();
+        assert!(
+            poster.starts_with(
+                local_meta::local_art_dir(
+                    &ctx.config
+                        .data_dir
+                )
+                .to_str()
+                .unwrap()
+            ),
+            "{poster}"
+        );
+        assert_eq!(std::fs::read(&poster).unwrap(), cover);
+        assert!(
+            sqlx::query_scalar::<_, bool>(
+                "SELECT probe_data IS NOT NULL FROM opendal_files WHERE addon_id = ?"
+            )
+            .bind(db_addon.id)
+            .fetch_one(&ctx.db)
+            .await
+            .unwrap(),
+            "embedded metadata probes the file even with probing on scan off"
+        );
+
+        // A sidecar beats the tags field by field.
+        write_files(
+            dir.path(),
+            &[(
+                "Recordings/Some Recording.nfo",
+                b"<movie><title>Monaco GP - Race</title></movie>",
+            )],
+        );
+        addon
+            .refresh_index(&ctx, &db_addon, noop_progress())
+            .await
+            .unwrap();
+        let movie = catalog_items(&addon, &ctx)
+            .await
+            .remove(0);
+        assert_eq!(movie.title, "Monaco GP - Race");
+        assert_eq!(
+            movie
+                .description
+                .as_deref()
+                .map(String::as_str),
+            Some("Race day.")
+        );
+        let patch = addon
+            .meta_fetch(&movie, &ctx, &Default::default())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(image_path(&patch, db::ImageKind::Primary), Some(poster));
+
+        // With the option off, the tags are no longer used.
+        let addon = OpendalAddon {
+            embedded: false,
+            ..addon
+        };
+        let movie = catalog_items(&addon, &ctx)
+            .await
+            .remove(0);
+        assert_eq!(movie.description, None, "the NFO has no plot of its own");
+    }
+
+    #[tokio::test]
+    async fn a_movie_sharing_a_series_root_is_not_searched_as_a_series() {
+        let dir = tempfile::tempdir().unwrap();
+        write_files(
+            dir.path(),
+            &[
+                ("The Matrix (1999).mkv", b"fake"),
+                ("Formula 1/Season 2026/Singapore Sprint.mkv", b"fake"),
+                (
+                    "Formula 1/Season 2026/Singapore Sprint.nfo",
+                    b"<episodedetails><title>Sprint</title><season>2026</season><episode>89</episode></episodedetails>",
+                ),
+            ],
+        );
+        let tmdb = httpmock::MockServer::start();
+        let search = tmdb.mock(|when, then| {
+            when.path("/search/tv");
+            then.status(200)
+                .json_body(serde_json::json!({
+                    "results": [{"id": 603, "name": "The Matrix"}]
+                }));
+        });
+        mock_tv_series(&tmdb, 603, "tt0133093");
+        let (ctx, _guard) = test_server_with_tmdb(&tmdb).await;
+        let (addon, db_addon) =
+            make_local_addon_with(&ctx, dir.path(), "episode", fallback_cfg()).await;
+        addon
+            .refresh_index(&ctx, &db_addon, noop_progress())
+            .await
+            .unwrap();
+
+        search.assert_hits(0);
+        let rows: Vec<(String, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT name, imdb_id, local_key FROM opendal_files WHERE addon_id = ?",
+        )
+        .bind(db_addon.id)
+        .fetch_all(&ctx.db)
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 1, "the movie is dropped: {rows:?}");
+        assert_eq!(rows[0].0, "Singapore Sprint.mkv");
+        assert_eq!(rows[0].1, None);
+        assert!(
+            rows[0]
+                .2
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn only_local_video_libraries_read_local_metadata() {
+        let cfg = fallback_cfg();
+        assert_eq!(
+            LocalMetadataMode::for_addon(true, OpendalKind::Episode, &cfg),
+            LocalMetadataMode::Fallback
+        );
+        assert_eq!(
+            LocalMetadataMode::for_addon(false, OpendalKind::Episode, &cfg),
+            LocalMetadataMode::Off
+        );
+        assert_eq!(
+            LocalMetadataMode::for_addon(true, OpendalKind::Track, &cfg),
+            LocalMetadataMode::Off
+        );
+        let webdav_options: Vec<String> = OpendalWebdavPreset
+            .metadata()
+            .options
+            .into_iter()
+            .map(|o| o.id)
+            .collect();
+        assert!(!webdav_options.contains(&"local_metadata".to_string()));
+    }
+
+    #[test]
+    fn year_seasons_and_air_dates_number_an_episode() {
+        for name in [
+            "Formula 1 - S2026E91 - Race.mkv",
+            "The Daily Show 2026-10-22.mkv",
+        ] {
+            assert!(!is_other_kind(OpendalKind::Episode, name), "{name}");
+        }
+        assert!(is_other_kind(
+            OpendalKind::Movie,
+            "Formula 1 - S2026E91 - Race.mkv"
+        ));
+        assert!(!is_other_kind(OpendalKind::Movie, "The Matrix (1999).mkv"));
+    }
+
+    #[tokio::test]
+    async fn an_off_provider_nfo_undoes_a_title_search_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let race = "Formula 1/Season 2026/Formula 1 - S2026E91 - Singapore Grand Prix - Race - WEBDL-2160p";
+        write_files(
+            dir.path(),
+            &[
+                (
+                    "Formula 1/tvshow.nfo",
+                    b"<tvshow><title>Formula 1</title><plot>The pinnacle of motorsport.</plot>\
+                      <uniqueid type=\"sportarr\" default=\"true\">lg-4370</uniqueid></tvshow>",
+                ),
+                (&format!("{race}.mkv"), b"fake"),
+                (&format!("{race}.nfo"), SPORTARR_RACE_NFO),
+                (&format!("{race}.en.srt"), b"sub"),
+                ("Bleach/Season 01/Bleach.S01E01.mkv", b"fake"),
+                (
+                    "Bleach/Season 01/Bleach.S01E01.nfo",
+                    b"<episodedetails><uniqueid type=\"sonarr\">9</uniqueid>\
+                      <uniqueid type=\"tvdb\">123</uniqueid></episodedetails>",
+                ),
+            ],
+        );
+        let tmdb = httpmock::MockServer::start();
+        let f1_search = tmdb.mock(|when, then| {
+            when.path("/search/tv")
+                .query_param("query", "Formula 1");
+            then.status(200)
+                .json_body(serde_json::json!({
+                    "results": [{"id": 89523, "name": "Formula 1: Drive to Survive"}]
+                }));
+        });
+        tmdb.mock(|when, then| {
+            when.path("/search/tv")
+                .query_param("query", "Bleach");
+            then.status(200)
+                .json_body(serde_json::json!({
+                    "results": [{"id": 30984, "name": "Bleach"}]
+                }));
+        });
+        mock_tv_series(&tmdb, 89523, "tt8289930");
+        mock_tv_series(&tmdb, 30984, "tt0434665");
+        let (ctx, _guard) = test_server_with_tmdb(&tmdb).await;
+
+        // Indexed before local metadata was turned on: the title search
+        // matched the wrong show.
+        let (addon, mut db_addon) =
+            make_local_addon_with(&ctx, dir.path(), "episode", serde_json::json!({}))
+                .await;
+        addon
+            .refresh_index(&ctx, &db_addon, noop_progress())
+            .await
+            .unwrap();
+        let imdb_of = |kind: &'static str, like: &'static str| {
+            let db = ctx
+                .db
+                .clone();
+            let addon_id = db_addon.id;
+            async move {
+                sqlx::query_as::<_, (Option<String>, Option<String>)>(
+                    "SELECT imdb_id, local_key FROM opendal_files \
+                     WHERE addon_id = ? AND media_kind = ? AND path LIKE ?",
+                )
+                .bind(addon_id)
+                .bind(kind)
+                .bind(like)
+                .fetch_one(&db)
+                .await
+                .unwrap()
+            }
+        };
+        assert_eq!(
+            imdb_of("episode", "%Formula 1%")
+                .await
+                .0
+                .as_deref(),
+            Some("tt8289930")
+        );
+        let searches = f1_search.hits();
+
+        let mut cfg = db_addon
+            .preset
+            .config
+            .expose()
+            .clone();
+        cfg["local_metadata"] = serde_json::json!("fallback");
+        db_addon
+            .preset
+            .config = cfg.into();
+        let addon = OpendalAddon {
+            local_mode: LocalMetadataMode::Fallback,
+            ..addon
+        };
+        for _ in 0..2 {
+            addon
+                .refresh_index(&ctx, &db_addon, noop_progress())
+                .await
+                .unwrap();
+            let (imdb, key) = imdb_of("episode", "%Formula 1%").await;
+            assert_eq!(imdb, None);
+            let key = key.unwrap();
+            assert_eq!(
+                imdb_of("subtitle", "%Formula 1%")
+                    .await
+                    .1
+                    .as_deref(),
+                Some(key.as_str()),
+                "the subtitle moves with its episode"
+            );
+            assert_eq!(
+                imdb_of("episode", "%Bleach%")
+                    .await
+                    .0
+                    .as_deref(),
+                Some("tt0434665"),
+                "an NFO with provider ids keeps its match"
+            );
+        }
+        assert_eq!(
+            f1_search.hits(),
+            searches,
+            "the moved file is not searched again within the retry interval"
+        );
+
+        let series = catalog_items(&addon, &ctx)
+            .await
+            .into_iter()
+            .find(|m| is_local_only(m))
+            .unwrap();
+        assert_eq!(series.title, "Formula 1");
+        assert_eq!(
+            series
+                .description
+                .as_deref()
+                .map(String::as_str),
+            Some("The pinnacle of motorsport.")
+        );
+    }
+
+    #[tokio::test]
+    async fn local_items_always_carry_a_release_date() {
+        let dir = tempfile::tempdir().unwrap();
+        write_files(
+            dir.path(),
+            &[
+                ("Home Videos/Birthday Party.mkv", b"fake"),
+                (
+                    "Formula 1/Season 2026/Formula 1 - S2026E91 - Singapore Grand Prix - Race.mkv",
+                    b"fake",
+                ),
+                (
+                    "Formula 1/Season 2026/Formula 1 - S2026E91 - Singapore Grand Prix - Race.nfo",
+                    SPORTARR_RACE_NFO,
+                ),
+                (
+                    "Formula 1/Season 2026/Formula 1 - S2026E92 - Abu Dhabi Grand Prix - Race.mkv",
+                    b"fake",
+                ),
+            ],
+        );
+        let (ctx, _guard, _tmdb, movies, _) =
+            scan_local(dir.path(), "movie", serde_json::json!({})).await;
+        let video = catalog_items(&movies, &ctx)
+            .await
+            .into_iter()
+            .find(|m| {
+                m.title
+                    .contains("Birthday")
+            })
+            .unwrap();
+        assert_eq!(video.released_at, None);
+        assert!(
+            video
+                .digital_released_at
+                .is_some(),
+            "an undated file is available now"
+        );
+
+        let (ctx, _guard, _tmdb, shows, _) =
+            scan_local(dir.path(), "episode", serde_json::json!({})).await;
+        let aired = chrono::NaiveDate::from_ymd_opt(2026, 10, 4)
+            .and_then(|d| d.and_hms_opt(0, 0, 0));
+        let series = catalog_items(&shows, &ctx)
+            .await
+            .into_iter()
+            .find(|m| m.title == "Formula 1")
+            .unwrap();
+        assert_eq!(series.released_at, aired, "the earliest episode's date");
+        assert_eq!(series.digital_released_at, aired);
+        let seasons = shows
+            .get_children(&series, &ctx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(seasons[0].released_at, aired);
+        let episodes = shows
+            .get_children(&seasons[0], &ctx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(episodes.len(), 2);
+        assert_eq!(episodes[0].digital_released_at, aired);
+        assert!(
+            episodes[1]
+                .digital_released_at
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn air_dates_in_daily_show_names() {
+        assert_eq!(
+            air_date_in(
+                "Match of the Day - 2026-10-11 - MOTD - 11th of October 2026 - S2026E12 - HDTV-1080p"
+            ),
+            chrono::NaiveDate::from_ymd_opt(2026, 10, 11)
+        );
+        assert_eq!(
+            air_date_in("The.Daily.Show.2026.03.05.720p"),
+            chrono::NaiveDate::from_ymd_opt(2026, 3, 5)
+        );
+        assert_eq!(air_date_in("Show - S01E02 - Pilot"), None);
+        assert_eq!(
+            air_date_in("Show 12026-10-11"),
+            None,
+            "not part of a longer number"
+        );
+        assert_eq!(air_date_in("Show - 2026-13-40"), None);
+    }
+
+    #[tokio::test]
+    async fn daily_show_files_take_tmdb_numbers_by_air_date() {
+        let dir = tempfile::tempdir().unwrap();
+        let season = "Match of the Day (1964) [tvdbid-109411]/Season 2026";
+        write_files(
+            dir.path(),
+            &[
+                (
+                    &format!(
+                        "{season}/Match of the Day - 2026-10-10 - MOTD - 10th of October 2026 - S63E11 - HDTV-1080p.mkv"
+                    ),
+                    b"fake",
+                ),
+                (
+                    &format!(
+                        "{season}/Match of the Day - 2026-10-11 - MOTD - 11th of October 2026 - S2026E12 - HDTV-1080p.mkv"
+                    ),
+                    b"fake",
+                ),
+                (
+                    &format!(
+                        "{season}/Match of the Day - 2026-10-11 - MOTD - 11th of October 2026 - S2026E12 - HDTV-1080p.en.srt"
+                    ),
+                    b"sub",
+                ),
+                // Two TMDB episodes aired that day: the file's own numbers stay.
+                (
+                    &format!(
+                        "{season}/Match of the Day - 2026-08-01 - Double Bill - S2026E01 - HDTV-1080p.mkv"
+                    ),
+                    b"fake",
+                ),
+                // Last season's final show, before season 63 started.
+                (
+                    &format!(
+                        "{season}/Match of the Day - 2026-05-24 - Final Day - S2025E38 - HDTV-1080p.mkv"
+                    ),
+                    b"fake",
+                ),
+            ],
+        );
+        let tmdb = httpmock::MockServer::start();
+        tmdb.mock(|when, then| {
+            when.path_contains("/find/");
+            then.status(200)
+                .json_body(serde_json::json!({
+                    "tv_results": [{"id": 224, "name": "Match of the Day"}],
+                    "movie_results": []
+                }));
+        });
+        tmdb.mock(|when, then| {
+            when.path("/tv/224");
+            then.status(200)
+                .json_body(serde_json::json!({
+                    "id": 224,
+                    "name": "Match of the Day",
+                    "external_ids": { "imdb_id": "tt0135733" },
+                    "seasons": [
+                        {"id": 1, "name": "Season 62", "season_number": 62, "air_date": "2025-08-16"},
+                        {"id": 2, "name": "Season 63", "season_number": 63, "air_date": "2026-08-01"},
+                        {"id": 3, "name": "Season 64", "season_number": 64, "air_date": "2027-08-14"}
+                    ]
+                }));
+        });
+        let episode = |n: i64, date: &str| serde_json::json!({"id": n, "name": "", "episode_number": n, "season_number": 0, "air_date": date});
+        tmdb.mock(|when, then| {
+            when.path("/tv/224/season/63");
+            then.status(200)
+                .json_body(serde_json::json!({
+                    "id": 2, "name": "Season 63", "season_number": 63,
+                    "episodes": [
+                        episode(1, "2026-08-01"), episode(2, "2026-08-01"),
+                        episode(11, "2026-10-10"), episode(12, "2026-10-11")
+                    ]
+                }));
+        });
+        tmdb.mock(|when, then| {
+            when.path("/tv/224/season/62");
+            then.status(200)
+                .json_body(serde_json::json!({
+                    "id": 1, "name": "Season 62", "season_number": 62,
+                    "episodes": [episode(38, "2026-05-24")]
+                }));
+        });
+        let (ctx, _guard) = test_server_with_tmdb(&tmdb).await;
+        let (addon, db_addon) =
+            make_local_addon_with(&ctx, dir.path(), "episode", serde_json::json!({}))
+                .await;
+        addon
+            .refresh_index(&ctx, &db_addon, noop_progress())
+            .await
+            .unwrap();
+        let rows: Vec<(String, String, Option<String>, Option<i64>, Option<i64>)> =
+            sqlx::query_as(
+                "SELECT media_kind, name, imdb_id, season, episode FROM opendal_files \
+             WHERE addon_id = ? ORDER BY name",
+            )
+            .bind(db_addon.id)
+            .fetch_all(&ctx.db)
+            .await
+            .unwrap();
+        let numbers = |needle: &str, kind: &str| {
+            rows.iter()
+                .find(|r| {
+                    r.0 == kind
+                        && r.1
+                            .contains(needle)
+                })
+                .map(|r| (r.2.clone(), r.3, r.4))
+                .unwrap()
+        };
+        let motd = Some("tt0135733".to_string());
+        assert_eq!(
+            numbers("2026-10-10", "episode"),
+            (motd.clone(), Some(63), Some(11))
+        );
+        assert_eq!(
+            numbers("2026-10-11", "episode"),
+            (motd.clone(), Some(63), Some(12))
+        );
+        assert_eq!(
+            numbers("2026-10-11", "subtitle"),
+            (motd.clone(), Some(63), Some(12)),
+            "the subtitle follows its episode"
+        );
+        assert_eq!(
+            numbers("2026-08-01", "episode"),
+            (motd.clone(), Some(2026), Some(1))
+        );
+        assert_eq!(numbers("2026-05-24", "episode"), (motd, Some(62), Some(38)));
     }
 }
