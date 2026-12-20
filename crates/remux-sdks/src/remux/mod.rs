@@ -5432,10 +5432,98 @@ pub struct PlayerStateInfo {
     pub playback_order: String,
 }
 
+/// Jellyfin's `GeneralCommandType`. Parsed case-insensitively and always
+/// serialized in Jellyfin's spelling.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, strum_macros::EnumString, strum_macros::Display,
+)]
+#[strum(ascii_case_insensitive)]
+pub enum GeneralCommandType {
+    MoveUp,
+    MoveDown,
+    MoveLeft,
+    MoveRight,
+    PageUp,
+    PageDown,
+    PreviousLetter,
+    NextLetter,
+    ToggleOsd,
+    ToggleContextMenu,
+    Select,
+    Back,
+    TakeScreenshot,
+    SendKey,
+    SendString,
+    GoHome,
+    GoToSettings,
+    VolumeUp,
+    VolumeDown,
+    Mute,
+    Unmute,
+    ToggleMute,
+    SetVolume,
+    SetAudioStreamIndex,
+    SetSubtitleStreamIndex,
+    ToggleFullscreen,
+    DisplayContent,
+    GoToSearch,
+    DisplayMessage,
+    SetRepeatMode,
+    ChannelUp,
+    ChannelDown,
+    Guide,
+    ToggleStats,
+    PlayMediaSource,
+    PlayTrailers,
+    SetShuffleQueue,
+    PlayState,
+    PlayNext,
+    ToggleOsdMenu,
+    Play,
+    SetMaxStreamingBitrate,
+    SetPlaybackOrder,
+}
+
+impl Serialize for GeneralCommandType {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for GeneralCommandType {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        value
+            .parse()
+            .map_err(|_| serde::de::Error::unknown_variant(&value, &[]))
+    }
+}
+
+/// Reads a list of command names, skipping any that are not a
+/// `GeneralCommandType`.
+fn deserialize_known_commands<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<GeneralCommandType>, D::Error> {
+    let values = Vec::<String>::deserialize(deserializer)?;
+    Ok(values
+        .iter()
+        .filter_map(|v| {
+            v.parse()
+                .ok()
+        })
+        .collect())
+}
+
 #[dto]
 pub struct ClientCapabilitiesDto {
     pub playable_media_types: Vec<String>,
-    pub supported_commands: Vec<String>,
+    #[serde(deserialize_with = "deserialize_known_commands")]
+    pub supported_commands: Vec<GeneralCommandType>,
     pub supports_media_control: bool,
     pub supports_persistent_identifier: bool,
     #[serde(default)]
@@ -5482,7 +5570,8 @@ pub struct SessionInfoDto {
     pub playlist_item_id: Option<String>,
     pub server_id: String,
     pub user_primary_image_tag: Option<String>,
-    pub supported_commands: Vec<String>,
+    #[serde(deserialize_with = "deserialize_known_commands")]
+    pub supported_commands: Vec<GeneralCommandType>,
 }
 
 #[dto]
@@ -9991,6 +10080,39 @@ impl Endpoint for RegenerateCollectionImage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Kodi JellyCon sends `"Playstate"`; Jellyfin's spelling is `PlayState`.
+    #[test]
+    fn supported_commands_are_canonicalised_and_unknown_ones_dropped() {
+        let caps: ClientCapabilitiesDto = serde_json::from_str(
+            r#"{"SupportedCommands":["MoveUp","Playstate","playnext","NotACommand"]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            caps.supported_commands,
+            vec![
+                GeneralCommandType::MoveUp,
+                GeneralCommandType::PlayState,
+                GeneralCommandType::PlayNext,
+            ]
+        );
+
+        let out = serde_json::to_value(&caps).unwrap();
+        assert_eq!(
+            out["SupportedCommands"],
+            serde_json::json!(["MoveUp", "PlayState", "PlayNext"])
+        );
+    }
+
+    #[test]
+    fn supported_commands_default_to_empty_when_missing() {
+        let caps: ClientCapabilitiesDto =
+            serde_json::from_str(r#"{"PlayableMediaTypes":["Video"]}"#).unwrap();
+        assert!(
+            caps.supported_commands
+                .is_empty()
+        );
+    }
 
     /// Jellyfin for Android sends `"MediaSourceId": ""` on every Play (#893).
     #[test]
