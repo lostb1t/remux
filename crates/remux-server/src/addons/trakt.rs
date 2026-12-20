@@ -718,6 +718,15 @@ impl MediaTrackerAddon for TraktAddon {
                 self.scrobble(access_token, Stop, item, progress)
                     .await
             }
+            // Trakt names a season only by its own ids. One without them
+            // reaches trackers through its series for providers that key on
+            // the show, and stays a no-op here, as before.
+            MediaTrackerEvent::MarkPlayed | MediaTrackerEvent::MarkUnplayed
+                if target.kind == db::MediaKind::Season
+                    && !has_trakt_ids(&target.ids) =>
+            {
+                Ok(())
+            }
             MediaTrackerEvent::MarkPlayed => {
                 self.history(access_token, false, history_items(target)?)
                     .await
@@ -1611,6 +1620,7 @@ mod tests {
             series: None,
             season: None,
             episode: None,
+            episodes: Vec::new(),
             runtime_secs,
         }
     }
@@ -1632,6 +1642,7 @@ mod tests {
             })),
             season: Some(1),
             episode: Some(3),
+            episodes: Vec::new(),
             runtime_secs: Some(3000),
         }
     }
@@ -1803,6 +1814,34 @@ mod tests {
             .unwrap_err();
 
         assert!(!err.is_retryable());
+        any.assert_hits(0);
+    }
+
+    #[tokio::test]
+    async fn a_season_without_ids_of_its_own_is_skipped_quietly() {
+        let server = MockServer::start();
+        let any = server.mock(|when, then| {
+            when.any_request();
+            then.status(201);
+        });
+        let season = MediaTrackerTarget {
+            kind: db::MediaKind::Season,
+            ids: db::ExternalIds::default(),
+            season: Some(1),
+            episode: Some(10),
+            ..episode()
+        };
+
+        addon(&server)
+            .on_event(
+                &MediaTrackerEvent::MarkPlayed,
+                &season,
+                &creds(far_future()),
+                &ctx(),
+            )
+            .await
+            .unwrap();
+
         any.assert_hits(0);
     }
 
