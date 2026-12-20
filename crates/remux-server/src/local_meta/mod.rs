@@ -29,9 +29,9 @@ use crate::{common, db};
 pub enum SidecarFormat {
     /// `tvshow.nfo`, `<file>.nfo`, `movie.nfo`; season names from
     /// `<namedseason>` in `tvshow.nfo`.
-    #[default]
     Kodi,
     /// As Kodi, plus `season.nfo` in the season folder.
+    #[default]
     Jellyfin,
     /// `.plexmatch` in the series and season folders.
     Plex,
@@ -560,6 +560,18 @@ pub(crate) fn sidecar_text(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sidecar_format_defaults_to_jellyfin() {
+        assert_eq!(
+            SidecarFormat::from_cfg(&serde_json::json!({})),
+            SidecarFormat::Jellyfin
+        );
+        assert_eq!(
+            SidecarFormat::from_cfg(&serde_json::json!({ "sidecar_format": "kodi" })),
+            SidecarFormat::Kodi
+        );
+    }
 
     #[test]
     fn sidecar_ids_normalise_values() {

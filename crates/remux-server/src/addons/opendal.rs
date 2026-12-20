@@ -196,8 +196,8 @@ fn sidecar_format_option() -> AddonOption {
         )),
         kind: AddonOptionType::Select {
             options: [
-                (SidecarFormat::Kodi, "Kodi (NFO)"),
                 (SidecarFormat::Jellyfin, "Emby/Jellyfin (NFO)"),
+                (SidecarFormat::Kodi, "Kodi (NFO)"),
                 (SidecarFormat::Plex, "Plex (.plexmatch)"),
                 (SidecarFormat::None, "None"),
             ]
