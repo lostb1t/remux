@@ -426,13 +426,11 @@ impl syn::parse::Parse for RouteArgs {
             if input.is_empty() {
                 break;
             }
-            if input.peek(syn::Ident) && !input.peek2(syn::Token![=])
-                || input.peek(syn::Ident)
-                    && input
-                        .fork()
-                        .parse::<syn::Ident>()
-                        .is_ok_and(|i| i != "method")
-            {
+            let next_is_method = input
+                .fork()
+                .parse::<syn::Ident>()
+                .is_ok_and(|ident| ident == "method");
+            if input.peek(syn::Ident) && !next_is_method {
                 opts = RouteOpts::parse_rest(input)?;
                 break;
             }
@@ -807,8 +805,12 @@ pub fn dto(_args: TokenStream, input: TokenStream) -> TokenStream {
                 continue;
             }
             let lit = LitStr::new(&with_path, Span::call_site());
-            let ty = &field.ty;
-            let schema_ty = LitStr::new(&quote!(#ty).to_string(), Span::call_site());
+            // The wire format is dashless, so describe it with the schema-only
+            // `JellyfinUuid` instead of `Uuid`'s RFC 4122 `format: uuid`.
+            let schema_ty = {
+                let ty = jellyfin_uuid_type(&field.ty);
+                LitStr::new(&quote!(#ty).to_string(), Span::call_site())
+            };
             field
                 .attrs
                 .push(syn::parse_quote!(#[serde(with = #lit)]));
@@ -826,6 +828,40 @@ pub fn dto(_args: TokenStream, input: TokenStream) -> TokenStream {
         #item
     }
     .into()
+}
+
+/// `ty` with every `Uuid` replaced by the schema-only `JellyfinUuid`
+/// (`Option<Vec<Uuid>>` becomes `Option<Vec<JellyfinUuid>>`).
+fn jellyfin_uuid_type(ty: &Type) -> Type {
+    let Type::Path(path) = ty else {
+        return ty.clone();
+    };
+    let mut path = path.clone();
+    if path
+        .path
+        .segments
+        .last()
+        .is_some_and(|seg| seg.ident == "Uuid")
+    {
+        return syn::parse_quote!(::remux_sdks::JellyfinUuid);
+    }
+    if let Some(seg) = path
+        .path
+        .segments
+        .last_mut()
+    {
+        if let PathArguments::AngleBracketed(args) = &mut seg.arguments {
+            for arg in args
+                .args
+                .iter_mut()
+            {
+                if let GenericArgument::Type(inner) = arg {
+                    *inner = jellyfin_uuid_type(inner);
+                }
+            }
+        }
+    }
+    Type::Path(path)
 }
 
 /// Returns the `remux_utils::uuid_serde` sub-module path for a UUID-containing type,

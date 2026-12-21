@@ -1,5 +1,31 @@
 extern crate self as remux_sdks;
 
+#[macro_use]
+mod schema_macros;
+
+/// Schema-only stand-in for `Uuid` fields serialised with
+/// `remux_utils::uuid_serde`, which writes UUIDs without dashes (the Jellyfin
+/// "N" format). That is not RFC 4122, so `format: uuid` would make a strict
+/// client reject real responses; this describes what is actually sent while
+/// still accepting the dashed form on input. Referenced through
+/// `#[schemars(with = ...)]` by the `#[dto]` macro; never constructed.
+#[doc(hidden)]
+pub struct JellyfinUuid;
+
+impl ::schemars::JsonSchema for JellyfinUuid {
+    fn schema_name() -> ::std::borrow::Cow<'static, str> {
+        "JellyfinUuid".into()
+    }
+
+    fn json_schema(_: &mut ::schemars::SchemaGenerator) -> ::schemars::Schema {
+        ::schemars::json_schema!({
+            "type": "string",
+            "description": "UUID, serialised without dashes.",
+            "pattern": "^([0-9a-fA-F]{32}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$",
+        })
+    }
+}
+
 pub mod anibridge;
 pub mod anilist;
 pub mod cinemeta;

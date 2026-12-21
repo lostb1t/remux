@@ -1,12 +1,22 @@
-//! OpenAPI 3.0 document generated from the routes registered through the
+//! OpenAPI 3.1 document generated from the routes registered through the
 //! `remux-macros` attributes (`#[get]`, `#[post]`, `#[route]`, ...).
 //!
 //! Every route is recorded at compile time as a [`RouteDoc`], so the spec
-//! always lists exactly the routes the server serves. Request and response
-//! schemas are not derived yet: most handlers return `impl IntoResponse`, so
-//! the shape is not visible to the macro. Operations therefore describe the
-//! method, path, path parameters, the presence of a JSON body and the
-//! handler's doc comment.
+//! always lists exactly the routes the server serves. Operations carry:
+//!
+//! - the method, path and path parameters,
+//! - query parameters, taken from the properties of a `Query<T>` extractor,
+//! - a request body schema from a `Json<T>` argument,
+//! - a response schema from an explicit `Json<T>` return type or from the
+//!   `response = T` hint on the route macro (most handlers return
+//!   `impl IntoResponse`, so their payload is not visible in the signature),
+//! - an optional `summary = "..."` given on the macro.
+//!
+//! Schemas come from `schemars` (JSON Schema 2020-12, which OpenAPI 3.1 uses
+//! unchanged). Types that do not implement `JsonSchema` yet are documented
+//! without a schema. Types whose wire format differs from what serde
+//! attributes describe (for example strum-based string enums) implement
+//! `JsonSchema` by hand.
 
 use axum::http::header;
 use remux_macros::get;
@@ -97,46 +107,6 @@ fn tag(module: &str) -> &str {
         .unwrap_or(module)
 }
 
-/// OpenAPI 3.0 has no boolean schemas, but schemars emits `true` for "any
-/// value" (e.g. `serde_json::Value`). Rewrite them as `{}` / `{"not": {}}`.
-fn fix_boolean_schemas(v: &mut Value) {
-    fn schema(v: &mut Value) {
-        match v {
-            Value::Bool(true) => *v = json!({}),
-            Value::Bool(false) => *v = json!({ "not": {} }),
-            other => fix_boolean_schemas(other),
-        }
-    }
-    match v {
-        Value::Object(map) => {
-            for (key, val) in map.iter_mut() {
-                match key.as_str() {
-                    "schema" | "items" => schema(val),
-                    "allOf" | "anyOf" | "oneOf" => {
-                        if let Value::Array(items) = val {
-                            items
-                                .iter_mut()
-                                .for_each(schema);
-                        }
-                    }
-                    "properties" | "schemas" => {
-                        if let Value::Object(props) = val {
-                            props
-                                .values_mut()
-                                .for_each(schema);
-                        }
-                    }
-                    _ => fix_boolean_schemas(val),
-                }
-            }
-        }
-        Value::Array(items) => items
-            .iter_mut()
-            .for_each(fix_boolean_schemas),
-        _ => {}
-    }
-}
-
 /// `include_item_types` / `IncludeItemTypes` -> `includeItemTypes`. Query structs accept every
 /// casing, and camelCase is what Jellyfin documents.
 fn camel_case(name: &str) -> String {
@@ -161,6 +131,23 @@ fn camel_case(name: &str) -> String {
 
 /// Turn the properties of a `Query<T>` struct schema into `in: query`
 /// parameters, carrying over each property's schema and required flag.
+/// Whether a property schema describes an array, possibly as `["array", "null"]`.
+fn is_array(schema: &Value) -> bool {
+    match schema.get("type") {
+        Some(Value::String(t)) => t == "array",
+        Some(Value::Array(types)) => types
+            .iter()
+            .any(|t| t == "array"),
+        _ => schema
+            .get("anyOf")
+            .and_then(Value::as_array)
+            .is_some_and(|any| {
+                any.iter()
+                    .any(is_array)
+            }),
+    }
+}
+
 fn query_parameters(
     schema: &schemars::Schema,
     definitions: &Map<String, Value>,
@@ -195,12 +182,18 @@ fn query_parameters(
     props
         .iter()
         .map(|(name, prop)| {
-            json!({
+            let mut param = json!({
                 "name": camel_case(name),
                 "in": "query",
                 "required": required.contains(&name.as_str()),
                 "schema": prop,
-            })
+            });
+            // Lists are sent comma-separated (`a,b,c`), not as repeated keys.
+            if is_array(prop) {
+                param["style"] = json!("form");
+                param["explode"] = json!(false);
+            }
+            param
         })
         .collect()
 }
@@ -212,88 +205,15 @@ static SPEC_JSON: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
         .expect("OpenAPI document serialises")
 });
 
-/// schemars emits JSON Schema 2020-12 nullability (`"type": ["x", "null"]`,
-/// `anyOf: [.., {"type": "null"}]`) for schemas it did not run its OpenAPI
-/// transforms over (query parameters read from the raw definitions). Rewrite
-/// those into the OpenAPI 3.0 form `nullable: true`.
-fn normalize_nullable(v: &mut Value) {
-    match v {
-        Value::Object(map) => {
-            if let Some(Value::Array(types)) = map
-                .get("type")
-                .cloned()
-            {
-                let non_null: Vec<Value> = types
-                    .iter()
-                    .filter(|t| *t != "null")
-                    .cloned()
-                    .collect();
-                if non_null.len() != types.len() {
-                    map.insert("nullable".into(), json!(true));
-                }
-                match non_null.as_slice() {
-                    [one] => {
-                        map.insert("type".into(), one.clone());
-                    }
-                    _ => {
-                        map.remove("type");
-                    }
-                }
-            }
-            if let Some(Value::Array(any)) = map
-                .get("anyOf")
-                .cloned()
-            {
-                let non_null: Vec<Value> = any
-                    .iter()
-                    .filter(|s| s.get("type") != Some(&json!("null")))
-                    .cloned()
-                    .collect();
-                if non_null.len() != any.len() {
-                    map.remove("anyOf");
-                    map.insert("nullable".into(), json!(true));
-                    match non_null.as_slice() {
-                        [one] => {
-                            if let Value::Object(one) = one {
-                                for (k, val) in one {
-                                    map.insert(k.clone(), val.clone());
-                                }
-                            }
-                            if map.contains_key("$ref") {
-                                let r = map
-                                    .remove("$ref")
-                                    .unwrap();
-                                map.insert("allOf".into(), json!([{ "$ref": r }]));
-                            }
-                        }
-                        _ => {
-                            map.insert("anyOf".into(), Value::Array(non_null));
-                        }
-                    }
-                }
-            }
-            // Remux serialises UUIDs without dashes, which is not RFC 4122, so
-            // a nil-UUID default would fail `format: uuid` validation.
-            if map.get("format") == Some(&json!("uuid")) {
-                map.remove("default");
-            }
-            map.values_mut()
-                .for_each(normalize_nullable);
-        }
-        Value::Array(items) => items
-            .iter_mut()
-            .for_each(normalize_nullable),
-        _ => {}
-    }
-}
-
 pub fn build_spec(version: &str) -> Value {
     let mut docs: Vec<&RouteDoc> = inventory::iter::<RouteDoc>
         .into_iter()
         .collect();
     docs.sort_by_key(|d| (d.path, d.handler));
 
-    let mut generator = schemars::generate::SchemaSettings::openapi3().into_generator();
+    let mut generator = schemars::generate::SchemaSettings::draft2020_12()
+        .with(|settings| settings.definitions_path = "/components/schemas".into())
+        .into_generator();
     let mut operation_ids = std::collections::HashSet::new();
     let mut paths: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
     for doc in docs {
@@ -373,8 +293,8 @@ pub fn build_spec(version: &str) -> Value {
         }
     }
 
-    let mut spec = json!({
-        "openapi": "3.0.3",
+    let spec = json!({
+        "openapi": "3.1.0",
         "info": {
             "title": "Remux API",
             "description": "Jellyfin-compatible API plus Remux extensions.",
@@ -392,8 +312,6 @@ pub fn build_spec(version: &str) -> Value {
         },
         "security": [{ "MediaBrowser": [] }],
     });
-    fix_boolean_schemas(&mut spec);
-    normalize_nullable(&mut spec);
     spec
 }
 
@@ -421,15 +339,6 @@ mod tests {
             )
             .unwrap();
         }
-    }
-
-    #[test]
-    fn boolean_schemas_are_rewritten() {
-        let mut v = json!({ "a": { "schema": true, "properties": { "x": true, "y": { "type": "string" } } } });
-        fix_boolean_schemas(&mut v);
-        assert_eq!(v["a"]["schema"], json!({}));
-        assert_eq!(v["a"]["properties"]["x"], json!({}));
-        assert_eq!(v["a"]["properties"]["y"]["type"], "string");
     }
 
     #[test]

@@ -1,7 +1,10 @@
 pub mod codecs;
+
 pub mod discover_catalog;
 pub mod metadata_language;
 pub mod provider_ids;
+#[cfg(test)]
+mod schema_tests;
 pub mod tmdb_lookup;
 pub use codecs::{
     AudioCodec, AudioContainer, CodecProfileType, DlnaProfileType, SubtitleCodec,
@@ -2475,10 +2478,15 @@ pub struct SubtitleProfile {
 }
 
 #[derive(
-    Debug, Clone, PartialEq, Eq, strum_macros::EnumString, strum_macros::Display,
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    strum_macros::EnumString,
+    strum_macros::Display,
+    strum_macros::EnumIter,
 )]
 #[strum(ascii_case_insensitive)]
-#[derive(::schemars::JsonSchema)]
 pub enum ProfileConditionType {
     Equals,
     NotEquals,
@@ -2488,6 +2496,12 @@ pub enum ProfileConditionType {
     #[strum(default, to_string = "{0}")]
     Other(String),
 }
+
+open_string_enum_schema!(
+    ProfileConditionType,
+    Other,
+    "Profile condition operator (`Equals`, `NotEquals`, `EqualsAny`, `LessThanEqual`, `GreaterThanEqual`). Unrecognised values are passed through as-is."
+);
 
 impl Serialize for ProfileConditionType {
     fn serialize<S: serde::Serializer>(
@@ -2510,10 +2524,15 @@ impl<'de> Deserialize<'de> for ProfileConditionType {
 }
 
 #[derive(
-    Debug, Clone, PartialEq, Eq, strum_macros::EnumString, strum_macros::Display,
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    strum_macros::EnumString,
+    strum_macros::Display,
+    strum_macros::EnumIter,
 )]
 #[strum(ascii_case_insensitive)]
-#[derive(::schemars::JsonSchema)]
 pub enum ProfileConditionProperty {
     VideoRangeType,
     VideoCodecTag,
@@ -2551,6 +2570,12 @@ pub enum ProfileConditionProperty {
     #[strum(default, to_string = "{0}")]
     Other(String),
 }
+
+open_string_enum_schema!(
+    ProfileConditionProperty,
+    Other,
+    "Stream property a profile condition applies to (for example `VideoBitDepth`, `IsAVC`). Unrecognised values are passed through as-is."
+);
 
 impl Serialize for ProfileConditionProperty {
     fn serialize<S: serde::Serializer>(
@@ -2724,10 +2749,13 @@ pub struct RecommendationDto {
 #[strum(serialize_all = "PascalCase")]
 #[strum_discriminants(name(TranscodeReasonKind))]
 #[strum_discriminants(
-    derive(strum_macros::EnumString, strum_macros::EnumMessage),
+    derive(
+        strum_macros::EnumString,
+        strum_macros::EnumMessage,
+        strum_macros::EnumIter
+    ),
     strum(serialize_all = "PascalCase")
 )]
-#[derive(::schemars::JsonSchema)]
 pub enum TranscodeReason {
     ContainerNotSupported(String),
     VideoCodecNotSupported(String),
@@ -2808,8 +2836,28 @@ impl TranscodeReasonKind {
     }
 }
 
-#[derive(::schemars::JsonSchema, Default, Clone, PartialEq, Eq)]
+#[derive(Default, Clone, PartialEq, Eq)]
 pub struct TranscodeReasons(pub Vec<TranscodeReason>);
+
+/// On the wire this is an array of reason names (`["ContainerNotSupported"]`);
+/// the payload carried by the variants is not serialised, so a derived schema
+/// would describe the wrong shape.
+impl ::schemars::JsonSchema for TranscodeReasons {
+    fn schema_name() -> ::std::borrow::Cow<'static, str> {
+        "TranscodeReasons".into()
+    }
+
+    fn json_schema(_: &mut ::schemars::SchemaGenerator) -> ::schemars::Schema {
+        use ::strum::IntoEnumIterator as _;
+        let names: Vec<&'static str> = TranscodeReasonKind::iter()
+            .map(|kind| ::strum::EnumMessage::get_serializations(&kind)[0])
+            .collect();
+        ::schemars::json_schema!({
+            "type": "array",
+            "items": { "type": "string", "enum": names },
+        })
+    }
+}
 
 impl<'de> serde::Deserialize<'de> for TranscodeReasons {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
