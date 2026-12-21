@@ -2,7 +2,7 @@ use serde::Serialize;
 
 /// Canonical streaming-provider metadata used by the dashboard and artwork
 /// renderer. JSON names remain compatible with the existing Remux endpoint.
-#[derive(Debug, Clone, Serialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Serialize)]
 pub struct StreamProvider {
     #[serde(rename = "provider_id")]
     pub id: i64,

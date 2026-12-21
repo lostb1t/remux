@@ -6,7 +6,43 @@ use syn::{
     PathArguments, Type,
 };
 
-struct MultiPath(Vec<LitStr>);
+struct MultiPath(Vec<LitStr>, RouteOpts);
+
+/// Optional `key = value` arguments of the route macros, used for the
+/// generated OpenAPI document:
+/// `response = Type` documents the JSON response of a handler that returns
+/// `impl IntoResponse`, and `summary = "..."` adds an operation summary.
+#[derive(Default)]
+struct RouteOpts {
+    response: Option<Type>,
+    summary: Option<LitStr>,
+}
+
+impl RouteOpts {
+    /// Parse `key = value` pairs until the input is exhausted. A leading comma
+    /// must already have been consumed.
+    fn parse_rest(input: syn::parse::ParseStream) -> syn::Result<Self> {
+        let mut opts = RouteOpts::default();
+        while !input.is_empty() {
+            let key: syn::Ident = input.parse()?;
+            input.parse::<syn::Token![=]>()?;
+            if key == "response" {
+                opts.response = Some(input.parse()?);
+            } else if key == "summary" {
+                opts.summary = Some(input.parse()?);
+            } else {
+                return Err(syn::Error::new_spanned(
+                    key,
+                    "expected `response` or `summary`",
+                ));
+            }
+            if input.peek(syn::Token![,]) {
+                input.parse::<syn::Token![,]>()?;
+            }
+        }
+        Ok(opts)
+    }
+}
 
 /// Route paths must be lowercase outside their `{params}`: the request path
 /// normaliser lowercases plain segments before routing, so a route with an
@@ -47,14 +83,181 @@ impl syn::parse::Parse for MultiPath {
             }
             paths.push(lowercase_route(input.parse::<LitStr>()?)?);
         }
-        Ok(MultiPath(paths))
+        let opts = RouteOpts::parse_rest(input)?;
+        Ok(MultiPath(paths, opts))
+    }
+}
+
+/// Type of the handler's `Query<T>` extractor, if any.
+fn query_type(func: &ItemFn) -> Option<Type> {
+    func.sig
+        .inputs
+        .iter()
+        .find_map(|arg| match arg {
+            syn::FnArg::Typed(pt) => match &*pt.ty {
+                Type::Path(tp) => {
+                    let seg = tp
+                        .path
+                        .segments
+                        .last()?;
+                    if seg.ident != "Query" {
+                        return None;
+                    }
+                    match &seg.arguments {
+                        PathArguments::AngleBracketed(args) => args
+                            .args
+                            .iter()
+                            .find_map(|a| match a {
+                                GenericArgument::Type(t) => Some(t.clone()),
+                                _ => None,
+                            }),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+}
+
+/// True when the handler takes a `Json<..>` extractor, i.e. a request body.
+fn takes_json_body(func: &ItemFn) -> bool {
+    func.sig
+        .inputs
+        .iter()
+        .any(|arg| match arg {
+            syn::FnArg::Typed(pt) => match &*pt.ty {
+                Type::Path(tp) => tp
+                    .path
+                    .segments
+                    .last()
+                    .is_some_and(|seg| seg.ident == "Json"),
+                _ => false,
+            },
+            _ => false,
+        })
+}
+
+/// First `Json<T>` found in a type, looking through `Result`, `Vec`, tuples etc.
+fn find_json_inner(ty: &Type) -> Option<Type> {
+    match ty {
+        Type::Path(tp) => {
+            let seg = tp
+                .path
+                .segments
+                .last()?;
+            let PathArguments::AngleBracketed(args) = &seg.arguments else {
+                return None;
+            };
+            let inner = args
+                .args
+                .iter()
+                .find_map(|a| match a {
+                    GenericArgument::Type(t) => Some(t),
+                    _ => None,
+                });
+            if seg.ident == "Json" {
+                return inner.cloned();
+            }
+            args.args
+                .iter()
+                .find_map(|a| match a {
+                    GenericArgument::Type(t) => find_json_inner(t),
+                    _ => None,
+                })
+        }
+        Type::Tuple(t) => t
+            .elems
+            .iter()
+            .find_map(find_json_inner),
+        _ => None,
+    }
+}
+
+/// Type of the handler's `Json<T>` request body extractor, if any.
+fn json_body_type(func: &ItemFn) -> Option<Type> {
+    func.sig
+        .inputs
+        .iter()
+        .find_map(|arg| match arg {
+            syn::FnArg::Typed(pt) => find_json_inner(&pt.ty).filter(|_| {
+                matches!(&*pt.ty, Type::Path(tp)
+                if tp.path.segments.last().is_some_and(|s| s.ident == "Json"))
+            }),
+            _ => None,
+        })
+}
+
+/// Type of the `Json<T>` in an explicit return type, if any.
+fn json_response_type(func: &ItemFn) -> Option<Type> {
+    match &func
+        .sig
+        .output
+    {
+        syn::ReturnType::Type(_, ty) => find_json_inner(ty),
+        _ => None,
+    }
+}
+
+/// Emit the `RouteDoc` inventory entry that feeds the generated OpenAPI spec.
+fn route_doc(
+    methods: &[String],
+    path: &LitStr,
+    func: &ItemFn,
+    opts: &RouteOpts,
+) -> proc_macro2::TokenStream {
+    let handler = func
+        .sig
+        .ident
+        .to_string();
+    let summary = opts
+        .summary
+        .as_ref()
+        .map(|s| s.value())
+        .unwrap_or_default();
+    let body = takes_json_body(func);
+    let schema_fn = |ty: Option<Type>| match ty {
+        Some(ty) => quote! {
+            ::core::option::Option::Some(
+                (|g: &mut ::schemars::SchemaGenerator| {
+                    #[allow(unused_imports)]
+                    use crate::openapi::probe::{SchemaMissing as _, SchemaPresent as _};
+                    (&crate::openapi::probe::Probe::<#ty>(::core::marker::PhantomData))
+                        .schema(g)
+                })
+                    as crate::openapi::SchemaFn
+            )
+        },
+        None => quote! { ::core::option::Option::None },
+    };
+    let body_schema = schema_fn(json_body_type(func));
+    let query_schema = schema_fn(query_type(func));
+    let response_schema = schema_fn(
+        opts.response
+            .clone()
+            .or_else(|| json_response_type(func)),
+    );
+    quote! {
+        ::inventory::submit! {
+            crate::openapi::RouteDoc {
+                methods: &[#(#methods),*],
+                path: #path,
+                handler: #handler,
+                module: ::core::module_path!(),
+                summary: #summary,
+                json_body: #body,
+                body_schema: #body_schema,
+                response_schema: #response_schema,
+                query_schema: #query_schema,
+            }
+        }
     }
 }
 
 /// Internal: generates a handler function + inventory registration(s) for a given HTTP method.
 /// Accepts one or more paths: `#[get("/a", "/b")]` registers both.
 fn route_macro(method: &str, args: TokenStream, input: TokenStream) -> TokenStream {
-    let MultiPath(paths) = parse_macro_input!(args as MultiPath);
+    let MultiPath(paths, opts) = parse_macro_input!(args as MultiPath);
     let func = parse_macro_input!(input as ItemFn);
 
     let fn_name = &func
@@ -64,6 +267,7 @@ fn route_macro(method: &str, args: TokenStream, input: TokenStream) -> TokenStre
     let method_ident = format_ident!("{}", method);
 
     let registrations = paths.iter().enumerate().map(|(i, path)| {
+        let doc = route_doc(&[method.to_uppercase()], path, &func, &opts);
         let register_fn = if i == 0 {
             format_ident!("__register_route_{}", fn_name)
         } else {
@@ -79,6 +283,8 @@ fn route_macro(method: &str, args: TokenStream, input: TokenStream) -> TokenStre
             ::inventory::submit! {
                 crate::RouteRegistration(#register_fn)
             }
+
+            #doc
         }
     });
 
@@ -169,6 +375,20 @@ pub fn route(args: TokenStream, input: TokenStream) -> TokenStream {
         })
         .collect();
 
+    let doc = route_doc(
+        &parsed
+            .methods
+            .iter()
+            .map(|m| {
+                m.value()
+                    .to_uppercase()
+            })
+            .collect::<Vec<_>>(),
+        path,
+        &func,
+        &parsed.opts,
+    );
+
     let output = quote! {
         #func
 
@@ -181,6 +401,8 @@ pub fn route(args: TokenStream, input: TokenStream) -> TokenStream {
         ::inventory::submit! {
             crate::RouteRegistration(#register_fn)
         }
+
+        #doc
     };
 
     output.into()
@@ -190,16 +412,26 @@ pub fn route(args: TokenStream, input: TokenStream) -> TokenStream {
 struct RouteArgs {
     path: LitStr,
     methods: Vec<LitStr>,
+    opts: RouteOpts,
 }
 
 impl syn::parse::Parse for RouteArgs {
     fn parse(input: syn::parse::ParseStream) -> syn::Result<Self> {
         let path: LitStr = lowercase_route(input.parse()?)?;
         let mut methods = Vec::new();
+        let mut opts = RouteOpts::default();
 
         while input.peek(syn::Token![,]) {
             input.parse::<syn::Token![,]>()?;
             if input.is_empty() {
+                break;
+            }
+            let next_is_method = input
+                .fork()
+                .parse::<syn::Ident>()
+                .is_ok_and(|ident| ident == "method");
+            if input.peek(syn::Ident) && !next_is_method {
+                opts = RouteOpts::parse_rest(input)?;
                 break;
             }
             let meta: syn::MetaNameValue = input.parse()?;
@@ -230,7 +462,11 @@ impl syn::parse::Parse for RouteArgs {
             ));
         }
 
-        Ok(RouteArgs { path, methods })
+        Ok(RouteArgs {
+            path,
+            methods,
+            opts,
+        })
     }
 }
 
@@ -264,6 +500,17 @@ pub fn query(_args: TokenStream, input: TokenStream) -> TokenStream {
                 && a.to_token_stream()
                     .to_string()
                     .contains("Deserialize")
+        });
+
+    let has_schema = item
+        .attrs
+        .iter()
+        .any(|a| {
+            a.path()
+                .is_ident("derive")
+                && a.to_token_stream()
+                    .to_string()
+                    .contains("JsonSchema")
         });
 
     // Drop struct-level #[serde(rename_all = "...")] — aliases cover all cases
@@ -354,9 +601,15 @@ pub fn query(_args: TokenStream, input: TokenStream) -> TokenStream {
     } else {
         quote! { #[derive(serde::Deserialize)] }
     };
+    let derive_schema = if has_schema {
+        quote! {}
+    } else {
+        quote! { #[derive(::schemars::JsonSchema)] }
+    };
 
     quote! {
         #derive_deser
+        #derive_schema
         #item
     }
     .into()
@@ -552,19 +805,63 @@ pub fn dto(_args: TokenStream, input: TokenStream) -> TokenStream {
                 continue;
             }
             let lit = LitStr::new(&with_path, Span::call_site());
+            // The wire format is dashless, so describe it with the schema-only
+            // `JellyfinUuid` instead of `Uuid`'s RFC 4122 `format: uuid`.
+            let schema_ty = {
+                let ty = jellyfin_uuid_type(&field.ty);
+                LitStr::new(&quote!(#ty).to_string(), Span::call_site())
+            };
             field
                 .attrs
                 .push(syn::parse_quote!(#[serde(with = #lit)]));
+            // `serde(with)` names a module, so tell schemars the real type.
+            field
+                .attrs
+                .push(syn::parse_quote!(#[schemars(with = #schema_ty)]));
         }
     }
 
     quote! {
         #[serde_with::skip_serializing_none]
-        #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, default2::Default)]
+        #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, default2::Default, ::schemars::JsonSchema)]
         #[serde(rename_all = "PascalCase", default)]
         #item
     }
     .into()
+}
+
+/// `ty` with every `Uuid` replaced by the schema-only `JellyfinUuid`
+/// (`Option<Vec<Uuid>>` becomes `Option<Vec<JellyfinUuid>>`).
+fn jellyfin_uuid_type(ty: &Type) -> Type {
+    let Type::Path(path) = ty else {
+        return ty.clone();
+    };
+    let mut path = path.clone();
+    if path
+        .path
+        .segments
+        .last()
+        .is_some_and(|seg| seg.ident == "Uuid")
+    {
+        return syn::parse_quote!(::remux_sdks::JellyfinUuid);
+    }
+    if let Some(seg) = path
+        .path
+        .segments
+        .last_mut()
+    {
+        if let PathArguments::AngleBracketed(args) = &mut seg.arguments {
+            for arg in args
+                .args
+                .iter_mut()
+            {
+                if let GenericArgument::Type(inner) = arg {
+                    *inner = jellyfin_uuid_type(inner);
+                }
+            }
+        }
+    }
+    Type::Path(path)
 }
 
 /// Returns the `remux_utils::uuid_serde` sub-module path for a UUID-containing type,

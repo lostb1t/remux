@@ -555,6 +555,7 @@ pub async fn checkpoint_db(pool: &SqlitePool) {
     strum_macros::EnumString,
 )]
 #[serde(rename_all = "PascalCase")]
+#[derive(::schemars::JsonSchema)]
 pub enum SortOrder {
     Ascending,
     Descending,

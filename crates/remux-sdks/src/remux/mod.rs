@@ -1,7 +1,10 @@
 pub mod codecs;
+
 pub mod discover_catalog;
 pub mod metadata_language;
 pub mod provider_ids;
+#[cfg(test)]
+mod schema_tests;
 pub mod tmdb_lookup;
 pub use codecs::{
     AudioCodec, AudioContainer, CodecProfileType, DlnaProfileType, SubtitleCodec,
@@ -536,7 +539,9 @@ where
     .unwrap_or_default())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
+#[derive(
+    ::schemars::JsonSchema, Debug, Clone, Copy, PartialEq, Eq, Serialize, Default,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum DefaultWebClient {
     #[default]
@@ -602,7 +607,15 @@ pub struct QueryResult<T> {
 }
 
 #[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
+#[derive(
+    ::schemars::JsonSchema,
+    Debug,
+    Clone,
+    PartialEq,
+    serde::Serialize,
+    serde::Deserialize,
+    Default,
+)]
 pub struct RemuxBrandingExtensions {
     pub custom_js: Option<String>,
 }
@@ -693,6 +706,7 @@ pub struct AioUrl(String);
 )]
 #[serde(rename_all = "PascalCase")]
 #[strum(serialize_all = "PascalCase")]
+#[derive(::schemars::JsonSchema)]
 pub enum SortMediaSourcesMode {
     /// No capability-based sorting — MediaSources stay in probe/addon order.
     Disabled,
@@ -893,6 +907,7 @@ pub struct ServerConfiguration {
 )]
 #[serde(rename_all = "lowercase")]
 #[strum(serialize_all = "lowercase")]
+#[derive(::schemars::JsonSchema)]
 pub enum HardwareAccelerationType {
     /// Software encoding only.
     #[default]
@@ -929,6 +944,7 @@ pub enum HardwareAccelerationType {
 )]
 #[serde(rename_all = "lowercase")]
 #[strum(serialize_all = "lowercase")]
+#[derive(::schemars::JsonSchema)]
 pub enum EncodingPreset {
     #[default]
     Ultrafast,
@@ -1036,6 +1052,7 @@ pub struct EncodingOptions {
 )]
 #[serde(rename_all = "PascalCase")]
 #[strum(serialize_all = "PascalCase")]
+#[derive(::schemars::JsonSchema)]
 pub enum EmbeddedSubtitleHandling {
     /// Burn unsupported embedded subtitles into the video during transcoding.
     /// This is the fallback when extraction isn't attempted — extraction
@@ -1070,13 +1087,14 @@ pub enum EmbeddedSubtitleHandling {
 )]
 #[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
+#[derive(::schemars::JsonSchema)]
 pub enum IntroOrder {
     #[default]
     Random,
     Sequential,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(::schemars::JsonSchema, Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct IntroTriggers {
     pub movies: bool,
@@ -1368,7 +1386,7 @@ pub struct PublicSystemInfo {
     pub remux_force_default_view_order: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(::schemars::JsonSchema, Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct CastReceiverApplication {
     pub id: String,
@@ -1591,7 +1609,9 @@ pub struct DeviceInfo {
     pub remux: Option<DeviceInfoRemux>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(
+    ::schemars::JsonSchema, Debug, Clone, Default, PartialEq, Serialize, Deserialize,
+)]
 pub struct DeviceInfoRemux {
     pub remote_end_point: Option<String>,
     pub user_id: Option<Uuid>,
@@ -1614,6 +1634,7 @@ pub struct DeviceInfoRemux {
 )]
 #[serde(rename_all = "PascalCase")]
 #[strum(serialize_all = "PascalCase")]
+#[derive(::schemars::JsonSchema)]
 pub enum FourKSupport {
     /// Not known yet. Becomes Supported once the device has played 4K for
     /// ten minutes.
@@ -1639,7 +1660,9 @@ pub struct ActivityLogEntry {
     pub remux: Option<ActivityLogEntryRemux>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(
+    ::schemars::JsonSchema, Debug, Clone, Default, PartialEq, Serialize, Deserialize,
+)]
 pub struct ActivityLogEntryRemux {
     pub user_name: Option<String>,
     pub target_user_id: Option<String>,
@@ -1687,7 +1710,9 @@ pub struct SpecialViewOptionDto {
 // ordering of macros is very important. keep as is
 #[query]
 #[serde_as]
-#[derive(default2::Default, Debug, Serialize, Deserialize, Clone)]
+#[derive(
+    ::schemars::JsonSchema, default2::Default, Debug, Serialize, Deserialize, Clone,
+)]
 #[serde(rename_all(serialize = "PascalCase"))]
 #[skip_serializing_none]
 pub struct GetItemsQuery {
@@ -2345,7 +2370,9 @@ pub struct VideoStreamQuery {
 }
 
 #[skip_serializing_none]
-#[derive(Default, Debug, Serialize, Deserialize, Clone, PartialEq)]
+#[derive(
+    ::schemars::JsonSchema, Default, Debug, Serialize, Deserialize, Clone, PartialEq,
+)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct TranscodingProfile {
     #[serde(deserialize_with = "deser_opt_video_container")]
@@ -2370,7 +2397,9 @@ pub struct TranscodingProfile {
 }
 
 #[skip_serializing_none]
-#[derive(Default, Debug, Serialize, Deserialize, Clone, PartialEq)]
+#[derive(
+    ::schemars::JsonSchema, Default, Debug, Serialize, Deserialize, Clone, PartialEq,
+)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct DeviceProfile {
     pub name: Option<String>,
@@ -2386,7 +2415,9 @@ pub struct DeviceProfile {
 }
 
 #[skip_serializing_none]
-#[derive(Default, Debug, Serialize, Deserialize, Clone, PartialEq)]
+#[derive(
+    ::schemars::JsonSchema, Default, Debug, Serialize, Deserialize, Clone, PartialEq,
+)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct DirectPlayProfile {
     #[serde(
@@ -2409,7 +2440,9 @@ pub struct DirectPlayProfile {
 }
 
 #[skip_serializing_none]
-#[derive(Default, Debug, Serialize, Deserialize, Clone, PartialEq)]
+#[derive(
+    ::schemars::JsonSchema, Default, Debug, Serialize, Deserialize, Clone, PartialEq,
+)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct ContainerProfile {
     #[serde(rename = "Type")]
@@ -2419,7 +2452,9 @@ pub struct ContainerProfile {
 }
 
 #[skip_serializing_none]
-#[derive(Default, Debug, Serialize, Deserialize, Clone, PartialEq)]
+#[derive(
+    ::schemars::JsonSchema, Default, Debug, Serialize, Deserialize, Clone, PartialEq,
+)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct CodecProfile {
     #[serde(rename = "Type")]
@@ -2432,7 +2467,9 @@ pub struct CodecProfile {
 }
 
 #[skip_serializing_none]
-#[derive(Default, Debug, Serialize, Deserialize, Clone, PartialEq)]
+#[derive(
+    ::schemars::JsonSchema, Default, Debug, Serialize, Deserialize, Clone, PartialEq,
+)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct SubtitleProfile {
     pub format: Option<String>,
@@ -2441,7 +2478,13 @@ pub struct SubtitleProfile {
 }
 
 #[derive(
-    Debug, Clone, PartialEq, Eq, strum_macros::EnumString, strum_macros::Display,
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    strum_macros::EnumString,
+    strum_macros::Display,
+    strum_macros::EnumIter,
 )]
 #[strum(ascii_case_insensitive)]
 pub enum ProfileConditionType {
@@ -2453,6 +2496,12 @@ pub enum ProfileConditionType {
     #[strum(default, to_string = "{0}")]
     Other(String),
 }
+
+open_string_enum_schema!(
+    ProfileConditionType,
+    Other,
+    "Profile condition operator (`Equals`, `NotEquals`, `EqualsAny`, `LessThanEqual`, `GreaterThanEqual`). Unrecognised values are passed through as-is."
+);
 
 impl Serialize for ProfileConditionType {
     fn serialize<S: serde::Serializer>(
@@ -2475,7 +2524,13 @@ impl<'de> Deserialize<'de> for ProfileConditionType {
 }
 
 #[derive(
-    Debug, Clone, PartialEq, Eq, strum_macros::EnumString, strum_macros::Display,
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    strum_macros::EnumString,
+    strum_macros::Display,
+    strum_macros::EnumIter,
 )]
 #[strum(ascii_case_insensitive)]
 pub enum ProfileConditionProperty {
@@ -2516,6 +2571,12 @@ pub enum ProfileConditionProperty {
     Other(String),
 }
 
+open_string_enum_schema!(
+    ProfileConditionProperty,
+    Other,
+    "Stream property a profile condition applies to (for example `VideoBitDepth`, `IsAVC`). Unrecognised values are passed through as-is."
+);
+
 impl Serialize for ProfileConditionProperty {
     fn serialize<S: serde::Serializer>(
         &self,
@@ -2537,7 +2598,9 @@ impl<'de> Deserialize<'de> for ProfileConditionProperty {
 }
 
 #[skip_serializing_none]
-#[derive(Default, Debug, Serialize, Deserialize, Clone, PartialEq)]
+#[derive(
+    ::schemars::JsonSchema, Default, Debug, Serialize, Deserialize, Clone, PartialEq,
+)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct ProfileCondition {
     pub condition: Option<ProfileConditionType>,
@@ -2653,6 +2716,7 @@ pub struct ThemeMediaResult {
 )]
 #[strum(ascii_case_insensitive)]
 #[serde(rename_all = "PascalCase")]
+#[derive(::schemars::JsonSchema)]
 pub enum RecommendationType {
     #[default]
     SimilarToRecentlyPlayed,
@@ -2685,7 +2749,11 @@ pub struct RecommendationDto {
 #[strum(serialize_all = "PascalCase")]
 #[strum_discriminants(name(TranscodeReasonKind))]
 #[strum_discriminants(
-    derive(strum_macros::EnumString, strum_macros::EnumMessage),
+    derive(
+        strum_macros::EnumString,
+        strum_macros::EnumMessage,
+        strum_macros::EnumIter
+    ),
     strum(serialize_all = "PascalCase")
 )]
 pub enum TranscodeReason {
@@ -2770,6 +2838,26 @@ impl TranscodeReasonKind {
 
 #[derive(Default, Clone, PartialEq, Eq)]
 pub struct TranscodeReasons(pub Vec<TranscodeReason>);
+
+/// On the wire this is an array of reason names (`["ContainerNotSupported"]`);
+/// the payload carried by the variants is not serialised, so a derived schema
+/// would describe the wrong shape.
+impl ::schemars::JsonSchema for TranscodeReasons {
+    fn schema_name() -> ::std::borrow::Cow<'static, str> {
+        "TranscodeReasons".into()
+    }
+
+    fn json_schema(_: &mut ::schemars::SchemaGenerator) -> ::schemars::Schema {
+        use ::strum::IntoEnumIterator as _;
+        let names: Vec<&'static str> = TranscodeReasonKind::iter()
+            .map(|kind| ::strum::EnumMessage::get_serializations(&kind)[0])
+            .collect();
+        ::schemars::json_schema!({
+            "type": "array",
+            "items": { "type": "string", "enum": names },
+        })
+    }
+}
 
 impl<'de> serde::Deserialize<'de> for TranscodeReasons {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -3500,7 +3588,9 @@ impl MediaSourceInfo {
 /// best-effort parse of the release filename and must never count as a
 /// completed probe: it must not block a real ffprobe attempt or a RemuxDB
 /// lookup, and must never be used for playback/transcode decisions.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    ::schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum ProbeOrigin {
     Ffprobe,
@@ -3603,7 +3693,7 @@ impl MediaSourceInfo {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(::schemars::JsonSchema, Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub enum PlaybackErrorCode {
     NotAllowed,
@@ -3671,7 +3761,15 @@ pub struct UserConfiguration {
 }
 
 #[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
+#[derive(
+    ::schemars::JsonSchema,
+    Debug,
+    Clone,
+    PartialEq,
+    serde::Serialize,
+    serde::Deserialize,
+    Default,
+)]
 pub struct UserConfigurationRemux {
     /// Language for titles, descriptions and genre names. Unset (or empty)
     /// means the server's `preferred_metadata_language`.
@@ -3765,6 +3863,7 @@ pub enum ScrollDirection {
 )]
 #[serde(rename_all = "PascalCase")]
 #[strum(serialize_all = "PascalCase")]
+#[derive(::schemars::JsonSchema)]
 pub enum PlayMethod {
     Transcode,
     DirectStream,
@@ -3783,6 +3882,7 @@ pub enum PlayMethod {
 )]
 #[serde(rename_all = "PascalCase")]
 #[strum(serialize_all = "PascalCase")]
+#[derive(::schemars::JsonSchema)]
 pub enum RepeatMode {
     RepeatNone,
     RepeatAll,
@@ -3801,6 +3901,7 @@ pub enum RepeatMode {
 )]
 #[serde(rename_all = "PascalCase")]
 #[strum(serialize_all = "PascalCase")]
+#[derive(::schemars::JsonSchema)]
 pub enum SubtitleDeliveryMethod {
     Encode,
     Embed,
@@ -3822,6 +3923,7 @@ pub enum SubtitleDeliveryMethod {
 )]
 #[serde(rename_all = "PascalCase")]
 #[strum(serialize_all = "PascalCase")]
+#[derive(::schemars::JsonSchema)]
 pub enum SubtitleMode {
     #[default]
     Default,
@@ -3861,7 +3963,7 @@ fn serialize_uuid_simple<S: serde::Serializer>(
 }
 
 #[skip_serializing_none]
-#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
+#[derive(::schemars::JsonSchema, Deserialize, Serialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "PascalCase")]
 pub struct UserDto {
     pub configuration: Option<UserConfiguration>,
@@ -3915,6 +4017,7 @@ impl Default for UserDto {
 )]
 #[serde(rename_all = "PascalCase")]
 #[strum(serialize_all = "PascalCase")]
+#[derive(::schemars::JsonSchema)]
 pub enum SyncPlayUserAccessType {
     CreateAndJoinGroups,
     JoinGroups,
@@ -4432,13 +4535,16 @@ pub struct UpdateUserItemDataDto {
 )]
 #[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
+#[derive(::schemars::JsonSchema)]
 pub enum RemuxCollectionKind {
     #[default]
     Manual,
     Smart,
 }
 
-#[derive(Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    ::schemars::JsonSchema, Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize,
+)]
 #[serde(rename_all = "PascalCase")]
 pub enum MediaProtocol {
     #[default]
@@ -4446,7 +4552,9 @@ pub enum MediaProtocol {
     Http,
 }
 
-#[derive(Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    ::schemars::JsonSchema, Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize,
+)]
 #[serde(rename_all = "PascalCase")]
 pub enum MediaSourceType {
     #[default]
@@ -4454,7 +4562,9 @@ pub enum MediaSourceType {
     Placeholder,
 }
 
-#[derive(Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    ::schemars::JsonSchema, Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize,
+)]
 #[serde(rename_all = "PascalCase")]
 pub enum VideoType {
     #[default]
@@ -4465,7 +4575,9 @@ pub enum VideoType {
     HdDvd,
 }
 
-#[derive(Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    ::schemars::JsonSchema, Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize,
+)]
 #[serde(rename_all = "PascalCase")]
 pub enum LocationType {
     #[default]
@@ -4488,6 +4600,7 @@ pub enum LocationType {
 )]
 #[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
+#[derive(::schemars::JsonSchema)]
 pub enum MediaKind {
     #[default]
     Movie,
@@ -4536,7 +4649,9 @@ impl From<stremio::MediaType> for MediaKind {
 }
 
 /// Operators for numeric fields (Year, Rating, Size).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    ::schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum NumericOp {
     Eq,
@@ -4548,7 +4663,9 @@ pub enum NumericOp {
 }
 
 /// Operators for text/set fields (Genre, Tag, Studio, etc.).
-#[derive(Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    ::schemars::JsonSchema, Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum SetOp {
     #[default]
@@ -4560,7 +4677,7 @@ pub enum SetOp {
 
 /// One condition in a smart collection filter.
 /// Each variant carries its own typed value(s) and only the operators valid for that field.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(::schemars::JsonSchema, Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "field", rename_all = "snake_case")]
 pub enum FilterRule {
     Genre {
@@ -4812,7 +4929,9 @@ pub enum FilterRule {
 }
 
 /// Whether all rules must match (AND) or any rule must match (OR).
-#[derive(Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    ::schemars::JsonSchema, Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum FilterMatchMode {
     #[default]
@@ -4821,7 +4940,18 @@ pub enum FilterMatchMode {
 }
 
 /// Which attribute of a title a `ForYou` rule recommends by.
-#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(
+    ::schemars::JsonSchema,
+    Default,
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum ForYouDimension {
     #[default]
@@ -4839,7 +4969,18 @@ pub enum ForYouDimension {
 }
 
 /// What a `RecentSeed` row is about.
-#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(
+    ::schemars::JsonSchema,
+    Default,
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum RecentSeedKind {
     /// One recently played title.
@@ -4974,7 +5115,9 @@ impl FilterGroup {
 }
 
 /// A group of filter rules combined with their own AND/OR match mode.
-#[derive(Default, Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(
+    ::schemars::JsonSchema, Default, Clone, Debug, PartialEq, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub struct FilterGroup {
     #[serde(default)]
@@ -4985,7 +5128,9 @@ pub struct FilterGroup {
 
 /// The filter config stored on a smart collection or user policy.
 /// Groups are combined with the top-level `match_mode` (AND/OR between groups).
-#[derive(Default, Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(
+    ::schemars::JsonSchema, Default, Clone, Debug, PartialEq, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub struct CollectionFilter {
     #[serde(default)]
@@ -5029,7 +5174,7 @@ where
 }
 
 /// Overlay rendered on top of a collection's generated poster grid.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(::schemars::JsonSchema, Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum CollectionOverlay {
     None,
@@ -5066,6 +5211,7 @@ pub enum CollectionOverlay {
 )]
 #[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
+#[derive(::schemars::JsonSchema)]
 pub enum CollectionFontFamily {
     #[default]
     #[serde(alias = "bold", alias = "regular")]
@@ -5097,6 +5243,7 @@ pub enum CollectionFontFamily {
 )]
 #[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
+#[derive(::schemars::JsonSchema)]
 pub enum CollectionFontWeight {
     Regular,
     #[default]
@@ -5124,6 +5271,7 @@ impl Default for CollectionOverlay {
 )]
 #[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
+#[derive(::schemars::JsonSchema)]
 pub enum CollectionPosterLayout {
     /// No poster grid — the overlay is centered on a plain or custom background.
     None,
@@ -5157,8 +5305,20 @@ pub enum CollectionPosterLayout {
 )]
 pub struct HexColor(String);
 
+impl ::schemars::JsonSchema for HexColor {
+    fn schema_name() -> ::std::borrow::Cow<'static, str> {
+        "HexColor".into()
+    }
+
+    fn json_schema(_: &mut ::schemars::SchemaGenerator) -> ::schemars::Schema {
+        ::schemars::json_schema!({ "type": "string", "pattern": "^#[0-9a-fA-F]{6}$" })
+    }
+}
+
 /// A collection's Primary image from before it had an image config.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    ::schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum CollectionCover {
     /// An uploaded or provider cover. Saving an image config keeps it as
@@ -5169,7 +5329,9 @@ pub enum CollectionCover {
 }
 
 /// Stored in `media.collection_image_config` (JSON).
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[derive(
+    ::schemars::JsonSchema, Clone, Debug, Default, Serialize, Deserialize, PartialEq,
+)]
 pub struct CollectionImageConfig {
     #[serde(default)]
     pub overlay: CollectionOverlay,
@@ -5435,7 +5597,14 @@ pub struct PlayerStateInfo {
 /// Jellyfin's `GeneralCommandType`. Parsed case-insensitively and always
 /// serialized in Jellyfin's spelling.
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, strum_macros::EnumString, strum_macros::Display,
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    strum_macros::EnumString,
+    strum_macros::Display,
+    strum_macros::EnumIter,
 )]
 #[strum(ascii_case_insensitive)]
 pub enum GeneralCommandType {
@@ -5482,6 +5651,22 @@ pub enum GeneralCommandType {
     Play,
     SetMaxStreamingBitrate,
     SetPlaybackOrder,
+}
+
+/// On the wire this is the Jellyfin name (`Display`), so a derived schema
+/// would not match.
+impl ::schemars::JsonSchema for GeneralCommandType {
+    fn schema_name() -> ::std::borrow::Cow<'static, str> {
+        "GeneralCommandType".into()
+    }
+
+    fn json_schema(_: &mut ::schemars::SchemaGenerator) -> ::schemars::Schema {
+        use ::strum::IntoEnumIterator as _;
+        let names: Vec<String> = Self::iter()
+            .map(|command| command.to_string())
+            .collect();
+        ::schemars::json_schema!({ "type": "string", "enum": names })
+    }
 }
 
 impl Serialize for GeneralCommandType {
@@ -5534,7 +5719,15 @@ pub struct ClientCapabilitiesDto {
     pub icon_url: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, default2::Default, Serialize, Deserialize)]
+#[derive(
+    ::schemars::JsonSchema,
+    Debug,
+    Clone,
+    PartialEq,
+    default2::Default,
+    Serialize,
+    Deserialize,
+)]
 #[serde(rename_all = "PascalCase")]
 pub struct SessionInfoDto {
     pub play_state: Option<PlayerStateInfo>,
@@ -5605,7 +5798,9 @@ pub struct PlaybackInfo {
     pub next_media_type: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    ::schemars::JsonSchema, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum PlaybackEventKind {
     Start,
@@ -5623,7 +5818,9 @@ pub type PlaybackProgressInfo = PlaybackInfo;
 #[deprecated(note = "Use PlaybackInfo instead")]
 pub type PlaybackStopInfo = PlaybackInfo;
 
-#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(
+    ::schemars::JsonSchema, Debug, Default, Clone, PartialEq, Serialize, Deserialize,
+)]
 #[serde(rename_all = "PascalCase")]
 pub struct QueueItem {
     pub id: Uuid,
@@ -5645,6 +5842,7 @@ pub struct QueueItem {
 )]
 #[strum(ascii_case_insensitive)]
 #[serde(rename_all = "PascalCase")]
+#[derive(::schemars::JsonSchema)]
 pub enum ItemFilter {
     IsFolder,
     IsNotFolder,
@@ -5678,6 +5876,7 @@ pub enum ItemFilter {
 )]
 #[strum(ascii_case_insensitive)]
 #[serde(rename_all = "PascalCase")]
+#[derive(::schemars::JsonSchema)]
 pub enum MediaType {
     AggregateFolder,
     Audio,
@@ -5736,6 +5935,7 @@ pub enum MediaType {
 )]
 #[strum(ascii_case_insensitive)]
 #[serde(rename_all = "PascalCase")]
+#[derive(::schemars::JsonSchema)]
 pub enum SortOrder {
     #[default]
     Ascending,
@@ -5756,6 +5956,7 @@ pub enum SortOrder {
 )]
 #[strum(ascii_case_insensitive)]
 #[serde(rename_all = "PascalCase")]
+#[derive(::schemars::JsonSchema)]
 pub enum ItemSortBy {
     Default,
     AiredEpisodeOrder,
@@ -5817,6 +6018,7 @@ pub enum ItemSortBy {
     //  Default,
 )]
 #[serde(rename_all = "PascalCase")]
+#[derive(::schemars::JsonSchema)]
 pub enum Status {
     Continuing,
     Ended,
@@ -5837,6 +6039,7 @@ pub enum Status {
 )]
 #[strum(serialize_all = "PascalCase")]
 #[serde(rename_all = "PascalCase")]
+#[derive(::schemars::JsonSchema)]
 pub enum ItemFields {
     AirTime,
     CanDelete,
@@ -5959,6 +6162,7 @@ impl std::str::FromStr for ItemFields {
     Default,
 )]
 #[serde(rename_all = "PascalCase")]
+#[derive(::schemars::JsonSchema)]
 pub enum MediaStreamType {
     /// Jellyfin's default too (the enum's zero value).
     #[default]
@@ -5988,6 +6192,7 @@ impl MediaStreamType {
     strum_macros::Display,
     strum_macros::EnumString,
     // Default,
+    ::schemars::JsonSchema,
 )]
 pub enum VideoRange {
     #[serde(rename = "Unknown")]
@@ -6010,6 +6215,7 @@ pub enum VideoRange {
     strum_macros::Display,
     strum_macros::EnumString,
     // Default,
+    ::schemars::JsonSchema,
 )]
 pub enum VideoRangeType {
     #[serde(rename = "Unknown")]
@@ -6113,7 +6319,9 @@ impl VideoRangeType {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[derive(
+    ::schemars::JsonSchema, Debug, Clone, PartialEq, Serialize, Deserialize, Default,
+)]
 pub struct TaskRemuxExt {
     pub destructive: bool,
 }
@@ -6207,6 +6415,7 @@ pub struct TaskQueryResult {
     strum_macros::Display,
     strum_macros::EnumString,
     // Default,
+    ::schemars::JsonSchema,
 )]
 pub enum CollectionType {
     #[serde(rename = "unknown")]
@@ -6527,6 +6736,7 @@ pub struct RemoteLyricInfoDto {
     strum_macros::Display,
 )]
 #[serde(rename_all = "PascalCase")]
+#[derive(::schemars::JsonSchema)]
 pub enum MediaSegmentType {
     #[serde(rename = "Unknown")]
     Other = 0,
@@ -6537,13 +6747,17 @@ pub enum MediaSegmentType {
     Intro = 5,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(
+    ::schemars::JsonSchema, Debug, Clone, Default, PartialEq, Serialize, Deserialize,
+)]
 pub struct Segment {
     pub start_ticks: i64,
     pub end_ticks: i64,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(
+    ::schemars::JsonSchema, Debug, Clone, Default, PartialEq, Serialize, Deserialize,
+)]
 pub struct MediaSegments {
     pub intro: Option<Segment>,
     pub outro: Option<Segment>,
@@ -6845,6 +7059,7 @@ pub struct GetActivityLog {
 )]
 #[serde(rename_all = "lowercase")]
 #[strum(serialize_all = "lowercase")]
+#[derive(::schemars::JsonSchema)]
 pub enum LogLevel {
     #[default]
     All,
@@ -6871,7 +7086,7 @@ pub struct LogsResult {
 }
 
 #[skip_serializing_none]
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(::schemars::JsonSchema, Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GetLogs {
     pub limit: Option<usize>,
     pub offset: Option<usize>,
@@ -8538,7 +8753,9 @@ impl Endpoint for DisconnectTracker {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    ::schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum StreamResolution {
     #[serde(rename = "2160p")]
@@ -8590,7 +8807,9 @@ impl StreamResolution {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    ::schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum StreamQuality {
     BluRayRemux,
@@ -8632,7 +8851,9 @@ impl StreamQuality {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    ::schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum StreamCodec {
     H264,
@@ -8832,7 +9053,7 @@ pub fn format_size_rule(op: NumericOp, value: i64) -> String {
 }
 
 /// One condition in a stream group filter. Mirrors `FilterRule` but for stream attributes.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(::schemars::JsonSchema, Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "field", rename_all = "snake_case")]
 pub enum StreamRule {
     Resolution {
@@ -8895,7 +9116,9 @@ pub enum StreamRule {
 
 /// Filter stored on a StreamGroup; analogous to CollectionFilter but evaluated
 /// against hunch-parsed stream filenames rather than SQL fields.
-#[derive(Default, Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(
+    ::schemars::JsonSchema, Default, Clone, Debug, PartialEq, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub struct StreamFilter {
     #[serde(default)]
@@ -9036,7 +9259,7 @@ impl Endpoint for GetStreamGroupPreview {
 // Item refresh
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Deserialize, Default, PartialEq, Eq)]
+#[derive(::schemars::JsonSchema, Debug, Deserialize, Default, PartialEq, Eq)]
 pub enum MetadataRefreshMode {
     #[default]
     None,
@@ -9046,7 +9269,7 @@ pub enum MetadataRefreshMode {
     FullRefresh,
 }
 
-#[derive(Debug, Deserialize, Default, PartialEq, Eq)]
+#[derive(::schemars::JsonSchema, Debug, Deserialize, Default, PartialEq, Eq)]
 pub enum ImageRefreshMode {
     #[default]
     None,

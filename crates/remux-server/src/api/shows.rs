@@ -150,7 +150,7 @@ pub async fn shows_episodes(
     })))
 }
 
-#[get("/shows/nextup")]
+#[get("/shows/nextup", response = crate::api::BaseItemDtoQueryResult)]
 pub async fn shows_nextup(
     State(state): State<AppState>,
     session: auth::AuthSession,

@@ -28,6 +28,7 @@ pub struct TmdbNamedId {
 )]
 #[serde(rename_all = "lowercase")]
 #[strum(serialize_all = "lowercase")]
+#[derive(::schemars::JsonSchema)]
 pub enum TmdbEntity {
     Keyword,
     Company,
@@ -51,6 +52,7 @@ pub enum TmdbEntity {
 )]
 #[serde(rename_all = "lowercase")]
 #[strum(serialize_all = "lowercase")]
+#[derive(::schemars::JsonSchema)]
 pub enum TmdbMedia {
     Movie,
     Series,
@@ -58,7 +60,7 @@ pub enum TmdbMedia {
 
 /// `GET /remux/tmdb/search?kind=keyword&query=…`: the first page of TMDB
 /// matches.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(::schemars::JsonSchema, Debug, Clone, Serialize, Deserialize)]
 pub struct SearchTmdb {
     pub kind: TmdbEntity,
     pub query: String,
@@ -78,7 +80,7 @@ impl Endpoint for SearchTmdb {
 
 /// `GET /remux/tmdb/names?kind=network&ids=213,49`: the names of these ids,
 /// unknown ids left out. At most [`GetTmdbNames::MAX_IDS`] ids are looked up.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(::schemars::JsonSchema, Debug, Clone, Serialize, Deserialize)]
 pub struct GetTmdbNames {
     pub kind: TmdbEntity,
     /// Comma separated ids.
@@ -102,7 +104,7 @@ impl Endpoint for GetTmdbNames {
 }
 
 /// `GET /remux/tmdb/genres?media=movie`
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(::schemars::JsonSchema, Debug, Clone, Serialize, Deserialize)]
 pub struct GetTmdbGenres {
     pub media: TmdbMedia,
 }
@@ -122,7 +124,7 @@ impl Endpoint for GetTmdbGenres {
 /// `GET /remux/tmdb/watchproviders?media=series&watch_region=MX`; every
 /// region's providers when `watch_region` is unset.
 #[skip_serializing_none]
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(::schemars::JsonSchema, Debug, Clone, Serialize, Deserialize)]
 pub struct GetTmdbWatchProviders {
     pub media: TmdbMedia,
     pub watch_region: Option<String>,

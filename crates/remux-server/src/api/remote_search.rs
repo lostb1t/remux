@@ -246,7 +246,7 @@ pub async fn remote_search_apply(
 }
 
 #[remux_macros::query]
-#[derive(Debug, Default)]
+#[derive(::schemars::JsonSchema, Debug, Default)]
 pub struct SubtitleSearchQuery {
     pub is_perfect_match: Option<bool>,
 }
