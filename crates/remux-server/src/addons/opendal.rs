@@ -1960,6 +1960,11 @@ async fn scan_addon(
         SidecarFormat::from_cfg(cfg)
     };
     let embedded = embedded_metadata_for(local_mode, cfg);
+    let series_before = if local_mode != LocalMetadataMode::Off {
+        local_series_episodes(ctx, addon.id).await?
+    } else {
+        Default::default()
+    };
     if local_mode != LocalMetadataMode::Prefer {
         // Sidecar metadata of matched files is only read in `prefer` mode.
         sqlx::query(
@@ -2953,6 +2958,11 @@ async fn scan_addon(
         }
     }
 
+    if local_mode != LocalMetadataMode::Off {
+        let series_after = local_series_episodes(ctx, addon.id).await?;
+        refresh_changed_local_series(ctx, &series_before, &series_after).await;
+    }
+
     // Rows are only ever pruned or added (an upsert keeps the count), so
     // with nothing pruned an unchanged count means no file was added.
     let change = LibraryChange::from(
@@ -2968,6 +2978,96 @@ async fn scan_addon(
     );
 
     Ok(change)
+}
+
+/// The episode numbers indexed for each local series of an addon, keyed by
+/// the series' local identity.
+async fn local_series_episodes(
+    ctx: &AppContext,
+    addon_id: Uuid,
+) -> Result<
+    std::collections::HashMap<
+        String,
+        std::collections::BTreeSet<(Option<i64>, Option<i64>)>,
+    >,
+> {
+    let rows: Vec<(String, Option<i64>, Option<i64>)> = sqlx::query_as(
+        "SELECT local_key, season, episode FROM opendal_files \
+         WHERE addon_id = ? AND media_kind = 'episode' AND local_key IS NOT NULL",
+    )
+    .bind(addon_id)
+    .fetch_all(&ctx.db)
+    .await?;
+    let mut series: std::collections::HashMap<_, std::collections::BTreeSet<_>> =
+        Default::default();
+    for (key, season, episode) in rows {
+        series
+            .entry(key)
+            .or_default()
+            .insert((season, episode));
+    }
+    Ok(series)
+}
+
+/// Refreshes the metadata of each local series already in the library whose
+/// episodes changed in this scan, so its new episodes are listed now rather
+/// than at its next scheduled refresh. Series not in the library yet are
+/// imported with their episodes by the catalog import.
+async fn refresh_changed_local_series(
+    ctx: &AppContext,
+    before: &std::collections::HashMap<
+        String,
+        std::collections::BTreeSet<(Option<i64>, Option<i64>)>,
+    >,
+    after: &std::collections::HashMap<
+        String,
+        std::collections::BTreeSet<(Option<i64>, Option<i64>)>,
+    >,
+) {
+    let mut changed: Vec<&String> = before
+        .keys()
+        .chain(after.keys())
+        .filter(|key| before.get(*key) != after.get(*key))
+        .collect();
+    changed.sort();
+    changed.dedup();
+    let mut series = Vec::new();
+    for key in changed {
+        let id: Option<Uuid> = match sqlx::query_scalar(
+            "SELECT id FROM media WHERE kind = 'series' \
+             AND json_extract(external_ids, '$.custom_stremio_id') = ?",
+        )
+        .bind(key)
+        .fetch_optional(&ctx.db)
+        .await
+        {
+            Ok(id) => id,
+            Err(e) => {
+                warn!(series = %key, error = %e, "opendal: failed to look up a changed local series");
+                continue;
+            }
+        };
+        if let Some(Ok(Some(media))) = match id {
+            Some(id) => Some(db::Media::get_by_id(&ctx.db, &id).await),
+            None => None,
+        } {
+            series.push(media);
+        }
+    }
+    if series.is_empty() {
+        return;
+    }
+    info!(
+        series = series.len(),
+        "opendal: refreshing local series whose episodes changed"
+    );
+    if let Err(e) = ctx
+        .addons
+        .process_meta_batch(series, ctx, false, None)
+        .await
+    {
+        warn!(error = %e, "opendal: failed to refresh changed local series");
+    }
 }
 
 /// Row count of an addon's index. Every scan rewrites every row it sees, so
@@ -9545,6 +9645,104 @@ mod tests {
             .unwrap()
             .expect("season meta");
         assert_eq!(season_patch.title, "2026 World Championship");
+    }
+
+    /// Registers `db_addon` as a meta addon too, as a local addon with local
+    /// metadata on is created, and reloads the addon service.
+    async fn serve_local_meta(ctx: &AppContext, db_addon: &Addon) {
+        sqlx::query("UPDATE addons SET resources = ? WHERE id = ?")
+            .bind(r#"["stream","catalog","meta"]"#)
+            .bind(db_addon.id)
+            .execute(&ctx.db)
+            .await
+            .unwrap();
+        ctx.addons
+            .reload(&ctx.db, &ctx.config)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_refresh_keeps_the_season_name_from_sidecars() {
+        let dir = tempfile::tempdir().unwrap();
+        write_files(
+            dir.path(),
+            &[
+                ("Show/Season 1/Show - S01E01.mkv", b"fake"),
+                ("Show/Season 2/Show - S02E01.mkv", b"fake"),
+                (
+                    "Show/Season 1/season.nfo",
+                    b"<season><title>The Beginning</title><seasonnumber>1</seasonnumber></season>",
+                ),
+            ],
+        );
+        let (ctx, _guard, _tmdb, addon, db_addon) =
+            scan_local(dir.path(), "episode", serde_json::json!({})).await;
+        serve_local_meta(&ctx, &db_addon).await;
+        let mut series = catalog_items(&addon, &ctx)
+            .await
+            .remove(0);
+        series
+            .save(&ctx.db)
+            .await
+            .unwrap();
+
+        ctx.addons
+            .process_meta_batch(vec![series.clone()], &ctx, true, None)
+            .await
+            .unwrap();
+
+        let seasons: Vec<(i64, String)> = sqlx::query_as(
+            "SELECT idx, title FROM media WHERE kind = 'season' AND parent_id = ? ORDER BY idx",
+        )
+        .bind(series.id)
+        .fetch_all(&ctx.db)
+        .await
+        .unwrap();
+        assert_eq!(
+            seasons,
+            [
+                (1, "The Beginning".to_string()),
+                (2, "Season 2".to_string())
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rescan_lists_a_new_episode_of_a_local_series() {
+        let dir = tempfile::tempdir().unwrap();
+        write_files(dir.path(), &[("Show/Season 1/Show - S01E01.mkv", b"fake")]);
+        let (ctx, _guard, _tmdb, addon, db_addon) =
+            scan_local(dir.path(), "episode", serde_json::json!({})).await;
+        serve_local_meta(&ctx, &db_addon).await;
+        let mut series = catalog_items(&addon, &ctx)
+            .await
+            .remove(0);
+        series
+            .save(&ctx.db)
+            .await
+            .unwrap();
+        ctx.addons
+            .process_meta_batch(vec![series.clone()], &ctx, false, None)
+            .await
+            .unwrap();
+        let episodes = || async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT idx FROM media WHERE kind = 'episode' AND grandparent_id = ? ORDER BY idx",
+            )
+            .bind(series.id)
+            .fetch_all(&ctx.db)
+            .await
+            .unwrap()
+        };
+        assert_eq!(episodes().await, [1]);
+
+        write_files(dir.path(), &[("Show/Season 1/Show - S01E02.mkv", b"fake")]);
+        addon
+            .refresh_index(&ctx, &db_addon, noop_progress())
+            .await
+            .unwrap();
+        assert_eq!(episodes().await, [1, 2]);
     }
 
     #[tokio::test]
