@@ -133,11 +133,10 @@ pub(crate) fn subtitle_codec_deliverable(
     }
 }
 
-/// Whether PlaybackInfo keeps `stream` in a source's `media_streams`. Drops
-/// an embedded subtitle that can't be delivered (see
-/// `subtitle_codec_deliverable`) unless it's an image subtitle that Burn mode
-/// can still burn in. The subtitle endpoint numbers add-on externals after
-/// the streams this keeps, so both must use this same rule.
+/// Whether PlaybackInfo offers `stream` as a subtitle. An embedded subtitle
+/// that can't be delivered (see `subtitle_codec_deliverable`) is not offered,
+/// unless it's an image subtitle that Burn mode can still burn in; PlaybackInfo
+/// then hides it with `hide_subtitle`.
 pub(crate) fn keeps_embedded_subtitle(
     stream: &MediaStream,
     device_profile: Option<&DeviceProfile>,
@@ -157,6 +156,21 @@ pub(crate) fn keeps_embedded_subtitle(
         return true;
     }
     !stream.is_text_subtitle_stream() && subtitle_mode == EmbeddedSubtitleHandling::Burn
+}
+
+/// Turns a subtitle PlaybackInfo doesn't offer into a `Data` stream instead of
+/// removing it. Clients look streams up by position (`MediaStreams[Index]` in
+/// jellyfin-web and jellyfin-android), so a removed entry leaves every later
+/// stream at the wrong position. A data stream keeps `Index` equal to its
+/// position, and no client lists one as a subtitle.
+pub(crate) fn hide_subtitle(stream: &mut MediaStream) {
+    stream.type_ = MediaStreamType::Data;
+    stream.is_default = false;
+    stream.is_forced = false;
+    stream.is_text_subtitle_stream = false;
+    stream.supports_external_stream = false;
+    stream.delivery_method = None;
+    stream.delivery_url = None;
 }
 
 impl DeviceProfileExt for DeviceProfile {
@@ -1842,7 +1856,7 @@ mod tests {
         CodecProfileExt, DeviceProfileExt, FourKFit, MediaSourceCapabilityExt,
         MediaSourceRank, MediaSourceSortKey, SourceAssessment, SourceRankingContext,
         SubtitleCodec, explicit_4k_resolution_support, failed_condition_reason,
-        four_k_fit, keeps_embedded_subtitle, subtitle_burn_reason,
+        four_k_fit, hide_subtitle, keeps_embedded_subtitle, subtitle_burn_reason,
         subtitle_codec_deliverable, transcode_cost_tier,
     };
     use remux_sdks::remux::{
@@ -3986,6 +4000,41 @@ mod tests {
             true,
             EmbeddedSubtitleHandling::Burn
         ));
+    }
+
+    #[test]
+    fn hide_subtitle_turns_it_into_an_unselectable_data_stream() {
+        let mut srt = MediaStream {
+            index: 7,
+            type_: MediaStreamType::Subtitle,
+            codec: Some("subrip".to_string()),
+            language: Some("eng".to_string()),
+            is_default: true,
+            is_forced: true,
+            is_text_subtitle_stream: true,
+            supports_external_stream: true,
+            delivery_method: Some(SubtitleDeliveryMethod::External),
+            delivery_url: Some("/Videos/x/y/Subtitles/7/0/Stream.vtt".to_string()),
+            ..Default::default()
+        };
+        hide_subtitle(&mut srt);
+        assert_eq!(srt.type_, MediaStreamType::Data);
+        assert_eq!(srt.index, 7);
+        assert!(!srt.is_default && !srt.is_forced && !srt.is_text_subtitle_stream);
+        assert!(!srt.supports_external_stream);
+        assert_eq!(srt.delivery_method, None);
+        assert_eq!(srt.delivery_url, None);
+        // Kept for the media info panel.
+        assert_eq!(
+            srt.codec
+                .as_deref(),
+            Some("subrip")
+        );
+        assert_eq!(
+            srt.language
+                .as_deref(),
+            Some("eng")
+        );
     }
 
     #[test]

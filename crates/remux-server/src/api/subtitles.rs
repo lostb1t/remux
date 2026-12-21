@@ -2343,46 +2343,48 @@ pub(crate) fn drop_unsupported_embedded_subtitles_with_external_match(
     external_subtitles: &[crate::addons::SubtitleInfo],
     device_profile: Option<&api::DeviceProfile>,
 ) {
-    source
-        .media_streams
-        .retain(|stream| {
-            if stream.type_ != api::MediaStreamType::Subtitle || stream.is_external {
-                return true;
-            }
-            let Some(codec) = stream
-                .codec
-                .as_deref()
-                .and_then(|c| {
-                    c.parse::<crate::device_profile::SubtitleCodec>()
-                        .ok()
-                })
-            else {
-                return true;
-            };
-            if crate::device_profile::profile_embeds_subtitle_codec(
-                device_profile,
-                &codec,
-            ) {
-                // Would be Embed delivery anyway — free, keep it.
-                return true;
-            }
-            let stream_language = crate::subtitle_selection::normalized_language(
-                stream
-                    .language
-                    .as_deref(),
-            );
-            let has_replacement = external_subtitles
-                .iter()
-                .any(|ext| {
-                    ext.is_forced == stream.is_forced
-                        && ext.is_hi == stream.is_hearing_impaired
-                        && crate::subtitle_selection::normalized_language(
-                            ext.lang
-                                .as_deref(),
-                        ) == stream_language
-                });
-            !has_replacement
-        });
+    let keep = |stream: &api::MediaStream| {
+        if stream.type_ != api::MediaStreamType::Subtitle || stream.is_external {
+            return true;
+        }
+        let Some(codec) = stream
+            .codec
+            .as_deref()
+            .and_then(|c| {
+                c.parse::<crate::device_profile::SubtitleCodec>()
+                    .ok()
+            })
+        else {
+            return true;
+        };
+        if crate::device_profile::profile_embeds_subtitle_codec(device_profile, &codec)
+        {
+            // Would be Embed delivery anyway — free, keep it.
+            return true;
+        }
+        let stream_language = crate::subtitle_selection::normalized_language(
+            stream
+                .language
+                .as_deref(),
+        );
+        let has_replacement = external_subtitles
+            .iter()
+            .any(|ext| {
+                ext.is_forced == stream.is_forced
+                    && ext.is_hi == stream.is_hearing_impaired
+                    && crate::subtitle_selection::normalized_language(
+                        ext.lang
+                            .as_deref(),
+                    ) == stream_language
+            });
+        !has_replacement
+    };
+    // Hidden, not removed, so `Index` stays equal to the position.
+    for stream in &mut source.media_streams {
+        if !keep(stream) {
+            crate::device_profile::hide_subtitle(stream);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3175,11 +3177,80 @@ mod tests {
             &[external],
             Some(&no_embed_profile()),
         );
-        assert!(
+        assert_eq!(
             source
                 .media_streams
-                .is_empty(),
-            "unsupported embedded subtitle with a matching external must be dropped"
+                .len(),
+            1,
+            "the hidden subtitle keeps its place in the list"
+        );
+        assert_eq!(
+            source.media_streams[0].type_,
+            api::MediaStreamType::Data,
+            "unsupported embedded subtitle with a matching external must be hidden"
+        );
+    }
+
+    /// #1036: clients look streams up by position, so hiding a subtitle must
+    /// keep every stream's `Index` equal to its position.
+    #[test]
+    fn hidden_subtitle_keeps_index_equal_to_position() {
+        let mut source = api::MediaSourceInfo {
+            id: Uuid::new_v4(),
+            media_streams: vec![
+                api::MediaStream {
+                    index: 0,
+                    type_: api::MediaStreamType::Video,
+                    ..Default::default()
+                },
+                api::MediaStream {
+                    index: 1,
+                    type_: api::MediaStreamType::Audio,
+                    ..Default::default()
+                },
+                api::MediaStream {
+                    index: 2,
+                    type_: api::MediaStreamType::Subtitle,
+                    codec: Some("pgssub".into()),
+                    language: Some("dut".into()),
+                    ..Default::default()
+                },
+                api::MediaStream {
+                    index: 3,
+                    type_: api::MediaStreamType::Subtitle,
+                    codec: Some("pgssub".into()),
+                    language: Some("eng".into()),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let external = crate::addons::SubtitleInfo {
+            id: "dutch".into(),
+            url: None,
+            lang: Some("dut".into()),
+            is_forced: false,
+            is_hi: false,
+            filename: None,
+            from_trusted: None,
+            ai_translated: None,
+        };
+        drop_unsupported_embedded_subtitles_with_external_match(
+            &mut source,
+            &[external],
+            Some(&no_embed_profile()),
+        );
+        for (position, stream) in source
+            .media_streams
+            .iter()
+            .enumerate()
+        {
+            assert_eq!(stream.index, position as i64);
+        }
+        assert_eq!(source.media_streams[2].type_, api::MediaStreamType::Data);
+        assert_eq!(
+            source.media_streams[3].type_,
+            api::MediaStreamType::Subtitle
         );
     }
 
@@ -3203,10 +3274,8 @@ mod tests {
             Some(&no_embed_profile()),
         );
         assert_eq!(
-            source
-                .media_streams
-                .len(),
-            1,
+            source.media_streams[0].type_,
+            api::MediaStreamType::Subtitle,
             "a different-language external must not hide the embedded track"
         );
     }
@@ -3237,10 +3306,8 @@ mod tests {
             Some(&profile),
         );
         assert_eq!(
-            source
-                .media_streams
-                .len(),
-            1,
+            source.media_streams[0].type_,
+            api::MediaStreamType::Subtitle,
             "an embed-supported subtitle is free to deliver — never drop it in favor of external"
         );
     }

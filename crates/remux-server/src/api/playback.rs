@@ -814,10 +814,10 @@ async fn items_playbackinfo_inner(
         }
         // Addon subtitles are numbered after every stream the probe found,
         // like Jellyfin's external ones, so none takes the number of an
-        // embedded stream dropped for the device below.
+        // embedded stream hidden for the device below.
         let first_free = first_free_index(&source);
 
-        // Drop an embedded subtitle stream that can't be delivered any way we
+        // Hide an embedded subtitle stream that can't be delivered any way we
         // support (see `subtitle_codec_deliverable`: deliverable via Embed,
         // or via External when extraction is feasible — only ever for a local
         // source; a remote one would mean ffmpeg reading the entire remote
@@ -825,20 +825,21 @@ async fn items_playbackinfo_inner(
         // deliverable, an image (PGS) subtitle can still be burned in
         // (subtitle_mode == Burn) — text subtitles have no burn-in path in
         // the transcode pipeline at all, so those (and everything else in
-        // Strip mode) get dropped entirely, since there's truly nothing we
-        // can do with them.
-        // Must run before resolve_default_streams below, so a dropped stream
-        // can never end up as the resolved default (a dangling index).
-        source
-            .media_streams
-            .retain(|s| {
-                crate::device_profile::keeps_embedded_subtitle(
-                    s,
-                    device_profile.as_ref(),
-                    allow_subtitle_extraction,
-                    subtitle_mode,
-                )
-            });
+        // Strip mode) are hidden, since there's truly nothing we can do with
+        // them. Hidden, not removed: clients expect `Index` to equal the
+        // stream's position (see `hide_subtitle`).
+        // Must run before resolve_default_streams below, so a hidden stream
+        // can never end up as the resolved default.
+        for s in &mut source.media_streams {
+            if !crate::device_profile::keeps_embedded_subtitle(
+                s,
+                device_profile.as_ref(),
+                allow_subtitle_extraction,
+                subtitle_mode,
+            ) {
+                crate::device_profile::hide_subtitle(s);
+            }
+        }
 
         // Independent of subtitle_mode: an embedded subtitle that won't be
         // Embed delivery anyway (slow on-demand HTTP extraction to serve it)
