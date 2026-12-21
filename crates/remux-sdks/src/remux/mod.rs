@@ -5597,7 +5597,14 @@ pub struct PlayerStateInfo {
 /// Jellyfin's `GeneralCommandType`. Parsed case-insensitively and always
 /// serialized in Jellyfin's spelling.
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, strum_macros::EnumString, strum_macros::Display,
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    strum_macros::EnumString,
+    strum_macros::Display,
+    strum_macros::EnumIter,
 )]
 #[strum(ascii_case_insensitive)]
 pub enum GeneralCommandType {
@@ -5644,6 +5651,22 @@ pub enum GeneralCommandType {
     Play,
     SetMaxStreamingBitrate,
     SetPlaybackOrder,
+}
+
+/// On the wire this is the Jellyfin name (`Display`), so a derived schema
+/// would not match.
+impl ::schemars::JsonSchema for GeneralCommandType {
+    fn schema_name() -> ::std::borrow::Cow<'static, str> {
+        "GeneralCommandType".into()
+    }
+
+    fn json_schema(_: &mut ::schemars::SchemaGenerator) -> ::schemars::Schema {
+        use ::strum::IntoEnumIterator as _;
+        let names: Vec<String> = Self::iter()
+            .map(|command| command.to_string())
+            .collect();
+        ::schemars::json_schema!({ "type": "string", "enum": names })
+    }
 }
 
 impl Serialize for GeneralCommandType {
