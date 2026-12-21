@@ -4,8 +4,7 @@
 //! need an explicit schema; these tests catch a schema that drifts from the
 //! wire format.
 
-use super::codecs::*;
-use super::*;
+use super::{codecs::*, *};
 use schemars::{JsonSchema, generate::SchemaSettings};
 use serde_json::Value;
 use strum::IntoEnumIterator;
