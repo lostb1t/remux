@@ -35,6 +35,10 @@ use crate::{
     },
 };
 
+/// The built-in library that lists the recordings, for apps without a live TV
+/// section. Added by a migration, like the watchlist.
+pub const LIBRARY_ID: Uuid = Uuid::from_u128(0xa1b2c3d4_0000_4000_8000_000000000006);
+
 const PLAYLIST: &str = "index.m3u8";
 const SEGMENTS_FOLDER: &str = ".recording";
 const SEGMENT_SECS: u32 = 6;

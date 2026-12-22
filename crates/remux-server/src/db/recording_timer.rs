@@ -278,6 +278,26 @@ impl RecordingTimer {
             .collect())
     }
 
+    /// The recordings `user` may see: those of channels they may see.
+    pub async fn visible_recordings(
+        db: &SqlitePool,
+        user: &super::User,
+    ) -> Result<Vec<Media>> {
+        let mut recordings = Media::get_by_filter(
+            db,
+            &super::MediaFilter {
+                kind: Some(vec![MediaKind::Recording]),
+                user_id: Some(user.id),
+                ..Default::default()
+            },
+        )
+        .await?
+        .records;
+        let hidden = Media::hidden_by_policy(db, user, &recordings).await?;
+        recordings.retain(|r| !hidden.contains(&r.id));
+        Ok(recordings)
+    }
+
     /// The planned and running recordings of a series timer.
     pub async fn active_of_series(db: &SqlitePool, id: Uuid) -> Result<Vec<Self>> {
         let mut timers = Self::active(db).await?;

@@ -17,6 +17,7 @@ use crate::{
     api::live_tv_timers::add_timers,
     db,
     db::auth::{AdminSession, AuthSession, TargetUser},
+    services::recording,
 };
 
 // --------------------------------------------------------------------------
@@ -580,12 +581,29 @@ pub async fn livetv_programs_post(
 
 #[get("/livetv/recordings/folders")]
 pub async fn livetv_recording_folders(
+    State(state): State<AppState>,
     _session: AuthSession,
+    TargetUser(user): TargetUser,
 ) -> Result<impl IntoResponse> {
-    Ok(Json(api::QueryResult::<api::BaseItemDto> {
-        total_record_count: 0,
+    let db = &state
+        .ctx
+        .db;
+    let items: Vec<_> = if db::RecordingTimer::visible_recordings(db, &user)
+        .await?
+        .is_empty()
+    {
+        Vec::new()
+    } else {
+        db::Media::get_by_id(db, &recording::LIBRARY_ID)
+            .await?
+            .map(|m| api::db_media_to_item(m, false, &db::Translations::none()))
+            .into_iter()
+            .collect()
+    };
+    Ok(Json(api::QueryResult {
+        total_record_count: items.len() as i64,
         start_index: 0,
-        items: vec![],
+        items,
     }))
 }
 

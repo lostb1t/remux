@@ -4734,6 +4734,7 @@ pub enum MediaKind {
     Album,
     Artist,
     Playlist,
+    Recording,
 }
 
 impl From<stremio::MediaType> for MediaKind {

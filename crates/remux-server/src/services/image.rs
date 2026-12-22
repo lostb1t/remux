@@ -1388,6 +1388,9 @@ fn collection_item_filter(
                 Some(db::CollectionMediaKind::Playlist) => {
                     vec![db::MediaKind::Playlist]
                 }
+                Some(db::CollectionMediaKind::Recording) => {
+                    vec![db::MediaKind::Recording]
+                }
                 Some(db::CollectionMediaKind::Collection) => {
                     unreachable!("handled above")
                 }
@@ -1425,15 +1428,16 @@ fn collection_item_filter(
 }
 
 /// Whether the collection's items differ per user (favourites or watchlist
-/// rule). Its image is shared by everyone, so it must not show any one user's
+/// rule, or recordings, which are as visible as their channel). Its image is shared by everyone, so it must not show any one user's
 /// items.
 fn is_per_user(
     collection: &db::Media,
     smart_filter_override: Option<&CollectionFilter>,
 ) -> bool {
-    smart_filter_override
-        .or_else(|| collection.parse_smart_filter())
-        .is_some_and(CollectionFilter::is_per_user)
+    collection.collection_media_kind == Some(db::CollectionMediaKind::Recording)
+        || smart_filter_override
+            .or_else(|| collection.parse_smart_filter())
+            .is_some_and(CollectionFilter::is_per_user)
 }
 
 /// Collect distinct poster image paths/URLs from collection items.
