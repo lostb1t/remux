@@ -321,10 +321,11 @@ impl RecordingService {
 
         let mut retry = FIRST_RETRY;
         let mut last_error = None;
+        let mut failed = 0;
         loop {
             let segments = segment_count(&dir).await;
             match self
-                .attempt(ctx, timer.id, &dir, &stop)
+                .attempt(ctx, timer.id, &dir, &stop, failed)
                 .await
             {
                 Ended::Done => break,
@@ -338,9 +339,11 @@ impl RecordingService {
                     last_error = Some(error);
                 }
             }
+            failed += 1;
             // It recorded for a while, so this is a new problem.
             if segment_count(&dir).await > segments {
                 retry = FIRST_RETRY;
+                failed = 1;
             }
             tokio::select! {
                 _ = stop.cancelled() => break,
@@ -387,6 +390,7 @@ impl RecordingService {
         timer_id: Uuid,
         dir: &Path,
         stop: &CancellationToken,
+        failed: usize,
     ) -> Ended {
         let timer = match RecordingTimer::get_by_id(&ctx.db, timer_id).await {
             Ok(Some(timer)) if timer.is_active() => timer,
@@ -396,7 +400,7 @@ impl RecordingService {
         if Utc::now().naive_utc() >= timer.window_end() {
             return Ended::Done;
         }
-        let (input, headers) = match channel_input(ctx, &timer).await {
+        let (input, headers) = match channel_input(ctx, &timer, failed).await {
             Ok(input) => input,
             Err(error) => return Ended::Failed(format!("{error:#}")),
         };
@@ -843,25 +847,55 @@ pub fn segments_dir(base: &Path, timer_id: Uuid) -> PathBuf {
 }
 
 /// What ffmpeg opens for the timer's channel, and the request headers it needs.
+/// `failed` counts the attempts that failed since it last recorded something.
 async fn channel_input(
     ctx: &AppContext,
     timer: &RecordingTimer,
+    failed: usize,
 ) -> Result<(String, Option<String>)> {
-    let channel = timer
+    let mut channel = timer
         .channel(&ctx.db)
         .await?
         .ok_or_else(|| anyhow!("channel {} no longer exists", timer.channel_name))?;
     if !crate::addons::live_connection_free(ctx, &channel).await {
         bail!("all connections of the IPTV account are in use");
     }
-    let info = channel
+    let source = if channel
+        .stream_info
+        .is_some()
+    {
+        channel
+    } else {
+        // An add-on's channel gets its streams when it is played. Their links
+        // expire, so a failed one is not tried again without asking anew, and
+        // the next attempt takes the next stream.
+        if failed > 0 {
+            db::Media::invalidate_streams(&ctx.db, channel.id).await?;
+        }
+        ctx.addons
+            .refresh_streams(&mut channel, ctx, timer.user_id)
+            .await?;
+        let mut streams = channel
+            .streams(&ctx.db)
+            .await?;
+        streams.retain(|s| {
+            s.stream_info
+                .is_some()
+        });
+        if streams.is_empty() {
+            bail!("no streams found for channel {}", channel.title);
+        }
+        let pick = failed % streams.len();
+        streams.swap_remove(pick)
+    };
+    let info = source
         .stream_info
         .as_ref()
-        .ok_or_else(|| anyhow!("channel {} has no stream", channel.title))?;
+        .ok_or_else(|| anyhow!("{} has no stream", source.title))?;
     Ok((
         info.descriptor
             .server_input(
-                channel.id,
+                source.id,
                 ctx.config
                     .port,
             ),
@@ -910,6 +944,10 @@ fn ffmpeg_args(
             "0:a?",
             "-c",
             "copy",
+            // Broadcasts start most groups of pictures without the parameter
+            // sets, and a segment cut there can't be played on its own.
+            "-bsf:v",
+            "dump_extra=freq=keyframe",
             "-f",
             "hls",
             "-hls_playlist_type",
@@ -1194,6 +1232,56 @@ mod tests {
         assert_eq!(segment_lengths(&done).sum::<f64>(), 12.0);
     }
 
+    /// An add-on's channel has no stream of its own, only those fetched for it.
+    #[tokio::test]
+    async fn an_addon_channel_records_one_of_its_streams() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let mut channel = db::Media {
+            title: "One".into(),
+            kind: db::MediaKind::TvChannel,
+            streams_refreshed_at: Some(Utc::now().naive_utc()),
+            ..Default::default()
+        };
+        channel
+            .save(&ctx.db)
+            .await
+            .unwrap();
+        let timer = RecordingTimer {
+            channel_id: channel.id,
+            ..Default::default()
+        };
+        assert!(
+            channel_input(ctx, &timer, 0)
+                .await
+                .unwrap_err()
+                .to_string()
+                .starts_with("no streams found")
+        );
+        let mut stream = db::Media {
+            title: "FHD".into(),
+            kind: db::MediaKind::Stream,
+            parent_id: Some(channel.id),
+            stream_info: Some(crate::stream::StreamInfo {
+                descriptor: crate::stream::StreamDescriptor::http(
+                    "http://tv.example/1.ts",
+                ),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        stream
+            .save(&ctx.db)
+            .await
+            .unwrap();
+        let (input, _) = channel_input(ctx, &timer, 0)
+            .await
+            .unwrap();
+        assert_eq!(input, "http://tv.example/1.ts");
+    }
+
     #[test]
     fn a_playback_token_only_opens_its_recording() {
         let id = Uuid::new_v4();
@@ -1261,6 +1349,7 @@ mod tests {
         };
         assert_eq!(value("-hls_flags"), Some("append_list+omit_endlist"));
         assert_eq!(value("-headers"), Some("User-Agent: x\r\n"));
+        assert_eq!(value("-bsf:v"), Some("dump_extra=freq=keyframe"));
         assert_eq!(value("-i"), Some("http://tv.example/live/1.ts"));
         assert_eq!(
             args.last()

@@ -4520,8 +4520,12 @@ impl AddonService {
         media.stream_scope =
             Some(stream_ids_with_capacity(&scoped, media.id, ctx).await);
 
-        // A trailer plays its own URL; no addon has streams for it.
-        if media.kind == db::MediaKind::Trailer {
+        // A trailer plays its own URL and a recording its own file; no addon has
+        // streams for them.
+        if matches!(
+            media.kind,
+            db::MediaKind::Trailer | db::MediaKind::Recording
+        ) {
             return Ok(());
         }
 
