@@ -1558,12 +1558,88 @@ async fn stream_ids_with_capacity(
     if limits.is_empty() {
         return ids;
     }
-    let mut playing: HashMap<Uuid, usize> = HashMap::new();
+    let used = connections_in_use(&limits, Some(item_id), ctx).await;
+    ids.iter()
+        .copied()
+        .filter(|id| {
+            limits
+                .get(id)
+                .is_none_or(|max| {
+                    used.get(id)
+                        .copied()
+                        .unwrap_or(0)
+                        < *max
+                })
+        })
+        .collect()
+}
+
+/// Whether the IPTV account behind live channel `channel` has a connection
+/// left for a recording. The recording asking is already counted among the
+/// running ones ([`crate::services::recording::RecordingService`]).
+pub(crate) async fn live_connection_free(
+    ctx: &AppContext,
+    channel: &db::Media,
+) -> bool {
+    let Some(addon_id) = playing_addon(channel) else {
+        return true;
+    };
+    let addon = ctx
+        .addons
+        .inner
+        .load()
+        .iter()
+        .find(|r| {
+            r.row
+                .id
+                == addon_id
+        })
+        .and_then(|r| {
+            r.caps
+                .stream
+                .clone()
+        });
+    let Some(addon) = addon else {
+        return true;
+    };
+    let Some(max) = addon
+        .max_concurrent_streams(ctx)
+        .await
+        .filter(|max| *max > 0)
+    else {
+        return true;
+    };
+    let limits = HashMap::from([(addon_id, max)]);
+    connections_in_use(&limits, None, ctx)
+        .await
+        .get(&addon_id)
+        .copied()
+        .unwrap_or(0)
+        <= max
+}
+
+/// How many connections of each addon in `limits` are in use: by sessions,
+/// other than those playing `except_item`, and by running recordings.
+async fn connections_in_use(
+    limits: &HashMap<Uuid, usize>,
+    except_item: Option<Uuid>,
+    ctx: &AppContext,
+) -> HashMap<Uuid, usize> {
+    let mut playing: HashMap<Uuid, usize> = limits
+        .keys()
+        .map(|id| {
+            (
+                *id,
+                ctx.recordings
+                    .connections(*id),
+            )
+        })
+        .collect();
     for session in ctx
         .sessions
         .get_all()
         .into_iter()
-        .filter(|s| s.item_id != item_id)
+        .filter(|s| Some(s.item_id) != except_item)
     {
         // The version played, else the item itself: a live channel's
         // session has no separate version.
@@ -1596,20 +1672,7 @@ async fn stream_ids_with_capacity(
                 .or_default() += 1;
         }
     }
-    ids.iter()
-        .copied()
-        .filter(|id| {
-            limits
-                .get(id)
-                .is_none_or(|max| {
-                    playing
-                        .get(id)
-                        .copied()
-                        .unwrap_or(0)
-                        < *max
-                })
-        })
-        .collect()
+    playing
 }
 
 /// The addon whose connection playing `media` uses: a version's own addon,

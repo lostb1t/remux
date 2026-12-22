@@ -13,7 +13,9 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    AppState, api, db,
+    AppState, api,
+    api::live_tv_timers::add_timers,
+    db,
     db::auth::{AdminSession, AuthSession, TargetUser},
 };
 
@@ -261,11 +263,18 @@ pub async fn livetv_programs_recommended(
     )
     .await?;
 
-    let dtos: Vec<_> = result
+    let mut dtos: Vec<_> = result
         .records
         .into_iter()
         .map(|m| api::db_media_to_item(m, false, &db::Translations::none()))
         .collect();
+    add_timers(
+        &state
+            .ctx
+            .db,
+        &mut dtos,
+    )
+    .await?;
     Ok(Json(api::QueryResult {
         total_record_count: dtos.len() as i64,
         start_index: 0,
@@ -421,11 +430,18 @@ pub async fn livetv_programs(
     )
     .await?;
 
-    let dtos: Vec<_> = result
+    let mut dtos: Vec<_> = result
         .records
         .into_iter()
         .map(|m| api::db_media_to_item(m, false, &db::Translations::none()))
         .collect();
+    add_timers(
+        &state
+            .ctx
+            .db,
+        &mut dtos,
+    )
+    .await?;
     Ok(Json(api::QueryResult {
         total_record_count: result.total_count as i64,
         start_index: q
@@ -537,11 +553,18 @@ pub async fn livetv_programs_post(
     )
     .await?;
 
-    let dtos: Vec<_> = result
+    let mut dtos: Vec<_> = result
         .records
         .into_iter()
         .map(|m| api::db_media_to_item(m, false, &db::Translations::none()))
         .collect();
+    add_timers(
+        &state
+            .ctx
+            .db,
+        &mut dtos,
+    )
+    .await?;
     Ok(Json(api::QueryResult {
         total_record_count: result.total_count as i64,
         start_index: body
@@ -565,59 +588,6 @@ pub async fn livetv_series_timers(_session: AuthSession) -> Result<impl IntoResp
 }
 
 // --------------------------------------------------------------------------
-// GET /livetv/timers
-// --------------------------------------------------------------------------
-
-#[get("/livetv/timers")]
-pub async fn livetv_timers(_session: AuthSession) -> Result<impl IntoResponse> {
-    Ok(Json(api::QueryResult::<api::BaseItemDto> {
-        total_record_count: 0,
-        start_index: 0,
-        items: vec![],
-    }))
-}
-
-// --------------------------------------------------------------------------
-// GET /livetv/timers/defaults
-// --------------------------------------------------------------------------
-
-#[query]
-pub struct TimerDefaultsQuery {
-    #[serde(rename = "programId")]
-    program_id: Option<Uuid>,
-}
-
-#[get("/livetv/timers/defaults")]
-pub async fn livetv_timer_defaults(
-    _session: AuthSession,
-    Query(q): Query<TimerDefaultsQuery>,
-) -> Result<impl IntoResponse> {
-    #[derive(Serialize)]
-    #[serde(rename_all = "PascalCase")]
-    struct TimerDefaults {
-        id: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        program_id: Option<String>,
-        pre_padding_seconds: i32,
-        post_padding_seconds: i32,
-        is_pre_padding_required: bool,
-        is_post_padding_required: bool,
-        priority: i32,
-    }
-    Ok(Json(TimerDefaults {
-        id: String::new(),
-        program_id: q
-            .program_id
-            .map(|id| id.to_string()),
-        pre_padding_seconds: 0,
-        post_padding_seconds: 0,
-        is_pre_padding_required: false,
-        is_post_padding_required: false,
-        priority: 0,
-    }))
-}
-
-// --------------------------------------------------------------------------
 // GET /livetv/recordings/folders
 // --------------------------------------------------------------------------
 
@@ -625,19 +595,6 @@ pub async fn livetv_timer_defaults(
 pub async fn livetv_recording_folders(
     _session: AuthSession,
 ) -> Result<impl IntoResponse> {
-    Ok(Json(api::QueryResult::<api::BaseItemDto> {
-        total_record_count: 0,
-        start_index: 0,
-        items: vec![],
-    }))
-}
-
-// --------------------------------------------------------------------------
-// GET /livetv/recordings
-// --------------------------------------------------------------------------
-
-#[get("/livetv/recordings")]
-pub async fn livetv_recordings(_session: AuthSession) -> Result<impl IntoResponse> {
     Ok(Json(api::QueryResult::<api::BaseItemDto> {
         total_record_count: 0,
         start_index: 0,
@@ -688,26 +645,6 @@ pub async fn livetv_recordings_series(
 }
 
 // --------------------------------------------------------------------------
-// GET + DELETE /livetv/recordings/{recordingId}
-// --------------------------------------------------------------------------
-
-#[get("/livetv/recordings/{recording_id}")]
-pub async fn livetv_recording(
-    _session: AuthSession,
-    Path(_recording_id): Path<Uuid>,
-) -> Result<impl IntoResponse> {
-    Ok(StatusCode::NOT_FOUND)
-}
-
-#[delete("/livetv/recordings/{recording_id}")]
-pub async fn livetv_delete_recording(
-    _session: AuthSession,
-    Path(_recording_id): Path<Uuid>,
-) -> Result<impl IntoResponse> {
-    Ok(StatusCode::NOT_FOUND)
-}
-
-// --------------------------------------------------------------------------
 // GET /livetv/liverecordings/{recordingId}/stream
 // --------------------------------------------------------------------------
 
@@ -745,11 +682,20 @@ pub async fn livetv_program(
         &mut records,
     )
     .await;
-    Ok(Json(api::db_media_to_item(
+    let mut items = [api::db_media_to_item(
         records.remove(0),
         false,
         &db::Translations::none(),
-    )))
+    )];
+    add_timers(
+        &state
+            .ctx
+            .db,
+        &mut items,
+    )
+    .await?;
+    let [item] = items;
+    Ok(Json(item))
 }
 
 // --------------------------------------------------------------------------

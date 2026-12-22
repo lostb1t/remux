@@ -958,6 +958,57 @@ pub enum EncodingPreset {
     Slowest,
 }
 
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ::schemars::JsonSchema,
+)]
+pub enum RecordingStatus {
+    New,
+    InProgress,
+    Completed,
+    Cancelled,
+    ConflictedOk,
+    ConflictedNotOk,
+    Error,
+}
+
+/// A planned or running live TV recording.
+#[dto]
+pub struct TimerInfoDto {
+    pub id: Option<String>,
+    #[default("Timer".to_string())]
+    pub type_: String,
+    pub server_id: Option<String>,
+    pub channel_id: Option<Uuid>,
+    pub channel_name: Option<String>,
+    pub program_id: Option<String>,
+    pub name: Option<String>,
+    pub overview: Option<String>,
+    pub start_date: Option<String>,
+    pub end_date: Option<String>,
+    pub priority: i64,
+    pub pre_padding_seconds: i64,
+    pub post_padding_seconds: i64,
+    pub is_pre_padding_required: bool,
+    pub is_post_padding_required: bool,
+    #[default("UntilDeleted".to_string())]
+    pub keep_until: String,
+    pub status: Option<RecordingStatus>,
+    pub run_time_ticks: Option<i64>,
+    pub program_info: Option<Box<BaseItemDto>>,
+}
+
+/// Jellyfin's `livetv` configuration, as far as Remux uses it.
+#[dto]
+pub struct LiveTvOptions {
+    /// Where recordings go. Empty: `recordings` in the data folder.
+    pub recording_path: Option<String>,
+    /// How long before a programme its recording starts, unless its timer
+    /// says otherwise.
+    pub pre_padding_seconds: i64,
+    /// How long after a programme its recording stops.
+    pub post_padding_seconds: i64,
+}
+
 #[dto]
 pub struct EncodingOptions {
     #[default(Some(EncodingPreset::Ultrafast))]
@@ -4063,7 +4114,9 @@ pub struct UserPolicy {
     pub enable_shared_device_control: bool,
     #[default(true)]
     pub enable_remote_access: bool,
-    #[default(true)]
+    /// Lets a user record live TV. Off by default, as in Jellyfin; admins
+    /// always can.
+    #[default(false)]
     pub enable_live_tv_management: bool,
     #[default(true)]
     pub enable_live_tv_access: bool,

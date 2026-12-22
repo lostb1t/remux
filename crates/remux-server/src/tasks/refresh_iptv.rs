@@ -294,6 +294,17 @@ impl Task for RefreshIptvTask {
             }
         }
 
+        // Planned recordings follow programmes the new guide moved.
+        match db::RecordingTimer::follow_guide(&ctx.db).await {
+            Ok(true) => ctx
+                .recordings
+                .timers_changed(),
+            Ok(false) => {}
+            Err(e) => {
+                warn!(error = %e, "failed to match planned recordings to the guide")
+            }
+        }
+
         progress.set(100.0);
         Ok(LibraryChange::Changed)
     }

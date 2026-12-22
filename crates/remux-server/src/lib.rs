@@ -374,6 +374,7 @@ pub async fn init_app(
         remux_web_installed,
         addons,
         signals,
+        recordings: Default::default(),
         started_at: Utc::now(),
     };
     // A no-op unless `otlp_endpoint` installed a meter provider.
@@ -428,6 +429,8 @@ pub async fn init_app(
     }
 
     analytics::spawn(ctx.clone());
+    ctx.recordings
+        .spawn(ctx.clone());
 
     let state = AppState {
         ctx: ctx.clone(),
@@ -504,6 +507,7 @@ pub struct AppContext {
     pub remux_web_installed: bool,
     pub addons: addons::AddonService,
     pub signals: signals::Signals,
+    pub recordings: services::recording::RecordingService,
     /// When this server process started.
     pub started_at: chrono::DateTime<chrono::Utc>,
 }
@@ -514,9 +518,12 @@ impl AppContext {
     /// background services (torrent DHT, etc.) to release sockets immediately.
     /// Call this when the server is stopping.
     pub async fn shutdown(&self) {
-        self.sessions
-            .stop_all()
-            .await;
+        futures::join!(
+            self.sessions
+                .stop_all(),
+            self.recordings
+                .shutdown(),
+        );
         let old = self
             .torrent
             .write()

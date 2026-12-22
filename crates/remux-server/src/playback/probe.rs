@@ -2060,12 +2060,14 @@ where
                 // when unknown) — these are typically error/copyright-strike
                 // placeholder videos, not real content. Skip for audio-only
                 // streams since short songs are legitimate, and for trailers,
-                // which are short by nature.
+                // which are short by nature. A recording is what it is.
                 let mut is_placeholder = false;
-                if stream.kind != db::MediaKind::Trailer
-                    && probed
-                        .video_stream()
-                        .is_some()
+                if !matches!(
+                    stream.kind,
+                    db::MediaKind::Trailer | db::MediaKind::Recording
+                ) && probed
+                    .video_stream()
+                    .is_some()
                     && let Some(probed_ticks) = probed.run_time_ticks
                 {
                     let max_threshold = 5_i64

@@ -2,7 +2,7 @@ use crate::{
     ids::{ItemId, StreamGroupId, UserId},
     services::{
         MediaResolveService, StreamService, image::ImageService,
-        resolve::PlayableItemId,
+        recording::delete_recording, resolve::PlayableItemId,
     },
 };
 use axum::{
@@ -62,7 +62,7 @@ pub fn serialize_item_list(
         .collect()
 }
 
-fn apply_permissions(item: &mut api::BaseItemDto, user: &db::User) {
+pub(super) fn apply_permissions(item: &mut api::BaseItemDto, user: &db::User) {
     item.can_delete = Some(
         db::Media::can_delete(user)
             && !matches!(
@@ -1831,9 +1831,26 @@ fn refuse_watchlist_delete(ids: &[Uuid]) -> Result<()> {
 #[delete("/items/{id}")]
 pub async fn delete_item(
     State(state): State<AppState>,
-    _session: auth::AdminSession,
+    session: auth::AuthSession,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode> {
+    // Clients delete a recording like any other item, but it takes the live TV
+    // permission rather than an admin.
+    if session
+        .user
+        .can_manage_live_tv()
+        && delete_recording(&state.ctx, id)
+            .await
+            .context_internal("failed to delete the recording")?
+    {
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    if !session
+        .user
+        .is_admin
+    {
+        return Err(anyhow::anyhow!("forbidden").context_forbidden("forbidden"));
+    }
     refuse_watchlist_delete(std::slice::from_ref(&id))?;
     db::Media::delete(
         &state
@@ -1870,6 +1887,12 @@ pub async fn delete_items(
         .ids
         .to_vec();
     refuse_watchlist_delete(&ids)?;
+    // Recordings also have a file. Deleting the rest skips those already gone.
+    for id in &ids {
+        delete_recording(&state.ctx, *id)
+            .await
+            .context_internal("failed to delete the recording")?;
+    }
     let deleted = db::Media::delete_many(
         &state
             .ctx
@@ -2853,9 +2876,13 @@ pub async fn item_for_user(
     } else {
         None
     };
-    // A stream or trailer plays its own URL, so it is its own source.
+    // A stream, trailer or recording plays its own URL or file, so it is its
+    // own source.
     if want_streams
-        && matches!(media.kind, db::MediaKind::Stream | db::MediaKind::Trailer)
+        && matches!(
+            media.kind,
+            db::MediaKind::Stream | db::MediaKind::Trailer | db::MediaKind::Recording
+        )
     {
         media.sources = Some(vec![media.clone()]);
     } else if want_streams
@@ -3539,6 +3566,21 @@ pub async fn item_for_user(
     }
 
     apply_permissions(&mut base_item, user);
+    if media.kind == db::MediaKind::Recording {
+        base_item.can_delete = Some(user.can_manage_live_tv());
+        if let Some((channel_id, name)) = db::RecordingTimer::channels(
+            &state
+                .ctx
+                .db,
+            &[media.id],
+        )
+        .await?
+        .remove(&media.id)
+        {
+            base_item.channel_id = Some(channel_id);
+            base_item.channel_name = Some(name);
+        }
+    }
     Ok(Some(base_item))
 }
 
