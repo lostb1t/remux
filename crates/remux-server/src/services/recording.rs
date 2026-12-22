@@ -296,21 +296,28 @@ impl RecordingService {
             let stop = CancellationToken::new();
             let (service, ctx, id, token) =
                 (self.clone(), ctx.clone(), timer.id, stop.clone());
+            let window_end = timer.window_end();
             let task = tokio::spawn(async move {
                 if let Err(error) = service
-                    .record(&ctx, timer, token)
+                    .record(&ctx, timer, token.clone())
                     .await
                 {
                     let error = redact_urls_in(&format!("{error:#}"));
-                    error!(timer = %id, %error, "recording failed");
-                    let _ = RecordingTimer::set_status(
-                        &ctx.db,
-                        id,
-                        RecordingStatus::Error,
-                        Some(&error),
-                        None,
-                    )
-                    .await;
+                    if !token.is_cancelled() && Utc::now().naive_utc() < window_end {
+                        // A busy database or a folder that isn't mounted yet.
+                        // The next round of the scheduler starts it again.
+                        warn!(timer = %id, %error, "could not record, trying again");
+                    } else {
+                        error!(timer = %id, %error, "recording failed");
+                        let _ = RecordingTimer::set_status(
+                            &ctx.db,
+                            id,
+                            RecordingStatus::Error,
+                            Some(&error),
+                            None,
+                        )
+                        .await;
+                    }
                 }
                 service
                     .inner
@@ -407,7 +414,19 @@ impl RecordingService {
         let timer = RecordingTimer::get_by_id(&ctx.db, timer.id)
             .await?
             .unwrap_or(timer);
-        let path = finish(&base, &dir, &timer).await?;
+        let Some(path) = finish(
+            &base,
+            &dir,
+            &timer,
+            &self
+                .inner
+                .shutdown,
+        )
+        .await?
+        else {
+            info!(timer = %timer.id, "the server is stopping, joining the recording later");
+            return Ok(());
+        };
         add_finished(ctx, &timer, &path).await?;
         if !path.starts_with(&dir) {
             self.release_segments(timer.id, dir);
@@ -445,7 +464,8 @@ impl RecordingService {
             Ok(_) => return Ended::Done,
             Err(error) => return Ended::Failed(format!("{error:#}")),
         };
-        if Utc::now().naive_utc() >= timer.window_end() {
+        // Closed: it was stopped, and the server went down while joining it.
+        if Utc::now().naive_utc() >= timer.window_end() || is_closed(dir).await {
             return Ended::Done;
         }
         let (input, headers) = match channel_input(ctx, &timer, failed).await {
@@ -1143,9 +1163,22 @@ fn segment_lengths(playlist: &str) -> impl Iterator<Item = f64> {
         })
 }
 
+/// Whether the recording in `dir` is over, and only has to be joined.
+async fn is_closed(dir: &Path) -> bool {
+    tokio::fs::read_to_string(dir.join(PLAYLIST))
+        .await
+        .is_ok_and(|playlist| playlist.contains("#EXT-X-ENDLIST"))
+}
+
 /// Turns the segments into one Matroska file. If that fails the segments are
-/// the recording.
-async fn finish(base: &Path, dir: &Path, timer: &RecordingTimer) -> Result<PathBuf> {
+/// the recording. `None` if the server stops first: a long recording takes
+/// longer to join than a server gets to stop.
+async fn finish(
+    base: &Path,
+    dir: &Path,
+    timer: &RecordingTimer,
+    shutdown: &CancellationToken,
+) -> Result<Option<PathBuf>> {
     let playlist_path = dir.join(PLAYLIST);
     let playlist = tokio::fs::read_to_string(&playlist_path).await?;
     let recorded: f64 = segment_lengths(&playlist).sum();
@@ -1154,16 +1187,23 @@ async fn finish(base: &Path, dir: &Path, timer: &RecordingTimer) -> Result<PathB
         tokio::fs::write(&playlist_path, format!("{playlist}#EXT-X-ENDLIST\n")).await?;
     }
     let partial = dir.join("recording.mkv.part");
-    let joined = async {
-        remux(dir, &playlist, &partial, recorded).await?;
-        move_to_free_path(&partial, base, &file_stem(timer)).await
+    let mut joined = tokio::select! {
+        joined = remux(dir, &playlist, &partial, recorded) => joined,
+        _ = shutdown.cancelled() => return Ok(None),
     };
-    match joined.await {
-        Ok(target) => Ok(target),
+    let mut target = PathBuf::new();
+    if joined.is_ok() {
+        match move_to_free_path(&partial, base, &file_stem(timer)).await {
+            Ok(path) => target = path,
+            Err(error) => joined = Err(error),
+        }
+    }
+    match joined {
+        Ok(()) => Ok(Some(target)),
         Err(error) => {
             warn!(timer = %timer.id, error = %format!("{error:#}"), "could not join the recorded segments, keeping them");
             let _ = tokio::fs::remove_file(&partial).await;
-            Ok(playlist_path)
+            Ok(Some(playlist_path))
         }
     }
 }
@@ -1499,6 +1539,117 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(timer.status, RecordingStatus::Cancelled);
+    }
+
+    /// The recordings folder can't be written to, as when a disk isn't mounted
+    /// yet: the programme is still on, so it is tried again.
+    #[tokio::test]
+    async fn a_recording_that_cannot_start_yet_is_not_given_up() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        ctx.recordings
+            .shutdown()
+            .await;
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let now = Utc::now().naive_utc();
+        let mut ids = Vec::new();
+        for end_at in [
+            now + chrono::Duration::hours(1),
+            now - chrono::Duration::minutes(1),
+        ] {
+            let timer = RecordingTimer {
+                start_at: now - chrono::Duration::minutes(5),
+                end_at,
+                folder: Some(
+                    file.path()
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+                ..Default::default()
+            };
+            timer
+                .insert(&ctx.db)
+                .await
+                .unwrap();
+            ids.push(timer.id);
+        }
+        let service = RecordingService::default();
+        service
+            .start_due(ctx)
+            .await
+            .unwrap();
+        service
+            .shutdown()
+            .await;
+        let mut statuses = Vec::new();
+        for id in ids {
+            statuses.push(
+                RecordingTimer::get_by_id(&ctx.db, id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .status,
+            );
+        }
+        assert_eq!(
+            statuses,
+            [RecordingStatus::InProgress, RecordingStatus::Error]
+        );
+    }
+
+    /// Someone stopped it and the server went down while joining it: it is
+    /// finished after the restart, not recorded further.
+    #[tokio::test]
+    async fn a_stopped_recording_does_not_go_on_after_a_restart() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        ctx.recordings
+            .shutdown()
+            .await;
+        let folder = tempfile::tempdir().unwrap();
+        let now = Utc::now().naive_utc();
+        let timer = RecordingTimer {
+            start_at: now - chrono::Duration::minutes(5),
+            end_at: now + chrono::Duration::hours(1),
+            status: RecordingStatus::InProgress,
+            folder: Some(
+                folder
+                    .path()
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            ..Default::default()
+        };
+        timer
+            .insert(&ctx.db)
+            .await
+            .unwrap();
+        let dir = segments_dir(folder.path(), timer.id);
+        std::fs::create_dir_all(&dir).unwrap();
+        // The segment is missing, so joining fails and the segments are kept.
+        let playlist = "#EXTM3U\n#EXTINF:6.0,\nsegment_000000.ts\n#EXT-X-ENDLIST\n";
+        std::fs::write(dir.join(PLAYLIST), playlist).unwrap();
+
+        let finished = tokio::time::timeout(
+            Duration::from_secs(30),
+            RecordingService::default().record(
+                ctx,
+                timer.clone(),
+                CancellationToken::new(),
+            ),
+        )
+        .await
+        .expect("it does not record any further");
+        finished.unwrap();
+        let timer = RecordingTimer::get_by_id(&ctx.db, timer.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(timer.status, RecordingStatus::Completed);
     }
 
     /// An add-on's channel has no stream of its own, only those fetched for it.

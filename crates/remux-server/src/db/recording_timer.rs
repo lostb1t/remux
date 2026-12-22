@@ -245,7 +245,8 @@ impl RecordingTimer {
         .await?)
     }
 
-    /// The channel, id and name, each of `ids` is of.
+    /// The channel, id and name, each of `ids` is of. As in [`Self::channel`],
+    /// one that was imported again is found by its name.
     pub async fn channels(
         db: &SqlitePool,
         ids: &[Uuid],
@@ -254,7 +255,14 @@ impl RecordingTimer {
             return Ok(HashMap::new());
         }
         let mut qb = sqlx::QueryBuilder::new(
-            "SELECT id, channel_id, channel_name FROM recording_timers WHERE id IN (",
+            "SELECT t.id, COALESCE( \
+                 (SELECT c.id FROM media c WHERE c.id = t.channel_id), \
+                 (SELECT c.id FROM media c WHERE c.kind = 'tv_channel' \
+                  AND c.title = t.channel_name \
+                  AND json_extract(c.external_ids, '$.iptv_source_id') \
+                      IS t.iptv_source_id LIMIT 1), \
+                 t.channel_id), t.channel_name \
+             FROM recording_timers t WHERE t.id IN (",
         );
         let mut sep = qb.separated(", ");
         for id in ids {
@@ -610,6 +618,46 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(timer.status, RecordingStatus::Cancelled);
+    }
+
+    /// Who may see a recording depends on its channel, also after the channel
+    /// was imported again under another id.
+    #[tokio::test]
+    async fn a_recording_finds_its_channel_after_a_new_import() {
+        let (_s, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        let old = channel(db).await;
+        let timer = RecordingTimer {
+            channel_id: old.id,
+            channel_name: old
+                .title
+                .clone(),
+            ..Default::default()
+        };
+        timer
+            .insert(db)
+            .await
+            .unwrap();
+        let found = || async {
+            RecordingTimer::channels(db, &[timer.id])
+                .await
+                .unwrap()[&timer.id]
+                .0
+        };
+        assert_eq!(found().await, old.id);
+        sqlx::query("DELETE FROM media WHERE id = ?")
+            .bind(old.id)
+            .execute(db)
+            .await
+            .unwrap();
+        assert_eq!(found().await, old.id);
+        let new = channel(db).await;
+        assert_ne!(new.id, old.id);
+        assert_eq!(found().await, new.id);
     }
 
     #[tokio::test]
