@@ -986,6 +986,29 @@ async fn items_playbackinfo_inner(
             }
             TranscodeDecision::Transcode(outcome) => outcome.apply_to(&mut source),
         }
+        // A running recording is HLS already, so a client that can play what is
+        // in it gets it as it is. One that can't gets it through ffmpeg.
+        if effective_stream.kind == db::MediaKind::Recording
+            && transcode_reasons
+                .0
+                .iter()
+                .all(|reason| {
+                    matches!(reason, api::TranscodeReason::ContainerNotSupported(_))
+                })
+            && let Some(crate::stream::StreamDescriptor::Http { .. }) = effective_stream
+                .stream_info
+                .as_ref()
+                .map(|si| &si.descriptor)
+        {
+            source.supports_direct_play = false;
+            source.supports_direct_stream = false;
+            source.supports_transcoding = true;
+            source.transcoding_url = Some(crate::services::recording::playlist_path(
+                effective_stream.id,
+            ));
+            source.transcoding_container = Some("ts".to_string());
+            source.transcoding_sub_protocol = "hls".to_string();
+        }
 
         let torrent = state
             .ctx

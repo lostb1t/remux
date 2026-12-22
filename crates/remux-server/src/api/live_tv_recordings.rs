@@ -3,20 +3,20 @@
 use axum::{
     Json,
     extract::{Path, State},
-    response::IntoResponse,
+    response::{IntoResponse, Response},
 };
 use axum_anyhow::ApiResult as Result;
 use axum_extra::extract::Query;
 use http::StatusCode;
 use remux_macros::{delete, get, query};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 use super::live_tv_timers::require_management;
 use crate::{
     AppState, OptionExt, ResultExt, api, db,
     db::auth::{AuthSession, TargetUser},
-    services::recording::delete_recording,
+    services::{recording, recording::delete_recording},
 };
 
 #[query]
@@ -66,10 +66,9 @@ pub async fn livetv_recordings(
     let db = &state
         .ctx
         .db;
-    // Every recording listed here is finished, and none is of a series timer.
-    if q.is_in_progress == Some(true)
-        || q.series_timer_id
-            .is_some()
+    // None is of a series timer yet.
+    if q.series_timer_id
+        .is_some()
     {
         return Ok(Json(api::BaseItemDtoQueryResult::default()));
     }
@@ -89,10 +88,17 @@ pub async fn livetv_recordings(
         .map(|r| r.id)
         .collect();
     let channels = db::RecordingTimer::channels(db, &ids).await?;
+    let running: HashSet<Uuid> = db::RecordingTimer::active(db)
+        .await?
+        .into_iter()
+        .map(|t| t.id)
+        .collect();
     let mut recordings: Vec<_> = recordings
         .into_iter()
         .filter(|r| {
             !hidden.contains(&r.id)
+                && q.is_in_progress
+                    .is_none_or(|wanted| wanted == running.contains(&r.id))
                 && q.matches(
                     r,
                     channels
@@ -114,7 +120,10 @@ pub async fn livetv_recordings(
             q.limit
                 .map_or(usize::MAX, |l| l as usize),
         )
-        .map(|r| recording_dto(r, &channels, &user))
+        .map(|r| {
+            let is_running = running.contains(&r.id);
+            recording_dto(r, &channels, is_running, &user)
+        })
         .collect();
     Ok(Json(api::BaseItemDtoQueryResult {
         items,
@@ -127,6 +136,7 @@ pub async fn livetv_recordings(
 fn recording_dto(
     mut recording: db::Media,
     channels: &HashMap<Uuid, (Uuid, String)>,
+    is_running: bool,
     user: &db::User,
 ) -> api::BaseItemDto {
     let id = recording.id;
@@ -135,6 +145,13 @@ fn recording_dto(
     if let Some((channel_id, name)) = channels.get(&id) {
         item.channel_id = Some(*channel_id);
         item.channel_name = Some(name.clone());
+    }
+    if is_running {
+        // Lets a client offer to stop it.
+        item.timer_id = Some(
+            id.simple()
+                .to_string(),
+        );
     }
     super::items::apply_permissions(&mut item, user);
     item.can_delete = Some(user.can_manage_live_tv());
@@ -163,7 +180,62 @@ pub async fn livetv_recording(
             .context_not_found("recording not found");
     }
     let channels = db::RecordingTimer::channels(db, &[recording_id]).await?;
-    Ok(Json(recording_dto(recording, &channels, &user)))
+    let is_running = db::RecordingTimer::get_by_id(db, recording_id)
+        .await?
+        .is_some_and(|t| t.is_active());
+    Ok(Json(recording_dto(recording, &channels, is_running, &user)))
+}
+
+#[query]
+pub struct PlaybackTokenQuery {
+    pub token: Option<String>,
+}
+
+/// The playlist or a segment of a recording that is still running, for a player
+/// PlaybackInfo sent here and for our own ffmpeg. The token in the link is the
+/// access check: neither sends credentials for the segments.
+#[get("/videos/{id}/recording/{file}")]
+pub async fn running_recording(
+    State(state): State<AppState>,
+    Path((id, file)): Path<(Uuid, String)>,
+    Query(q): Query<PlaybackTokenQuery>,
+    headers: http::HeaderMap,
+) -> Result<Response> {
+    if !q
+        .token
+        .as_deref()
+        .is_some_and(|token| recording::is_playback_token(id, token))
+    {
+        return Err(anyhow::anyhow!("missing or invalid token"))
+            .context_not_found("not found");
+    }
+    if file == "playlist.m3u8" {
+        let playlist = recording::playlist_for_player(&state.ctx, id)
+            .await?
+            .context_not_found("the recording is not running")?;
+        return Ok((
+            [
+                (http::header::CONTENT_TYPE, "application/vnd.apple.mpegurl"),
+                (http::header::CACHE_CONTROL, "no-cache, no-store"),
+            ],
+            playlist,
+        )
+            .into_response());
+    }
+    let index = file
+        .strip_suffix(".ts")
+        .and_then(|n| {
+            n.parse()
+                .ok()
+        })
+        .context_not_found("not found")?;
+    let path = recording::segment_for_player(&state.ctx, id, index)
+        .await?
+        .context_not_found("not recorded yet")?;
+    crate::stream::StreamDescriptor::Local(path)
+        .into_source()
+        .serve(&state, &headers)
+        .await
 }
 
 #[delete("/livetv/recordings/{recording_id}")]
@@ -327,6 +399,136 @@ mod tests {
             .await
             .json();
         assert_eq!(list["TotalRecordCount"], 0);
+    }
+
+    /// Two of ten segments are there and the rest is still to come.
+    #[tokio::test]
+    async fn a_running_recording_plays_from_the_start_as_an_ordinary_video() {
+        let (server, guard, token) = authenticated_server().await;
+        let ctx = &guard.0;
+        let auth = HeaderValue::from_str(&auth_header_with_token(&token)).unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        db::Settings::set_live_tv_config(
+            &ctx.db,
+            &api::LiveTvOptions {
+                recording_path: Some(
+                    folder
+                        .path()
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        // PlaybackInfo checks that the stream answers.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let addr = listener
+            .local_addr()
+            .unwrap();
+        tokio::spawn(async move {
+            let app = axum::Router::new()
+                .route("/x.m3u8", axum::routing::get(|| async { "#EXTM3U" }));
+            axum::serve(listener, app).await
+        });
+        let now = chrono::Utc::now().naive_utc();
+        let mut row = insert_test_source_of_kind(ctx, db::MediaKind::Recording).await;
+        row.stream_info
+            .as_mut()
+            .unwrap()
+            .descriptor = StreamDescriptor::http(format!("http://{addr}/x.m3u8"));
+        row.save(&ctx.db)
+            .await
+            .unwrap();
+        RecordingTimer {
+            id: row.id,
+            title: "Match".into(),
+            start_at: now - chrono::Duration::seconds(12),
+            end_at: now + chrono::Duration::seconds(48),
+            status: db::RecordingStatus::InProgress,
+            ..Default::default()
+        }
+        .save(&ctx.db)
+        .await
+        .unwrap();
+        let dir = recording::segments_dir(folder.path(), row.id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("index.m3u8"),
+            "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:EVENT\n#EXTINF:6.0,\nsegment_000000.ts\n\
+             #EXTINF:6.0,\nsegment_000001.ts\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("segment_000001.ts"), "second").unwrap();
+
+        let playback: Value = server
+            .post(&format!("/Items/{}/PlaybackInfo", row.id))
+            .add_header(http::header::AUTHORIZATION, auth.clone())
+            .json(&json!({}))
+            .await
+            .json();
+        let source = &playback["MediaSources"][0];
+        assert_eq!(source["SupportsDirectPlay"], false, "{source}");
+        let url = source["TranscodingUrl"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // The player sends no credentials, only the link.
+        let playlist = server
+            .get(&url)
+            .await
+            .text();
+        assert_eq!(
+            playlist
+                .matches("#EXTINF")
+                .count(),
+            10,
+            "{playlist}"
+        );
+        assert!(playlist.ends_with("#EXT-X-ENDLIST\n"));
+        let link = playlist
+            .lines()
+            .find(|l| l.starts_with("1.ts"))
+            .unwrap();
+        let base = url
+            .split("playlist.m3u8")
+            .next()
+            .unwrap();
+        assert_eq!(
+            server
+                .get(&format!("{base}{link}"))
+                .await
+                .text(),
+            "second"
+        );
+        // Far past what is recorded there is nothing to wait for.
+        server
+            .get(&format!("{base}{}", link.replace("1.ts", "9.ts")))
+            .expect_failure()
+            .await
+            .assert_status_not_found();
+        server
+            .get(&format!("{base}1.ts"))
+            .expect_failure()
+            .await
+            .assert_status_not_found();
+
+        for (query, count) in [
+            ("", 1),
+            ("?isInProgress=true", 1),
+            ("?isInProgress=false", 0),
+        ] {
+            let list: Value = server
+                .get(&format!("/LiveTv/Recordings{query}"))
+                .add_header(http::header::AUTHORIZATION, auth.clone())
+                .await
+                .json();
+            assert_eq!(list["TotalRecordCount"], count, "{query}");
+        }
     }
 
     /// Hiding a channel from a user hides what was recorded from it.

@@ -36,7 +36,13 @@ use crate::{
 };
 
 const PLAYLIST: &str = "index.m3u8";
+const SEGMENTS_FOLDER: &str = ".recording";
 const SEGMENT_SECS: u32 = 6;
+/// How long a player's request waits for a segment that is being recorded.
+/// Less than the 20 seconds hls.js gives a request.
+const SEGMENT_WAIT: Duration = Duration::from_secs(15);
+/// How many segments past the last one are worth waiting for.
+const SEGMENTS_AHEAD: usize = 3;
 /// The longest the scheduler sleeps, so a changed system clock or a laptop
 /// that was asleep delays a recording by no more than this.
 const MAX_SLEEP: Duration = Duration::from_secs(60);
@@ -46,6 +52,10 @@ const TICK: Duration = Duration::from_secs(5);
 const STALLED_AFTER: Duration = Duration::from_secs(30);
 const FIRST_RETRY: Duration = Duration::from_secs(5);
 const MAX_RETRY: Duration = Duration::from_secs(60);
+/// How long the segments of a finished recording stay for a player that was
+/// watching while it recorded, counted from its last request. Its playlist
+/// names them, and a paused viewer asks for nothing.
+const KEEP_FOR_VIEWER: Duration = Duration::from_secs(60 * 60);
 /// How long ffmpeg gets to finish its last segment before it is killed.
 /// Less than the ten seconds Docker gives the whole server.
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -62,6 +72,8 @@ struct Inner {
     /// Wakes the scheduler when a timer was added, changed or removed.
     changed: Notify,
     running: Mutex<HashMap<Uuid, Running>>,
+    /// When a player last asked for a recording's segments.
+    watched: Mutex<HashMap<Uuid, tokio::time::Instant>>,
     /// The server is going down: recordings pause and go on after a restart.
     shutdown: CancellationToken,
 }
@@ -85,6 +97,9 @@ impl RecordingService {
     pub fn spawn(&self, ctx: AppContext) {
         let service = self.clone();
         tokio::spawn(async move {
+            if let Err(error) = remove_leftover_segments(&ctx).await {
+                warn!(error = %format!("{error:#}"), "failed to clean up recorded segments");
+            }
             loop {
                 let wait = match service
                     .start_due(&ctx)
@@ -125,6 +140,63 @@ impl RecordingService {
                 .stop
                 .cancel();
         }
+    }
+
+    /// Stops a running recording and waits until its file is there.
+    pub async fn stop_and_wait(&self, timer_id: Uuid) {
+        self.stop(timer_id);
+        while self
+            .inner
+            .running
+            .lock()
+            .expect("running recordings lock")
+            .contains_key(&timer_id)
+        {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    /// Notes that a player is watching from the segments of `id`.
+    pub fn touch(&self, id: Uuid) {
+        self.inner
+            .watched
+            .lock()
+            .expect("watched recordings lock")
+            .insert(id, tokio::time::Instant::now());
+    }
+
+    /// Removes the segments of a finished recording once nobody plays them.
+    fn release_segments(&self, id: Uuid, dir: PathBuf) {
+        let service = self.clone();
+        tokio::spawn(async move {
+            loop {
+                let last = service
+                    .inner
+                    .watched
+                    .lock()
+                    .expect("watched recordings lock")
+                    .get(&id)
+                    .copied();
+                let left = last
+                    .and_then(|at| KEEP_FOR_VIEWER.checked_sub(at.elapsed()))
+                    .filter(|left| !left.is_zero());
+                match left {
+                    Some(left) => tokio::time::sleep(left).await,
+                    None => break,
+                }
+            }
+            service
+                .inner
+                .watched
+                .lock()
+                .expect("watched recordings lock")
+                .remove(&id);
+            if let Err(error) = tokio::fs::remove_dir_all(&dir).await
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                warn!(dir = %dir.display(), %error, "failed to remove recorded segments");
+            }
+        });
     }
 
     /// How many recordings use a connection of IPTV add-on `addon_id`.
@@ -291,7 +363,10 @@ impl RecordingService {
             );
         }
         let path = finish(&base, &dir, &timer).await?;
-        add_to_library(ctx, &timer, &path).await?;
+        add_finished(ctx, &timer, &path).await?;
+        if !path.starts_with(&dir) {
+            self.release_segments(timer.id, dir);
+        }
         RecordingTimer::set_status(
             &ctx.db,
             timer.id,
@@ -326,7 +401,12 @@ impl RecordingService {
             Err(error) => return Ended::Failed(format!("{error:#}")),
         };
         let mut child = match Command::new(crate::tools::ffmpeg())
-            .args(ffmpeg_args(&input, headers.as_deref(), dir))
+            .args(ffmpeg_args(
+                &input,
+                headers.as_deref(),
+                dir,
+                recorded_secs(dir).await,
+            ))
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
@@ -356,6 +436,7 @@ impl RecordingService {
         }
 
         let mut segments = segment_count(dir).await;
+        let mut listed = false;
         let mut progress_at = tokio::time::Instant::now();
         loop {
             tokio::select! {
@@ -390,6 +471,14 @@ impl RecordingService {
                 Err(error) => debug!(%error, "could not read the timer"),
             }
             let now = segment_count(dir).await;
+            if now > 0 && !listed {
+                match add_in_progress(ctx, &timer, dir).await {
+                    Ok(()) => listed = true,
+                    Err(error) => {
+                        warn!(error = %format!("{error:#}"), "failed to list a running recording")
+                    }
+                }
+            }
             if now > segments {
                 segments = now;
                 progress_at = tokio::time::Instant::now();
@@ -401,21 +490,13 @@ impl RecordingService {
     }
 }
 
-/// Makes the finished file an item clients can list and play, under the timer's
-/// id. It has no parent: channels and programmes get deleted, recordings don't.
-async fn add_to_library(
-    ctx: &AppContext,
+/// The item clients list and play, under the timer's id. It has no parent:
+/// channels and programmes get deleted, recordings don't.
+fn library_item(
     timer: &RecordingTimer,
-    path: &Path,
-) -> Result<()> {
-    let runtime = duration(path)
-        .await
-        .ok()
-        .map(|secs| secs.round() as i64);
-    let size = tokio::fs::metadata(path)
-        .await
-        .ok()
-        .and_then(|m| i64::try_from(m.len()).ok());
+    runtime: Option<i64>,
+    stream: crate::stream::StreamInfo,
+) -> db::Media {
     let mut recording = db::Media {
         id: timer.id,
         title: timer
@@ -435,37 +516,265 @@ async fn add_to_library(
         live_start: Some(timer.start_at),
         live_end: Some(timer.end_at),
         runtime,
-        stream_info: Some(crate::stream::StreamInfo {
-            descriptor: crate::stream::StreamDescriptor::Local(path.to_path_buf()),
-            filename: path
-                .file_name()
-                .map(|n| {
-                    n.to_string_lossy()
-                        .into_owned()
-                }),
-            size,
-            ..Default::default()
-        }),
+        stream_info: Some(stream),
         ..Default::default()
     };
     if let Some(url) = &timer.image_url {
         recording.set_image(db::ImageKind::Primary, url.clone());
     }
     recording
+}
+
+async fn save_item(ctx: &AppContext, mut recording: db::Media) -> Result<()> {
+    recording
         .save(&ctx.db)
         .await?;
+    // Saving keeps an older probe, which is of less than there is now.
+    db::Media::clear_probe_data(&ctx.db, &recording.id).await?;
     ctx.signals
         .emit(crate::signals::Event::LibraryChanged);
     Ok(())
 }
 
-/// Deletes recording `id` with its file. `false` if there is no such recording.
+/// Lists a recording that still runs, as long as it is going to be. It plays
+/// through our own playlist ([`playable_playlist`]), for ffmpeg and ffprobe too.
+async fn add_in_progress(
+    ctx: &AppContext,
+    timer: &RecordingTimer,
+    dir: &Path,
+) -> Result<()> {
+    let runtime = recorded_secs(dir).await + secs_left(timer);
+    let url = format!(
+        "http://127.0.0.1:{}{}",
+        ctx.config
+            .port,
+        playlist_path(timer.id)
+    );
+    let stream = crate::stream::StreamInfo {
+        descriptor: crate::stream::StreamDescriptor::http(url),
+        ..Default::default()
+    };
+    save_item(
+        ctx,
+        library_item(timer, Some(runtime.round() as i64), stream),
+    )
+    .await
+}
+
+async fn add_finished(
+    ctx: &AppContext,
+    timer: &RecordingTimer,
+    path: &Path,
+) -> Result<()> {
+    let runtime = duration(path)
+        .await
+        .ok()
+        .map(|secs| secs.round() as i64);
+    let stream = crate::stream::StreamInfo {
+        descriptor: crate::stream::StreamDescriptor::Local(path.to_path_buf()),
+        filename: path
+            .file_name()
+            .map(|n| {
+                n.to_string_lossy()
+                    .into_owned()
+            }),
+        size: tokio::fs::metadata(path)
+            .await
+            .ok()
+            .and_then(|m| i64::try_from(m.len()).ok()),
+        ..Default::default()
+    };
+    save_item(ctx, library_item(timer, runtime, stream)).await
+}
+
+/// Where a running recording plays from.
+pub fn playlist_path(id: Uuid) -> String {
+    format!(
+        "/videos/{}/recording/playlist.m3u8?token={}",
+        id.simple(),
+        playback_token(id)
+    )
+}
+
+/// What the playlist and segment routes of a recording ask for. Players and
+/// ffmpeg follow the links in a playlist without credentials.
+fn playback_token(id: Uuid) -> String {
+    crate::stream::stream_link_token(token_subject(id))
+}
+
+pub fn is_playback_token(id: Uuid, token: &str) -> bool {
+    crate::stream::is_stream_link_token(token_subject(id), token)
+}
+
+/// Not the recording's own id: that token would open `/stream/{id}` as well.
+fn token_subject(id: Uuid) -> Uuid {
+    Uuid::new_v5(&id, b"recording")
+}
+
+fn secs_left(timer: &RecordingTimer) -> f64 {
+    if !timer.is_active() {
+        return 0.0;
+    }
+    (timer.window_end() - Utc::now().naive_utc())
+        .num_seconds()
+        .max(0) as f64
+}
+
+/// The playlist of recording `id` for a player, or `None` once its segments are
+/// gone.
+pub async fn playlist_for_player(ctx: &AppContext, id: Uuid) -> Result<Option<String>> {
+    let Some(timer) = RecordingTimer::get_by_id(&ctx.db, id).await? else {
+        return Ok(None);
+    };
+    let dir = segments_dir(&recordings_dir(ctx).await?, id);
+    let Ok(playlist) = tokio::fs::read_to_string(dir.join(PLAYLIST)).await else {
+        return Ok(None);
+    };
+    Ok(Some(playable_playlist(
+        &playlist,
+        secs_left(&timer),
+        &playback_token(id),
+    )))
+}
+
+/// The recorded segments followed by those still to come for the `left` seconds
+/// the recording has to go, as an ordinary finished video. Served as the live
+/// playlist it is, players start at its end and show no length. A request for a
+/// segment that isn't there yet waits for it ([`segment_for_player`]).
+fn playable_playlist(playlist: &str, left: f64, token: &str) -> String {
+    let lengths: Vec<f64> = segment_lengths(playlist).collect();
+    let count = lengths.len();
+    let average = if count > 0 {
+        (lengths
+            .iter()
+            .sum::<f64>()
+            / count as f64)
+            .max(1.0)
+    } else {
+        f64::from(SEGMENT_SECS)
+    };
+    let to_come = (left / average).ceil() as usize;
+    let longest = lengths
+        .iter()
+        .copied()
+        .fold(average, f64::max)
+        .ceil();
+    let mut out = format!(
+        "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:{longest}\n\
+         #EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n"
+    );
+    for (i, length) in lengths
+        .into_iter()
+        .chain(std::iter::repeat_n(average, to_come))
+        .enumerate()
+    {
+        out.push_str(&format!("#EXTINF:{length:.3},\n{i}.ts?token={token}\n"));
+    }
+    out.push_str("#EXT-X-ENDLIST\n");
+    out
+}
+
+/// Segment `index` of recording `id`. If it is about to be recorded this waits
+/// for it. `None` if it isn't coming, or not any time soon.
+pub async fn segment_for_player(
+    ctx: &AppContext,
+    id: Uuid,
+    index: usize,
+) -> Result<Option<PathBuf>> {
+    ctx.recordings
+        .touch(id);
+    let dir = segments_dir(&recordings_dir(ctx).await?, id);
+    let deadline = tokio::time::Instant::now() + SEGMENT_WAIT;
+    loop {
+        let playlist = tokio::fs::read_to_string(dir.join(PLAYLIST))
+            .await
+            .unwrap_or_default();
+        let mut names = playlist
+            .lines()
+            .filter(|l| !l.is_empty() && !l.starts_with('#'));
+        if let Some(name) = names.nth(index) {
+            return Ok(Some(dir.join(name)));
+        }
+        let recorded = segment_lengths(&playlist).count();
+        let running = playlist.contains("#EXTINF")
+            && !playlist.contains("#EXT-X-ENDLIST")
+            && RecordingTimer::get_by_id(&ctx.db, id)
+                .await?
+                .is_some_and(|t| t.is_active());
+        if !running
+            || index > recorded + SEGMENTS_AHEAD
+            || tokio::time::Instant::now() >= deadline
+        {
+            return Ok(None);
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+/// Removes segment folders no recording needs any more: the server stopped
+/// before it could.
+async fn remove_leftover_segments(ctx: &AppContext) -> Result<()> {
+    let parent = recordings_dir(ctx)
+        .await?
+        .join(SEGMENTS_FOLDER);
+    let Ok(mut entries) = tokio::fs::read_dir(&parent).await else {
+        return Ok(());
+    };
+    while let Some(entry) = entries
+        .next_entry()
+        .await?
+    {
+        let Some(id) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| Uuid::parse_str(name).ok())
+        else {
+            continue;
+        };
+        let active = RecordingTimer::get_by_id(&ctx.db, id)
+            .await?
+            .is_some_and(|t| t.is_active());
+        // Segments that could not be joined are the recording itself.
+        let is_recording = db::Media::get_by_id(&ctx.db, &id)
+            .await?
+            .and_then(|m| m.stream_info)
+            .is_some_and(|si| {
+                matches!(
+                    si.descriptor,
+                    crate::stream::StreamDescriptor::Local(path)
+                        if path.starts_with(entry.path())
+                )
+            });
+        if !active && !is_recording {
+            tokio::fs::remove_dir_all(entry.path()).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Deletes recording `id` with its file, stopping it if it still runs. `false` if there is no such recording.
 pub async fn delete_recording(ctx: &AppContext, id: Uuid) -> Result<bool> {
     let Some(recording) = db::Media::get_by_id(&ctx.db, &id)
         .await?
         .filter(|m| m.kind == db::MediaKind::Recording)
     else {
         return Ok(false);
+    };
+    let recording = match &recording
+        .stream_info
+        .as_ref()
+        .map(|si| &si.descriptor)
+    {
+        Some(crate::stream::StreamDescriptor::Http { .. }) => {
+            ctx.recordings
+                .stop_and_wait(id)
+                .await;
+            // Now with the file it became.
+            db::Media::get_by_id(&ctx.db, &id)
+                .await?
+                .unwrap_or(recording)
+        }
+        _ => recording,
     };
     if let Some(crate::stream::StreamDescriptor::Local(path)) = recording
         .stream_info
@@ -497,6 +806,8 @@ pub async fn delete_recording(ctx: &AppContext, id: Uuid) -> Result<bool> {
     }
     db::Media::delete(&ctx.db, &id).await?;
     RecordingTimer::delete(&ctx.db, id).await?;
+    let segments = segments_dir(&recordings_dir(ctx).await?, id);
+    let _ = tokio::fs::remove_dir_all(segments).await;
     ctx.signals
         .emit(crate::signals::Event::LibraryChanged);
     Ok(true)
@@ -523,7 +834,7 @@ pub async fn recordings_dir(ctx: &AppContext) -> Result<PathBuf> {
 
 /// Where a recording's segments are until it is finished.
 pub fn segments_dir(base: &Path, timer_id: Uuid) -> PathBuf {
-    base.join(".recording")
+    base.join(SEGMENTS_FOLDER)
         .join(
             timer_id
                 .simple()
@@ -559,7 +870,13 @@ async fn channel_input(
     ))
 }
 
-fn ffmpeg_args(input: &str, headers: Option<&str>, dir: &Path) -> Vec<String> {
+/// `recorded` is what earlier attempts got, in seconds.
+fn ffmpeg_args(
+    input: &str,
+    headers: Option<&str>,
+    dir: &Path,
+    recorded: f64,
+) -> Vec<String> {
     let mut args: Vec<String> = [
         "-hide_banner",
         "-nostats",
@@ -602,6 +919,11 @@ fn ffmpeg_args(input: &str, headers: Option<&str>, dir: &Path) -> Vec<String> {
         .map(String::from),
     );
     args.push(SEGMENT_SECS.to_string());
+    // Timestamps go on where the last attempt stopped: a player that watches
+    // while it records has a playlist that can't tell it of a later break.
+    if recorded > 0.0 {
+        args.extend(["-output_ts_offset".into(), format!("{recorded:.3}")]);
+    }
     // `append_list` goes on after what an earlier attempt wrote, and
     // `omit_endlist` keeps the playlist open until the recording is over.
     args.extend([
@@ -657,6 +979,13 @@ async fn segment_count(dir: &Path) -> usize {
     segment_lengths(&playlist).count()
 }
 
+async fn recorded_secs(dir: &Path) -> f64 {
+    let playlist = tokio::fs::read_to_string(dir.join(PLAYLIST))
+        .await
+        .unwrap_or_default();
+    segment_lengths(&playlist).sum()
+}
+
 fn segment_lengths(playlist: &str) -> impl Iterator<Item = f64> {
     playlist
         .lines()
@@ -670,8 +999,8 @@ fn segment_lengths(playlist: &str) -> impl Iterator<Item = f64> {
         })
 }
 
-/// Turns the segments into one Matroska file and removes them. If that fails
-/// the segments stay and are the recording.
+/// Turns the segments into one Matroska file. If that fails the segments are
+/// the recording.
 async fn finish(base: &Path, dir: &Path, timer: &RecordingTimer) -> Result<PathBuf> {
     let playlist_path = dir.join(PLAYLIST);
     let playlist = tokio::fs::read_to_string(&playlist_path).await?;
@@ -682,12 +1011,7 @@ async fn finish(base: &Path, dir: &Path, timer: &RecordingTimer) -> Result<PathB
     }
     let target = free_path(base, &file_stem(timer)).await;
     match remux(dir, &playlist, &target, recorded).await {
-        Ok(()) => {
-            if let Err(error) = tokio::fs::remove_dir_all(dir).await {
-                warn!(dir = %dir.display(), %error, "failed to remove recorded segments");
-            }
-            Ok(target)
-        }
+        Ok(()) => Ok(target),
         Err(error) => {
             warn!(timer = %timer.id, error = %format!("{error:#}"), "could not join the recorded segments, keeping them");
             Ok(playlist_path)
@@ -851,6 +1175,36 @@ mod tests {
         assert_eq!(segment_lengths("").count(), 0);
     }
 
+    /// 12 seconds recorded in two segments and 20 to go: the player sees a
+    /// finished video of 32 seconds or a little more.
+    #[test]
+    fn a_running_recording_looks_as_long_as_it_will_be() {
+        let recorded = "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:EVENT\n#EXT-X-DISCONTINUITY\n\
+                        #EXTINF:5.0,\nsegment_000000.ts\n#EXTINF:7.0,\nsegment_000001.ts\n";
+        let playlist = playable_playlist(recorded, 20.0, "t");
+        assert!(playlist.contains("#EXT-X-PLAYLIST-TYPE:VOD\n"));
+        assert!(
+            playlist.ends_with("5.ts?token=t\n#EXT-X-ENDLIST\n"),
+            "{playlist}"
+        );
+        assert!(playlist.contains("#EXT-X-TARGETDURATION:7\n"));
+        assert_eq!(segment_lengths(&playlist).sum::<f64>(), 36.0);
+        // Over: only what is there.
+        let done = playable_playlist(recorded, 0.0, "t");
+        assert_eq!(segment_lengths(&done).sum::<f64>(), 12.0);
+    }
+
+    #[test]
+    fn a_playback_token_only_opens_its_recording() {
+        let id = Uuid::new_v4();
+        assert!(is_playback_token(id, &playback_token(id)));
+        assert!(!is_playback_token(Uuid::new_v4(), &playback_token(id)));
+        assert!(!crate::stream::is_stream_link_token(
+            id,
+            &playback_token(id)
+        ));
+    }
+
     #[test]
     fn a_playlist_is_cut_where_the_stream_broke() {
         // ffmpeg starts every attempt with a discontinuity, the first too.
@@ -898,6 +1252,7 @@ mod tests {
             "http://tv.example/live/1.ts",
             Some("User-Agent: x\r\n"),
             Path::new("/r"),
+            0.0,
         );
         let value = |flag: &str| {
             args.iter()
@@ -914,8 +1269,12 @@ mod tests {
         );
         // Options only ffmpeg's HLS reader knows.
         assert_eq!(value("-extension_picky"), None);
-        let hls = ffmpeg_args("http://tv.example/live.m3u8", None, Path::new("/r"));
+        let hls =
+            ffmpeg_args("http://tv.example/live.m3u8", None, Path::new("/r"), 12.5);
         assert!(hls.contains(&"-extension_picky".to_string()));
+        // A later attempt goes on in time as well.
+        assert_eq!(value("-output_ts_offset"), None);
+        assert!(hls.contains(&"12.500".to_string()));
     }
 
     /// A live channel whose stream breaks off every `secs` seconds.
