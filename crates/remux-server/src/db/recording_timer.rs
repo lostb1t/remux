@@ -42,6 +42,8 @@ pub struct RecordingTimer {
     pub id: Uuid,
     /// Who made it.
     pub user_id: Option<Uuid>,
+    /// The series timer it is a showing of.
+    pub series_timer_id: Option<Uuid>,
     pub channel_id: Uuid,
     pub channel_name: String,
     pub iptv_source_id: Option<String>,
@@ -118,10 +120,10 @@ impl RecordingTimer {
                 id, user_id, channel_id, channel_name, iptv_source_id, program_id,
                 title, description, season, episode, program_kind, image_url,
                 start_at, end_at, pre_padding_secs, post_padding_secs,
-                status, error, path, created_at
+                status, error, path, created_at, series_timer_id
             )
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
-                    $15, $16, $17, $18, $19, $20)
+                    $15, $16, $17, $18, $19, $20, $21)
             ON CONFLICT (id) DO UPDATE SET
                 channel_id        = excluded.channel_id,
                 channel_name      = excluded.channel_name,
@@ -139,7 +141,8 @@ impl RecordingTimer {
                 post_padding_secs = excluded.post_padding_secs,
                 status            = excluded.status,
                 error             = excluded.error,
-                path              = excluded.path
+                path              = excluded.path,
+                series_timer_id   = excluded.series_timer_id
             "#,
         )
         .bind(self.id)
@@ -162,6 +165,7 @@ impl RecordingTimer {
         .bind(&self.error)
         .bind(&self.path)
         .bind(self.created_at)
+        .bind(self.series_timer_id)
         .execute(db)
         .await?;
         Ok(())
@@ -234,6 +238,13 @@ impl RecordingTimer {
             .collect())
     }
 
+    /// The planned and running recordings of a series timer.
+    pub async fn active_of_series(db: &SqlitePool, id: Uuid) -> Result<Vec<Self>> {
+        let mut timers = Self::active(db).await?;
+        timers.retain(|t| t.series_timer_id == Some(id));
+        Ok(timers)
+    }
+
     pub async fn delete(db: &SqlitePool, id: Uuid) -> Result<bool> {
         let result = sqlx::query("DELETE FROM recording_timers WHERE id = ?")
             .bind(id)
@@ -264,14 +275,21 @@ impl RecordingTimer {
     /// whether any recording changed.
     pub async fn follow_guide(db: &SqlitePool) -> Result<bool> {
         let mut changed = false;
-        for mut timer in Self::active(db).await? {
+        // A cancelled showing of a series too: its programme under a new id
+        // would look like one nobody cancelled.
+        let timers = sqlx::query_as::<_, Self>(
+            "SELECT * FROM recording_timers WHERE end_at > ? \
+             AND (status = 'new' \
+                  OR status = 'cancelled' AND series_timer_id IS NOT NULL)",
+        )
+        .bind(Utc::now().naive_utc())
+        .fetch_all(db)
+        .await?;
+        for mut timer in timers {
             // A recording by time and channel has no programme to follow.
             let Some(program_id) = timer.program_id else {
                 continue;
             };
-            if timer.status != RecordingStatus::New {
-                continue;
-            }
             let program = match Media::get_by_id(db, &program_id).await? {
                 Some(program) => Some(program),
                 None => Self::moved_program(db, &timer).await?,

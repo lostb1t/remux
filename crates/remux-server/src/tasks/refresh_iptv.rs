@@ -295,7 +295,13 @@ impl Task for RefreshIptvTask {
         }
 
         // Planned recordings follow programmes the new guide moved.
-        match db::RecordingTimer::follow_guide(&ctx.db).await {
+        // Then the new showings of what is recorded as a series are added.
+        let planned = async {
+            let moved = db::RecordingTimer::follow_guide(&ctx.db).await?;
+            let added = db::RecordingSeriesTimer::plan_all(&ctx.db).await?;
+            anyhow::Ok(moved || added)
+        };
+        match planned.await {
             Ok(true) => ctx
                 .recordings
                 .timers_changed(),

@@ -18,7 +18,7 @@ use crate::{
     db::{RecordingStatus, RecordingTimer, auth::AuthSession},
 };
 
-fn jellyfin_date(at: NaiveDateTime) -> String {
+pub(super) fn jellyfin_date(at: NaiveDateTime) -> String {
     at.and_utc()
         .to_rfc3339_opts(SecondsFormat::Micros, true)
 }
@@ -55,6 +55,12 @@ fn timer_dto(
                 .to_string(),
         ),
         type_: "Timer".into(),
+        series_timer_id: timer
+            .series_timer_id
+            .map(|id| {
+                id.simple()
+                    .to_string()
+            }),
         server_id: Some(common::server_id()),
         channel_id: Some(timer.channel_id),
         channel_name: Some(timer.channel_name),
@@ -160,20 +166,24 @@ pub async fn add_timers(
     if items.is_empty() {
         return Ok(());
     }
-    let timers: HashMap<Uuid, Uuid> = RecordingTimer::active(db)
+    let timers: HashMap<Uuid, (Uuid, Option<Uuid>)> = RecordingTimer::active(db)
         .await?
         .into_iter()
-        .filter_map(|t| Some((t.program_id?, t.id)))
+        .filter_map(|t| Some((t.program_id?, (t.id, t.series_timer_id))))
         .collect();
     if timers.is_empty() {
         return Ok(());
     }
     for item in items {
-        if let Some(id) = timers.get(&item.id) {
+        if let Some((id, series_id)) = timers.get(&item.id) {
             item.timer_id = Some(
                 id.simple()
                     .to_string(),
             );
+            item.series_timer_id = series_id.map(|id| {
+                id.simple()
+                    .to_string()
+            });
         }
     }
     Ok(())
@@ -182,7 +192,7 @@ pub async fn add_timers(
 #[query]
 pub struct TimersQuery {
     pub channel_id: Option<Uuid>,
-    pub series_timer_id: Option<String>,
+    pub series_timer_id: Option<Uuid>,
     /// Only the recordings that are running.
     pub is_active: Option<bool>,
     /// Only the recordings still to come.
@@ -206,7 +216,7 @@ pub async fn livetv_timers(
         q.channel_id
             .is_none_or(|id| t.channel_id == id)
             && q.series_timer_id
-                .is_none()
+                .is_none_or(|id| t.series_timer_id == Some(id))
             && q.is_active
                 .is_none_or(|active| active == running)
             && q.is_scheduled
@@ -225,8 +235,9 @@ pub struct TimerDefaultsQuery {
     pub program_id: Option<Uuid>,
 }
 
-/// What a client sends back to record the programme, as is or edited.
-#[get("/livetv/timers/defaults", response = api::TimerInfoDto)]
+/// What a client sends back to record the programme or its series, as is or
+/// edited. The same answer serves both, as in Jellyfin.
+#[get("/livetv/timers/defaults", response = api::SeriesTimerInfoDto)]
 pub async fn livetv_timer_defaults(
     State(state): State<AppState>,
     session: AuthSession,
@@ -239,21 +250,55 @@ pub async fn livetv_timer_defaults(
     let mut dto = match q.program_id {
         Some(program_id) => {
             let timer = timer_for_program(&state, &session, program_id).await?;
-            timer_dto(timer, None)
+            let is_repeat: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM media_tags \
+                 WHERE media_id = ? AND tag = 'Repeat')",
+            )
+            .bind(program_id)
+            .fetch_one(db)
+            .await?;
+            let dto = timer_dto(timer, None);
+            api::SeriesTimerInfoDto {
+                server_id: dto.server_id,
+                channel_id: dto.channel_id,
+                channel_name: dto.channel_name,
+                program_id: dto.program_id,
+                name: dto.name,
+                overview: dto.overview,
+                start_date: dto.start_date,
+                end_date: dto.end_date,
+                // Someone who asks for a repeat wants those.
+                record_new_only: !is_repeat,
+                skip_episodes_in_library: !is_repeat,
+                ..Default::default()
+            }
         }
-        None => api::TimerInfoDto::default(),
+        None => api::SeriesTimerInfoDto::default(),
     };
-    dto.id = None;
-    dto.status = None;
-    // Jellyfin answers with the defaults of a series timer here.
-    dto.type_ = "SeriesTimer".into();
     dto.pre_padding_seconds = options.pre_padding_seconds;
     dto.post_padding_seconds = options.post_padding_seconds;
+    dto.days = all_days();
+    dto.day_pattern = Some("Daily".into());
     Ok(Json(dto))
 }
 
+/// Jellyfin's clients show these but its recorder does not look at them.
+pub(super) fn all_days() -> Vec<String> {
+    [
+        "Sunday",
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+    ]
+    .map(String::from)
+    .into()
+}
+
 /// A new timer for a programme `session`'s user can see.
-async fn timer_for_program(
+pub(super) async fn timer_for_program(
     state: &AppState,
     session: &AuthSession,
     program_id: Uuid,
@@ -367,6 +412,13 @@ pub async fn livetv_create_timer(
     let db = &state
         .ctx
         .db;
+    // A showing of a series cancelled before is wanted after all.
+    sqlx::query(
+        "DELETE FROM recording_timers WHERE program_id = ? AND status = 'cancelled'",
+    )
+    .bind(timer.program_id)
+    .execute(db)
+    .await?;
     // Pressing record twice is one recording.
     let planned = timer
         .program_id
@@ -468,6 +520,21 @@ pub async fn livetv_cancel_timer(
             .ctx
             .recordings
             .stop(timer_id),
+        // Deleted, the next guide refresh would plan it again.
+        RecordingStatus::New
+            if timer
+                .series_timer_id
+                .is_some() =>
+        {
+            RecordingTimer::set_status(
+                db,
+                timer_id,
+                RecordingStatus::Cancelled,
+                None,
+                None,
+            )
+            .await?;
+        }
         _ => {
             RecordingTimer::delete(db, timer_id).await?;
         }

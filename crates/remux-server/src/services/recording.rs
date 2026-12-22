@@ -378,6 +378,12 @@ impl RecordingService {
             Some(&path.to_string_lossy()),
         )
         .await?;
+        // After, so a recording that fails never costs an older one.
+        if let Some(series_id) = timer.series_timer_id
+            && let Err(error) = delete_surplus(ctx, series_id).await
+        {
+            warn!(error = %format!("{error:#}"), "failed to delete old recordings of a series");
+        }
         info!(timer = %timer.id, path = %path.display(), "recording completed");
         Ok(())
     }
@@ -593,6 +599,22 @@ async fn add_finished(
         ..Default::default()
     };
     save_item(ctx, library_item(timer, runtime, stream)).await
+}
+
+/// Deletes the oldest recordings of a series timer past the number it keeps.
+async fn delete_surplus(ctx: &AppContext, series_id: Uuid) -> Result<()> {
+    let Some(series) = db::RecordingSeriesTimer::get_by_id(&ctx.db, series_id).await?
+    else {
+        return Ok(());
+    };
+    for id in series
+        .surplus(&ctx.db)
+        .await?
+    {
+        info!(recording = %id, series = %series.title, "deleting an old recording of a series");
+        delete_recording(ctx, id).await?;
+    }
+    Ok(())
 }
 
 /// Where a running recording plays from.

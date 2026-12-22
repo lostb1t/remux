@@ -575,19 +575,6 @@ pub async fn livetv_programs_post(
 }
 
 // --------------------------------------------------------------------------
-// GET /livetv/seriestimers
-// --------------------------------------------------------------------------
-
-#[get("/livetv/seriestimers")]
-pub async fn livetv_series_timers(_session: AuthSession) -> Result<impl IntoResponse> {
-    Ok(Json(api::QueryResult::<api::BaseItemDto> {
-        total_record_count: 0,
-        start_index: 0,
-        items: vec![],
-    }))
-}
-
-// --------------------------------------------------------------------------
 // GET /livetv/recordings/folders
 // --------------------------------------------------------------------------
 

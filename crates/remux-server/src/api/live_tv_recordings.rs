@@ -24,7 +24,7 @@ pub struct RecordingsQuery {
     pub channel_id: Option<Uuid>,
     pub start_index: Option<u32>,
     pub limit: Option<u32>,
-    pub series_timer_id: Option<String>,
+    pub series_timer_id: Option<Uuid>,
     pub is_in_progress: Option<bool>,
     pub is_movie: Option<bool>,
     pub is_series: Option<bool>,
@@ -66,12 +66,6 @@ pub async fn livetv_recordings(
     let db = &state
         .ctx
         .db;
-    // None is of a series timer yet.
-    if q.series_timer_id
-        .is_some()
-    {
-        return Ok(Json(api::BaseItemDtoQueryResult::default()));
-    }
     let recordings = db::Media::get_by_filter(
         db,
         &db::MediaFilter {
@@ -88,6 +82,19 @@ pub async fn livetv_recordings(
         .map(|r| r.id)
         .collect();
     let channels = db::RecordingTimer::channels(db, &ids).await?;
+    let of_series: Option<HashSet<Uuid>> = match q.series_timer_id {
+        Some(id) => Some(
+            sqlx::query_scalar(
+                "SELECT id FROM recording_timers WHERE series_timer_id = ?",
+            )
+            .bind(id)
+            .fetch_all(db)
+            .await?
+            .into_iter()
+            .collect(),
+        ),
+        None => None,
+    };
     let running: HashSet<Uuid> = db::RecordingTimer::active(db)
         .await?
         .into_iter()
@@ -97,6 +104,9 @@ pub async fn livetv_recordings(
         .into_iter()
         .filter(|r| {
             !hidden.contains(&r.id)
+                && of_series
+                    .as_ref()
+                    .is_none_or(|ids| ids.contains(&r.id))
                 && q.is_in_progress
                     .is_none_or(|wanted| wanted == running.contains(&r.id))
                 && q.matches(

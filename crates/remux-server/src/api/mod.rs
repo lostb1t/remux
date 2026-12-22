@@ -15,6 +15,7 @@ pub mod instantmix;
 pub mod intro;
 pub mod items;
 pub mod live_tv_recordings;
+pub mod live_tv_series_timers;
 pub mod live_tv_timers;
 pub mod livetv;
 pub mod localization;
