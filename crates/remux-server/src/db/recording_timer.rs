@@ -64,6 +64,9 @@ pub struct RecordingTimer {
     pub status: RecordingStatus,
     pub error: Option<String>,
     pub path: Option<String>,
+    /// The recordings folder it was started in. The setting can change while
+    /// it runs or is played.
+    pub folder: Option<String>,
     #[default(Utc::now().naive_utc())]
     pub created_at: NaiveDateTime,
 }
@@ -113,36 +116,20 @@ impl RecordingTimer {
         }
     }
 
-    pub async fn save(&self, db: &SqlitePool) -> Result<()> {
-        sqlx::query(
+    /// Adds it, unless its programme is planned or being recorded already.
+    /// Returns whether it was added.
+    pub async fn insert(&self, db: &SqlitePool) -> Result<bool> {
+        let result = sqlx::query(
             r#"
             INSERT INTO recording_timers (
                 id, user_id, channel_id, channel_name, iptv_source_id, program_id,
                 title, description, season, episode, program_kind, image_url,
                 start_at, end_at, pre_padding_secs, post_padding_secs,
-                status, error, path, created_at, series_timer_id
+                status, error, path, created_at, series_timer_id, folder
             )
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
-                    $15, $16, $17, $18, $19, $20, $21)
-            ON CONFLICT (id) DO UPDATE SET
-                channel_id        = excluded.channel_id,
-                channel_name      = excluded.channel_name,
-                iptv_source_id    = excluded.iptv_source_id,
-                program_id        = excluded.program_id,
-                title             = excluded.title,
-                description       = excluded.description,
-                season            = excluded.season,
-                episode           = excluded.episode,
-                program_kind      = excluded.program_kind,
-                image_url         = excluded.image_url,
-                start_at          = excluded.start_at,
-                end_at            = excluded.end_at,
-                pre_padding_secs  = excluded.pre_padding_secs,
-                post_padding_secs = excluded.post_padding_secs,
-                status            = excluded.status,
-                error             = excluded.error,
-                path              = excluded.path,
-                series_timer_id   = excluded.series_timer_id
+                    $15, $16, $17, $18, $19, $20, $21, $22)
+            ON CONFLICT DO NOTHING
             "#,
         )
         .bind(self.id)
@@ -166,9 +153,54 @@ impl RecordingTimer {
         .bind(&self.path)
         .bind(self.created_at)
         .bind(self.series_timer_id)
+        .bind(&self.folder)
         .execute(db)
         .await?;
-        Ok(())
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Marks it as being recorded into `folder`, or into the one it began in.
+    /// `false` if it was cancelled meanwhile.
+    pub async fn start(db: &SqlitePool, id: Uuid, folder: &str) -> Result<bool> {
+        let result = sqlx::query(
+            "UPDATE recording_timers \
+             SET status = 'in_progress', error = NULL, folder = COALESCE(folder, ?) \
+             WHERE id = ? AND status IN ('new', 'in_progress')",
+        )
+        .bind(folder)
+        .bind(id)
+        .execute(db)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Cancels it if it isn't being recorded. `false` if it is, or is over.
+    pub async fn cancel(&self, db: &SqlitePool) -> Result<bool> {
+        // Deleted, a showing of a series would be planned again.
+        let sql = if self
+            .series_timer_id
+            .is_some()
+        {
+            "UPDATE recording_timers SET status = 'cancelled' \
+             WHERE id = ? AND status IN ('new', 'error')"
+        } else {
+            "DELETE FROM recording_timers WHERE id = ? AND status IN ('new', 'error')"
+        };
+        let result = sqlx::query(sql)
+            .bind(self.id)
+            .execute(db)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Deletes it if it is still only planned.
+    pub async fn delete_planned(db: &SqlitePool, id: Uuid) -> Result<bool> {
+        let result =
+            sqlx::query("DELETE FROM recording_timers WHERE id = ? AND status = 'new'")
+                .bind(id)
+                .execute(db)
+                .await?;
+        Ok(result.rows_affected() > 0)
     }
 
     /// Sets how a recording went, without touching the times or padding a user
@@ -269,17 +301,17 @@ impl RecordingTimer {
         .await?)
     }
 
-    /// Points every planned recording at its programme in the guide as it is
-    /// now. A programme that moved got a new id, so it is found by channel and
-    /// title. One that is gone from the guide keeps the times it had. Returns
-    /// whether any recording changed.
+    /// Points every planned and running recording at its programme in the guide
+    /// as it is now. A programme that moved got a new id, so it is found by
+    /// channel and title. One that is gone from the guide keeps the times it
+    /// had. Returns whether any recording changed.
     pub async fn follow_guide(db: &SqlitePool) -> Result<bool> {
         let mut changed = false;
         // A cancelled showing of a series too: its programme under a new id
         // would look like one nobody cancelled.
         let timers = sqlx::query_as::<_, Self>(
-            "SELECT * FROM recording_timers WHERE end_at > ? \
-             AND (status = 'new' \
+            "SELECT * FROM recording_timers WHERE status = 'in_progress' \
+             OR end_at > ? AND (status = 'new' \
                   OR status = 'cancelled' AND series_timer_id IS NOT NULL)",
         )
         .bind(Utc::now().naive_utc())
@@ -292,7 +324,14 @@ impl RecordingTimer {
             };
             let program = match Media::get_by_id(db, &program_id).await? {
                 Some(program) => Some(program),
-                None => Self::moved_program(db, &timer).await?,
+                None => Self::moved_program(db, &timer)
+                    .await?
+                    // One that starts after this one ends is the next showing.
+                    .filter(|p| {
+                        timer.status != RecordingStatus::InProgress
+                            || p.live_start
+                                .is_some_and(|start| start < timer.end_at)
+                    }),
             };
             let Some(program) = program else {
                 continue;
@@ -301,12 +340,53 @@ impl RecordingTimer {
                 continue;
             }
             timer.copy_program(&program);
-            timer
-                .save(db)
+            changed |= timer
+                .save_program(db)
                 .await?;
-            changed = true;
         }
         Ok(changed)
+    }
+
+    /// Stores what [`Self::copy_program`] took over and nothing else, and only
+    /// if the timer still has the status it was read with: a user or the
+    /// recorder can have changed it since.
+    async fn save_program(&self, db: &SqlitePool) -> Result<bool> {
+        let result = sqlx::query(
+            "UPDATE OR IGNORE recording_timers \
+             SET program_id = ?, title = ?, description = ?, season = ?, \
+                 episode = ?, program_kind = ?, image_url = ?, start_at = ?, \
+                 end_at = ? \
+             WHERE id = ? AND status = ?",
+        )
+        .bind(self.program_id)
+        .bind(&self.title)
+        .bind(&self.description)
+        .bind(self.season)
+        .bind(self.episode)
+        .bind(&self.program_kind)
+        .bind(&self.image_url)
+        .bind(self.start_at)
+        .bind(self.end_at)
+        .bind(self.id)
+        .bind(self.status)
+        .execute(db)
+        .await?;
+        if result.rows_affected() > 0 {
+            return Ok(true);
+        }
+        // Ignored because the programme has another timer, which makes a
+        // planned one superfluous.
+        let result = sqlx::query(
+            "DELETE FROM recording_timers WHERE id = ? AND status = 'new' \
+             AND EXISTS (SELECT 1 FROM recording_timers o \
+                         WHERE o.program_id = ? AND o.id != recording_timers.id \
+                         AND o.status IN ('new', 'in_progress'))",
+        )
+        .bind(self.id)
+        .bind(self.program_id)
+        .execute(db)
+        .await?;
+        Ok(result.rows_affected() > 0)
     }
 
     async fn moved_program(db: &SqlitePool, timer: &Self) -> Result<Option<Media>> {
@@ -425,7 +505,7 @@ mod tests {
         let old = guide_program(db, channel.id, "News", start).await;
         let timer = timer_for(&old, &channel);
         timer
-            .save(db)
+            .insert(db)
             .await
             .unwrap();
         assert!(
@@ -472,7 +552,7 @@ mod tests {
         let program = guide_program(db, channel.id, "Film", start).await;
         let timer = timer_for(&program, &channel);
         timer
-            .save(db)
+            .insert(db)
             .await
             .unwrap();
         sqlx::query("DELETE FROM media WHERE id = ?")
@@ -513,7 +593,7 @@ mod tests {
             ..Default::default()
         };
         timer
-            .save(db)
+            .insert(db)
             .await
             .unwrap();
         RecordingTimer::set_status(
@@ -530,5 +610,145 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(timer.status, RecordingStatus::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn a_programme_has_one_active_timer() {
+        let (_s, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        let channel = channel(db).await;
+        let program = guide_program(db, channel.id, "News", tomorrow()).await;
+        let first = timer_for(&program, &channel);
+        assert!(
+            first
+                .insert(db)
+                .await
+                .unwrap()
+        );
+        let second = timer_for(&program, &channel);
+        assert!(
+            !second
+                .insert(db)
+                .await
+                .unwrap()
+        );
+        // Once the first is over it can be recorded again.
+        RecordingTimer::set_status(
+            db,
+            first.id,
+            RecordingStatus::Completed,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            second
+                .insert(db)
+                .await
+                .unwrap()
+        );
+    }
+
+    /// A match runs late: the guide gives it a later end while it is recorded.
+    #[tokio::test]
+    async fn a_running_recording_follows_a_later_end_but_not_the_next_showing() {
+        let (_s, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        let channel = channel(db).await;
+        let start = tomorrow() - Duration::days(1) - Duration::minutes(10);
+        let mut program = guide_program(db, channel.id, "Match", start).await;
+        let mut timer = timer_for(&program, &channel);
+        timer.status = RecordingStatus::InProgress;
+        timer.post_padding_secs = 60;
+        timer
+            .insert(db)
+            .await
+            .unwrap();
+        program.live_end = Some(start + Duration::minutes(50));
+        program
+            .save(db)
+            .await
+            .unwrap();
+        RecordingTimer::follow_guide(db)
+            .await
+            .unwrap();
+        let get = || async {
+            RecordingTimer::get_by_id(db, timer.id)
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        let followed = get().await;
+        assert_eq!(followed.end_at, start + Duration::minutes(50));
+        assert_eq!(followed.status, RecordingStatus::InProgress);
+        assert_eq!(followed.post_padding_secs, 60);
+
+        sqlx::query("DELETE FROM media WHERE id = ?")
+            .bind(program.id)
+            .execute(db)
+            .await
+            .unwrap();
+        guide_program(db, channel.id, "Match", start + Duration::minutes(60)).await;
+        assert!(
+            !RecordingTimer::follow_guide(db)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            get()
+                .await
+                .end_at,
+            start + Duration::minutes(50)
+        );
+    }
+
+    /// What was read before a cancel must not bring the timer back.
+    #[tokio::test]
+    async fn following_the_guide_does_not_undo_a_cancel() {
+        let (_s, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        let channel = channel(db).await;
+        let program = guide_program(db, channel.id, "News", tomorrow()).await;
+        let timer = timer_for(&program, &channel);
+        timer
+            .insert(db)
+            .await
+            .unwrap();
+        assert!(
+            timer
+                .cancel(db)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !timer
+                .save_program(db)
+                .await
+                .unwrap()
+        );
+        assert!(
+            RecordingTimer::get_by_id(db, timer.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            !RecordingTimer::start(db, timer.id, "/r")
+                .await
+                .unwrap()
+        );
     }
 }

@@ -6,7 +6,7 @@
 //! Matroska file.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
@@ -63,8 +63,8 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 struct Running {
     stop: CancellationToken,
     task: JoinHandle<()>,
-    /// The IPTV add-on whose connection it uses.
-    addon_id: Option<Uuid>,
+    /// The IPTV add-on it has a connection of. None while it waits for one.
+    connection: Option<Uuid>,
 }
 
 #[derive(Default)]
@@ -199,6 +199,44 @@ impl RecordingService {
         });
     }
 
+    /// Gives running recording `timer_id` a connection of IPTV add-on
+    /// `addon_id`, if recordings use fewer than `available`.
+    pub fn claim_connection(
+        &self,
+        timer_id: Uuid,
+        addon_id: Uuid,
+        available: usize,
+    ) -> bool {
+        let mut running = self
+            .inner
+            .running
+            .lock()
+            .expect("running recordings lock");
+        let used = running
+            .iter()
+            .filter(|(id, r)| **id != timer_id && r.connection == Some(addon_id))
+            .count();
+        match running.get_mut(&timer_id) {
+            Some(recording) if used < available => {
+                recording.connection = Some(addon_id);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn release_connection(&self, timer_id: Uuid) {
+        if let Some(recording) = self
+            .inner
+            .running
+            .lock()
+            .expect("running recordings lock")
+            .get_mut(&timer_id)
+        {
+            recording.connection = None;
+        }
+    }
+
     /// How many recordings use a connection of IPTV add-on `addon_id`.
     pub fn connections(&self, addon_id: Uuid) -> usize {
         self.inner
@@ -206,7 +244,7 @@ impl RecordingService {
             .lock()
             .expect("running recordings lock")
             .values()
-            .filter(|r| r.addon_id == Some(addon_id))
+            .filter(|r| r.connection == Some(addon_id))
             .count()
     }
 
@@ -242,10 +280,6 @@ impl RecordingService {
                 );
                 continue;
             }
-            let addon_id = timer
-                .iptv_source_id
-                .as_deref()
-                .and_then(|id| Uuid::parse_str(id).ok());
             let mut running = self
                 .inner
                 .running
@@ -290,7 +324,7 @@ impl RecordingService {
                 Running {
                     stop,
                     task,
-                    addon_id,
+                    connection: None,
                 },
             );
         }
@@ -304,19 +338,14 @@ impl RecordingService {
         timer: RecordingTimer,
         stop: CancellationToken,
     ) -> Result<()> {
-        let base = recordings_dir(ctx).await?;
+        let base = base_dir(ctx, &timer).await?;
+        if !RecordingTimer::start(&ctx.db, timer.id, &base.to_string_lossy()).await? {
+            return Ok(());
+        }
         let dir = segments_dir(&base, timer.id);
         tokio::fs::create_dir_all(&dir)
             .await
             .with_context(|| format!("can't write to {}", base.display()))?;
-        RecordingTimer::set_status(
-            &ctx.db,
-            timer.id,
-            RecordingStatus::InProgress,
-            None,
-            None,
-        )
-        .await?;
         info!(timer = %timer.id, title = %timer.title, channel = %timer.channel_name, "recording started");
 
         let mut retry = FIRST_RETRY;
@@ -324,10 +353,11 @@ impl RecordingService {
         let mut failed = 0;
         loop {
             let segments = segment_count(&dir).await;
-            match self
+            let ended = self
                 .attempt(ctx, timer.id, &dir, &stop, failed)
-                .await
-            {
+                .await;
+            self.release_connection(timer.id);
+            match ended {
                 Ended::Done => break,
                 Ended::Shutdown => {
                     info!(timer = %timer.id, "recording paused, the server is stopping");
@@ -356,7 +386,15 @@ impl RecordingService {
         if segment_count(&dir).await == 0 {
             let _ = tokio::fs::remove_dir_all(&dir).await;
             if stop.is_cancelled() {
-                return Ok(());
+                // Left in progress it would be started again.
+                return RecordingTimer::set_status(
+                    &ctx.db,
+                    timer.id,
+                    RecordingStatus::Cancelled,
+                    None,
+                    None,
+                )
+                .await;
             }
             bail!(
                 "nothing was recorded: {}",
@@ -365,6 +403,10 @@ impl RecordingService {
                     .unwrap_or("the server was not running at the time")
             );
         }
+        // The guide can have moved it since it started.
+        let timer = RecordingTimer::get_by_id(&ctx.db, timer.id)
+            .await?
+            .unwrap_or(timer);
         let path = finish(&base, &dir, &timer).await?;
         add_finished(ctx, &timer, &path).await?;
         if !path.starts_with(&dir) {
@@ -656,7 +698,7 @@ pub async fn playlist_for_player(ctx: &AppContext, id: Uuid) -> Result<Option<St
     let Some(timer) = RecordingTimer::get_by_id(&ctx.db, id).await? else {
         return Ok(None);
     };
-    let dir = segments_dir(&recordings_dir(ctx).await?, id);
+    let dir = segments_dir(&base_dir(ctx, &timer).await?, id);
     let Ok(playlist) = tokio::fs::read_to_string(dir.join(PLAYLIST)).await else {
         return Ok(None);
     };
@@ -713,7 +755,10 @@ pub async fn segment_for_player(
 ) -> Result<Option<PathBuf>> {
     ctx.recordings
         .touch(id);
-    let dir = segments_dir(&recordings_dir(ctx).await?, id);
+    let Some(timer) = RecordingTimer::get_by_id(&ctx.db, id).await? else {
+        return Ok(None);
+    };
+    let dir = segments_dir(&base_dir(ctx, &timer).await?, id);
     let deadline = tokio::time::Instant::now() + SEGMENT_WAIT;
     loop {
         let playlist = tokio::fs::read_to_string(dir.join(PLAYLIST))
@@ -745,10 +790,23 @@ pub async fn segment_for_player(
 /// it could. A folder this database knows nothing of stays. It can be another
 /// server's that shares the folder, and what it holds can't be recorded again.
 async fn remove_leftover_segments(ctx: &AppContext) -> Result<()> {
-    let parent = recordings_dir(ctx)
-        .await?
-        .join(SEGMENTS_FOLDER);
-    let Ok(mut entries) = tokio::fs::read_dir(&parent).await else {
+    let mut folders: HashSet<PathBuf> = sqlx::query_scalar::<_, String>(
+        "SELECT DISTINCT folder FROM recording_timers WHERE folder IS NOT NULL",
+    )
+    .fetch_all(&ctx.db)
+    .await?
+    .into_iter()
+    .map(PathBuf::from)
+    .collect();
+    folders.insert(recordings_dir(ctx).await?);
+    for folder in folders {
+        remove_leftover_segments_in(ctx, &folder.join(SEGMENTS_FOLDER)).await?;
+    }
+    Ok(())
+}
+
+async fn remove_leftover_segments_in(ctx: &AppContext, parent: &Path) -> Result<()> {
+    let Ok(mut entries) = tokio::fs::read_dir(parent).await else {
         return Ok(());
     };
     while let Some(entry) = entries
@@ -835,9 +893,13 @@ pub async fn delete_recording(ctx: &AppContext, id: Uuid) -> Result<bool> {
             }
         }
     }
+    let base = match RecordingTimer::get_by_id(&ctx.db, id).await? {
+        Some(timer) => base_dir(ctx, &timer).await?,
+        None => recordings_dir(ctx).await?,
+    };
     db::Media::delete(&ctx.db, &id).await?;
     RecordingTimer::delete(&ctx.db, id).await?;
-    let segments = segments_dir(&recordings_dir(ctx).await?, id);
+    let segments = segments_dir(&base, id);
     let _ = tokio::fs::remove_dir_all(segments).await;
     ctx.signals
         .emit(crate::signals::Event::LibraryChanged);
@@ -863,6 +925,23 @@ pub async fn recordings_dir(ctx: &AppContext) -> Result<PathBuf> {
     })
 }
 
+/// The recordings folder `timer` was started in, else the one of now.
+async fn base_dir(ctx: &AppContext, timer: &RecordingTimer) -> Result<PathBuf> {
+    match &timer.folder {
+        Some(folder) => Ok(PathBuf::from(folder)),
+        None => recordings_dir(ctx).await,
+    }
+}
+
+/// Whether a recording is still segments: it runs, or they could not be joined.
+pub fn is_segmented(descriptor: &crate::stream::StreamDescriptor) -> bool {
+    match descriptor {
+        crate::stream::StreamDescriptor::Http { .. } => true,
+        crate::stream::StreamDescriptor::Local(path) => path.ends_with(PLAYLIST),
+        _ => false,
+    }
+}
+
 /// Where a recording's segments are until it is finished.
 pub fn segments_dir(base: &Path, timer_id: Uuid) -> PathBuf {
     base.join(SEGMENTS_FOLDER)
@@ -884,7 +963,7 @@ async fn channel_input(
         .channel(&ctx.db)
         .await?
         .ok_or_else(|| anyhow!("channel {} no longer exists", timer.channel_name))?;
-    if !crate::addons::live_connection_free(ctx, &channel).await {
+    if !crate::addons::claim_live_connection(ctx, &channel, timer.id).await {
         bail!("all connections of the IPTV account are in use");
     }
     let source = if channel
@@ -1074,11 +1153,16 @@ async fn finish(base: &Path, dir: &Path, timer: &RecordingTimer) -> Result<PathB
     if !playlist.contains("#EXT-X-ENDLIST") {
         tokio::fs::write(&playlist_path, format!("{playlist}#EXT-X-ENDLIST\n")).await?;
     }
-    let target = free_path(base, &file_stem(timer)).await;
-    match remux(dir, &playlist, &target, recorded).await {
-        Ok(()) => Ok(target),
+    let partial = dir.join("recording.mkv.part");
+    let joined = async {
+        remux(dir, &playlist, &partial, recorded).await?;
+        move_to_free_path(&partial, base, &file_stem(timer)).await
+    };
+    match joined.await {
+        Ok(target) => Ok(target),
         Err(error) => {
             warn!(timer = %timer.id, error = %format!("{error:#}"), "could not join the recorded segments, keeping them");
+            let _ = tokio::fs::remove_file(&partial).await;
             Ok(playlist_path)
         }
     }
@@ -1111,12 +1195,16 @@ fn unbroken_parts(playlist: &str) -> Vec<String> {
         .collect()
 }
 
-/// Joins the segments in `dir` into `target`. Each unbroken part is an input of
+/// Joins the segments in `dir` into `partial`. Each unbroken part is an input of
 /// its own: a break cuts off an audio frame, and read as one stream ffmpeg
 /// glues that to the next part and gives up on the damaged result.
-async fn remux(dir: &Path, playlist: &str, target: &Path, recorded: f64) -> Result<()> {
-    let partial = target.with_extension("mkv.part");
-    let result = async {
+async fn remux(
+    dir: &Path,
+    playlist: &str,
+    partial: &Path,
+    recorded: f64,
+) -> Result<()> {
+    async {
         let mut list = String::from("ffconcat version 1.0\n");
         for (i, part) in unbroken_parts(playlist)
             .iter()
@@ -1135,7 +1223,7 @@ async fn remux(dir: &Path, playlist: &str, target: &Path, recorded: f64) -> Resu
             .args(["-f", "concat", "-safe", "0", "-i"])
             .arg(&list_path)
             .args(["-map", "0", "-c", "copy", "-f", "matroska"])
-            .arg(&partial)
+            .arg(partial)
             .kill_on_drop(true)
             .output()
             .await?;
@@ -1146,19 +1234,14 @@ async fn remux(dir: &Path, playlist: &str, target: &Path, recorded: f64) -> Resu
             "ffmpeg: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         );
-        let written = duration(&partial).await?;
+        let written = duration(partial).await?;
         ensure!(
             covers(written, recorded),
             "the file has {written:.0} of {recorded:.0} seconds"
         );
-        tokio::fs::rename(&partial, target).await?;
         Ok(())
     }
-    .await;
-    if result.is_err() {
-        let _ = tokio::fs::remove_file(&partial).await;
-    }
-    result
+    .await
 }
 
 /// Whether a file of `written` seconds holds all of a `recorded` seconds long
@@ -1211,6 +1294,18 @@ fn file_stem(timer: &RecordingTimer) -> String {
         .with_timezone(&chrono::Local)
         .format("%Y-%m-%d %H-%M");
     format!("{title}{number} {start}")
+}
+
+/// Moves `file` to [`free_path`]. One at a time: two recordings with the same
+/// title and start would both find the same name free.
+async fn move_to_free_path(file: &Path, base: &Path, stem: &str) -> Result<PathBuf> {
+    static NAMING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _one_at_a_time = NAMING
+        .lock()
+        .await;
+    let target = free_path(base, stem).await;
+    tokio::fs::rename(file, &target).await?;
+    Ok(target)
 }
 
 /// `<stem>.mkv` in `base`, numbered if that exists.
@@ -1297,7 +1392,7 @@ mod tests {
                 ..Default::default()
             };
             timer
-                .save(&ctx.db)
+                .insert(&ctx.db)
                 .await
                 .unwrap();
             dirs.insert(status.to_string(), segments(timer.id));
@@ -1313,6 +1408,97 @@ mod tests {
         assert!(dirs["in_progress"].exists());
         assert!(dirs["error"].exists());
         assert!(unknown.exists());
+    }
+
+    /// Two recordings on an account with one connection: the one that waits
+    /// doesn't keep the other from starting.
+    #[tokio::test]
+    async fn a_recording_that_waits_uses_no_connection() {
+        let service = RecordingService::default();
+        let (addon, first, second) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        for id in [first, second] {
+            service
+                .inner
+                .running
+                .lock()
+                .unwrap()
+                .insert(
+                    id,
+                    Running {
+                        stop: CancellationToken::new(),
+                        task: tokio::spawn(async {}),
+                        connection: None,
+                    },
+                );
+        }
+        assert_eq!(service.connections(addon), 0);
+        assert!(service.claim_connection(first, addon, 1));
+        assert!(!service.claim_connection(second, addon, 1));
+        assert_eq!(service.connections(addon), 1);
+        service.release_connection(first);
+        assert!(service.claim_connection(second, addon, 1));
+        // Someone watches on the only one.
+        assert!(!service.claim_connection(first, addon, 0));
+    }
+
+    #[tokio::test]
+    async fn two_recordings_with_the_same_name_get_their_own_file() {
+        let folder = tempfile::tempdir().unwrap();
+        let base = folder.path();
+        let moves = (0..5).map(|i| {
+            let file = base.join(format!("{i}.part"));
+            std::fs::write(&file, i.to_string()).unwrap();
+            async move { move_to_free_path(&file, base, "News").await }
+        });
+        let paths: HashSet<PathBuf> = futures::future::join_all(moves)
+            .await
+            .into_iter()
+            .map(|path| path.unwrap())
+            .collect();
+        assert_eq!(paths.len(), 5);
+        assert!(
+            paths
+                .iter()
+                .all(|p| p.exists())
+        );
+    }
+
+    /// Stopped before its first segment it is over, and doesn't start again.
+    #[tokio::test]
+    async fn a_recording_stopped_before_it_has_anything_is_cancelled() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let folder = tempfile::tempdir().unwrap();
+        let now = Utc::now().naive_utc();
+        let timer = RecordingTimer {
+            // Planned for later, so the app's own scheduler leaves it alone.
+            start_at: now + chrono::Duration::hours(1),
+            end_at: now + chrono::Duration::hours(2),
+            folder: Some(
+                folder
+                    .path()
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            ..Default::default()
+        };
+        timer
+            .insert(&ctx.db)
+            .await
+            .unwrap();
+        let stop = CancellationToken::new();
+        stop.cancel();
+        RecordingService::default()
+            .record(ctx, timer.clone(), stop)
+            .await
+            .unwrap();
+        let timer = RecordingTimer::get_by_id(&ctx.db, timer.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(timer.status, RecordingStatus::Cancelled);
     }
 
     /// An add-on's channel has no stream of its own, only those fetched for it.
@@ -1546,7 +1732,7 @@ mod tests {
             ..Default::default()
         };
         timer
-            .save(&ctx.db)
+            .insert(&ctx.db)
             .await
             .unwrap();
 

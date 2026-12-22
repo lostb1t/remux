@@ -322,7 +322,7 @@ mod tests {
             status: db::RecordingStatus::Completed,
             ..Default::default()
         }
-        .save(&ctx.db)
+        .insert(&ctx.db)
         .await
         .unwrap();
         (recording, path)
@@ -477,7 +477,7 @@ mod tests {
             status: db::RecordingStatus::InProgress,
             ..Default::default()
         }
-        .save(&ctx.db)
+        .insert(&ctx.db)
         .await
         .unwrap();
         let dir = recording::segments_dir(folder.path(), row.id);
@@ -555,6 +555,78 @@ mod tests {
                 .json();
             assert_eq!(list["TotalRecordCount"], count, "{query}");
         }
+    }
+
+    /// Its segments could not be joined, and the recordings folder was changed
+    /// since: it still plays through the playlist route.
+    #[tokio::test]
+    async fn a_recording_left_in_segments_plays_from_the_folder_it_is_in() {
+        let (server, guard, token) = authenticated_server().await;
+        let ctx = &guard.0;
+        let auth = HeaderValue::from_str(&auth_header_with_token(&token)).unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let mut row = insert_test_source_of_kind(ctx, db::MediaKind::Recording).await;
+        let dir = recording::segments_dir(folder.path(), row.id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("index.m3u8"),
+            "#EXTM3U\n#EXTINF:6.0,\nsegment_000000.ts\n#EXT-X-ENDLIST\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("segment_000000.ts"), "first").unwrap();
+        row.stream_info
+            .as_mut()
+            .unwrap()
+            .descriptor = StreamDescriptor::Local(dir.join("index.m3u8"));
+        row.save(&ctx.db)
+            .await
+            .unwrap();
+        RecordingTimer {
+            id: row.id,
+            folder: Some(
+                folder
+                    .path()
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            status: db::RecordingStatus::Completed,
+            ..Default::default()
+        }
+        .insert(&ctx.db)
+        .await
+        .unwrap();
+
+        let playback: Value = server
+            .post(&format!("/Items/{}/PlaybackInfo", row.id))
+            .add_header(http::header::AUTHORIZATION, auth)
+            .json(&json!({}))
+            .await
+            .json();
+        let source = &playback["MediaSources"][0];
+        assert_eq!(source["SupportsDirectPlay"], false, "{source}");
+        let url = source["TranscodingUrl"]
+            .as_str()
+            .unwrap();
+        assert!(url.contains("/recording/playlist.m3u8"), "{url}");
+        let playlist = server
+            .get(url)
+            .await
+            .text();
+        let link = playlist
+            .lines()
+            .find(|l| l.starts_with("0.ts"))
+            .unwrap();
+        let base = url
+            .split("playlist.m3u8")
+            .next()
+            .unwrap();
+        assert_eq!(
+            server
+                .get(&format!("{base}{link}"))
+                .await
+                .text(),
+            "first"
+        );
     }
 
     /// Hiding a channel from a user hides what was recorded from it.

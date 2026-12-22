@@ -420,17 +420,10 @@ pub async fn livetv_create_timer(
     .execute(db)
     .await?;
     // Pressing record twice is one recording.
-    let planned = timer
-        .program_id
-        .is_some()
-        && RecordingTimer::active(db)
-            .await?
-            .iter()
-            .any(|t| t.program_id == timer.program_id);
-    if !planned {
-        timer
-            .save(db)
-            .await?;
+    if timer
+        .insert(db)
+        .await?
+    {
         state
             .ctx
             .recordings
@@ -520,24 +513,21 @@ pub async fn livetv_cancel_timer(
             .ctx
             .recordings
             .stop(timer_id),
-        // Deleted, the next guide refresh would plan it again.
-        RecordingStatus::New
-            if timer
-                .series_timer_id
-                .is_some() =>
-        {
-            RecordingTimer::set_status(
-                db,
-                timer_id,
-                RecordingStatus::Cancelled,
-                None,
-                None,
-            )
-            .await?;
+        RecordingStatus::New | RecordingStatus::Error => {
+            // It can have started just now.
+            if !timer
+                .cancel(db)
+                .await?
+            {
+                state
+                    .ctx
+                    .recordings
+                    .stop(timer_id);
+            }
         }
-        _ => {
-            RecordingTimer::delete(db, timer_id).await?;
-        }
+        // Nothing to cancel. A finished recording still needs its timer, and a
+        // cancelled showing of a series must stay known as that.
+        RecordingStatus::Completed | RecordingStatus::Cancelled => {}
     }
     state
         .ctx
@@ -687,6 +677,36 @@ mod tests {
             .expect_failure()
             .await
             .assert_status_bad_request();
+    }
+
+    /// A client that sends its cancel twice, or just after the end.
+    #[tokio::test]
+    async fn cancelling_what_is_over_changes_nothing() {
+        let (server, guard, token) = authenticated_server().await;
+        let db = &guard
+            .0
+            .db;
+        let auth = HeaderValue::from_str(&auth_header_with_token(&token)).unwrap();
+        for status in [RecordingStatus::Cancelled, RecordingStatus::Completed] {
+            let timer = RecordingTimer {
+                series_timer_id: Some(Uuid::new_v4()),
+                status,
+                ..Default::default()
+            };
+            timer
+                .insert(db)
+                .await
+                .unwrap();
+            server
+                .delete(&format!("/LiveTv/Timers/{}", timer.id))
+                .add_header(http::header::AUTHORIZATION, auth.clone())
+                .await;
+            let kept = RecordingTimer::get_by_id(db, timer.id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(kept.status, status);
+        }
     }
 
     #[test]

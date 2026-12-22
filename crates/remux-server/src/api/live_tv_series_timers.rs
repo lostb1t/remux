@@ -15,7 +15,7 @@ use super::live_tv_timers::{
 };
 use crate::{
     AppState, OptionExt, ResultExt, api, common, db,
-    db::{RecordingSeriesTimer, RecordingStatus, RecordingTimer, auth::AuthSession},
+    db::{RecordingSeriesTimer, RecordingTimer, auth::AuthSession},
 };
 
 fn series_dto(series: RecordingSeriesTimer) -> api::SeriesTimerInfoDto {
@@ -236,13 +236,12 @@ pub async fn livetv_cancel_series_timer(
             .context_not_found("series timer not found");
     }
     for timer in RecordingTimer::active_of_series(db, timer_id).await? {
-        if timer.status == RecordingStatus::InProgress {
+        // One that runs, or started just now, is stopped instead.
+        if !RecordingTimer::delete_planned(db, timer.id).await? {
             state
                 .ctx
                 .recordings
                 .stop(timer.id);
-        } else {
-            RecordingTimer::delete(db, timer.id).await?;
         }
     }
     // Showings cancelled one by one have nothing left to remember that for.

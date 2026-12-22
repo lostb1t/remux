@@ -182,28 +182,40 @@ impl RecordingSeriesTimer {
         let mut changed = false;
         for (program, channel) in &wanted {
             match existing.remove(&program.id) {
-                Some(mut timer) => {
-                    let ours = timer.series_timer_id == Some(self.id);
-                    // One the user planned by hand becomes part of the series.
-                    if timer.status == RecordingStatus::New
-                        && (timer
-                            .series_timer_id
-                            .is_none()
-                            || ours
-                                && (timer.pre_padding_secs != self.pre_padding_secs
-                                    || timer.post_padding_secs
-                                        != self.post_padding_secs))
-                    {
-                        timer.series_timer_id = Some(self.id);
-                        if ours {
-                            timer.pre_padding_secs = self.pre_padding_secs;
-                            timer.post_padding_secs = self.post_padding_secs;
-                        }
-                        timer
-                            .save(db)
-                            .await?;
-                        changed = true;
+                Some(timer) => {
+                    if timer.status != RecordingStatus::New {
+                        continue;
                     }
+                    // Only what differs, and only if it hasn't started since.
+                    let result = if timer.series_timer_id == Some(self.id) {
+                        if timer.pre_padding_secs == self.pre_padding_secs
+                            && timer.post_padding_secs == self.post_padding_secs
+                        {
+                            continue;
+                        }
+                        sqlx::query(
+                            "UPDATE recording_timers \
+                             SET pre_padding_secs = ?, post_padding_secs = ? \
+                             WHERE id = ? AND status = 'new'",
+                        )
+                        .bind(self.pre_padding_secs)
+                        .bind(self.post_padding_secs)
+                        .bind(timer.id)
+                        .execute(db)
+                        .await?
+                    } else {
+                        // One the user planned by hand becomes part of the series.
+                        sqlx::query(
+                            "UPDATE recording_timers SET series_timer_id = ? \
+                             WHERE id = ? AND status = 'new' \
+                             AND series_timer_id IS NULL",
+                        )
+                        .bind(self.id)
+                        .bind(timer.id)
+                        .execute(db)
+                        .await?
+                    };
+                    changed |= result.rows_affected() > 0;
                 }
                 None => {
                     let mut timer = RecordingTimer {
@@ -222,10 +234,9 @@ impl RecordingSeriesTimer {
                         ..Default::default()
                     };
                     timer.copy_program(program);
-                    timer
-                        .save(db)
+                    changed |= timer
+                        .insert(db)
                         .await?;
-                    changed = true;
                 }
             }
         }
@@ -238,8 +249,7 @@ impl RecordingSeriesTimer {
             {
                 continue;
             }
-            RecordingTimer::delete(db, timer.id).await?;
-            changed = true;
+            changed |= RecordingTimer::delete_planned(db, timer.id).await?;
         }
         Ok(changed)
     }
@@ -598,15 +608,16 @@ mod tests {
             .plan(&guide.db)
             .await
             .unwrap();
-        let mut timer = RecordingTimer::active(&guide.db)
+        let timer = RecordingTimer::active(&guide.db)
             .await
             .unwrap()
             .remove(0);
-        timer.status = RecordingStatus::Cancelled;
-        timer
-            .save(&guide.db)
-            .await
-            .unwrap();
+        assert!(
+            timer
+                .cancel(&guide.db)
+                .await
+                .unwrap()
+        );
         assert!(
             !series
                 .plan(&guide.db)
@@ -695,7 +706,7 @@ mod tests {
             status: RecordingStatus::Completed,
             ..Default::default()
         };
-        done.save(&guide.db)
+        done.insert(&guide.db)
             .await
             .unwrap();
         let mut item = Media {
@@ -735,7 +746,7 @@ mod tests {
                 ..Default::default()
             };
             timer
-                .save(&guide.db)
+                .insert(&guide.db)
                 .await
                 .unwrap();
             Media {

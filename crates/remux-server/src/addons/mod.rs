@@ -1558,7 +1558,7 @@ async fn stream_ids_with_capacity(
     if limits.is_empty() {
         return ids;
     }
-    let used = connections_in_use(&limits, Some(item_id), ctx).await;
+    let used = playing_sessions(&limits, Some(item_id), ctx).await;
     ids.iter()
         .copied()
         .filter(|id| {
@@ -1568,18 +1568,21 @@ async fn stream_ids_with_capacity(
                     used.get(id)
                         .copied()
                         .unwrap_or(0)
+                        + ctx
+                            .recordings
+                            .connections(*id)
                         < *max
                 })
         })
         .collect()
 }
 
-/// Whether the IPTV account behind live channel `channel` has a connection
-/// left for a recording. The recording asking is already counted among the
-/// running ones ([`crate::services::recording::RecordingService`]).
-pub(crate) async fn live_connection_free(
+/// Takes a connection of the IPTV account behind live channel `channel` for
+/// recording `timer_id`. `false` if the account has none left.
+pub(crate) async fn claim_live_connection(
     ctx: &AppContext,
     channel: &db::Media,
+    timer_id: Uuid,
 ) -> bool {
     let Some(addon_id) = playing_addon(channel) else {
         return true;
@@ -1610,31 +1613,23 @@ pub(crate) async fn live_connection_free(
         return true;
     };
     let limits = HashMap::from([(addon_id, max)]);
-    connections_in_use(&limits, None, ctx)
+    let playing = playing_sessions(&limits, None, ctx)
         .await
         .get(&addon_id)
         .copied()
-        .unwrap_or(0)
-        <= max
+        .unwrap_or(0);
+    ctx.recordings
+        .claim_connection(timer_id, addon_id, max.saturating_sub(playing))
 }
 
-/// How many connections of each addon in `limits` are in use: by sessions,
-/// other than those playing `except_item`, and by running recordings.
-async fn connections_in_use(
+/// How many sessions, other than those playing `except_item`, use a connection
+/// of each addon in `limits`.
+async fn playing_sessions(
     limits: &HashMap<Uuid, usize>,
     except_item: Option<Uuid>,
     ctx: &AppContext,
 ) -> HashMap<Uuid, usize> {
-    let mut playing: HashMap<Uuid, usize> = limits
-        .keys()
-        .map(|id| {
-            (
-                *id,
-                ctx.recordings
-                    .connections(*id),
-            )
-        })
-        .collect();
+    let mut playing: HashMap<Uuid, usize> = HashMap::new();
     for session in ctx
         .sessions
         .get_all()
