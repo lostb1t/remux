@@ -22,6 +22,9 @@ use crate::{
     tasks::LibraryChange,
 };
 
+mod local;
+pub(crate) use local::is_local_only;
+
 // ---------------------------------------------------------------------------
 // Shared option helper
 // ---------------------------------------------------------------------------
@@ -147,6 +150,7 @@ impl AddonPreset for OpendalLocalPreset {
                 AddonMetadata::simple_resource(ResourceType::Stream),
                 AddonMetadata::simple_resource(ResourceType::Catalog),
                 AddonMetadata::simple_resource(ResourceType::Subtitles),
+                AddonMetadata::simple_resource(ResourceType::Meta),
             ],
             supported_types: vec![
                 MediaKind::Movie,
@@ -172,6 +176,7 @@ impl AddonPreset for OpendalLocalPreset {
                     default: None,
                     kind: AddonOptionType::StringList,
                 },
+                local::option(),
             ],
         }
     }
@@ -198,6 +203,7 @@ impl AddonPreset for OpendalLocalPreset {
             root: first,
             backend: "local".to_string(),
             media_kind,
+            local_metadata: local::enabled(cfg, media_kind),
         });
         Ok(AddonCapabilities {
             kind: Some(addon.clone()),
@@ -205,6 +211,7 @@ impl AddonPreset for OpendalLocalPreset {
             stream: Some(addon.clone()),
             tree: Some(addon.clone()),
             index: Some(addon.clone()),
+            meta: Some(addon.clone()),
             subtitle: Some(addon),
             ..Default::default()
         })
@@ -336,6 +343,7 @@ impl AddonPreset for OpendalWebdavPreset {
             root: endpoint.to_string(),
             backend: "webdav".to_string(),
             media_kind,
+            local_metadata: false,
         });
         Ok(AddonCapabilities {
             kind: Some(addon.clone()),
@@ -364,6 +372,8 @@ pub struct OpendalAddon {
     root: String,
     backend: String,
     media_kind: OpendalKind,
+    /// Unmatched files are listed under a local identity.
+    local_metadata: bool,
 }
 
 #[derive(sqlx::FromRow)]
@@ -439,6 +449,9 @@ impl AddonKind for OpendalAddon {
         if matches!(self.media_kind, OpendalKind::Movie | OpendalKind::Episode) {
             resources.push(make_ref(ResourceType::Subtitles));
         }
+        if self.local_metadata {
+            resources.push(make_ref(ResourceType::Meta));
+        }
         Ok(Some((resources, vec![media_type])))
     }
 }
@@ -476,7 +489,7 @@ impl CatalogAddon for OpendalAddon {
             return Ok(None);
         }
 
-        let items: Vec<db::Media> = match self.media_kind {
+        let mut items: Vec<db::Media> = match self.media_kind {
             OpendalKind::Episode => {
                 sqlx::query_as::<_, (String, Option<String>)>(
                     "SELECT DISTINCT imdb_id, title FROM opendal_files \
@@ -622,6 +635,10 @@ impl CatalogAddon for OpendalAddon {
                 .collect()
             }
         };
+        items.extend(
+            self.local_catalog_items(ctx)
+                .await?,
+        );
 
         Ok(Some(Box::pin(futures::stream::iter(items))))
     }
@@ -641,7 +658,9 @@ impl IndexAddon for OpendalAddon {
                 .tmdb_base_url,
         )
         .await;
-        let change = scan_addon(ctx, &tmdb, addon).await?;
+        let change = self
+            .local_rescan(ctx, scan_addon(ctx, &tmdb, addon))
+            .await?;
         progress.set(100.0);
         Ok(change)
     }
@@ -683,9 +702,8 @@ impl SubtitleAddon for OpendalAddon {
         match self.media_kind {
             OpendalKind::Movie => {
                 media.kind == db::MediaKind::Movie
-                    && media
-                        .external_ids
-                        .imdb
+                    && self
+                        .files_key(media)
                         .is_some()
             }
             OpendalKind::Episode => {
@@ -694,8 +712,7 @@ impl SubtitleAddon for OpendalAddon {
                         .grandparent
                         .as_deref()
                         .map_or(false, |gp| {
-                            gp.external_ids
-                                .imdb
+                            self.files_key(gp)
                                 .is_some()
                         })
             }
@@ -710,14 +727,10 @@ impl SubtitleAddon for OpendalAddon {
         db: &sqlx::SqlitePool,
     ) -> Result<Vec<SubtitleInfo>> {
         let files: Vec<OpendalFile> = if self.media_kind == OpendalKind::Episode {
-            let Some(imdb_id) = media
+            let Some((column, imdb_id)) = media
                 .grandparent
                 .as_deref()
-                .and_then(|gp| {
-                    gp.external_ids
-                        .imdb
-                        .as_deref()
-                })
+                .and_then(|gp| self.files_key(gp))
             else {
                 return Ok(vec![]);
             };
@@ -727,12 +740,12 @@ impl SubtitleAddon for OpendalAddon {
             let episode = media
                 .idx
                 .unwrap_or(0);
-            sqlx::query_as(
+            sqlx::query_as(&format!(
                 "SELECT path, name, title, imdb_id, season, episode, track_number, year, size \
                  FROM opendal_files \
                  WHERE addon_id = ? AND media_kind = 'subtitle' \
-                 AND imdb_id = ? AND season = ? AND episode = ?",
-            )
+                 AND {column} = ? AND season = ? AND episode = ?",
+            ))
             .bind(self.addon_id)
             .bind(imdb_id)
             .bind(season)
@@ -740,18 +753,14 @@ impl SubtitleAddon for OpendalAddon {
             .fetch_all(db)
             .await?
         } else {
-            let Some(imdb_id) = media
-                .external_ids
-                .imdb
-                .as_deref()
-            else {
+            let Some((column, imdb_id)) = self.files_key(media) else {
                 return Ok(vec![]);
             };
-            sqlx::query_as(
+            sqlx::query_as(&format!(
                 "SELECT path, name, title, imdb_id, season, episode, track_number, year, size \
                  FROM opendal_files \
-                 WHERE addon_id = ? AND media_kind = 'subtitle' AND imdb_id = ?",
-            )
+                 WHERE addon_id = ? AND media_kind = 'subtitle' AND {column} = ?",
+            ))
             .bind(self.addon_id)
             .bind(imdb_id)
             .fetch_all(db)
@@ -786,9 +795,8 @@ impl StreamAddon for OpendalAddon {
         match self.media_kind {
             OpendalKind::Movie => {
                 media.kind == db::MediaKind::Movie
-                    && media
-                        .external_ids
-                        .imdb
+                    && self
+                        .files_key(media)
                         .is_some()
             }
             OpendalKind::Episode => {
@@ -797,8 +805,7 @@ impl StreamAddon for OpendalAddon {
                         .grandparent
                         .as_deref()
                         .map_or(false, |gp| {
-                            gp.external_ids
-                                .imdb
+                            self.files_key(gp)
                                 .is_some()
                         })
             }
@@ -860,26 +867,19 @@ impl StreamAddon for OpendalAddon {
                 media
                     .grandparent
                     .as_deref()
-                    .and_then(|gp| {
-                        gp.external_ids
-                            .imdb
-                            .as_deref()
-                    })
+                    .and_then(|gp| self.files_key(gp))
             } else {
-                media
-                    .external_ids
-                    .imdb
-                    .as_deref()
+                self.files_key(media)
             };
-            let imdb_id = match imdb_id {
+            let (column, imdb_id) = match imdb_id {
                 Some(id) => id,
                 None => return Ok(vec![]),
             };
-            sqlx::query_as(
+            sqlx::query_as(&format!(
                 "SELECT path, name, title, imdb_id, season, episode, track_number, year, size, probe_data \
                  FROM opendal_files \
-                 WHERE addon_id = ? AND media_kind = ? AND imdb_id = ?",
-            )
+                 WHERE addon_id = ? AND media_kind = ? AND {column} = ?",
+            ))
             .bind(self.addon_id)
             .bind(self.media_kind.as_ref())
             .bind(imdb_id)
@@ -1042,7 +1042,9 @@ impl TreeAddon for OpendalAddon {
                     .imdb
                     .as_deref()
                 else {
-                    return Ok(None);
+                    return self
+                        .local_seasons(root, ctx)
+                        .await;
                 };
                 let season_nums: Vec<i64> = sqlx::query_scalar(
                     "SELECT DISTINCT season FROM opendal_files \
@@ -1112,7 +1114,9 @@ impl TreeAddon for OpendalAddon {
                     .imdb
                     .as_deref()
                 else {
-                    return Ok(None);
+                    return self
+                        .local_episodes(root, &gp, ctx)
+                        .await;
                 };
                 let Some(season_num) = root.idx else {
                     return Ok(None);
@@ -1357,7 +1361,8 @@ struct PendingSub {
 
 /// What the scan knows about an identified video, to hand on to its subtitles.
 struct IndexedVideo {
-    imdb_id: String,
+    imdb_id: Option<String>,
+    local_key: Option<String>,
     title: Option<String>,
     season: Option<i64>,
     episode: Option<i64>,
@@ -1461,6 +1466,8 @@ async fn scan_addon(
     let mut videos: std::collections::HashMap<(String, String), IndexedVideo> =
         Default::default();
     let mut pending_subs: Vec<PendingSub> = Vec::new();
+    let mut local =
+        local::LocalScan::start(ctx, addon.id, cfg, media_kind, is_local).await?;
 
     // Debrid-style WebDAV shares only ever add folders, so a folder that has not
     // changed since it was indexed is not walked again. This is opt-in
@@ -1649,7 +1656,19 @@ async fn scan_addon(
                 continue;
             }
 
-            if is_other_kind(media_kind, name) {
+            let local_file = match &mut local {
+                Some(local) => Some(
+                    local
+                        .identify(&root, &path)
+                        .await,
+                ),
+                None => None,
+            };
+            if local_file
+                .as_ref()
+                .and_then(|f| f.other_kind)
+                .unwrap_or_else(|| is_other_kind(media_kind, name))
+            {
                 debug!(path, kind = %media_kind, "opendal: video is not of this addon's kind, skipping");
                 continue;
             }
@@ -1686,7 +1705,16 @@ async fn scan_addon(
                 .unwrap_or(name)
                 .to_string();
 
-            let jellyfin_ids = db::ExternalIds::from_path(&path);
+            let jellyfin_ids = local::LocalFile::add_ids(
+                local_file.as_ref(),
+                db::ExternalIds::from_path(&path),
+            );
+            // An NFO that says the item is on no provider overrules a match.
+            let off_provider = local_file
+                .as_ref()
+                .is_some_and(|f| f.off_provider);
+            let no_tmdb = None;
+            let tmdb = if off_provider { &no_tmdb } else { tmdb };
 
             let (title, season, episode, track_number, year, imdb_id) = match media_kind
             {
@@ -1765,7 +1793,9 @@ async fn scan_addon(
                     };
 
                     let existing_imdb =
-                        fetch_existing_imdb(ctx, addon.id, &stored_path).await?;
+                        fetch_existing_imdb(ctx, addon.id, &stored_path)
+                            .await?
+                            .filter(|_| !off_provider);
                     let imdb_id = if let Some(id) = existing_imdb {
                         Some(id)
                     } else if !jellyfin_ids.is_empty() {
@@ -1798,7 +1828,7 @@ async fn scan_addon(
                         }
                     };
 
-                    if imdb_id.is_none() {
+                    if imdb_id.is_none() && local_file.is_none() {
                         debug!(path, title = %clean_title, "opendal: no IMDB id, skipping");
                         continue;
                     }
@@ -1817,7 +1847,9 @@ async fn scan_addon(
                         .to_string();
 
                     let existing_imdb =
-                        fetch_existing_imdb(ctx, addon.id, &stored_path).await?;
+                        fetch_existing_imdb(ctx, addon.id, &stored_path)
+                            .await?
+                            .filter(|_| !off_provider);
                     let imdb_id = if let Some(id) = existing_imdb {
                         Some(id)
                     } else if !jellyfin_ids.is_empty() {
@@ -1850,7 +1882,7 @@ async fn scan_addon(
                         }
                     };
 
-                    if imdb_id.is_none() {
+                    if imdb_id.is_none() && local_file.is_none() {
                         debug!(path, title = %clean_title, "opendal: no IMDB id, skipping");
                         continue;
                     }
@@ -1859,11 +1891,35 @@ async fn scan_addon(
                 }
             };
 
-            if let Some(imdb) = imdb_id.as_deref() {
+            let (title, season, episode, local_row) = match (&mut local, local_file) {
+                (Some(local), Some(file)) if imdb_id.is_none() => {
+                    let Some((title, season, episode, row)) = local
+                        .unmatched(file, &path, title, season, episode)
+                        .await
+                    else {
+                        debug!(
+                            path,
+                            "opendal: no IMDB id and no episode number, skipping"
+                        );
+                        continue;
+                    };
+                    (title, season, episode, Some(row))
+                }
+                _ => (title, season, episode, None),
+            };
+            let local_key = local_row
+                .as_ref()
+                .map(|row| {
+                    row.key
+                        .clone()
+                });
+
+            if imdb_id.is_some() || local_key.is_some() {
                 videos.insert(
                     (parent_dir(&path), stem.to_lowercase()),
                     IndexedVideo {
-                        imdb_id: imdb.to_string(),
+                        imdb_id: imdb_id.clone(),
+                        local_key: local_key.clone(),
                         title: title.clone(),
                         season,
                         episode,
@@ -1912,13 +1968,15 @@ async fn scan_addon(
 
             let insert_result = sqlx::query(
                 "INSERT INTO opendal_files \
-                 (id, addon_id, media_kind, path, name, title, imdb_id, season, episode, track_number, year, size, scanned_at, artist, album, disc_number) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                 (id, addon_id, media_kind, path, name, title, imdb_id, season, episode, track_number, year, size, scanned_at, artist, album, disc_number, local_key, local_meta) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
                  ON CONFLICT(id) DO UPDATE SET \
                    path = excluded.path, \
                    name = excluded.name, media_kind = excluded.media_kind, \
                    title = excluded.title, \
-                   imdb_id = COALESCE(opendal_files.imdb_id, excluded.imdb_id), \
+                   imdb_id = CASE WHEN excluded.local_key IS NOT NULL THEN NULL \
+                     ELSE COALESCE(opendal_files.imdb_id, excluded.imdb_id) END, \
+                   local_key = excluded.local_key, local_meta = excluded.local_meta, \
                    season = excluded.season, episode = excluded.episode, \
                    track_number = excluded.track_number, \
                    year = excluded.year, size = excluded.size, scanned_at = excluded.scanned_at, \
@@ -1942,6 +2000,8 @@ async fn scan_addon(
             .bind(artist.as_deref())
             .bind(album.as_deref())
             .bind(disc_number)
+            .bind(local_key.as_deref())
+            .bind(local_row.and_then(|row| row.meta))
             .bind(probe_version.as_deref())
             .bind(probe_version.as_deref())
             .execute(&ctx.db)
@@ -2022,13 +2082,16 @@ async fn scan_addon(
         let jellyfin_ids = db::ExternalIds::from_path(&path);
         let parsed = common::hunch().run(&base_stem);
 
+        let local_key = sibling.and_then(|video| {
+            video
+                .local_key
+                .clone()
+        });
         let (imdb_id, season, episode, year, title_str) = if let Some(video) = sibling {
             (
-                Some(
-                    video
-                        .imdb_id
-                        .clone(),
-                ),
+                video
+                    .imdb_id
+                    .clone(),
                 video.season,
                 video.episode,
                 video.year,
@@ -2134,7 +2197,7 @@ async fn scan_addon(
             }
         };
 
-        if imdb_id.is_none() {
+        if imdb_id.is_none() && local_key.is_none() {
             info!(
                 path,
                 "opendal: subtitle has no IMDB id and no video beside it, skipping"
@@ -2149,12 +2212,12 @@ async fn scan_addon(
             .to_string();
         sqlx::query(
                     "INSERT INTO opendal_files \
-                     (id, addon_id, media_kind, path, name, title, imdb_id, season, episode, track_number, year, size, scanned_at) \
-                     VALUES (?, ?, 'subtitle', ?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?) \
+                     (id, addon_id, media_kind, path, name, title, imdb_id, season, episode, track_number, year, size, scanned_at, local_key) \
+                     VALUES (?, ?, 'subtitle', ?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?, ?) \
                      ON CONFLICT(id) DO UPDATE SET \
                        path = excluded.path, name = excluded.name, \
                        title = excluded.title, \
-                       imdb_id = excluded.imdb_id, \
+                       imdb_id = excluded.imdb_id, local_key = excluded.local_key, \
                        season = excluded.season, episode = excluded.episode, \
                        year = excluded.year, scanned_at = excluded.scanned_at",
                 )
@@ -2168,6 +2231,7 @@ async fn scan_addon(
                 .bind(episode)
                 .bind(year)
                 .bind(&now)
+                .bind(local_key.as_deref())
                 .execute(&ctx.db)
                 .await?;
 
@@ -2860,6 +2924,7 @@ mod tests {
             root: String::new(),
             backend: backend.to_string(),
             media_kind: OpendalKind::Movie,
+            local_metadata: false,
         };
         let url = "https://user:pass@host/strm/e/token";
         for backend in ["webdav", "local"] {
@@ -3073,6 +3138,7 @@ mod tests {
             root: base,
             backend: "webdav".to_string(),
             media_kind: OpendalKind::Movie,
+            local_metadata: false,
         };
         let descriptor = crate::stream::StreamDescriptor::Opendal {
             addon_id: addon.addon_id,
@@ -3352,6 +3418,7 @@ mod tests {
             media_kind: media_kind
                 .parse()
                 .unwrap(),
+            local_metadata: false,
         };
 
         (addon_kind, db_addon)
