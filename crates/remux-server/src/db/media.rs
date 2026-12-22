@@ -455,7 +455,8 @@ impl Into<sdks::remux::MediaKind> for MediaKind {
             MediaKind::StreamGroup => sdks::remux::MediaKind::Stream,
             MediaKind::Subtitle => sdks::remux::MediaKind::Stream,
             MediaKind::Intro => sdks::remux::MediaKind::Stream,
-            MediaKind::Trailer | MediaKind::Recording => sdks::remux::MediaKind::Stream,
+            MediaKind::Trailer => sdks::remux::MediaKind::Stream,
+            MediaKind::Recording => sdks::remux::MediaKind::Recording,
         }
     }
 }
@@ -464,6 +465,7 @@ impl From<sdks::remux::MediaKind> for MediaKind {
     fn from(k: sdks::remux::MediaKind) -> Self {
         match k {
             sdks::remux::MediaKind::Movie => MediaKind::Movie,
+            sdks::remux::MediaKind::Recording => MediaKind::Recording,
             sdks::remux::MediaKind::Series => MediaKind::Series,
             sdks::remux::MediaKind::Mixed => MediaKind::Collection,
             sdks::remux::MediaKind::Season => MediaKind::Season,
@@ -568,6 +570,9 @@ pub enum CollectionMediaKind {
     Music,
     Collection,
     Playlist,
+    /// Live TV recordings: only the built-in library
+    /// ([`crate::services::recording::LIBRARY_ID`]).
+    Recording,
 }
 
 impl CollectionMediaKind {
@@ -583,6 +588,7 @@ impl CollectionMediaKind {
             }
             Self::Playlist => vec![MediaKind::Playlist],
             Self::Collection => vec![MediaKind::Collection],
+            Self::Recording => vec![MediaKind::Recording],
         }
     }
 }
@@ -5625,7 +5631,7 @@ impl Media {
             // Like Jellyfin's extras, a trailer is nobody's child and no
             // library item: it is only listed as its owner's local trailer.
             // Asked for by id it is found, so a client can open and play it.
-            // A recording is listed under Live TV only.
+            // A recording is listed under Live TV and in its own library only.
             if filter
                 .kind
                 .as_ref()
@@ -7021,7 +7027,11 @@ impl Media {
                             None => push_rules(),
                         }
                     }
-                    if let Some(pf) = child_policy_filter {
+                    // Who may see a recording depends on its channel, which the
+                    // rules can't tell from its own row.
+                    let recordings =
+                        kinds.as_deref() == Some(&[MediaKind::Recording][..]);
+                    if let Some(pf) = child_policy_filter.filter(|_| !recordings) {
                         apply_policy_filter_rules(
                             &mut qb,
                             pf,

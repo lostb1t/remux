@@ -1,8 +1,10 @@
 use crate::{
     ids::{ItemId, StreamGroupId, UserId},
     services::{
-        MediaResolveService, StreamService, image::ImageService,
-        recording::delete_recording, resolve::PlayableItemId,
+        MediaResolveService, StreamService,
+        image::ImageService,
+        recording::{self, delete_recording},
+        resolve::PlayableItemId,
     },
 };
 use axum::{
@@ -69,7 +71,8 @@ pub(super) fn apply_permissions(item: &mut api::BaseItemDto, user: &db::User) {
                 item.type_,
                 api::MediaType::TvChannel | api::MediaType::Program
             )
-            && !crate::api::playlists::WatchlistPlaylist::is(&item.id),
+            && !crate::api::playlists::WatchlistPlaylist::is(&item.id)
+            && item.id != recording::LIBRARY_ID,
     );
     let allow_download = user
         .policy
@@ -585,6 +588,13 @@ pub async fn get_items(
                 }
             }
         }
+    }
+
+    if parent
+        .as_ref()
+        .is_some_and(|p| p.id == recording::LIBRARY_ID)
+    {
+        return recordings_library(&state, user, device, q).await;
     }
 
     let server_config = db::Settings::get_config_or_default(
@@ -1457,6 +1467,90 @@ pub async fn get_items(
     .with_titles(remote_titles))
 }
 
+/// What `q` lists of the recordings library. Which recordings the user may see
+/// depends on their channels, so those are picked first and only then sorted,
+/// searched and paged like any other items.
+async fn recordings_library(
+    state: &AppState,
+    user: &db::User,
+    device: &auth::Device,
+    mut q: api::GetItemsQuery,
+) -> Result<ItemsQueryResultBuilder> {
+    let db = &state
+        .ctx
+        .db;
+    // Our item kinds don't tell a recorded film from another recording, so the
+    // types are matched as they are sent. A film is a video too: clients ask a
+    // library of videos for nothing else.
+    let include = q
+        .include_item_types
+        .take()
+        .filter(|types| !types.is_empty());
+    let exclude = q
+        .exclude_item_types
+        .take()
+        .unwrap_or_default();
+    let video = q
+        .media_types
+        .take()
+        .is_none_or(|types| types.is_empty() || types.contains(&api::MediaType::Video));
+    let wanted_ids = q
+        .ids
+        .take();
+    let ids: Vec<Uuid> = recording::visible_recordings(db, user)
+        .await?
+        .into_iter()
+        .filter(|r| {
+            let sent_as = r.recording_type();
+            video
+                && include
+                    .as_ref()
+                    .is_none_or(|types| {
+                        types.contains(&sent_as)
+                            || types.contains(&api::MediaType::Video)
+                    })
+                && !exclude.contains(&sent_as)
+                && wanted_ids
+                    .as_ref()
+                    .is_none_or(|ids| ids.contains(&r.id))
+        })
+        .map(|r| r.id)
+        .collect();
+    let fields = q
+        .fields
+        .clone();
+    let (records, total) = if ids.is_empty() {
+        (Vec::new(), 0)
+    } else {
+        q.ids = Some(ids);
+        q.parent_id = None;
+        q.search_term = q
+            .search_term
+            .map(|term| {
+                term.trim_start_matches("local:")
+                    .to_string()
+            });
+        // Without the user: their policy has been applied above.
+        let result = db::Media::get_by_jellyfin_filter(
+            db,
+            &q,
+            q.enable_total_record_count
+                .unwrap_or(true),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await?;
+        (result.records, result.total_count as i64)
+    };
+    Ok(
+        ItemsQueryResultBuilder::with_items(user, device, records, total)
+            .with_fields(fields),
+    )
+}
+
 /// The person whose titles `q` lists, when it is a plain filmography request:
 /// one person, and otherwise only the kinds, paging, sort and display
 /// options. Any other parameter is a filter remote titles can't answer, so
@@ -1815,14 +1909,21 @@ pub async fn items_ancestors(
     ))
 }
 
-/// The seeded watchlist playlist is shared by every user, so it can't be deleted.
-fn refuse_watchlist_delete(ids: &[Uuid]) -> Result<()> {
+/// The seeded watchlist playlist is shared by every user, and the recordings
+/// library would not come back, so neither can be deleted.
+fn refuse_built_in_delete(ids: &[Uuid]) -> Result<()> {
     if ids
         .iter()
         .any(crate::api::playlists::WatchlistPlaylist::is)
     {
         return Err(anyhow::anyhow!("The watchlist playlist can't be deleted")
             .context_forbidden("The watchlist playlist can't be deleted"));
+    }
+    if ids.contains(&recording::LIBRARY_ID) {
+        return Err(anyhow::anyhow!("The recordings library can't be deleted")
+            .context_forbidden(
+                "The recordings library can't be deleted, only hidden",
+            ));
     }
     Ok(())
 }
@@ -1851,7 +1952,7 @@ pub async fn delete_item(
     {
         return Err(anyhow::anyhow!("forbidden").context_forbidden("forbidden"));
     }
-    refuse_watchlist_delete(std::slice::from_ref(&id))?;
+    refuse_built_in_delete(std::slice::from_ref(&id))?;
     db::Media::delete(
         &state
             .ctx
@@ -1886,7 +1987,7 @@ pub async fn delete_items(
     let ids: Vec<Uuid> = q
         .ids
         .to_vec();
-    refuse_watchlist_delete(&ids)?;
+    refuse_built_in_delete(&ids)?;
     // Recordings also have a file. Deleting the rest skips those already gone.
     for id in &ids {
         delete_recording(&state.ctx, *id)
@@ -3864,15 +3965,21 @@ pub async fn update_virtual_folder(
             .context_bad_request("Item is not a collection");
     }
 
-    let collection_media_kind = payload
+    let mut collection_media_kind = payload
         .collection_type
         .as_deref()
         .and_then(|s| parse_collection_type(s));
 
-    let collection_kind = payload
+    let mut collection_kind = payload
         .collection_kind
         .as_deref()
         .and_then(|s| db::CollectionKind::try_from(s).ok());
+
+    // What the recordings library holds is not a choice.
+    if media.id == recording::LIBRARY_ID {
+        collection_media_kind = media.collection_media_kind;
+        collection_kind = media.collection_kind;
+    }
 
     require_valid_group_kind(collection_media_kind.as_ref(), collection_kind.as_ref())?;
 
@@ -3925,6 +4032,7 @@ pub async fn delete_virtual_folder(
     .find(|m| m.title == q.name);
 
     let media = result.context_not_found("Collection not found")?;
+    refuse_built_in_delete(&[media.id])?;
 
     db::Media::delete(
         &state
@@ -5417,16 +5525,16 @@ mod tests {
 
     #[test]
     fn batch_delete_refuses_the_watchlist_playlist() {
-        use super::refuse_watchlist_delete;
+        use super::refuse_built_in_delete;
         use axum::response::IntoResponse;
         let other = uuid::Uuid::new_v4();
-        assert!(refuse_watchlist_delete(&[other]).is_ok());
-        assert!(refuse_watchlist_delete(&[]).is_ok());
+        assert!(refuse_built_in_delete(&[other]).is_ok());
+        assert!(refuse_built_in_delete(&[]).is_ok());
         for ids in [
             vec![crate::db::WATCHLIST_PLAYLIST_ID],
             vec![other, crate::db::WATCHLIST_PLAYLIST_ID],
         ] {
-            let err = refuse_watchlist_delete(&ids).unwrap_err();
+            let err = refuse_built_in_delete(&ids).unwrap_err();
             assert_eq!(
                 err.into_response()
                     .status(),

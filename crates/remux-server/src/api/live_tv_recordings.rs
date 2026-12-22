@@ -66,17 +66,7 @@ pub async fn livetv_recordings(
     let db = &state
         .ctx
         .db;
-    let recordings = db::Media::get_by_filter(
-        db,
-        &db::MediaFilter {
-            kind: Some(vec![db::MediaKind::Recording]),
-            user_id: Some(user.id),
-            ..Default::default()
-        },
-    )
-    .await?
-    .records;
-    let hidden = db::Media::hidden_by_policy(db, &user, &recordings).await?;
+    let recordings = recording::visible_recordings(db, &user).await?;
     let ids: Vec<Uuid> = recordings
         .iter()
         .map(|r| r.id)
@@ -103,10 +93,9 @@ pub async fn livetv_recordings(
     let mut recordings: Vec<_> = recordings
         .into_iter()
         .filter(|r| {
-            !hidden.contains(&r.id)
-                && of_series
-                    .as_ref()
-                    .is_none_or(|ids| ids.contains(&r.id))
+            of_series
+                .as_ref()
+                .is_none_or(|ids| ids.contains(&r.id))
                 && q.is_in_progress
                     .is_none_or(|wanted| wanted == running.contains(&r.id))
                 && q.matches(
@@ -683,5 +672,146 @@ mod tests {
                 .await
                 .unwrap()
         );
+    }
+
+    /// The built-in library: there once there is a recording, with what the
+    /// user may see of it, and nowhere else.
+    #[tokio::test]
+    async fn the_recordings_library_lists_what_a_user_may_see() {
+        let (server, guard, token) = authenticated_server().await;
+        let ctx = &guard.0;
+        let auth = HeaderValue::from_str(&auth_header_with_token(&token)).unwrap();
+        let get = async |url: String| -> Value {
+            server
+                .get(&url)
+                .add_header(http::header::AUTHORIZATION, auth.clone())
+                .await
+                .json()
+        };
+        let names = |list: &Value| -> Vec<String> {
+            let mut names: Vec<String> = list["Items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|i| {
+                    i["Name"]
+                        .as_str()
+                        .unwrap()
+                        .to_string()
+                })
+                .collect();
+            // Made in the same moment, so newest first has no fixed order.
+            names.sort();
+            names
+        };
+        let library = recording::LIBRARY_ID;
+        assert!(!names(&get("/UserViews".into()).await).contains(&"Recordings".into()));
+
+        let dir = tempfile::tempdir().unwrap();
+        recorded(ctx, dir.path(), "News", "NL").await;
+        let (mut film, _) = recorded(ctx, dir.path(), "Film", "NL").await;
+        film.program_kind = Some(db::ProgramKind::Movie);
+        film.save(&ctx.db)
+            .await
+            .unwrap();
+        recorded(ctx, dir.path(), "Late", "Adult").await;
+
+        assert!(names(&get("/UserViews".into()).await).contains(&"Recordings".into()));
+        let folders = get("/LiveTv/Recordings/Folders".into()).await;
+        assert_eq!(names(&folders), ["Recordings"]);
+        for (query, expected) in [
+            ("", vec!["Film", "Late", "News"]),
+            (
+                "&includeItemTypes=Folder,Video",
+                vec!["Film", "Late", "News"],
+            ),
+            (
+                "&recursive=true&includeItemTypes=Movie,Video",
+                vec!["Film", "Late", "News"],
+            ),
+            ("&includeItemTypes=Movie", vec!["Film"]),
+            ("&includeItemTypes=Series", vec![]),
+            ("&mediaTypes=Audio", vec![]),
+            ("&searchTerm=new", vec!["News"]),
+        ] {
+            let list = get(format!("/Items?parentId={library}{query}")).await;
+            assert_eq!(names(&list), expected, "{query}");
+        }
+        let paged = get(format!(
+            "/Items?parentId={library}&mediaTypes=Video&limit=2&startIndex=2"
+        ))
+        .await;
+        assert_eq!(paged["TotalRecordCount"], 3);
+        assert_eq!(names(&paged).len(), 1);
+        let latest = get(format!("/Items/Latest?parentId={library}")).await;
+        assert_eq!(
+            latest
+                .as_array()
+                .map(Vec::len),
+            Some(3)
+        );
+        // Not among the films, nor anywhere else.
+        for other in ["includeItemTypes=Movie", "searchTerm=local:film"] {
+            let list = get(format!("/Items?recursive=true&{other}")).await;
+            assert_eq!(names(&list), Vec::<String>::new(), "{other}");
+        }
+
+        // It stays what it is, whatever is saved or deleted.
+        server
+            .post("/Library/VirtualFolders/LibraryOptions")
+            .add_header(http::header::AUTHORIZATION, auth.clone())
+            .json(&json!({
+                "Id": library,
+                "Name": "Opnames",
+                "CollectionType": "movies",
+                "CollectionKind": "manual",
+                "Promoted": true,
+            }))
+            .await;
+        let kept = db::Media::get_by_id(&ctx.db, &library)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(kept.title, "Opnames");
+        assert_eq!(
+            kept.collection_media_kind,
+            Some(db::CollectionMediaKind::Recording)
+        );
+        assert_eq!(kept.collection_kind, Some(db::CollectionKind::Smart));
+        let item = get(format!("/Items/{library}")).await;
+        assert_eq!(item["CanDelete"], false);
+        server
+            .delete(&format!("/Items/{library}"))
+            .add_header(http::header::AUTHORIZATION, auth.clone())
+            .expect_failure()
+            .await
+            .assert_status_forbidden();
+
+        // Someone the adult channel is hidden from, then all channels.
+        let mut user: db::User = sqlx::query_as("SELECT * FROM users LIMIT 1")
+            .fetch_one(&ctx.db)
+            .await
+            .unwrap();
+        for (blocked, expected) in [
+            (vec!["adult"], vec!["Film", "News"]),
+            (vec!["adult", "nl"], vec![]),
+        ] {
+            user.policy = Some(sqlx::types::Json(api::UserPolicy {
+                blocked_tags: blocked
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+                ..Default::default()
+            }));
+            user.save(&ctx.db)
+                .await
+                .unwrap();
+            let list = get(format!("/Items?parentId={library}")).await;
+            assert_eq!(names(&list), expected);
+            assert_eq!(
+                names(&get("/UserViews".into()).await).contains(&"Opnames".into()),
+                !expected.is_empty()
+            );
+        }
     }
 }

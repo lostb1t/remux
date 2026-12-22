@@ -229,9 +229,24 @@ pub fn db_media_kind_to_collection_type(
         db::CollectionMediaKind::Episode | db::CollectionMediaKind::Mixed => {
             Some(CollectionType::Mixed)
         }
+        // Jellyfin sends no type, but its web client then asks for films and
+        // series only, and most recordings are neither.
+        db::CollectionMediaKind::Recording => Some(CollectionType::Homevideos),
         db::CollectionMediaKind::Music => Some(CollectionType::Music),
         db::CollectionMediaKind::Collection => Some(CollectionType::Boxsets),
         db::CollectionMediaKind::Playlist => Some(CollectionType::Playlists),
+    }
+}
+
+impl db::Media {
+    /// What a recording is sent as. As in Jellyfin: a recorded film is a movie,
+    /// anything else a video.
+    pub fn recording_type(&self) -> MediaType {
+        if self.program_kind == Some(db::ProgramKind::Movie) {
+            MediaType::Movie
+        } else {
+            MediaType::Video
+        }
     }
 }
 
@@ -1341,11 +1356,8 @@ fn db_media_to_item_inner(
         }
     }
 
-    // As in Jellyfin: a recorded film is a movie, anything else a video.
-    if media.kind == db::MediaKind::Recording
-        && media.program_kind == Some(db::ProgramKind::Movie)
-    {
-        item.type_ = MediaType::Movie;
+    if media.kind == db::MediaKind::Recording {
+        item.type_ = media.recording_type();
     }
 
     if media.kind == db::MediaKind::TvProgram {
