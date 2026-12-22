@@ -357,6 +357,22 @@ mod tests {
                 .map(Vec::len),
             Some(1)
         );
+        // Also when the client doesn't ask for its versions.
+        let bare: Value = get(format!("/Items/{}?fields=Overview", recording.id))
+            .await
+            .json();
+        assert!(
+            bare["MediaSources"]
+                .as_array()
+                .is_none_or(|s| s.len() == 1),
+            "{bare}"
+        );
+        assert_eq!(
+            api::db_media_to_item(recording.clone(), false, &db::Translations::none())
+                .media_sources
+                .map(|s| s.len()),
+            Some(1)
+        );
         // Not a title of the library.
         let all: Value = get("/Items?Recursive=true".into())
             .await

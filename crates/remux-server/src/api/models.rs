@@ -1316,6 +1316,12 @@ fn db_media_to_item_inner(
                     }
                     Some(infos)
                 }
+                // A recording is its own only version, loaded or not.
+                None if media.kind == db::MediaKind::Recording => Some(vec![
+                    media
+                        .clone()
+                        .into(),
+                ]),
                 None => Some(stub_sources(&media)),
             };
             item.path = item
