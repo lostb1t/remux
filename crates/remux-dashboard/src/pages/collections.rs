@@ -1166,7 +1166,7 @@ pub fn CollectionForm(
                     id: "col-kind",
                     class: "select-input",
                     value: "{col_kind}",
-                    disabled: false,
+                    disabled: col_type() == "recordings",
                     onchange: move |e| col_kind.set(e.value()),
                     option { value: "smart",  "Smart"  }
                     option { value: "manual", "Manual" }

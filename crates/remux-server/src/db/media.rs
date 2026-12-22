@@ -7028,7 +7028,7 @@ impl Media {
                         }
                     }
                     // Who may see a recording depends on its channel, which the
-                    // rules can't tell from its own row.
+                    // rules can't tell from its own row. Counted below.
                     let recordings =
                         kinds.as_deref() == Some(&[MediaKind::Recording][..]);
                     if let Some(pf) = child_policy_filter.filter(|_| !recordings) {
@@ -7073,6 +7073,22 @@ impl Media {
                         warn!("failed to batch child counts for smart collections: {e}")
                     }
                 }
+            }
+
+            // For a restricted user, only the recordings of channels they see.
+            if let Some(user_id) = filter.user_id
+                && let Some(library) = records
+                    .iter_mut()
+                    .find(|m| {
+                        m.collection_media_kind == Some(CollectionMediaKind::Recording)
+                    })
+                && let Some(user) = super::User::get_by_id(db, &user_id).await?
+                && user_policy_filter(&user).is_some()
+            {
+                let visible =
+                    Box::pin(super::RecordingTimer::visible_recordings(db, &user))
+                        .await?;
+                library.child_count = Some(visible.len() as i64);
             }
 
             // For series: populate recursive_item_count with total episode count

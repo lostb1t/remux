@@ -206,6 +206,7 @@ impl ItemsQueryResultBuilder {
             ItemsSource::Raw(media) => media
                 .into_iter()
                 .map(|m| {
+                    let is_recording = m.kind == db::MediaKind::Recording;
                     let mut dto = api::db_media_to_item_for_list(
                         m,
                         self.hide_sources,
@@ -214,6 +215,12 @@ impl ItemsQueryResultBuilder {
                     );
                     if self.apply_permissions {
                         apply_permissions(&mut dto, &self.user);
+                        if is_recording {
+                            dto.can_delete = Some(
+                                self.user
+                                    .can_manage_live_tv(),
+                            );
+                        }
                     }
                     dto
                 })
@@ -1497,7 +1504,7 @@ async fn recordings_library(
     let wanted_ids = q
         .ids
         .take();
-    let ids: Vec<Uuid> = recording::visible_recordings(db, user)
+    let ids: Vec<Uuid> = db::RecordingTimer::visible_recordings(db, user)
         .await?
         .into_iter()
         .filter(|r| {
@@ -5135,8 +5142,15 @@ pub async fn patch_item(
     State(state): State<AppState>,
     _session: auth::AdminSession,
     Path(id): Path<Uuid>,
-    Json(payload): Json<PatchItemRequest>,
+    Json(mut payload): Json<PatchItemRequest>,
 ) -> Result<StatusCode> {
+    // What the recordings library holds is not a choice. The dashboard sends
+    // these along with every edit.
+    if id == recording::LIBRARY_ID {
+        payload.collection_type = None;
+        payload.collection_kind = None;
+        payload.smart_filter = None;
+    }
     if payload.latest_auto_unplayed == Some(true)
         || payload.latest_sort_digital == Some(true)
     {

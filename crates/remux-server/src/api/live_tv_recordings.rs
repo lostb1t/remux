@@ -66,7 +66,7 @@ pub async fn livetv_recordings(
     let db = &state
         .ctx
         .db;
-    let recordings = recording::visible_recordings(db, &user).await?;
+    let recordings = db::RecordingTimer::visible_recordings(db, &user).await?;
     let ids: Vec<Uuid> = recordings
         .iter()
         .map(|r| r.id)
@@ -768,6 +768,16 @@ mod tests {
                 "Promoted": true,
             }))
             .await;
+        // The dashboard's way to save it.
+        server
+            .patch(&format!("/Items/{library}"))
+            .add_header(http::header::AUTHORIZATION, auth.clone())
+            .json(&json!({
+                "Name": "Opnames",
+                "CollectionType": "recordings",
+                "CollectionKind": "manual",
+            }))
+            .await;
         let kept = db::Media::get_by_id(&ctx.db, &library)
             .await
             .unwrap()
@@ -792,6 +802,7 @@ mod tests {
             .fetch_one(&ctx.db)
             .await
             .unwrap();
+        user.is_admin = false;
         for (blocked, expected) in [
             (vec!["adult"], vec!["Film", "News"]),
             (vec!["adult", "nl"], vec![]),
@@ -801,6 +812,7 @@ mod tests {
                     .into_iter()
                     .map(String::from)
                     .collect(),
+                enable_live_tv_management: true,
                 ..Default::default()
             }));
             user.save(&ctx.db)
@@ -808,6 +820,28 @@ mod tests {
                 .unwrap();
             let list = get(format!("/Items?parentId={library}")).await;
             assert_eq!(names(&list), expected);
+            // Not an admin: deleting takes the live TV permission.
+            for item in list["Items"]
+                .as_array()
+                .unwrap()
+            {
+                assert_eq!(item["CanDelete"], true);
+            }
+            let boxsets = get(
+                "/Items?recursive=true&includeItemTypes=BoxSet&fields=ChildCount"
+                    .into(),
+            )
+            .await;
+            let counted = boxsets["Items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|i| i["Name"] == "Opnames")
+                .map(|i| i["ChildCount"].clone());
+            assert_eq!(
+                counted,
+                (!expected.is_empty()).then(|| json!(expected.len()))
+            );
             assert_eq!(
                 names(&get("/UserViews".into()).await).contains(&"Opnames".into()),
                 !expected.is_empty()

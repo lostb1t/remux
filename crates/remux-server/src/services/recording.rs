@@ -39,26 +39,6 @@ use crate::{
 /// section. Added by a migration, like the watchlist.
 pub const LIBRARY_ID: Uuid = Uuid::from_u128(0xa1b2c3d4_0000_4000_8000_000000000006);
 
-/// The recordings `user` may see: those of channels they may see.
-pub async fn visible_recordings(
-    db: &sqlx::SqlitePool,
-    user: &db::User,
-) -> Result<Vec<db::Media>> {
-    let mut recordings = db::Media::get_by_filter(
-        db,
-        &db::MediaFilter {
-            kind: Some(vec![db::MediaKind::Recording]),
-            user_id: Some(user.id),
-            ..Default::default()
-        },
-    )
-    .await?
-    .records;
-    let hidden = db::Media::hidden_by_policy(db, user, &recordings).await?;
-    recordings.retain(|r| !hidden.contains(&r.id));
-    Ok(recordings)
-}
-
 const PLAYLIST: &str = "index.m3u8";
 const SEGMENTS_FOLDER: &str = ".recording";
 const SEGMENT_SECS: u32 = 6;

@@ -588,7 +588,7 @@ pub async fn livetv_recording_folders(
     let db = &state
         .ctx
         .db;
-    let items: Vec<_> = if recording::visible_recordings(db, &user)
+    let items: Vec<_> = if db::RecordingTimer::visible_recordings(db, &user)
         .await?
         .is_empty()
     {

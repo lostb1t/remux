@@ -20,7 +20,7 @@ use crate::{
     common::{get_uuid, server_id},
     db,
     db::{auth, user::User},
-    services::{MediaResolveService, recording},
+    services::MediaResolveService,
     signals::{
         Event, MarkFavoriteInfo, MarkPlayedInfo, MarkUnplayedInfo, RatingInfo,
         UnmarkFavoriteInfo, UserDataSavedInfo, UserDeletedInfo, UserFlagChangedInfo,
@@ -1700,19 +1700,6 @@ async fn default_userviews(
     }
     if let Some(excluded) = excluded_view_ids {
         libraries.retain(|m| !excluded.contains(&m.id));
-    }
-
-    // The query can't tell whether a recording's channel is hidden from the user.
-    if policy.is_some_and(|p| p.restricts_content())
-        && libraries
-            .iter()
-            .any(|m| m.id == recording::LIBRARY_ID)
-        && let Some(user) = db::User::get_by_id(db, &user_id).await?
-        && recording::visible_recordings(db, &user)
-            .await?
-            .is_empty()
-    {
-        libraries.retain(|m| m.id != recording::LIBRARY_ID);
     }
 
     let has_channels = !channel_result?
