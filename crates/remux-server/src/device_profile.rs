@@ -9,6 +9,7 @@ use remux_sdks::remux::{
 
 pub trait DeviceProfileExt {
     fn video_transcoding_profile(&self) -> Option<&TranscodingProfile>;
+    fn hls_video_transcoding_profile(&self) -> Option<&TranscodingProfile>;
     fn audio_transcoding_profile(&self) -> Option<&TranscodingProfile>;
     fn subtitle_delivery_method(&self, codec: &str) -> Option<SubtitleDeliveryMethod>;
     fn supports_direct_play(&self, media_source: &MediaSourceInfo) -> bool;
@@ -229,6 +230,22 @@ impl DeviceProfileExt for DeviceProfile {
         self.transcoding_profiles
             .iter()
             .find(|p| is_video(p))
+    }
+
+    /// The video profile that can produce an HLS master, instead of
+    /// [`Self::video_transcoding_profile`], which follows the client's order.
+    /// A subtitle rendition only exists inside an HLS master (Jellyfin serves
+    /// `Hls` subtitles through `DynamicHlsHelper`), so when HLS delivery is
+    /// negotiated the HLS profile is the one that can carry it; the client's
+    /// order still decides among HLS profiles. This deliberately deviates from
+    /// Jellyfin's codec-fit ranking: remux keeps the rendition rather than
+    /// dropping it for a progressive output.
+    ///
+    /// Shares the session's HLS filter. The decision reads the protocol and
+    /// the audio-codec allowlist from this profile; the segment container is
+    /// re-ranked separately by `SegmentContainer::for_client`.
+    fn hls_video_transcoding_profile(&self) -> Option<&TranscodingProfile> {
+        crate::playback::session::hls_video_profiles(self).next()
     }
 
     fn audio_transcoding_profile(&self) -> Option<&TranscodingProfile> {
@@ -1911,6 +1928,45 @@ mod tests {
                     .protocol
                     .clone()),
             Some(TranscodingProtocol::Http)
+        );
+    }
+
+    /// A rendition can only ride an HLS master, so the HLS profile is found
+    /// even when the client lists a progressive one first.
+    #[test]
+    fn hls_video_transcoding_profile_skips_a_leading_http_profile() {
+        let video = |protocol, container| TranscodingProfile {
+            type_: Some(DlnaProfileType::Video),
+            protocol: Some(protocol),
+            container: Some(container),
+            ..Default::default()
+        };
+        let profile = DeviceProfile {
+            transcoding_profiles: vec![
+                video(TranscodingProtocol::Http, VideoContainer::Mp4),
+                video(TranscodingProtocol::Hls, VideoContainer::Ts),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            profile
+                .hls_video_transcoding_profile()
+                .and_then(|p| p
+                    .protocol
+                    .clone()),
+            Some(TranscodingProtocol::Hls)
+        );
+        let http_only = DeviceProfile {
+            transcoding_profiles: vec![video(
+                TranscodingProtocol::Http,
+                VideoContainer::Mp4,
+            )],
+            ..Default::default()
+        };
+        assert!(
+            http_only
+                .hls_video_transcoding_profile()
+                .is_none()
         );
     }
 

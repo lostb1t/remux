@@ -440,6 +440,14 @@ fn build_video_transcode(
         .device_profile
         .as_ref()
         .and_then(|profile| {
+            if wants_hls_subtitles
+                && let Some(hls) = profile.hls_video_transcoding_profile()
+            {
+                // A subtitle rendition only exists in an HLS master, so the
+                // client's transcoding-profile order must not pick a
+                // progressive output for one.
+                return Some(hls);
+            }
             if cfg.is_live && !is_hevc_copy {
                 profile
                     .transcoding_profiles
@@ -578,6 +586,9 @@ fn build_video_transcode(
         && !needs_hevc_retag
         && !needs_stream_filter
         && !container_not_playable
+        // A rendition lives in the HLS master: serving the source container
+        // as it is would drop the subtitle the request asked for.
+        && subtitle_method != Some(api::SubtitleDeliveryMethod::Hls)
     {
         let src = source
             .container
@@ -1983,6 +1994,250 @@ mod tests {
                 panic!("PGS subtitle selected in burn mode must trigger transcoding");
             }
         }
+    }
+
+    #[test]
+    fn a_subtitle_rendition_prefers_the_hls_video_profile_over_the_client_order() {
+        let session =
+            make_session_with_policy(remux_sdks::remux::UserPolicy::default());
+        let mut source = make_video_source(VideoContainer::Mkv);
+        source
+            .media_streams
+            .push(api::MediaStream {
+                codec: Some("subrip".to_string()),
+                type_: api::MediaStreamType::Subtitle,
+                is_text_subtitle_stream: true,
+                index: 2,
+                ..Default::default()
+            });
+        let transcoding = |protocol, container| remux_sdks::remux::TranscodingProfile {
+            type_: Some(remux_sdks::remux::DlnaProfileType::Video),
+            protocol: Some(protocol),
+            container: Some(container),
+            ..Default::default()
+        };
+        let profile = api::DeviceProfile {
+            subtitle_profiles: vec![remux_sdks::remux::SubtitleProfile {
+                format: Some("vtt".to_string()),
+                method: Some(remux_sdks::remux::SubtitleDeliveryMethod::Hls),
+            }],
+            // The client lists progressive HTTP first: without the rendition
+            // exception this picks a /stream URL, which has no master to
+            // carry the rendition.
+            transcoding_profiles: vec![
+                transcoding(
+                    remux_sdks::remux::TranscodingProtocol::Http,
+                    VideoContainer::Mp4,
+                ),
+                transcoding(
+                    remux_sdks::remux::TranscodingProtocol::Hls,
+                    VideoContainer::Ts,
+                ),
+            ],
+            ..Default::default()
+        };
+        let mut cfg = base_cfg(EncodingOptions::default());
+        cfg.device_profile = Some(profile);
+        let query = api::PlaybackInfoQuery {
+            subtitle_method: Some(remux_sdks::remux::SubtitleDeliveryMethod::Hls),
+            // The rendition shapes a transcode; it does not by itself turn a
+            // direct-playable source into one (as in Jellyfin).
+            enable_direct_play: Some(false),
+            ..Default::default()
+        };
+        let decision = build_transcode_decision(
+            &source,
+            &api::TranscodeReasons::default(),
+            Some(2),
+            &query,
+            &session,
+            &cfg,
+            true,
+        );
+        match decision {
+            TranscodeDecision::Transcode(outcome) => {
+                assert!(
+                    outcome
+                        .url
+                        .contains("/master.m3u8"),
+                    "an HLS subtitle rendition needs the HLS master: {}",
+                    outcome.url
+                );
+                assert!(
+                    outcome
+                        .url
+                        .contains("SubtitleMethod=Hls"),
+                    "an HLS rendition must be requested on the master: {}",
+                    outcome.url
+                );
+            }
+            TranscodeDecision::DirectPlay => {
+                panic!("an HLS subtitle rendition must not stay direct play");
+            }
+        }
+    }
+
+    #[test]
+    fn a_subtitle_rendition_without_an_hls_profile_stays_progressive() {
+        // HTTP-only profile: no master exists, so the Hls request is dropped
+        // rather than promising a rendition on a /stream URL.
+        let session =
+            make_session_with_policy(remux_sdks::remux::UserPolicy::default());
+        let mut source = make_video_source(VideoContainer::Mkv);
+        source
+            .media_streams
+            .push(api::MediaStream {
+                codec: Some("subrip".to_string()),
+                type_: api::MediaStreamType::Subtitle,
+                is_text_subtitle_stream: true,
+                index: 2,
+                ..Default::default()
+            });
+        let profile = api::DeviceProfile {
+            subtitle_profiles: vec![remux_sdks::remux::SubtitleProfile {
+                format: Some("vtt".to_string()),
+                method: Some(remux_sdks::remux::SubtitleDeliveryMethod::Hls),
+            }],
+            transcoding_profiles: vec![remux_sdks::remux::TranscodingProfile {
+                type_: Some(remux_sdks::remux::DlnaProfileType::Video),
+                protocol: Some(remux_sdks::remux::TranscodingProtocol::Http),
+                container: Some(VideoContainer::Mp4),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut cfg = base_cfg(EncodingOptions::default());
+        cfg.device_profile = Some(profile);
+        let query = api::PlaybackInfoQuery {
+            subtitle_method: Some(remux_sdks::remux::SubtitleDeliveryMethod::Hls),
+            enable_direct_play: Some(false),
+            ..Default::default()
+        };
+        let decision = build_transcode_decision(
+            &source,
+            &api::TranscodeReasons::default(),
+            Some(2),
+            &query,
+            &session,
+            &cfg,
+            true,
+        );
+        match decision {
+            TranscodeDecision::Transcode(outcome) => {
+                assert!(
+                    outcome
+                        .url
+                        .contains("/stream.mp4"),
+                    "the progressive URL stays: {}",
+                    outcome.url
+                );
+                assert!(
+                    !outcome
+                        .url
+                        .contains("SubtitleMethod="),
+                    "the Hls request is dropped, not turned into a burn: {}",
+                    outcome.url
+                );
+            }
+            TranscodeDecision::DirectPlay => {
+                panic!("a forced transcode must not stay direct play");
+            }
+        }
+    }
+
+    #[test]
+    fn the_direct_play_shortcut_keeps_a_negotiated_rendition() {
+        let session =
+            make_session_with_policy(remux_sdks::remux::UserPolicy::default());
+        let video = |protocol, container| remux_sdks::remux::TranscodingProfile {
+            type_: Some(remux_sdks::remux::DlnaProfileType::Video),
+            protocol: Some(protocol),
+            container: Some(container),
+            ..Default::default()
+        };
+        let profile = |transcoding| api::DeviceProfile {
+            subtitle_profiles: vec![remux_sdks::remux::SubtitleProfile {
+                format: Some("vtt".to_string()),
+                method: Some(remux_sdks::remux::SubtitleDeliveryMethod::Hls),
+            }],
+            transcoding_profiles: transcoding,
+            ..Default::default()
+        };
+        let source = |container| {
+            let mut source = make_video_source(container);
+            source
+                .media_streams
+                .push(api::MediaStream {
+                    codec: Some("subrip".to_string()),
+                    type_: api::MediaStreamType::Subtitle,
+                    is_text_subtitle_stream: true,
+                    index: 2,
+                    ..Default::default()
+                });
+            source
+        };
+        let query = api::PlaybackInfoQuery {
+            subtitle_method: Some(remux_sdks::remux::SubtitleDeliveryMethod::Hls),
+            enable_direct_play: Some(false),
+            ..Default::default()
+        };
+        let mut cfg = base_cfg(EncodingOptions::default());
+        cfg.device_profile = Some(profile(vec![video(
+            remux_sdks::remux::TranscodingProtocol::Hls,
+            VideoContainer::Ts,
+        )]));
+        // A TS source already in the HLS/TS target container: the shortcut
+        // must not hand it over as a file and drop the rendition.
+        let decision = build_transcode_decision(
+            &source(VideoContainer::Ts),
+            &api::TranscodeReasons::default(),
+            Some(2),
+            &query,
+            &session,
+            &cfg,
+            true,
+        );
+        match decision {
+            TranscodeDecision::Transcode(outcome) => {
+                assert!(
+                    outcome
+                        .url
+                        .contains("/master.m3u8"),
+                    "{}",
+                    outcome.url
+                );
+                assert!(
+                    outcome
+                        .url
+                        .contains("SubtitleMethod=Hls"),
+                    "{}",
+                    outcome.url
+                );
+            }
+            TranscodeDecision::DirectPlay => {
+                panic!("the shortcut must not drop a negotiated rendition");
+            }
+        }
+        // Without an HLS profile the Hls request is dropped, so the same
+        // shortcut is still allowed for an MP4 source on an HTTP profile.
+        let mut cfg = base_cfg(EncodingOptions::default());
+        cfg.device_profile = Some(profile(vec![video(
+            remux_sdks::remux::TranscodingProtocol::Http,
+            VideoContainer::Mp4,
+        )]));
+        let decision = build_transcode_decision(
+            &source(VideoContainer::Mp4),
+            &api::TranscodeReasons::default(),
+            Some(2),
+            &query,
+            &session,
+            &cfg,
+            true,
+        );
+        assert!(
+            matches!(decision, TranscodeDecision::DirectPlay),
+            "a dropped rendition leaves the no-op remux shortcut in place"
+        );
     }
 
     fn make_subtitle_source(

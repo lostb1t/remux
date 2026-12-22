@@ -152,7 +152,7 @@ impl SegmentContainer {
 }
 
 /// The client's HLS video transcoding profiles in TS or MP4, in its own order.
-fn hls_video_profiles(
+pub(crate) fn hls_video_profiles(
     profile: &DeviceProfile,
 ) -> impl Iterator<Item = &TranscodingProfile> {
     profile
