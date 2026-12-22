@@ -404,6 +404,10 @@ impl RecordingService {
             Ok(input) => input,
             Err(error) => return Ended::Failed(format!("{error:#}")),
         };
+        // Someone can have removed it since the last attempt.
+        if let Err(error) = tokio::fs::create_dir_all(dir).await {
+            return Ended::Failed(format!("can't write to {}: {error}", dir.display()));
+        }
         let mut child = match Command::new(crate::tools::ffmpeg())
             .args(ffmpeg_args(
                 &input,
@@ -715,8 +719,9 @@ pub async fn segment_for_player(
     }
 }
 
-/// Removes segment folders no recording needs any more: the server stopped
-/// before it could.
+/// Removes the segment folders of finished recordings: the server stopped before
+/// it could. A folder this database knows nothing of stays. It can be another
+/// server's that shares the folder, and what it holds can't be recorded again.
 async fn remove_leftover_segments(ctx: &AppContext) -> Result<()> {
     let parent = recordings_dir(ctx)
         .await?
@@ -735,9 +740,9 @@ async fn remove_leftover_segments(ctx: &AppContext) -> Result<()> {
         else {
             continue;
         };
-        let active = RecordingTimer::get_by_id(&ctx.db, id)
+        let finished = RecordingTimer::get_by_id(&ctx.db, id)
             .await?
-            .is_some_and(|t| t.is_active());
+            .is_some_and(|t| t.status == RecordingStatus::Completed);
         // Segments that could not be joined are the recording itself.
         let is_recording = db::Media::get_by_id(&ctx.db, &id)
             .await?
@@ -749,7 +754,7 @@ async fn remove_leftover_segments(ctx: &AppContext) -> Result<()> {
                         if path.starts_with(entry.path())
                 )
             });
-        if !active && !is_recording {
+        if finished && !is_recording {
             tokio::fs::remove_dir_all(entry.path()).await?;
         }
     }
@@ -1230,6 +1235,62 @@ mod tests {
         // Over: only what is there.
         let done = playable_playlist(recorded, 0.0, "t");
         assert_eq!(segment_lengths(&done).sum::<f64>(), 12.0);
+    }
+
+    #[tokio::test]
+    async fn cleaning_up_only_removes_segments_of_finished_recordings() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let folder = tempfile::tempdir().unwrap();
+        db::Settings::set_live_tv_config(
+            &ctx.db,
+            &crate::api::LiveTvOptions {
+                recording_path: Some(
+                    folder
+                        .path()
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let segments = |id| {
+            let dir = segments_dir(folder.path(), id);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("segment_000000.ts"), "x").unwrap();
+            dir
+        };
+        let mut dirs = HashMap::new();
+        for status in [
+            RecordingStatus::Completed,
+            RecordingStatus::InProgress,
+            RecordingStatus::Error,
+        ] {
+            let timer = RecordingTimer {
+                status,
+                ..Default::default()
+            };
+            timer
+                .save(&ctx.db)
+                .await
+                .unwrap();
+            dirs.insert(status.to_string(), segments(timer.id));
+        }
+        // Of a server with another database.
+        let unknown = segments(Uuid::new_v4());
+
+        remove_leftover_segments(ctx)
+            .await
+            .unwrap();
+
+        assert!(!dirs["completed"].exists());
+        assert!(dirs["in_progress"].exists());
+        assert!(dirs["error"].exists());
+        assert!(unknown.exists());
     }
 
     /// An add-on's channel has no stream of its own, only those fetched for it.
