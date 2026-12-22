@@ -213,6 +213,7 @@ impl Into<MediaType> for db::MediaKind {
             db::MediaKind::Subtitle => MediaType::Video,
             db::MediaKind::Intro => MediaType::Video,
             db::MediaKind::Trailer => MediaType::Trailer,
+            db::MediaKind::Recording => MediaType::Video,
         }
     }
 }
@@ -246,6 +247,7 @@ pub fn db_user_to_dto(data_dir: &std::path::Path, user: db::User) -> UserDto {
     policy.is_administrator = user.is_admin;
     if user.is_admin {
         policy.enable_collection_management = true;
+        policy.enable_live_tv_management = true;
     }
     // SyncPlay requires group lifecycle, playback commands, and websocket
     // coordination. Do not advertise it while those server APIs are absent.
@@ -586,7 +588,8 @@ fn db_media_to_item_inner(
             | db::MediaKind::TvChannel
             | db::MediaKind::TvProgram
             | db::MediaKind::Intro
-            | db::MediaKind::Trailer => MediaType::Video,
+            | db::MediaKind::Trailer
+            | db::MediaKind::Recording => MediaType::Video,
             db::MediaKind::Track => MediaType::Audio,
             db::MediaKind::Playlist => match media.collection_media_kind {
                 Some(db::CollectionMediaKind::Music) => MediaType::Audio,
@@ -1282,13 +1285,14 @@ fn db_media_to_item_inner(
     // several dlients require at least one stream. `Stream` is here because
     // Android TV refetches an item by MediaSource id when a version is picked
     // and reads `MediaSources` off that response without a PlaybackInfo call.
-    // A trailer plays its own URL, like a stream.
+    // A trailer plays its own URL, like a stream, and a recording its file.
     if !hide_sources
         && (media.kind == db::MediaKind::Movie
             || media.kind == db::MediaKind::Episode
             || media.kind == db::MediaKind::Track
             || media.kind == db::MediaKind::Stream
-            || media.kind == db::MediaKind::Trailer)
+            || media.kind == db::MediaKind::Trailer
+            || media.kind == db::MediaKind::Recording)
     {
         item.can_download = Some(true);
         if media.kind != db::MediaKind::Track {
@@ -1312,6 +1316,12 @@ fn db_media_to_item_inner(
                     }
                     Some(infos)
                 }
+                // A recording is its own only version, loaded or not.
+                None if media.kind == db::MediaKind::Recording => Some(vec![
+                    media
+                        .clone()
+                        .into(),
+                ]),
                 None => Some(stub_sources(&media)),
             };
             item.path = item
@@ -1329,6 +1339,13 @@ fn db_media_to_item_inner(
                 .and_then(|s| s.first())
                 .and_then(|s| s.bitrate);
         }
+    }
+
+    // As in Jellyfin: a recorded film is a movie, anything else a video.
+    if media.kind == db::MediaKind::Recording
+        && media.program_kind == Some(db::ProgramKind::Movie)
+    {
+        item.type_ = MediaType::Movie;
     }
 
     if media.kind == db::MediaKind::TvProgram {

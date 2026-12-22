@@ -91,6 +91,16 @@ impl User {
             .is_some_and(|p| p.is_disabled)
     }
 
+    /// Whether this user may schedule, cancel and delete recordings
+    /// (`Policy.EnableLiveTvManagement`). Admins always may.
+    pub fn can_manage_live_tv(&self) -> bool {
+        self.is_admin
+            || self
+                .policy
+                .as_ref()
+                .is_some_and(|p| p.enable_live_tv_management)
+    }
+
     pub async fn save(&mut self, db: &SqlitePool) -> Result<()> {
         sqlx::query(
             r#"

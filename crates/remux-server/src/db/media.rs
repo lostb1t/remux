@@ -296,6 +296,9 @@ pub enum MediaKind {
     /// A trailer that plays from a direct URL, a child of the movie, series or
     /// episode it belongs to. Not a version of its parent (that is `Stream`).
     Trailer,
+    /// A finished live TV recording, which plays its own file. Its id is that
+    /// of its [`super::RecordingTimer`].
+    Recording,
 }
 
 impl MediaKind {
@@ -334,6 +337,7 @@ impl MediaKind {
                 | Self::Track
                 | Self::TvChannel
                 | Self::TvProgram
+                | Self::Recording
         )
     }
 }
@@ -451,7 +455,7 @@ impl Into<sdks::remux::MediaKind> for MediaKind {
             MediaKind::StreamGroup => sdks::remux::MediaKind::Stream,
             MediaKind::Subtitle => sdks::remux::MediaKind::Stream,
             MediaKind::Intro => sdks::remux::MediaKind::Stream,
-            MediaKind::Trailer => sdks::remux::MediaKind::Stream,
+            MediaKind::Trailer | MediaKind::Recording => sdks::remux::MediaKind::Stream,
         }
     }
 }
@@ -4669,6 +4673,13 @@ impl Media {
             (kind.is_playable_leaf() || kind.is_folder())
                 && !kinds_are_container_only(std::slice::from_ref(kind))
         };
+        // A recording is as visible as the channel it is of.
+        let recordings: Vec<Uuid> = items
+            .iter()
+            .filter(|m| m.kind == MediaKind::Recording)
+            .map(|m| m.id)
+            .collect();
+        let channels = super::RecordingTimer::channels(db, &recordings).await?;
         // (item id, id of the title whose rating decides for it)
         let titles: Vec<(Uuid, Uuid)> = items
             .iter()
@@ -4676,6 +4687,12 @@ impl Media {
                 MediaKind::Stream => m
                     .parent_id
                     .map(|title| (m.id, title)),
+                MediaKind::Recording => Some((
+                    m.id,
+                    channels
+                        .get(&m.id)
+                        .map_or(m.id, |(channel_id, _)| *channel_id),
+                )),
                 _ if is_title(&m.kind) => Some((m.id, m.id)),
                 _ => None,
             })
@@ -5608,6 +5625,7 @@ impl Media {
             // Like Jellyfin's extras, a trailer is nobody's child and no
             // library item: it is only listed as its owner's local trailer.
             // Asked for by id it is found, so a client can open and play it.
+            // A recording is listed under Live TV only.
             if filter
                 .kind
                 .as_ref()
@@ -5616,7 +5634,7 @@ impl Media {
                     .id
                     .is_none()
             {
-                qb.push(" AND kind != 'trailer'");
+                qb.push(" AND kind NOT IN ('trailer', 'recording')");
             }
             if let Some(kinds) = &filter.collection_media_kinds {
                 if kinds.is_empty() {
