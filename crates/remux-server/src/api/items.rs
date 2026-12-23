@@ -144,20 +144,12 @@ impl ItemsQueryResultBuilder {
         }
     }
 
-    /// Shuffles the first `first` items and keeps `limit` of them all. The
-    /// order is the same all `day`, so a row doesn't change while it is used.
-    fn shuffled(
-        mut self,
-        collection: Uuid,
-        first: usize,
-        day: chrono::NaiveDate,
-        limit: usize,
-    ) -> Self {
+    /// Shuffles the first `first` items and keeps `limit` of them all.
+    fn shuffled(mut self, first: usize, limit: usize) -> Self {
+        use rand::seq::SliceRandom;
         if let ItemsSource::Raw(ref mut media) = self.items {
             let first = first.min(media.len());
-            let seed = format!("{collection}:{day}");
-            media[..first]
-                .sort_by_cached_key(|item| Uuid::new_v5(&item.id, seed.as_bytes()));
+            media[..first].shuffle(&mut rand::thread_rng());
             media.truncate(limit);
         }
         self
@@ -1786,8 +1778,7 @@ pub async fn items_flat(
             shuffle = parent
                 .collection_latest_shuffle
                 .and_then(|n| usize::try_from(n).ok())
-                .filter(|n| *n > 1)
-                .map(|n| (parent.id, n));
+                .filter(|n| *n > 1);
             if explicit_played.is_none()
                 && parent.collection_latest_auto_unplayed == Some(true)
             {
@@ -1853,7 +1844,7 @@ pub async fn items_flat(
     let limit = q
         .limit
         .unwrap_or(20);
-    if let Some((_, first)) = shuffle {
+    if let Some(first) = shuffle {
         q.limit = Some(limit.max(first as u32));
     }
     let mut items = Box::pin(query_items(
@@ -1865,13 +1856,8 @@ pub async fn items_flat(
         true,
     ))
     .await?;
-    if let Some((collection, first)) = shuffle {
-        items = items.shuffled(
-            collection,
-            first,
-            chrono::Local::now().date_naive(),
-            limit as usize,
-        );
+    if let Some(first) = shuffle {
+        items = items.shuffled(first, limit as usize);
     }
     let items = items
         .with_permissions()
@@ -9833,7 +9819,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn latest_shuffles_the_first_items_of_a_collection_each_day() {
+    async fn latest_shuffles_the_first_items_of_a_collection() {
         let (server, guard, token) = authenticated_server().await;
         let db = &guard
             .0
@@ -9931,18 +9917,21 @@ mod tests {
         assert_eq!(names("/items/latest", 4).await, best(0..4), "off");
 
         set_shuffle(8).await;
-        // Four of the best eight, the same ones when the row is loaded again.
-        let row = names("/items/latest", 4).await;
-        assert_eq!(row.len(), 4);
-        assert!(
-            row.iter()
-                .all(|name| best(0..8).contains(name)),
-            "{row:?}"
-        );
-        assert_eq!(names("/items/latest", 4).await, row);
+        // Four of the best eight, different ones when the row is loaded again.
+        let mut rows = std::collections::HashSet::new();
+        for _ in 0..10 {
+            let row = names("/items/latest", 4).await;
+            assert_eq!(row.len(), 4);
+            assert!(
+                row.iter()
+                    .all(|name| best(0..8).contains(name)),
+                "{row:?}"
+            );
+            rows.insert(row);
+        }
+        assert!(rows.len() > 1, "{rows:?}");
         // A longer row goes on with the others in their own order.
         let long = names("/items/latest", 12).await;
-        assert_eq!(long[..4], row);
         assert_eq!(sorted(long[..8].to_vec()), best(0..8));
         assert_eq!(long[8..], best(8..12));
         // The collection itself keeps its order.
@@ -9950,43 +9939,6 @@ mod tests {
 
         set_shuffle(0).await;
         assert_eq!(names("/items/latest", 4).await, best(0..4), "off again");
-    }
-
-    #[test]
-    fn shuffled_items_differ_by_day() {
-        use super::{ItemsQueryResultBuilder, ItemsSource};
-        use crate::db::auth;
-
-        let media: Vec<db::Media> = (0..30)
-            .map(|_| db::Media {
-                id: Uuid::new_v4(),
-                ..Default::default()
-            })
-            .collect();
-        let collection = Uuid::new_v4();
-        let on = |day: u32| {
-            let items = ItemsQueryResultBuilder::with_items(
-                &db::User::default(),
-                &auth::Device::default(),
-                media.clone(),
-                30,
-            )
-            .shuffled(
-                collection,
-                30,
-                chrono::NaiveDate::from_ymd_opt(2026, 1, day).unwrap(),
-                30,
-            );
-            let ItemsSource::Raw(items) = items.items else {
-                unreachable!()
-            };
-            items
-                .iter()
-                .map(|item| item.id)
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(on(1), on(1));
-        assert_ne!(on(1), on(2));
     }
 
     // Regression: resolve_item's fast path handles Uuid aliases (store has alias→canonical Uuid).

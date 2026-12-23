@@ -2090,7 +2090,7 @@ pub struct Media {
     pub collection_latest_auto_unplayed: Option<bool>,
     pub collection_latest_sort_digital: Option<bool>,
     /// How many of the first items of the collection's Latest row are
-    /// shuffled each day. `None` or 0: none.
+    /// shuffled on every load. `None` or 0: none.
     pub collection_latest_shuffle: Option<i64>,
     // CollectionMediaKind
     pub collection_media_kind: Option<CollectionMediaKind>,

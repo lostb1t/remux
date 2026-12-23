@@ -1610,7 +1610,7 @@ pub fn CollectionForm(
 
                 ToggleRow {
                     label: "Latest: Shuffle",
-                    description: "Mixes up the first items of Latest, in a new order each day. The collection itself keeps its order.",
+                    description: "Mixes up the first items of Latest every time it loads. Clients usually show Latest as a home row. The collection itself keeps its order.",
                     checked: *latest_shuffle.read(),
                     on_change: move |v| latest_shuffle.set(v),
                 }

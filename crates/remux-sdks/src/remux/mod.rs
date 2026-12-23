@@ -1656,7 +1656,7 @@ pub struct PatchItemPayload {
     pub sort_order: Option<i64>,
     pub latest_auto_unplayed: Option<bool>,
     pub latest_sort_digital: Option<bool>,
-    /// How many of the first items of Latest are shuffled each day; 0 is off.
+    /// How many of the first items of Latest are shuffled on every load; 0 is off.
     pub latest_shuffle: Option<i64>,
     pub collection_default_sort: Option<Vec<ItemSortBy>>,
     pub collection_default_sort_order: Option<Vec<SortOrder>>,
@@ -5469,7 +5469,7 @@ pub struct RemuxInfo {
     pub digital_release_date: Option<DateTime<Utc>>,
     pub latest_auto_unplayed: Option<bool>,
     pub latest_sort_digital: Option<bool>,
-    /// How many of the first items of Latest are shuffled each day; 0 is off.
+    /// How many of the first items of Latest are shuffled on every load; 0 is off.
     pub latest_shuffle: Option<i64>,
     pub collection_default_sort: Option<Vec<ItemSortBy>>,
     pub collection_default_sort_order: Option<Vec<SortOrder>>,
