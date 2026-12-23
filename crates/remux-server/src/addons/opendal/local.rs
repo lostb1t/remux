@@ -470,7 +470,16 @@ impl MetaAddon for OpendalAddon {
         Ok(self
             .local_meta_of(ctx, media)
             .await?
-            .map(|meta| meta.patch_for(media)))
+            .map(|meta| {
+                let mut patch = meta.patch_for(media);
+                // A refresh clears what the patch leaves out, so it carries
+                // the date the item became available.
+                patch.digital_released_at = patch
+                    .released_at
+                    .or(media.digital_released_at)
+                    .or_else(|| Some(Utc::now().naive_utc()));
+                patch
+            }))
     }
 }
 
@@ -2011,6 +2020,54 @@ mod tests {
                 (2, "Season 2".to_string())
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn a_refresh_keeps_an_undated_movie_available() {
+        let dir = tempfile::tempdir().unwrap();
+        write_files(
+            dir.path(),
+            &[
+                ("Home Videos/Birthday Party.mkv", b"fake"),
+                (
+                    "Home Videos/Birthday Party.nfo",
+                    b"<movie><title>Ella's Birthday</title><plot>Cake.</plot></movie>",
+                ),
+            ],
+        );
+        let lib =
+            Library::new(&tmdb_finding_nothing(), dir.path(), "movie", true).await;
+        serve_local_meta(&lib).await;
+        let mut movie = lib
+            .catalog()
+            .await
+            .remove(0);
+        let listed = movie.digital_released_at;
+        assert!(listed.is_some());
+        movie
+            .save(
+                &lib.ctx
+                    .db,
+            )
+            .await
+            .unwrap();
+        lib.ctx
+            .addons
+            .process_meta_batch(vec![movie.clone()], &lib.ctx, true, None)
+            .await
+            .unwrap();
+
+        let stored: (Option<chrono::NaiveDateTime>, Option<String>) = sqlx::query_as(
+            "SELECT digital_released_at, description FROM media WHERE id = ?",
+        )
+        .bind(movie.id)
+        .fetch_one(
+            &lib.ctx
+                .db,
+        )
+        .await
+        .unwrap();
+        assert_eq!(stored, (listed, Some("Cake.".to_string())));
     }
 
     #[tokio::test]
