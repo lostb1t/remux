@@ -3233,6 +3233,23 @@ impl Media {
         Ok(())
     }
 
+    pub async fn save_stream_video_hash(
+        db: &sqlx::SqlitePool,
+        id: &Uuid,
+        video_hash: &str,
+    ) -> Result<()> {
+        sqlx::query(
+            "UPDATE media \
+             SET stream_info = json_set(stream_info, '$.video_hash', ?1) \
+             WHERE id = ?2 AND stream_info IS NOT NULL AND json_valid(stream_info)",
+        )
+        .bind(video_hash)
+        .bind(id)
+        .execute(db)
+        .await?;
+        Ok(())
+    }
+
     pub async fn insert(db: &sqlx::SqlitePool, items: &[Self]) -> Result<()> {
         if items.is_empty() {
             return Ok(());
@@ -9539,6 +9556,10 @@ impl From<sdks::stremio::Stream> for Media {
                 .clone(),
             seeders: source.seeders,
             size: source.size,
+            video_hash: source
+                .video_hash
+                .clone()
+                .filter(|h| !h.is_empty()),
             duration: source.duration,
             subtitles: source
                 .subtitles
@@ -25059,6 +25080,83 @@ mod api_parity_media_tests {
             titles,
             vec!["Directed Film"],
             "PersonTypes=Director should exclude titles where the person only has Actor role"
+        );
+    }
+
+    #[tokio::test]
+    async fn save_stream_video_hash_patches_only_video_hash_via_json_set() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+
+        let mut source = crate::integration_test::insert_test_source(ctx).await;
+        source.stream_info = Some(crate::stream::StreamInfo {
+            descriptor: crate::stream::StreamDescriptor::Local(
+                std::path::PathBuf::from("/tmp/movie.mkv"),
+            ),
+            filename: Some("old.mkv".into()),
+            size: Some(131_072),
+            ..Default::default()
+        });
+        source
+            .save(&ctx.db)
+            .await
+            .unwrap();
+
+        // Simulate a concurrent stream_info update in DB before patching video_hash.
+        let mut newer = source.clone();
+        newer
+            .stream_info
+            .as_mut()
+            .unwrap()
+            .filename = Some("new.mkv".into());
+        newer
+            .save(&ctx.db)
+            .await
+            .unwrap();
+
+        Media::save_stream_video_hash(&ctx.db, &source.id, "0000000000020003")
+            .await
+            .unwrap();
+
+        let loaded = Media::get_by_id(&ctx.db, &source.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let info = loaded
+            .stream_info
+            .as_ref()
+            .unwrap();
+        assert_eq!(
+            info.video_hash
+                .as_deref(),
+            Some("0000000000020003")
+        );
+        assert_eq!(
+            info.filename
+                .as_deref(),
+            Some("new.mkv")
+        );
+
+        // No-op when stream_info is NULL.
+        let mut no_info = crate::integration_test::insert_test_source(ctx).await;
+        no_info.stream_info = None;
+        no_info
+            .save(&ctx.db)
+            .await
+            .unwrap();
+        Media::save_stream_video_hash(&ctx.db, &no_info.id, "0000000000020003")
+            .await
+            .unwrap();
+        let loaded_no_info = Media::get_by_id(&ctx.db, &no_info.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            loaded_no_info
+                .stream_info
+                .is_none()
         );
     }
 }
