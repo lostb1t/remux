@@ -1744,7 +1744,8 @@ async fn warm_release(
     tokio::time::sleep_until(hold_until).await;
 }
 
-/// The release PlaybackInfo would probe first for this device, probed.
+/// The release PlaybackInfo would probe first for this device, probed. `None`
+/// when that is not a torrent, or the item has no streams (yet).
 async fn warm_source(
     ctx: &crate::AppContext,
     user: &db::User,
@@ -1806,16 +1807,13 @@ async fn warm_source(
         .await?;
     // Only a torrent is warmed: resolving an uncached debrid release can add it
     // to the debrid account for an episode that may not be played.
-    if !service
-        .candidate()
-        .stream_info
-        .as_ref()
-        .is_some_and(|si| si.is_p2p())
-    {
-        return Ok(None);
-    }
     service
-        .probe_first(ranking, prefs)
+        .probe_first_if(ranking, prefs, |release| {
+            release
+                .stream_info
+                .as_ref()
+                .is_some_and(|si| si.is_p2p())
+        })
         .await
 }
 
@@ -2991,6 +2989,106 @@ mod tests {
         );
         assert_eq!(next(2, 1).await, None);
         assert_eq!(next(0, 1).await, None);
+    }
+
+    async fn warmed(
+        ctx: &crate::AppContext,
+        token: &str,
+        episode: &crate::db::Media,
+    ) -> Option<uuid::Uuid> {
+        use crate::db;
+
+        let user = db::User::get_by_username(&ctx.db, "test")
+            .await
+            .unwrap()
+            .unwrap();
+        let device = db::auth::Device::get_by_access_token(&ctx.db, token)
+            .await
+            .unwrap()
+            .unwrap();
+        super::warm_source(ctx, &user, &device, episode.id)
+            .await
+            .unwrap()
+            .map(|source| source.id)
+    }
+
+    /// An episode that hasn't aired yet has no streams.
+    #[tokio::test]
+    async fn an_episode_without_streams_is_not_warmed() {
+        let (_server, guard, token) = authenticated_server().await;
+        let ctx = &guard.0;
+        let episode = crate::integration_test::seed_episode(ctx).await;
+
+        assert_eq!(warmed(ctx, &token, &episode).await, None);
+    }
+
+    /// The torrent check looks at the release that gets probed, which is the
+    /// best ranked one even when its last probe failed and the loaded list
+    /// starts with another.
+    #[tokio::test]
+    async fn only_a_torrent_that_would_be_probed_is_warmed() {
+        use crate::{integration_test::seed_episode, stream::StreamDescriptor};
+
+        let (_server, guard, token) = authenticated_server().await;
+        let ctx = &guard.0;
+        let episode = seed_episode(ctx).await;
+        let mut torrent = insert_test_source(ctx).await;
+        torrent
+            .stream_info
+            .as_mut()
+            .unwrap()
+            .descriptor = StreamDescriptor::Torrent {
+            info_hash: "abc123".into(),
+            file_hint: None,
+            file_idx: None,
+            trackers: vec![],
+        };
+        let mut debrid = insert_test_source(ctx).await;
+        let info = debrid
+            .stream_info
+            .as_mut()
+            .unwrap();
+        info.descriptor = StreamDescriptor::http("http://127.0.0.1:1/x.mkv");
+        info.service_cached = Some(false);
+        // New rows: saving an existing one keeps its parent.
+        for source in [&mut torrent, &mut debrid] {
+            source.id = uuid::Uuid::new_v4();
+            source.parent_id = Some(episode.id);
+        }
+
+        for (torrent_height, debrid_height, expected) in
+            [(480, 1080, None), (1080, 480, Some(torrent.id))]
+        {
+            for (source, height) in
+                [(&mut torrent, torrent_height), (&mut debrid, debrid_height)]
+            {
+                let video = &mut source
+                    .probe_data
+                    .as_mut()
+                    .unwrap()
+                    .media_streams[0];
+                video.height = Some(height);
+                video.width = Some(height * 16 / 9);
+                source
+                    .save(&ctx.db)
+                    .await
+                    .unwrap();
+            }
+            // The best ranked release failed, so the loaded list starts with
+            // the other one.
+            let (best, second) = if expected.is_some() {
+                (&torrent, &debrid)
+            } else {
+                (&debrid, &torrent)
+            };
+            let failed = |id: uuid::Uuid| format!("probe_failed:{id}");
+            ctx.store
+                .delete(failed(second.id));
+            ctx.store
+                .save(failed(best.id), (), std::time::Duration::from_secs(60));
+
+            assert_eq!(warmed(ctx, &token, &episode).await, expected);
+        }
     }
 
     /// The binge group one episode was served from is what the series' other
