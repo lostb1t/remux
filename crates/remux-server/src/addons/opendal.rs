@@ -1597,27 +1597,6 @@ async fn scan_addon(
                 "clips",
                 "specials",
             ];
-            const SKIP_STEMS: &[&str] = &["trailer", "sample", "theme"];
-            const SKIP_SUFFIXES: &[&str] = &[
-                "-trailer",
-                ".trailer",
-                "_trailer",
-                "- trailer",
-                "-sample",
-                ".sample",
-                "_sample",
-                "- sample",
-                "-scene",
-                "-clip",
-                "-interview",
-                "-behindthescenes",
-                "-deleted",
-                "-deletedscene",
-                "-featurette",
-                "-short",
-                "-extra",
-                "-other",
-            ];
             let dir_part = entry_rel
                 .trim_end_matches('/')
                 .rsplit_once('/')
@@ -1640,18 +1619,7 @@ async fn scan_addon(
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or("");
-            if SKIP_STEMS
-                .iter()
-                .any(|s| stem.eq_ignore_ascii_case(s))
-                || SKIP_SUFFIXES
-                    .iter()
-                    .any(|s| {
-                        stem.len() >= s.len()
-                            && stem
-                                .get(stem.len() - s.len()..)
-                                .is_some_and(|tail| tail.eq_ignore_ascii_case(s))
-                    })
-            {
+            if is_extra_stem(stem) {
                 debug!(path, "opendal: skipping extra file by filename");
                 continue;
             }
@@ -1797,7 +1765,7 @@ async fn scan_addon(
                             .await?
                             .filter(|_| !off_provider);
                     let imdb_id = if let Some(id) = existing_imdb {
-                        Some(id)
+                        Ok(Some(id))
                     } else if !jellyfin_ids.is_empty() {
                         if let Some(client) = tmdb {
                             resolve_path_ids(
@@ -1808,24 +1776,28 @@ async fn scan_addon(
                             )
                             .await
                         } else {
-                            jellyfin_ids
+                            Ok(jellyfin_ids
                                 .imdb
                                 .clone()
-                                .map(Into::into)
+                                .map(Into::into))
                         }
                     } else {
                         if let Some(client) = tmdb {
-                            MediaResolveService::resolve_imdb_from_search(
+                            MediaResolveService::try_resolve_imdb_from_search(
                                 client,
                                 &clean_title,
                                 None,
                                 true,
                             )
                             .await
-                            .map(Into::into)
+                            .map(|id| id.map(Into::into))
                         } else {
-                            None
+                            Ok(None)
                         }
+                    };
+                    let Some(imdb_id) = matched_or_skip(imdb_id, &local_file, &path)
+                    else {
+                        continue;
                     };
 
                     if imdb_id.is_none() && local_file.is_none() {
@@ -1851,7 +1823,7 @@ async fn scan_addon(
                             .await?
                             .filter(|_| !off_provider);
                     let imdb_id = if let Some(id) = existing_imdb {
-                        Some(id)
+                        Ok(Some(id))
                     } else if !jellyfin_ids.is_empty() {
                         if let Some(client) = tmdb {
                             resolve_path_ids(
@@ -1862,24 +1834,28 @@ async fn scan_addon(
                             )
                             .await
                         } else {
-                            jellyfin_ids
+                            Ok(jellyfin_ids
                                 .imdb
                                 .clone()
-                                .map(Into::into)
+                                .map(Into::into))
                         }
                     } else {
                         if let Some(client) = tmdb {
-                            MediaResolveService::resolve_imdb_from_search(
+                            MediaResolveService::try_resolve_imdb_from_search(
                                 client,
                                 &clean_title,
                                 year,
                                 false,
                             )
                             .await
-                            .map(Into::into)
+                            .map(|id| id.map(Into::into))
                         } else {
-                            None
+                            Ok(None)
                         }
+                    };
+                    let Some(imdb_id) = matched_or_skip(imdb_id, &local_file, &path)
+                    else {
+                        continue;
                     };
 
                     if imdb_id.is_none() && local_file.is_none() {
@@ -2129,6 +2105,8 @@ async fn scan_addon(
                                 client,
                             )
                             .await
+                            .ok()
+                            .flatten()
                         } else {
                             jellyfin_ids
                                 .imdb
@@ -2172,6 +2150,8 @@ async fn scan_addon(
                                 client,
                             )
                             .await
+                            .ok()
+                            .flatten()
                         } else {
                             jellyfin_ids
                                 .imdb
@@ -2790,32 +2770,87 @@ struct PathIdMemo(
     std::collections::HashMap<(bool, Option<i64>, Option<i64>), Option<String>>,
 );
 
+/// A file stem Jellyfin's extra rules name a trailer, sample or other extra.
+fn is_extra_stem(stem: &str) -> bool {
+    const SKIP_STEMS: &[&str] = &["trailer", "sample", "theme"];
+    const SKIP_SUFFIXES: &[&str] = &[
+        "-trailer",
+        ".trailer",
+        "_trailer",
+        "- trailer",
+        "-sample",
+        ".sample",
+        "_sample",
+        "- sample",
+        "-scene",
+        "-clip",
+        "-interview",
+        "-behindthescenes",
+        "-deleted",
+        "-deletedscene",
+        "-featurette",
+        "-short",
+        "-extra",
+        "-other",
+    ];
+    SKIP_STEMS
+        .iter()
+        .any(|s| stem.eq_ignore_ascii_case(s))
+        || SKIP_SUFFIXES
+            .iter()
+            .any(|s| {
+                stem.len() >= s.len()
+                    && stem
+                        .get(stem.len() - s.len()..)
+                        .is_some_and(|tail| tail.eq_ignore_ascii_case(s))
+            })
+}
+
+/// The IMDb id a video's lookup found, or `None` when the file is to be left
+/// as the last scan stored it: a TMDB request failed, and an unmatched file
+/// must not be listed under a local identity for that.
+fn matched_or_skip(
+    found: Result<Option<String>>,
+    local_file: &Option<local::LocalFile>,
+    path: &str,
+) -> Option<Option<String>> {
+    match found {
+        Ok(found) => Some(found),
+        Err(e) if local_file.is_some() => {
+            warn!(path, error = %e, "opendal: TMDB lookup failed, leaving the file to the next scan");
+            None
+        }
+        Err(_) => Some(None),
+    }
+}
+
+/// `Err` when a TMDB request failed; only answers are remembered.
 async fn resolve_path_ids(
     memo: &mut PathIdMemo,
     ids: &db::ExternalIds,
     is_tv: bool,
     client: &sdks::RestClient<sdks::BearerAuth>,
-) -> Option<String> {
+) -> Result<Option<String>> {
     if let Some(imdb) = &ids.imdb {
-        return Some(
+        return Ok(Some(
             imdb.clone()
                 .into(),
-        );
+        ));
     }
     let key = (is_tv, ids.tmdb, ids.tvdb);
     if let Some(known) = memo
         .0
         .get(&key)
     {
-        return known.clone();
+        return Ok(known.clone());
     }
     let resolved: Option<String> =
-        MediaResolveService::resolve_imdb_from_ids(ids, is_tv, client)
-            .await
+        MediaResolveService::try_resolve_imdb_from_ids(ids, is_tv, client)
+            .await?
             .map(Into::into);
     memo.0
         .insert(key, resolved.clone());
-    resolved
+    Ok(resolved)
 }
 
 async fn fetch_existing_imdb(

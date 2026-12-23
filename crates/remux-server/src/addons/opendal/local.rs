@@ -12,7 +12,7 @@ use sqlx::types::Json;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
-use super::{OpendalAddon, OpendalKind, stem_without_ext};
+use super::{OpendalAddon, OpendalKind, is_extra_stem, stem_without_ext};
 use crate::{
     AppContext,
     addons::{AddonOption, AddonOptionType, MetaAddon},
@@ -149,6 +149,29 @@ fn folder_title(folder: &str) -> String {
         .filter(|t| !t.is_empty())
         .unwrap_or(folder)
         .to_string()
+}
+
+/// Whether the video `stem` names a version of the film of the folder
+/// `folder`, by Jellyfin's rule: the folder name, then nothing, or `-`, `_`,
+/// `.` or a `[label]`.
+fn is_version_of(folder: &str, stem: &str) -> bool {
+    if folder
+        .chars()
+        .count()
+        < 2
+    {
+        return false;
+    }
+    let Some(rest) = stem
+        .get(..folder.len())
+        .filter(|prefix| prefix.eq_ignore_ascii_case(folder))
+        .map(|_| stem[folder.len()..].trim_start())
+    else {
+        return false;
+    };
+    rest.is_empty()
+        || rest.starts_with(['-', '_', '.'])
+        || (rest.starts_with('[') && rest.contains(']'))
 }
 
 fn parent_of(path: &str) -> &str {
@@ -551,6 +574,8 @@ pub(super) struct LocalFile {
     episode: Option<i64>,
     series_dir: Option<String>,
     season_dir: Option<String>,
+    /// The movie folder whose videos are all versions of one film.
+    versions_dir: Option<String>,
     meta: LocalMeta,
 }
 
@@ -594,6 +619,8 @@ pub(super) struct LocalScan {
     previous_art: HashMap<String, String>,
     /// File names of each folder by their lowercased form.
     listings: HashMap<String, Arc<HashMap<String, String>>>,
+    /// Whether each movie folder holds versions of one film.
+    versions: HashMap<String, bool>,
     nfo: HashMap<String, Arc<Vec<Nfo>>>,
     /// Copies made this scan, by the image's path.
     art: HashMap<String, Option<LocalImage>>,
@@ -648,6 +675,7 @@ impl LocalScan {
             ),
             previous_art,
             listings: Default::default(),
+            versions: Default::default(),
             nfo: Default::default(),
             art: Default::default(),
         }))
@@ -655,7 +683,45 @@ impl LocalScan {
 
     /// The real path of the file `name` in `dir`, matched case-insensitively.
     async fn find(&mut self, dir: &str, name: &str) -> Option<String> {
-        let listing = match self
+        self.listing(dir)
+            .await
+            .get(&name.to_lowercase())
+            .map(|real| join(dir, real))
+    }
+
+    /// Whether every video in the movie folder `dir`, extras aside, is a
+    /// version of the one film the folder is named after.
+    async fn is_versions_dir(&mut self, dir: &str) -> bool {
+        if let Some(known) = self
+            .versions
+            .get(dir)
+        {
+            return *known;
+        }
+        let folder = dir
+            .rsplit('/')
+            .next()
+            .unwrap_or(dir);
+        let versions = self
+            .listing(dir)
+            .await
+            .values()
+            .filter_map(|name| name.rsplit_once('.'))
+            .filter(|(stem, ext)| {
+                let ext = ext.to_ascii_lowercase();
+                (ext == "strm"
+                    || remux_sdks::remux::VideoContainer::parse_known(&ext).is_some())
+                    && !is_extra_stem(stem)
+            })
+            .all(|(stem, _)| is_version_of(folder, stem));
+        self.versions
+            .insert(dir.to_string(), versions);
+        versions
+    }
+
+    /// The file names of `dir` by their lowercased form.
+    async fn listing(&mut self, dir: &str) -> Arc<HashMap<String, String>> {
+        match self
             .listings
             .get(dir)
         {
@@ -680,10 +746,7 @@ impl LocalScan {
                     .insert(dir.to_string(), listing.clone());
                 listing
             }
-        };
-        listing
-            .get(&name.to_lowercase())
-            .map(|real| join(dir, real))
+        }
     }
 
     async fn nfo(&mut self, dir: &str, name: &str) -> Option<Arc<Vec<Nfo>>> {
@@ -755,6 +818,13 @@ impl LocalScan {
                         .clone()
                 })
                 .unwrap_or_default();
+            let in_library_root =
+                dir.trim_end_matches('/') == root.trim_end_matches('/');
+            let versions_dir = (!in_library_root
+                && self
+                    .is_versions_dir(&dir)
+                    .await)
+                .then(|| dir.clone());
             return LocalFile {
                 other_kind,
                 off_provider: doc.is_some_and(Nfo::is_off_provider),
@@ -768,6 +838,7 @@ impl LocalScan {
                 episode: None,
                 series_dir: None,
                 season_dir: None,
+                versions_dir,
                 meta,
             };
         }
@@ -867,6 +938,7 @@ impl LocalScan {
             episode: ep.and_then(|e| e.episode),
             series_dir,
             season_dir,
+            versions_dir: None,
             meta: LocalMeta {
                 season_title,
                 series: Some(Box::new(series)),
@@ -899,7 +971,11 @@ impl LocalScan {
         let mut meta = file.meta;
 
         if self.media_kind != OpendalKind::Episode {
-            let key = format!("{}movie:{dir}/{stem}", key_prefix(self.addon_id));
+            // Versions of one film share the identity of their folder.
+            let key = match &file.versions_dir {
+                Some(folder) => format!("{}movie:{folder}", key_prefix(self.addon_id)),
+                None => format!("{}movie:{dir}/{stem}", key_prefix(self.addon_id)),
+            };
             meta.images = self
                 .artwork(
                     ArtLevel::Movie,
@@ -1324,6 +1400,131 @@ mod tests {
             lib.catalog()
                 .await
                 .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_title_search_does_not_list_a_file_as_local() {
+        let dir = tempfile::tempdir().unwrap();
+        write_files(
+            dir.path(),
+            &[("Home Videos/Birthday Party 2026.mkv", b"fake")],
+        );
+        let tmdb = httpmock::MockServer::start();
+        let mut failing = tmdb.mock(|when, then| {
+            when.path_contains("/search/");
+            then.status(503);
+        });
+        let lib = Library::new(&tmdb, dir.path(), "movie", true).await;
+        assert!(
+            lib.rows()
+                .await
+                .is_empty()
+        );
+
+        failing.delete();
+        tmdb.mock(|when, then| {
+            when.path_contains("/search/");
+            then.status(200)
+                .json_body(serde_json::json!({
+                    "page": 1, "results": [], "total_pages": 0, "total_results": 0
+                }));
+        });
+        lib.scan()
+            .await;
+        let rows = lib
+            .rows()
+            .await;
+        assert_eq!(rows.len(), 1);
+        assert!(
+            rows[0]
+                .2
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_title_search_keeps_a_listed_local_file() {
+        let dir = tempfile::tempdir().unwrap();
+        write_files(
+            dir.path(),
+            &[("Home Videos/Birthday Party 2026.mkv", b"fake")],
+        );
+        let tmdb = httpmock::MockServer::start();
+        let lib =
+            Library::new(&tmdb_finding_nothing(), dir.path(), "movie", true).await;
+        let before = lib
+            .rows()
+            .await;
+        assert_eq!(before.len(), 1);
+
+        // A server that is down, in place of the one that answered.
+        let mut ctx = lib
+            .ctx
+            .clone();
+        ctx.config
+            .tmdb_base_url = tmdb.base_url();
+        let failing = tmdb.mock(|when, then| {
+            when.path_contains("/search/");
+            then.status(503);
+        });
+        lib.addon
+            .refresh_index(
+                &ctx,
+                &lib.db_addon,
+                ProgressReporter::new(Arc::new(AtomicU64::new(0))),
+            )
+            .await
+            .unwrap();
+        assert!(failing.hits() > 0);
+        assert_eq!(
+            lib.rows()
+                .await,
+            before
+        );
+    }
+
+    #[tokio::test]
+    async fn versions_of_a_film_in_its_folder_are_one_movie() {
+        let dir = tempfile::tempdir().unwrap();
+        write_files(
+            dir.path(),
+            &[
+                ("Our Wedding (2019)/Our Wedding (2019) - 1080p.mkv", b"fake"),
+                (
+                    "Our Wedding (2019)/Our Wedding (2019) [Director's Cut].mkv",
+                    b"fake",
+                ),
+                ("Our Wedding (2019)/Our Wedding (2019)-trailer.mkv", b"fake"),
+                ("Holidays/Beach.mkv", b"fake"),
+                ("Holidays/Holidays - Mountains.mkv", b"fake"),
+            ],
+        );
+        let lib =
+            Library::new(&tmdb_finding_nothing(), dir.path(), "movie", true).await;
+        let rows = lib
+            .rows()
+            .await;
+        assert_eq!(rows.len(), 4);
+        let key_of = |name: &str| {
+            rows.iter()
+                .find(|r| r.0 == name)
+                .and_then(|r| {
+                    r.2.clone()
+                })
+                .unwrap()
+        };
+        assert_eq!(
+            key_of("Our Wedding (2019) - 1080p.mkv"),
+            key_of("Our Wedding (2019) [Director's Cut].mkv")
+        );
+        // A folder with a video that is not named after it holds separate films.
+        assert_ne!(key_of("Beach.mkv"), key_of("Holidays - Mountains.mkv"));
+        assert_eq!(
+            lib.catalog()
+                .await
+                .len(),
+            3
         );
     }
 
@@ -1900,6 +2101,28 @@ mod tests {
         assert!(enabled(&cfg, OpendalKind::Episode));
         assert!(!enabled(&cfg, OpendalKind::Track));
         assert!(!enabled(&serde_json::json!({}), OpendalKind::Movie));
+    }
+
+    #[test]
+    fn version_names_follow_jellyfin() {
+        for stem in [
+            "Film (2010)",
+            "Film (2010) - 1080p",
+            "film (2010)_extended",
+            "Film (2010).3D",
+            "Film (2010) [Director's Cut]",
+        ] {
+            assert!(is_version_of("Film (2010)", stem), "{stem}");
+        }
+        for stem in [
+            "Film (2010) Extended",
+            "Film (2011)",
+            "Other",
+            "Film (2010) [cut",
+        ] {
+            assert!(!is_version_of("Film (2010)", stem), "{stem}");
+        }
+        assert!(!is_version_of("F", "F - 1080p"));
     }
 
     #[test]

@@ -222,6 +222,9 @@ fn html_entity(name: &str) -> Option<&'static str> {
     })
 }
 
+/// Deepest element kept; anything nested below it is skipped with its text.
+const MAX_DEPTH: usize = 16;
+
 /// The root elements of `text`, and the text outside all of them. Parsing stops
 /// at the first malformed construct, keeping what was read so far.
 fn parse_elements(text: &str) -> (Vec<Element>, String) {
@@ -233,6 +236,8 @@ fn parse_elements(text: &str) -> (Vec<Element>, String) {
     let mut roots: Vec<Element> = Vec::new();
     let mut stack: Vec<Element> = Vec::new();
     let mut outside = String::new();
+    // Open elements below `MAX_DEPTH`, which are not kept.
+    let mut skipped = 0usize;
 
     fn element(e: &quick_xml::events::BytesStart<'_>) -> Element {
         Element {
@@ -270,12 +275,21 @@ fn parse_elements(text: &str) -> (Vec<Element>, String) {
 
     loop {
         let text = match reader.read_event() {
+            Ok(Event::Start(_)) if stack.len() >= MAX_DEPTH => {
+                skipped += 1;
+                continue;
+            }
             Ok(Event::Start(e)) => {
                 stack.push(element(&e));
                 continue;
             }
+            Ok(Event::Empty(_)) if stack.len() >= MAX_DEPTH => continue,
             Ok(Event::Empty(e)) => {
                 close(element(&e), &mut stack, &mut roots);
+                continue;
+            }
+            Ok(Event::End(_)) if skipped > 0 => {
+                skipped -= 1;
                 continue;
             }
             Ok(Event::End(_)) => {
@@ -292,6 +306,9 @@ fn parse_elements(text: &str) -> (Vec<Element>, String) {
             Ok(Event::Eof) | Err(_) => break,
             Ok(_) => continue,
         };
+        if skipped > 0 {
+            continue;
+        }
         match stack.last_mut() {
             Some(el) => el
                 .text
@@ -762,6 +779,32 @@ mod tests {
                 .overview
                 .as_deref(),
             Some("Fish & chips")
+        );
+    }
+
+    #[test]
+    fn skips_elements_nested_too_deep() {
+        let depth = 200_000;
+        let mut xml = String::from("<movie><title>Deep</title>");
+        xml.push_str(&"<a>".repeat(depth));
+        xml.push_str("lost");
+        xml.push_str(&"</a>".repeat(depth));
+        xml.push_str("<plot>After</plot></movie>");
+        let docs = parse(xml.as_bytes());
+        let movie = first_of(&docs, NfoKind::Movie).unwrap();
+        assert_eq!(
+            movie
+                .meta
+                .title
+                .as_deref(),
+            Some("Deep")
+        );
+        assert_eq!(
+            movie
+                .meta
+                .overview
+                .as_deref(),
+            Some("After")
         );
     }
 }
