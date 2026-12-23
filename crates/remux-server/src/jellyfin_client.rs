@@ -26,23 +26,40 @@ pub trait JellyfinClient: Send {
     /// meaning the user has not expressed a preference and the collection's own
     /// sort order should be applied instead.
     fn is_default_sort(&self, q: &GetItemsQuery) -> bool {
-        q.sort_by
+        let sort_by = q
+            .sort_by
             .as_deref()
-            .map(|s| {
-                s.is_empty()
-                    || matches!(
-                        s.first(),
-                        Some(
-                            ItemSortBy::SortName
-                                | ItemSortBy::Name
-                                | ItemSortBy::IsFolder
-                                | ItemSortBy::DateCreated
-                                | ItemSortBy::DateLastContentAdded
-                        )
-                    )
-            })
-            .unwrap_or(true)
+            .unwrap_or_default();
+        match sort_by.first() {
+            None => true,
+            // Apps list by name from A to Z; Z to A is the user's choice.
+            Some(ItemSortBy::SortName | ItemSortBy::Name | ItemSortBy::IsFolder) => {
+                !sorts_names_descending(q, sort_by)
+            }
+            // Newest first is a built-in default too, for example SenPlayer's
+            // DateLastContentAdded,DateCreated,SortName.
+            Some(ItemSortBy::DateCreated | ItemSortBy::DateLastContentAdded) => true,
+            Some(_) => false,
+        }
     }
+}
+
+/// Whether the first name sort in `sort_by` runs from Z to A. A sort without
+/// an order of its own takes the first one.
+fn sorts_names_descending(q: &GetItemsQuery, sort_by: &[ItemSortBy]) -> bool {
+    let orders = q
+        .sort_order
+        .as_deref()
+        .unwrap_or_default();
+    sort_by
+        .iter()
+        .position(|s| matches!(s, ItemSortBy::SortName | ItemSortBy::Name))
+        .and_then(|i| {
+            orders
+                .get(i)
+                .or(orders.first())
+        })
+        .is_some_and(|order| *order == SortOrder::Descending)
 }
 
 pub struct Plezy;
@@ -65,40 +82,7 @@ impl JellyfinClient for Swiftfin {
     }
 }
 
-impl JellyfinClient for SenPlayer {
-    fn is_default_sort(&self, q: &GetItemsQuery) -> bool {
-        // SenPlayer's built-in default: DateLastContentAdded,DateCreated,SortName / Descending.
-        let is_senplayer_default = q
-            .sort_by
-            .as_deref()
-            == Some(&[
-                ItemSortBy::DateLastContentAdded,
-                ItemSortBy::DateCreated,
-                ItemSortBy::SortName,
-            ])
-            && q.sort_order
-                .as_deref()
-                == Some(&[SortOrder::Descending]);
-
-        is_senplayer_default
-            || q.sort_by
-                .as_deref()
-                .map(|s| {
-                    s.is_empty()
-                        || matches!(
-                            s.first(),
-                            Some(
-                                ItemSortBy::SortName
-                                    | ItemSortBy::Name
-                                    | ItemSortBy::IsFolder
-                                    | ItemSortBy::DateCreated
-                                    | ItemSortBy::DateLastContentAdded
-                            )
-                        )
-                })
-                .unwrap_or(true)
-    }
-}
+impl JellyfinClient for SenPlayer {}
 
 impl JellyfinClient for Infuse {
     fn device_profile_subtitles(&self) -> Option<Vec<SubtitleProfile>> {
@@ -232,6 +216,37 @@ mod tests {
         assert!(
             !GenericClient.is_default_sort(&q(Some(vec![ItemSortBy::CommunityRating])))
         );
+    }
+
+    #[test]
+    fn a_descending_name_sort_is_the_users_choice() {
+        use ItemSortBy::{DateCreated, DateLastContentAdded, IsFolder, Name, SortName};
+        use SortOrder::{Ascending, Descending};
+        let q = |sort_by: &[ItemSortBy], sort_order: &[SortOrder]| GetItemsQuery {
+            sort_by: Some(sort_by.to_vec()),
+            sort_order: Some(sort_order.to_vec()),
+            ..Default::default()
+        };
+        for client in [&GenericClient as &dyn JellyfinClient, &SenPlayer, &Infuse] {
+            assert!(!client.is_default_sort(&q(&[SortName], &[Descending])));
+            assert!(!client.is_default_sort(&q(&[Name], &[Descending])));
+            assert!(!client.is_default_sort(&q(&[IsFolder, SortName], &[Descending])));
+            assert!(
+                !client.is_default_sort(&q(
+                    &[IsFolder, SortName],
+                    &[Ascending, Descending]
+                ))
+            );
+
+            assert!(client.is_default_sort(&q(&[SortName], &[Ascending])));
+            assert!(client.is_default_sort(&q(&[SortName], &[])));
+            assert!(client.is_default_sort(&q(&[DateCreated], &[Descending])));
+            // SenPlayer's built-in default.
+            assert!(client.is_default_sort(&q(
+                &[DateLastContentAdded, DateCreated, SortName],
+                &[Descending]
+            )));
+        }
     }
 
     #[test]
