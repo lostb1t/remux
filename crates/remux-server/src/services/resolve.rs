@@ -5,13 +5,16 @@ use axum::{
 };
 use axum_anyhow::ApiError;
 use http::StatusCode;
+use remux_sdks::remux as api;
 use remux_sdks::{BearerAuth, RestClient, deezer as dz};
 use std::time::Duration;
 use tracing::{debug, warn};
 use uuid::Uuid;
 
 use crate::{
-    AppContext, AppState, db,
+    AppContext, AppState,
+    addons::SeasonScope,
+    db,
     ids::{StreamGroupId, UserId},
     keyed_lock::KeyedLock,
     sdks,
@@ -893,12 +896,18 @@ impl MediaResolveService {
     ) -> anyhow::Result<Option<db::Media>> {
         // Mutated below (IMDB/Deezer resolution rewrites ids), so this one needs its
         // own copy rather than the shared handle.
-        let Some(mut media) = ctx
+        let held = ctx
             .store
             .get::<db::Media>(id.to_string())
-            .map(|m| (*m).clone())
-        else {
-            return Ok(None);
+            .map(|m| (*m).clone());
+        let mut media = match held {
+            Some(media) => media,
+            // A catalog placeholder whose hour in memory is up: it is still in
+            // the catalog's list, so it is opened from there.
+            None => match db::catalog_placeholders::find(&ctx.db, id).await? {
+                Some(placeholder) => placeholder,
+                None => return Ok(None),
+            },
         };
         ctx.store
             .delete(id.to_string());
@@ -949,6 +958,120 @@ impl MediaResolveService {
             .process_meta_item(media, ctx.clone(), true, config, semaphore)
             .await;
         Ok(db::Media::get_by_id(&ctx.db, &actual_id).await?)
+    }
+
+    /// Stores what a request for a series needs of the part
+    /// `catalog_series_episodes` left out of it, before the request is answered.
+    /// Anything else is left alone. The rest of the series is stored in the
+    /// background, once. Requests for the same series wait for one another.
+    pub(crate) async fn walk_deferred_children(
+        id: Uuid,
+        wanted: ChildrenWanted,
+        ctx: &AppContext,
+    ) {
+        let config = std::sync::Arc::new(
+            crate::db::Settings::get_config_or_default(&ctx.db).await,
+        );
+        if config.catalog_series_episodes == api::CatalogSeriesEpisodes::All
+            || !db::Media::children_partial(&ctx.db, id).await
+        {
+            return;
+        }
+        let scope = {
+            let _guard = WALK_LOCKS
+                .lock(id)
+                .await;
+            let state = db::Media::season_episode_state(&ctx.db, id).await;
+            let scope = match wanted {
+                ChildrenWanted::First => {
+                    let first = state
+                        .iter()
+                        .map(|&(n, _)| n)
+                        .filter(|&n| n > 0)
+                        .min()
+                        .or_else(|| {
+                            state
+                                .first()
+                                .map(|&(n, _)| n)
+                        });
+                    match first {
+                        None => Some(SeasonScope::First),
+                        Some(n) => state
+                            .iter()
+                            .any(|&(i, stored)| i == n && !stored)
+                            .then_some(SeasonScope::Only(n)),
+                    }
+                }
+                ChildrenWanted::Season(n) => {
+                    if state.is_empty() {
+                        Some(SeasonScope::Only(n))
+                    } else {
+                        state
+                            .iter()
+                            .any(|&(i, stored)| i == n && !stored)
+                            .then_some(SeasonScope::Only(n))
+                    }
+                }
+                ChildrenWanted::All => (state.is_empty()
+                    || state
+                        .iter()
+                        .any(|&(_, stored)| !stored))
+                .then_some(SeasonScope::Missing),
+            };
+            if let Some(scope) = scope {
+                Self::walk_series_seasons(id, scope, &config, ctx).await;
+            }
+            scope
+        };
+        if scope != Some(SeasonScope::Missing) {
+            Self::walk_rest_in_background(id, config, ctx.clone());
+        }
+    }
+
+    async fn walk_series_seasons(
+        id: Uuid,
+        scope: SeasonScope,
+        config: &std::sync::Arc<api::ServerConfiguration>,
+        ctx: &AppContext,
+    ) {
+        let Ok(Some(series)) = db::Media::get_by_id(&ctx.db, &id).await else {
+            return;
+        };
+        let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(
+            (config
+                .meta_concurrency
+                .max(1)) as usize,
+        ));
+        ctx.addons
+            .process_meta_seasons(series, ctx.clone(), config.clone(), semaphore, scope)
+            .await;
+    }
+
+    /// Stores the seasons of `id` that have no episodes yet, off the request.
+    /// One walk per series at a time; a series that is stored in full by then
+    /// is left alone.
+    fn walk_rest_in_background(
+        id: Uuid,
+        config: std::sync::Arc<api::ServerConfiguration>,
+        ctx: AppContext,
+    ) {
+        if !BACKGROUND_WALKS
+            .lock()
+            .expect("background walks lock")
+            .insert(id)
+        {
+            return;
+        }
+        tokio::spawn(async move {
+            if db::Media::children_partial(&ctx.db, id).await {
+                Self::walk_series_seasons(id, SeasonScope::Missing, &config, &ctx)
+                    .await;
+            }
+            BACKGROUND_WALKS
+                .lock()
+                .expect("background walks lock")
+                .remove(&id);
+        });
     }
 
     /// Persists a Track/Album clicked in search results and returns the
@@ -1360,6 +1483,22 @@ impl MediaResolveService {
 }
 
 static PERSIST_LOCKS: KeyedLock<Uuid> = KeyedLock::new();
+static WALK_LOCKS: KeyedLock<Uuid> = KeyedLock::new();
+static BACKGROUND_WALKS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<Uuid>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// What a request for a partially stored series needs stored before it is
+/// answered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChildrenWanted {
+    /// The season list and the first season's episodes.
+    First,
+    /// One season's episodes, by season number.
+    Season(i64),
+    /// Every episode.
+    All,
+}
 
 /// Axum extractor for the `{id}` of a route that acts on an item: its id with a
 /// picked version mapped back to the item that version belongs to.
