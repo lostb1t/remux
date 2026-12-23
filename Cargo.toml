@@ -4,3 +4,9 @@ members = ["crates/remux-dashboard", "crates/remux-server", "crates/remux-macros
 
 [patch.crates-io]
 
+# Most server tests start a server, which runs every migration and hashes a
+# password. Unoptimised, Argon2 and SQLite take most of the test suite's time.
+[profile.dev.package]
+argon2 = { opt-level = 3 }
+blake2 = { opt-level = 3 }
+libsqlite3-sys = { opt-level = 3 }
