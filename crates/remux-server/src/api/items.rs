@@ -13196,6 +13196,14 @@ mod tests {
             .await,
             ["Alpha", "Mike", "Zulu"]
         );
+        assert_eq!(
+            names(
+                "/items",
+                &[("SortBy", "SortName"), ("SortOrder", "Descending")]
+            )
+            .await,
+            ["Zulu", "Mike", "Alpha"]
+        );
         // The recently added row stays newest first.
         assert_eq!(names("/items/latest", &[]).await, ["Mike", "Alpha", "Zulu"]);
 
