@@ -1200,31 +1200,104 @@ fn stem_without_ext(name: &str) -> &str {
 /// file with neither a season nor an episode number (a movie: it could never be
 /// matched to an episode, but its title would still add a series to the
 /// catalog); a movie addon leaves out a file with both (an episode).
-fn is_other_kind(media_kind: OpendalKind, name: &str) -> bool {
-    let stem = std::path::Path::new(name)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or(name);
+fn is_other_kind(media_kind: OpendalKind, parsed: &ParsedPath) -> bool {
     match media_kind {
         OpendalKind::Episode => {
-            let parsed = common::hunch().run(stem);
             parsed
-                .season()
+                .season
                 .is_none()
                 && parsed
-                    .episode()
+                    .episode
                     .is_none()
         }
         OpendalKind::Movie => {
-            let parsed = common::hunch().run(stem);
             parsed
-                .season()
+                .season
                 .is_some()
                 && parsed
-                    .episode()
+                    .episode
                     .is_some()
         }
         OpendalKind::Track | OpendalKind::Subtitle => false,
+    }
+}
+
+/// What a video's or subtitle's path says about it: its file name, and for what
+/// that leaves out (`Show/Season 1/03.mkv`, `Movie (2017)/movie.mkv`) its folders.
+#[derive(Default)]
+struct ParsedPath {
+    title: Option<String>,
+    season: Option<i32>,
+    episode: Option<i32>,
+    year: Option<i32>,
+}
+
+impl ParsedPath {
+    /// `folders` is relative to the scan root, `stem` has no extension.
+    fn new(media_kind: OpendalKind, folders: &str, stem: &str) -> Self {
+        let name = common::hunch().run(stem);
+        let mut parsed = Self {
+            title: name
+                .title()
+                .map(str::to_string),
+            season: name.season(),
+            episode: name.episode(),
+            year: name.year(),
+        };
+        let run_in = |folders: &str| {
+            common::hunch().run(format!("{folders}/{stem}").trim_start_matches('/'))
+        };
+        let path = run_in(folders);
+        let Some(title) = path.title() else {
+            return parsed;
+        };
+
+        if name.title() != Some(title) {
+            // hunch takes the nearest folder with a title. Above a season folder it
+            // knows, that is the show (`Drama/Show/Season 1`). But it can also be a
+            // season folder it doesn't know (`Show/S01`), so when the file's own
+            // folder has a title, the topmost one that has one is the show.
+            let title_in = |folder: &str| {
+                run_in(folder)
+                    .title()
+                    .filter(|t| name.title() != Some(*t))
+                    .map(str::to_string)
+            };
+            let own_folder = folders
+                .rsplit('/')
+                .next()
+                .and_then(title_in);
+            let show = if media_kind == OpendalKind::Episode && own_folder.is_some() {
+                folders
+                    .split('/')
+                    .find_map(title_in)
+            } else {
+                None
+            };
+            parsed.title = show.or_else(|| Some(title.to_string()));
+        }
+        parsed.episode = parsed
+            .episode
+            .or(path.episode());
+        // A season folder alone doesn't make a file an episode.
+        if parsed
+            .episode
+            .is_some()
+        {
+            parsed.season = parsed
+                .season
+                .or(path.season());
+        }
+        // The last year is the one nearest the file, not a collection's.
+        parsed.year = parsed
+            .year
+            .or_else(|| {
+                path.all(hunch::Property::Year)
+                    .last()?
+                    .parse()
+                    .ok()
+            });
+        parsed
     }
 }
 
@@ -1348,9 +1421,11 @@ fn music_layout(
 
 /// A subtitle seen during a scan, waiting for the whole listing so it can be
 /// linked to the video beside it. `dir` comes from the full stored path, so the
-/// same relative folder under two scan roots stays distinct.
+/// same relative folder under two scan roots stays distinct; `folders` is that
+/// folder relative to its scan root.
 struct PendingSub {
     dir: String,
+    folders: String,
     path: String,
     name: String,
 }
@@ -1538,6 +1613,13 @@ async fn scan_addon(
             }
 
             let entry_rel = entry.path();
+            // A WebDAV entry's path starts at the share's root, above the scanned one.
+            let folders = parent_dir(
+                entry_rel
+                    .strip_prefix(list_from.trim_matches('/'))
+                    .unwrap_or(entry_rel)
+                    .trim_start_matches('/'),
+            );
             let path = if path_prefix.is_empty() {
                 entry_rel.to_string()
             } else {
@@ -1559,6 +1641,7 @@ async fn scan_addon(
             if SUBTITLE_EXTENSIONS.contains(&ext.as_str()) {
                 pending_subs.push(PendingSub {
                     dir: parent_dir(&path),
+                    folders,
                     path,
                     name: name.to_string(),
                 });
@@ -1649,7 +1732,12 @@ async fn scan_addon(
                 continue;
             }
 
-            if is_other_kind(media_kind, name) {
+            let parsed = if media_kind == OpendalKind::Track {
+                ParsedPath::default()
+            } else {
+                ParsedPath::new(media_kind, &folders, stem)
+            };
+            if is_other_kind(media_kind, &parsed) {
                 debug!(path, kind = %media_kind, "opendal: video is not of this addon's kind, skipping");
                 continue;
             }
@@ -1714,12 +1802,11 @@ async fn scan_addon(
                     (Some(title), None, None, track_number, None, None)
                 }
                 OpendalKind::Episode => {
-                    let parsed = common::hunch().run(&stem);
                     let season = parsed
-                        .season()
+                        .season
                         .map(|s| s as i64);
                     let episode = parsed
-                        .episode()
+                        .episode
                         .map(|e| e as i64);
 
                     // When the filename starts with the episode code (e.g. "S01E07 - Title"),
@@ -1727,12 +1814,13 @@ async fn scan_addon(
                     // folder name is the authoritative source; using the stem would store the
                     // episode title (or the whole filename) as the series name.
                     let (clean_title, year) = match parsed
-                        .title()
+                        .title
+                        .as_deref()
                         .filter(|t| !t.is_empty())
                     {
                         Some(t) => {
                             let year = parsed
-                                .year()
+                                .year
                                 .map(|y| y as i64);
                             (t.to_string(), year)
                         }
@@ -1758,7 +1846,7 @@ async fn scan_addon(
                         }
                         _ => {
                             let year = parsed
-                                .year()
+                                .year
                                 .map(|y| y as i64);
                             (stem.clone(), year)
                         }
@@ -1807,12 +1895,12 @@ async fn scan_addon(
                 }
                 _ => {
                     // movie
-                    let parsed = common::hunch().run(&stem);
                     let year = parsed
-                        .year()
+                        .year
                         .map(|y| y as i64);
                     let clean_title = parsed
-                        .title()
+                        .title
+                        .as_deref()
                         .unwrap_or(&stem)
                         .to_string();
 
@@ -2012,7 +2100,13 @@ async fn scan_addon(
     // Link each subtitle to the video beside it (same folder, same name up to
     // its language/flag suffixes), which has already been identified. Only a
     // subtitle with no such video falls back to identifying itself.
-    for PendingSub { dir, path, name } in pending_subs {
+    for PendingSub {
+        dir,
+        folders,
+        path,
+        name,
+    } in pending_subs
+    {
         let stem = stem_without_ext(&name);
         let (base_stem, _, _, _) = split_subtitle_stem(&stem);
         // The video next to it already has the ids: no second lookup.
@@ -2020,7 +2114,7 @@ async fn scan_addon(
             .get(&(dir.clone(), stem.to_lowercase()))
             .or_else(|| videos.get(&(dir.clone(), base_stem.to_lowercase())));
         let jellyfin_ids = db::ExternalIds::from_path(&path);
-        let parsed = common::hunch().run(&base_stem);
+        let parsed = ParsedPath::new(media_kind, &folders, &base_stem);
 
         let (imdb_id, season, episode, year, title_str) = if let Some(video) = sibling {
             (
@@ -2041,16 +2135,17 @@ async fn scan_addon(
             match media_kind {
                 OpendalKind::Episode => {
                     let season = parsed
-                        .season()
+                        .season
                         .map(|s| s as i64);
                     let episode = parsed
-                        .episode()
+                        .episode
                         .map(|e| e as i64);
                     let year = parsed
-                        .year()
+                        .year
                         .map(|y| y as i64);
                     let clean_title = parsed
-                        .title()
+                        .title
+                        .as_deref()
                         .unwrap_or(base_stem.as_str())
                         .to_string();
                     let existing_imdb =
@@ -2090,10 +2185,11 @@ async fn scan_addon(
                 }
                 _ => {
                     let year = parsed
-                        .year()
+                        .year
                         .map(|y| y as i64);
                     let clean_title = parsed
-                        .title()
+                        .title
+                        .as_deref()
                         .unwrap_or(base_stem.as_str())
                         .to_string();
                     let existing_imdb =
@@ -4196,6 +4292,144 @@ mod tests {
             })
             .collect();
         assert_eq!(imdbs, vec!["tt0903747"]);
+    }
+
+    /// A TMDB mock that finds one title and answers 404 to any other search.
+    fn mock_tmdb_search(
+        kind: &str,
+        title: &str,
+        imdb_id: &str,
+    ) -> httpmock::MockServer {
+        let tmdb = httpmock::MockServer::start();
+        tmdb.mock(|when, then| {
+            when.path(format!("/search/{kind}"))
+                .query_param("query", title);
+            then.status(200)
+                .json_body(serde_json::json!({ "results": [{ "id": 77, "name": title, "title": title }] }));
+        });
+        tmdb.mock(|when, then| {
+            when.path(format!("/{kind}/77"));
+            then.status(200)
+                .json_body(serde_json::json!({
+                    "id": 77,
+                    "title": title,
+                    "adult": false,
+                    "original_language": "en",
+                    "imdb_id": imdb_id,
+                    "external_ids": { "imdb_id": imdb_id }
+                }));
+        });
+        tmdb
+    }
+
+    #[tokio::test]
+    async fn opendal_scan_reads_show_and_season_from_the_folders() {
+        let expected = [
+            ("Dark Harbor/Season 1/03 - Low Tide.mkv", 1, 3),
+            ("Dark Harbor/Season 1/03.mkv", 1, 3),
+            ("Dark Harbor/Season 1/S01E04.mkv", 1, 4),
+            ("Dark Harbor/S01/S01E05 - Low Tide.mkv", 1, 5),
+            ("TV Shows/Dark Harbor/Season 02/02x05 - Low Tide.mkv", 2, 5),
+            ("Drama/Dark Harbor/Season 1/08.mkv", 1, 8),
+            // What the file name says itself wins.
+            ("Dark Harbor/Episodes 1-10/Dark.Harbor.S01E06.mkv", 1, 6),
+            ("Dark Harbor/Season 1/Dark.Harbor.S02E07.mkv", 2, 7),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir
+            .path()
+            .join("lib");
+        for (rel, ..) in expected {
+            write_files(&lib, &[(rel, b"fake")]);
+        }
+        // A season folder alone doesn't make a file an episode.
+        write_files(
+            &lib,
+            &[("Dark Harbor/Season 1/Making of Dark Harbor.mkv", b"fake")],
+        );
+
+        let tmdb = mock_tmdb_search("tv", "Dark Harbor", "tt0000077");
+        let (ctx, _guard) = test_server_with_tmdb(&tmdb).await;
+        let (addon, db_addon) = make_local_addon(&ctx, &lib, "episode").await;
+        addon
+            .refresh_index(&ctx, &db_addon, noop_progress())
+            .await
+            .unwrap();
+
+        let rows: Vec<(String, String, Option<i64>, Option<i64>)> = sqlx::query_as(
+            "SELECT path, title, season, episode FROM opendal_files WHERE addon_id = ?",
+        )
+        .bind(db_addon.id)
+        .fetch_all(&ctx.db)
+        .await
+        .unwrap();
+        let mut found: Vec<_> = rows
+            .iter()
+            .map(|(path, title, season, episode)| {
+                let rel = path
+                    .rsplit_once("/lib/")
+                    .unwrap()
+                    .1;
+                (rel, title.as_str(), *season, *episode)
+            })
+            .collect();
+        found.sort();
+        let mut expected = expected.map(|(rel, season, episode)| {
+            (rel, "Dark Harbor", Some(season), Some(episode))
+        });
+        expected.sort();
+        assert_eq!(found, expected);
+    }
+
+    #[tokio::test]
+    async fn opendal_scan_reads_title_and_year_from_the_folders() {
+        let expected = [
+            ("Night Ferry (2017)/movie.mkv", 2017),
+            ("Night Ferry (2017)/Subs/English.srt", 2017),
+            // The folder nearest the file, and never over the file name's own year.
+            (
+                "Harbor Collection (2001)/Night Ferry (2017)/Night Ferry.mkv",
+                2017,
+            ),
+            ("Harbor Collection (2001)/Night Ferry (2017).mkv", 2017),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir
+            .path()
+            .join("lib");
+        for (rel, _) in expected {
+            write_files(&lib, &[(rel, b"fake")]);
+        }
+
+        let tmdb = mock_tmdb_search("movie", "Night Ferry", "tt0000077");
+        let (ctx, _guard) = test_server_with_tmdb(&tmdb).await;
+        let (addon, db_addon) = make_local_addon(&ctx, &lib, "movie").await;
+        addon
+            .refresh_index(&ctx, &db_addon, noop_progress())
+            .await
+            .unwrap();
+
+        let rows: Vec<(String, String, Option<i64>)> = sqlx::query_as(
+            "SELECT path, title, year FROM opendal_files WHERE addon_id = ?",
+        )
+        .bind(db_addon.id)
+        .fetch_all(&ctx.db)
+        .await
+        .unwrap();
+        let mut found: Vec<_> = rows
+            .iter()
+            .map(|(path, title, year)| {
+                let rel = path
+                    .rsplit_once("/lib/")
+                    .unwrap()
+                    .1;
+                (rel, title.as_str(), *year)
+            })
+            .collect();
+        found.sort();
+        let mut expected = expected.map(|(rel, year)| (rel, "Night Ferry", Some(year)));
+        expected.sort();
+        assert_eq!(found, expected);
     }
 
     #[tokio::test]
@@ -6652,6 +6886,50 @@ mod tests {
             .unwrap()
             .clear();
         (guard, addon, routes, hits)
+    }
+
+    /// The folders above the configured path are not part of the library.
+    #[tokio::test]
+    async fn webdav_scan_reads_only_folders_below_the_configured_path() {
+        let (base, routes, _) = mutable_webdav().await;
+        let show = "remote/shows/Dark%20Harbor";
+        let season =
+            set_dav_dir(&routes, &format!("{show}/Season%201"), OLD, &["S01E04.mkv"]);
+        for (dir, entry) in [
+            (show, season),
+            ("remote/shows", dav_entry(&format!("/{show}/"), true, OLD)),
+        ] {
+            let href = format!("/{dir}/");
+            let body = dav_body(&[dav_entry(&href, true, OLD), entry]);
+            routes
+                .lock()
+                .unwrap()
+                .insert(href, body);
+        }
+
+        let tmdb = mock_tmdb_search("tv", "Dark Harbor", "tt0000077");
+        let (ctx, _guard) = test_server_with_tmdb(&tmdb).await;
+        let mut addon = make_webdav_addon(&ctx, &base).await;
+        addon
+            .preset
+            .config = serde_json::json!({
+            "media_kind": "episode",
+            "endpoint": base,
+            "paths": ["/remote/shows"],
+        })
+        .into();
+        scan_addon(&ctx, &tmdb_test_client(&tmdb.base_url()), &addon)
+            .await
+            .unwrap();
+
+        let rows: Vec<(String, Option<i64>, Option<i64>)> = sqlx::query_as(
+            "SELECT title, season, episode FROM opendal_files WHERE addon_id = ?",
+        )
+        .bind(addon.id)
+        .fetch_all(&ctx.db)
+        .await
+        .unwrap();
+        assert_eq!(rows, vec![("Dark Harbor".to_string(), Some(1), Some(4))]);
     }
 
     #[tokio::test]
