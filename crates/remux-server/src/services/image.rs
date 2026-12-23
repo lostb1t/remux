@@ -13,8 +13,8 @@ use crate::{
     db::ImageKind,
     sdks::remux::{
         CollectionFilter, CollectionFontFamily, CollectionFontWeight,
-        CollectionImageConfig, CollectionOverlay, CollectionPosterLayout,
-        MetadataLanguage,
+        CollectionImageConfig, CollectionOverlay, CollectionPosterLayout, ItemSortBy,
+        MetadataLanguage, SortOrder,
     },
 };
 
@@ -1359,17 +1359,22 @@ impl ImageService {
 /// - A Smart collection floats freely (no `parent_id`) and is scoped by
 ///   `filter_rules` alone. `smart_filter_override` lets a caller preview an
 ///   unsaved filter edit without it ever being persisted.
+///
+/// Items come in the order the collection lists them (`cover_sort`).
 fn collection_item_filter(
     collection: &db::Media,
     smart_filter_override: Option<&CollectionFilter>,
 ) -> db::MediaFilter {
     match &collection.kind {
         db::MediaKind::Collection => {
+            let (sort_by, sort_order) = cover_sort(collection, smart_filter_override);
             if collection.collection_media_kind
                 == Some(db::CollectionMediaKind::Collection)
             {
                 return db::MediaFilter {
                     kind: Some(vec![db::MediaKind::Collection]),
+                    sort_by,
+                    sort_order,
                     parent_id: Some(collection.id),
                     limit: Some(8),
                     ..Default::default()
@@ -1399,6 +1404,8 @@ fn collection_item_filter(
             if collection.collection_kind == Some(db::CollectionKind::Manual) {
                 db::MediaFilter {
                     kind: Some(kinds),
+                    sort_by,
+                    sort_order,
                     parent_id: Some(collection.id),
                     parent: Some(collection.clone()),
                     limit: Some(8),
@@ -1407,6 +1414,8 @@ fn collection_item_filter(
             } else {
                 db::MediaFilter {
                     kind: Some(kinds),
+                    sort_by,
+                    sort_order,
                     filter_rules: smart_filter_override
                         .cloned()
                         .or_else(|| {
@@ -1424,6 +1433,84 @@ fn collection_item_filter(
             limit: Some(8),
             ..Default::default()
         },
+    }
+}
+
+/// Whether the collection lists upcoming titles. Only smart collections use
+/// their filter.
+fn lists_upcoming(
+    collection: &db::Media,
+    smart_filter_override: Option<&CollectionFilter>,
+) -> bool {
+    collection.collection_kind != Some(db::CollectionKind::Manual)
+        && smart_filter_override
+            .or_else(|| collection.parse_smart_filter())
+            .is_some_and(CollectionFilter::requires_upcoming)
+}
+
+/// The order `/items` lists the collection in when the client picks none, so
+/// its cover shows the titles at the top. Empty means the query's own order,
+/// also for sorts on a user's own data: the cover is shared by everyone.
+fn cover_sort(
+    collection: &db::Media,
+    smart_filter_override: Option<&CollectionFilter>,
+) -> (Vec<ItemSortBy>, Vec<SortOrder>) {
+    let sort_by = collection
+        .collection_default_sort
+        .clone()
+        .unwrap_or_default();
+    if sort_by.is_empty() {
+        return if lists_upcoming(collection, smart_filter_override) {
+            (
+                vec![ItemSortBy::DigitalReleaseDate],
+                vec![SortOrder::Ascending],
+            )
+        } else {
+            Default::default()
+        };
+    }
+    if sort_by
+        .iter()
+        .any(|sort| {
+            matches!(
+                sort,
+                ItemSortBy::DatePlayed
+                    | ItemSortBy::PlayCount
+                    | ItemSortBy::IsPlayed
+                    | ItemSortBy::IsUnplayed
+                    | ItemSortBy::IsFavoriteOrLiked
+                    | ItemSortBy::DateWatchlisted
+            )
+        })
+    {
+        return Default::default();
+    }
+    let sort_order = collection
+        .collection_default_sort_order
+        .clone()
+        .unwrap_or_default();
+    (sort_by, sort_order)
+}
+
+/// `collection_item_filter` for the titles a cover is made from: at most
+/// `limit`, without the unreleased ones browsing hides.
+async fn cover_title_filter(
+    collection: &db::Media,
+    smart_filter_override: Option<&CollectionFilter>,
+    limit: u32,
+    db: &sqlx::SqlitePool,
+) -> db::MediaFilter {
+    let digital_released_before = if lists_upcoming(collection, smart_filter_override) {
+        None
+    } else {
+        db::Settings::get_config_or_default(db)
+            .await
+            .release_date_threshold()
+    };
+    db::MediaFilter {
+        limit: Some(limit),
+        digital_released_before,
+        ..collection_item_filter(collection, smart_filter_override)
     }
 }
 
@@ -1477,10 +1564,13 @@ async fn collect_poster_urls(
         return Vec::new();
     }
     // Inspect extra records so duplicate artwork does not consume a grid cell.
-    let filter = db::MediaFilter {
-        limit: Some(limit.saturating_mul(2)),
-        ..collection_item_filter(collection, smart_filter_override)
-    };
+    let filter = cover_title_filter(
+        collection,
+        smart_filter_override,
+        limit.saturating_mul(2),
+        db,
+    )
+    .await;
     let Ok(result) = db::Media::get_by_filter(db, &filter).await else {
         return Vec::new();
     };
@@ -1549,10 +1639,7 @@ async fn container_poster_urls(
             break;
         }
         // A few candidates, in case two members share the same top title.
-        let filter = db::MediaFilter {
-            limit: Some(5),
-            ..collection_item_filter(member, None)
-        };
+        let filter = cover_title_filter(member, None, 5, db).await;
         let Ok(items) = db::Media::get_by_filter(db, &filter).await else {
             continue;
         };
@@ -1588,10 +1675,7 @@ async fn find_backdrop_url_from_collection(
             collection.id
         );
     }
-    let filter = db::MediaFilter {
-        limit: Some(8),
-        ..collection_item_filter(collection, None)
-    };
+    let filter = cover_title_filter(collection, None, 8, db).await;
     let items = db::Media::get_by_filter(db, &filter)
         .await?
         .records;
@@ -3010,6 +3094,7 @@ mod tests {
                     title: format!("{genre} {j}"),
                     kind: db::MediaKind::Movie,
                     external_ids,
+                    digital_released_at: Some(chrono::Utc::now().naive_utc()),
                     ..Default::default()
                 };
                 movie
@@ -3156,6 +3241,192 @@ mod tests {
                 .unwrap(),
             "the redrawn cover is current again"
         );
+    }
+
+    /// A movie collection sorted descending by `sort`, and the movies "A", "B"
+    /// and "C", rated 1, 2 and 3, out in this many `days`, each with its title
+    /// as poster path. A manual collection holds them as "B", "C", "A".
+    async fn collection_of_movies(
+        kind: db::CollectionKind,
+        sort: Option<Vec<ItemSortBy>>,
+        days: [i64; 3],
+    ) -> (sqlx::SqlitePool, db::Media) {
+        let db = crate::db::connect("sqlite::memory:", 10_000)
+            .await
+            .unwrap();
+        crate::db::migrate(&db)
+            .await
+            .unwrap();
+        let now = chrono::Utc::now().naive_utc();
+        let movies: Vec<db::Media> = ["A", "B", "C"]
+            .into_iter()
+            .zip(days)
+            .enumerate()
+            .map(|(i, (title, days))| {
+                let external_ids = db::ExternalIds {
+                    imdb: db::NonEmptyString::try_new(format!("tt800{i}")).ok(),
+                    ..Default::default()
+                };
+                let mut movie = db::Media {
+                    id: Uuid::from(&db::MediaIdRaw {
+                        kind: db::MediaKind::Movie,
+                        external_ids: external_ids.clone(),
+                        season: None,
+                        episode: None,
+                    }),
+                    title: title.into(),
+                    kind: db::MediaKind::Movie,
+                    external_ids,
+                    rating_audience: Some((i + 1) as f64),
+                    digital_released_at: Some(now + chrono::Duration::days(days)),
+                    ..Default::default()
+                };
+                movie
+                    .images
+                    .primary
+                    .push(db::MediaImage {
+                        id: Uuid::new_v4(),
+                        media_id: movie.id,
+                        image_type: "primary".into(),
+                        image_index: 0,
+                        path: title.into(),
+                        width: Some(200),
+                        height: Some(300),
+                    });
+                movie
+            })
+            .collect();
+        db::Media::upsert(&db, &movies)
+            .await
+            .unwrap();
+        let mut collection = db::Media {
+            title: "Top".into(),
+            kind: db::MediaKind::Collection,
+            collection_kind: Some(kind.clone()),
+            collection_media_kind: Some(db::CollectionMediaKind::Movie),
+            collection_default_sort: sort,
+            collection_default_sort_order: Some(vec![SortOrder::Descending]),
+            ..Default::default()
+        };
+        collection
+            .save(&db)
+            .await
+            .unwrap();
+        if kind == db::CollectionKind::Manual {
+            db::MediaRelation::add_collection_items(
+                &db,
+                &collection.id,
+                &[movies[1].id, movies[2].id, movies[0].id],
+            )
+            .await
+            .unwrap();
+        }
+        (db, collection)
+    }
+
+    #[tokio::test]
+    async fn cover_posters_follow_the_collections_default_sort() {
+        use db::CollectionKind::{Manual, Smart};
+        for (kind, sort, expected) in [
+            (
+                Smart,
+                Some(vec![ItemSortBy::CommunityRating]),
+                ["C", "B", "A"],
+            ),
+            (
+                Manual,
+                Some(vec![ItemSortBy::CommunityRating]),
+                ["C", "B", "A"],
+            ),
+            (Smart, Some(vec![]), ["A", "B", "C"]),
+            (Smart, None, ["A", "B", "C"]),
+            (Manual, None, ["B", "C", "A"]),
+            // Differs per user, so a shared cover cannot follow it.
+            (Smart, Some(vec![ItemSortBy::DatePlayed]), ["A", "B", "C"]),
+        ] {
+            let case = format!("{kind:?} {sort:?}");
+            let (db, collection) = collection_of_movies(kind, sort, [-30; 3]).await;
+            let posters =
+                collect_poster_urls(collection.id, &collection, &db, 3, None).await;
+            assert_eq!(posters, expected, "{case}");
+            let single = find_backdrop_url_from_collection(&collection, &db)
+                .await
+                .unwrap();
+            assert_eq!(single, expected[0], "{case}");
+        }
+    }
+
+    /// Newest first would otherwise fill the cover with titles the collection
+    /// itself hides until they are out.
+    #[tokio::test]
+    async fn cover_leaves_out_unreleased_titles_when_browsing_hides_them() {
+        let newest_first = Some(vec![ItemSortBy::DigitalReleaseDate]);
+        let (db, collection) = collection_of_movies(
+            db::CollectionKind::Smart,
+            newest_first,
+            [-20, -10, 30],
+        )
+        .await;
+        let mut container = db::Media {
+            title: "Group".into(),
+            kind: db::MediaKind::Collection,
+            collection_kind: Some(db::CollectionKind::Manual),
+            collection_media_kind: Some(db::CollectionMediaKind::Collection),
+            ..Default::default()
+        };
+        container
+            .save(&db)
+            .await
+            .unwrap();
+        // `save` keeps the parent of a stored row.
+        sqlx::query("UPDATE media SET parent_id = ? WHERE id = ?")
+            .bind(container.id)
+            .bind(collection.id)
+            .execute(&db)
+            .await
+            .unwrap();
+
+        let posters =
+            collect_poster_urls(collection.id, &collection, &db, 3, None).await;
+        assert_eq!(posters, ["B", "A"]);
+        let single = find_backdrop_url_from_collection(&collection, &db)
+            .await
+            .unwrap();
+        assert_eq!(single, "B");
+        assert_eq!(container_poster_urls(&container, &db, 3).await, ["B"]);
+
+        let mut config = db::Settings::get_config_or_default(&db).await;
+        config.filter_by_digital_release_date = false;
+        db::Settings::set_config(&db, &config)
+            .await
+            .unwrap();
+        let posters =
+            collect_poster_urls(collection.id, &collection, &db, 3, None).await;
+        assert_eq!(posters, ["C", "B", "A"], "browsing shows them too");
+    }
+
+    #[tokio::test]
+    async fn upcoming_collection_cover_shows_the_soonest_titles() {
+        use remux_sdks::remux::{FilterGroup, FilterRule};
+        let upcoming = CollectionFilter {
+            groups: vec![FilterGroup {
+                rules: vec![FilterRule::Upcoming { value: true }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        for (kind, expected) in [
+            (db::CollectionKind::Smart, vec!["B", "A"]),
+            // A manual collection does not use its filter.
+            (db::CollectionKind::Manual, vec!["C"]),
+        ] {
+            let (db, mut collection) =
+                collection_of_movies(kind, None, [60, 30, -30]).await;
+            collection.collection_smart_filter = Some(upcoming.clone());
+            let posters =
+                collect_poster_urls(collection.id, &collection, &db, 3, None).await;
+            assert_eq!(posters, expected, "{:?}", collection.collection_kind);
+        }
     }
 
     /// The staleness check reads Remux's own timestamps, never the cover
