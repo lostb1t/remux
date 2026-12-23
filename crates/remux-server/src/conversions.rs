@@ -103,6 +103,8 @@ fn hunch_video_range_type(
             api::VideoRangeType::DoviWithHdr10Plus
         } else if has("HDR10") {
             api::VideoRangeType::DoviWithHdr10
+        } else if has("HLG") {
+            api::VideoRangeType::DoviWithHlg
         } else {
             api::VideoRangeType::Dovi
         });
@@ -111,6 +113,8 @@ fn hunch_video_range_type(
         Some(api::VideoRangeType::Hdr10Plus)
     } else if has("HDR10") {
         Some(api::VideoRangeType::Hdr10)
+    } else if has("HLG") {
+        Some(api::VideoRangeType::Hlg)
     } else {
         None
     }
@@ -1151,6 +1155,11 @@ mod tests {
                 R::DoviWithHdr10,
             ),
             ("Movie.2023.2160p.WEB-DL.HDR10.H.265-GRP.mkv", R::Hdr10),
+            ("Movie.2023.2160p.WEB-DL.HDR.HLG.H.265-GRP.mkv", R::Hlg),
+            (
+                "Movie.2023.2160p.WEB-DL.DV.HLG.H.265-GRP.mkv",
+                R::DoviWithHlg,
+            ),
         ] {
             assert_eq!(range(name), Some(expected), "{name}");
         }
