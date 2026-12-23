@@ -1228,32 +1228,6 @@ fn is_other_kind(media_kind: OpendalKind, name: &str) -> bool {
     }
 }
 
-fn movie_title_from_stem(
-    stem: &str,
-    parsed_title: Option<&str>,
-    year: Option<i64>,
-) -> String {
-    // Jellyfin treats the complete text before a parenthesized year as the
-    // movie title. Its multipart rules only match numeric/a-d suffixes at the
-    // end of a filename, so a title such as "Dune Part Two (2024)" must retain
-    // "Part Two" even though hunch classifies it as Part=2.
-    if let (Some(parsed_title), Some(year)) = (parsed_title, year) {
-        let year_marker = format!("({year})");
-        if let Some(prefix) = stem
-            .split_once(&year_marker)
-            .map(|(prefix, _)| prefix.trim())
-            .filter(|prefix| prefix.len() > parsed_title.len())
-            .filter(|prefix| prefix.starts_with(parsed_title))
-        {
-            return prefix.to_string();
-        }
-    }
-
-    parsed_title
-        .unwrap_or(stem)
-        .to_string()
-}
-
 /// Split a subtitle stem (filename without its subtitle extension) into its base and subtitle metadata.
 ///
 /// For `Breaking.Bad.S01E01.en.forced` returns `("Breaking.Bad.S01E01", Some("en"), true, false)`.
@@ -1837,8 +1811,10 @@ async fn scan_addon(
                     let year = parsed
                         .year()
                         .map(|y| y as i64);
-                    let clean_title =
-                        movie_title_from_stem(&stem, parsed.title(), year);
+                    let clean_title = parsed
+                        .title()
+                        .unwrap_or(&stem)
+                        .to_string();
 
                     let existing_imdb =
                         fetch_existing_imdb(ctx, addon.id, &stored_path).await?;
@@ -4302,14 +4278,12 @@ mod tests {
 
         for c in &cases {
             let parsed = hunch::hunch(c.stem);
-            let title = movie_title_from_stem(
-                c.stem,
+            assert_eq!(
                 parsed.title(),
-                parsed
-                    .year()
-                    .map(|y| y as i64),
+                Some(c.title),
+                "title mismatch for {:?}",
+                c.stem
             );
-            assert_eq!(title, c.title, "title mismatch for {:?}", c.stem);
             assert_eq!(parsed.year(), c.year, "year mismatch for {:?}", c.stem);
         }
     }
@@ -4323,18 +4297,10 @@ mod tests {
             .unwrap();
         let parsed = hunch::hunch(stem);
 
-        assert_eq!(
-            movie_title_from_stem(
-                stem,
-                parsed.title(),
-                parsed
-                    .year()
-                    .map(|y| y as i64),
-            ),
-            "Dune Part Two"
-        );
+        assert_eq!(parsed.title(), Some("Dune Part Two"));
         assert_eq!(parsed.year(), Some(2024));
-        assert_eq!(parsed.part(), Some(2));
+        // "Part Two" belongs to the title, so it is not a part number too.
+        assert_eq!(parsed.part(), None);
     }
 
     // ---------------------------------------------------------------------------
