@@ -1101,6 +1101,18 @@ impl StreamService {
         ranking: Option<SourceRankingContext<'_>>,
         prefs: DefaultStreamPrefs<'_>,
     ) -> anyhow::Result<Option<db::Media>> {
+        self.probe_first_if(ranking, prefs, |_| true)
+            .await
+    }
+
+    /// [`Self::probe_first`], but `None` without probing anything when
+    /// `accept` turns down the release it would probe.
+    pub(crate) async fn probe_first_if(
+        &self,
+        ranking: Option<SourceRankingContext<'_>>,
+        prefs: DefaultStreamPrefs<'_>,
+        accept: impl Fn(&db::Media) -> bool,
+    ) -> anyhow::Result<Option<db::Media>> {
         let mut sel = self.select_streams();
         let (candidates, _) = self
             .rank_candidates(std::mem::take(&mut sel.candidates), ranking, prefs)
@@ -1108,6 +1120,7 @@ impl StreamService {
         let Some(first) = candidates
             .into_iter()
             .next()
+            .filter(accept)
         else {
             return Ok(None);
         };
