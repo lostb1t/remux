@@ -1300,14 +1300,16 @@ fn db_media_to_item_inner(
     // several dlients require at least one stream. `Stream` is here because
     // Android TV refetches an item by MediaSource id when a version is picked
     // and reads `MediaSources` off that response without a PlaybackInfo call.
-    // A trailer plays its own URL, like a stream, and a recording its file.
+    // A trailer plays its own URL, like a stream, and a recording or an intro its
+    // file. Wholphin skips an intro without a source.
     if !hide_sources
         && (media.kind == db::MediaKind::Movie
             || media.kind == db::MediaKind::Episode
             || media.kind == db::MediaKind::Track
             || media.kind == db::MediaKind::Stream
             || media.kind == db::MediaKind::Trailer
-            || media.kind == db::MediaKind::Recording)
+            || media.kind == db::MediaKind::Recording
+            || media.kind == db::MediaKind::Intro)
     {
         item.can_download = Some(true);
         if media.kind != db::MediaKind::Track {
@@ -1331,12 +1333,18 @@ fn db_media_to_item_inner(
                     }
                     Some(infos)
                 }
-                // A recording is its own only version, loaded or not.
-                None if media.kind == db::MediaKind::Recording => Some(vec![
-                    media
-                        .clone()
-                        .into(),
-                ]),
+                // A recording or an intro is its own only version, loaded or not.
+                None if matches!(
+                    media.kind,
+                    db::MediaKind::Recording | db::MediaKind::Intro
+                ) =>
+                {
+                    Some(vec![
+                        media
+                            .clone()
+                            .into(),
+                    ])
+                }
                 None => Some(stub_sources(&media)),
             };
             item.path = item
