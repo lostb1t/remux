@@ -672,30 +672,39 @@ impl UserMediaState {
         Ok(row)
     }
 
-    /// Moves every user's state of `old_id` to the episode `new` it was
-    /// renumbered to, under `new`'s identity: keeping the old one would let
-    /// `remap_orphaned_for` hand it to whatever episode takes the old number.
+    /// Moves every user's state of each old id to the episode it was
+    /// renumbered to, under that episode's identity: keeping the old one would
+    /// let `remap_orphaned_for` hand it to whatever episode takes the old
+    /// number. All state is taken out before any is put back, since an episode
+    /// can move to a row whose own episode moves on.
     pub async fn move_rows(
-        db: &SqlitePool,
-        old_id: Uuid,
-        new: &super::Media,
+        conn: &mut sqlx::SqliteConnection,
+        moves: &[(Uuid, &super::Media)],
         series_ext: &super::ExternalIds,
     ) -> Result<()> {
-        let media_raw = new
-            .identity_raw(Some(series_ext))
-            .identity_key();
-        let rows: Vec<Self> =
-            sqlx::query_as("SELECT * FROM user_media_state WHERE media_id = ?")
-                .bind(old_id)
-                .fetch_all(db)
-                .await?;
-        for row in rows {
-            let user_id = row.user_id;
-            let row = Self {
-                media_raw: media_raw.clone(),
-                ..row
-            };
-            Self::merge_rows(db, user_id, row, new.id).await?;
+        let mut moved: Vec<Self> = Vec::new();
+        for &(old_id, new) in moves {
+            let media_raw = new
+                .identity_raw(Some(series_ext))
+                .identity_key();
+            let rows: Vec<Self> = sqlx::query_as(
+                "DELETE FROM user_media_state WHERE media_id = ? RETURNING *",
+            )
+            .bind(old_id)
+            .fetch_all(&mut *conn)
+            .await?;
+            moved.extend(
+                rows.into_iter()
+                    .map(|row| Self {
+                        media_id: new.id,
+                        media_raw: media_raw.clone(),
+                        ..row
+                    }),
+            );
+        }
+        for row in moved {
+            let (user_id, new_id) = (row.user_id, row.media_id);
+            Self::merge_rows_in(conn, user_id, row, new_id).await?;
         }
         Ok(())
     }
@@ -719,13 +728,26 @@ impl UserMediaState {
         let mut tx = db
             .begin()
             .await?;
+        let merged =
+            Self::merge_rows_in(&mut tx, user_id, old_row, new_media_id).await?;
+        tx.commit()
+            .await?;
+        Ok(merged)
+    }
 
+    /// [`Self::merge_rows`] inside the caller's transaction.
+    async fn merge_rows_in(
+        conn: &mut sqlx::SqliteConnection,
+        user_id: Uuid,
+        old_row: Self,
+        new_media_id: Uuid,
+    ) -> Result<Self> {
         let existing: Option<Self> = sqlx::query_as(
             "SELECT * FROM user_media_state WHERE user_id = ? AND media_id = ?",
         )
         .bind(user_id)
         .bind(new_media_id)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut *conn)
         .await?;
 
         let merged = match existing {
@@ -811,7 +833,7 @@ impl UserMediaState {
             )
             .bind(user_id)
             .bind(old_row.media_id)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
         }
 
@@ -863,11 +885,8 @@ impl UserMediaState {
         .bind(merged.audio_lang_at)
         .bind(&merged.subtitle_lang)
         .bind(merged.subtitle_lang_at)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
-
-        tx.commit()
-            .await?;
         Ok(merged)
     }
 

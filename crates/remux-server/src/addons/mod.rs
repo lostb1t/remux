@@ -3284,6 +3284,13 @@ impl AddonService {
         })
         .collect();
 
+        // Their ids from before the writes below: a renumbered episode's row can
+        // be taken over by another episode, which leaves nothing to match it by.
+        let stored_episodes = db::Media::stored_episode_ids(&ctx.db, actual_root_id)
+            .await
+            .inspect_err(|e| warn!(id = %actual_root_id, error = %e, "failed to load stored episodes"))
+            .unwrap_or_default();
+
         // Seasons/albums fan out concurrently — each one's own `refresh_meta`
         // still throttles through `semaphore` (shared for the whole batch),
         // so this can't multiply past the configured budget the way an
@@ -3556,20 +3563,20 @@ impl AddonService {
         let written_episodes = written_episodes
             .into_inner()
             .expect("written episodes lock");
-        match db::Media::remove_renumbered_episodes(
+        match db::Media::move_renumbered_episodes(
             &ctx.db,
-            actual_root_id,
             &media.external_ids,
+            &stored_episodes,
             &written_episodes,
         )
         .await
         {
             Ok(0) => {}
-            Ok(removed) => {
-                info!(id = %actual_root_id, removed, "removed renumbered episodes")
+            Ok(moved) => {
+                info!(id = %actual_root_id, moved, "moved renumbered episodes")
             }
             Err(e) => {
-                warn!(id = %actual_root_id, error = %e, "failed to remove renumbered episodes")
+                warn!(id = %actual_root_id, error = %e, "failed to move renumbered episodes")
             }
         }
 

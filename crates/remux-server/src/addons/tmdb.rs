@@ -964,11 +964,13 @@ const EPISODE_GROUP_TTL: Duration = Duration::from_secs(86400);
 /// The series' seasons as its "Seasons" episode group splits them, or `None`
 /// when it has no such group or none fits (see [`SeasonSplit::from_group`]).
 /// The group list comes with the series' details; only a series that has
-/// one costs a call, cached for a day. A failed call keeps TMDB's seasons.
+/// one costs a call, cached for a day. Only a 404 counts as no group: any
+/// other failure is returned, or a refresh during a TMDB problem would move
+/// every episode back to TMDB's seasons.
 async fn season_split(
     client: &sdks::RestClient<sdks::BearerAuth>,
     series: &SeriesSeasons,
-) -> Option<SeasonSplit> {
+) -> Result<Option<SeasonSplit>> {
     for id in &series.seasons_groups {
         let group = match client
             .execute_arc(
@@ -978,16 +980,14 @@ async fn season_split(
             .await
         {
             Ok(group) => group,
-            Err(error) => {
-                debug!(group = %id, %error, "TMDB episode group unavailable");
-                continue;
-            }
+            Err(ClientError::Http { status: 404, .. }) => continue,
+            Err(error) => return Err(error.into()),
         };
         if let Some(split) = SeasonSplit::from_group(&series.seasons, &group) {
-            return Some(split);
+            return Ok(Some(split));
         }
     }
-    None
+    Ok(None)
 }
 
 // ---------------------------------------------------------------------------
@@ -1085,7 +1085,7 @@ async fn tmdb_series_seasons(
     // Fetched once here, before the seasons below list their episodes
     // concurrently and would each miss the cache at the same time.
     cinemeta_episodes(series, ctx).await;
-    let split = season_split(&client, &tmdb_series).await;
+    let split = season_split(&client, &tmdb_series).await?;
 
     let series_key = series.series_canonical_key();
     let shown = |s: &sdks::tmdb::Season, number: i64| {
@@ -1204,15 +1204,9 @@ async fn tmdb_season_episodes(
     // A season the series' "Seasons" group cuts out of a TMDB season lists
     // the episodes of that season it holds. Everything below works in TMDB's
     // numbers; the episodes take their shown place last.
-    let split =
-        match series_seasons(&client, series_tmdb_id, preferred_language.clone()).await
-        {
-            Ok(series) => season_split(&client, &series).await,
-            Err(error) => {
-                debug!(series_tmdb_id, %error, "TMDB season list unavailable");
-                None
-            }
-        };
+    let series =
+        series_seasons(&client, series_tmdb_id, preferred_language.clone()).await?;
+    let split = season_split(&client, &series).await?;
     let shown = split
         .as_ref()
         .and_then(|split| split.season(season_number));
@@ -2903,7 +2897,7 @@ async fn fetch_tmdb_season_meta(
     let series = series_seasons(client, tmdb_id, language.clone()).await?;
     // A season shown in another place than TMDB's (see `SeasonSplit`) takes
     // its TMDB season's metadata, or, cut out of one, what fits a part.
-    let split = season_split(client, &series).await;
+    let split = season_split(client, &series).await?;
     let part = split
         .as_ref()
         .and_then(|split| split.season(shown_idx));
@@ -6290,5 +6284,308 @@ mod tests {
             ],
             [("full details", 1), ("plain details", 0)]
         );
+    }
+
+    /// Mocks a series' TMDB seasons, given as number and episode count, with
+    /// a "Seasons" group "g" in its details. An episode's TMDB id is its
+    /// season times 100 plus its number.
+    fn mock_series_with_group(
+        tmdb: &httpmock::MockServer,
+        series_id: i64,
+        seasons: &[(i64, i64)],
+    ) {
+        for &(number, count) in seasons {
+            tmdb.mock(|when, then| {
+                when.path(format!("/tv/{series_id}/season/{number}"));
+                then.status(200)
+                    .json_body(serde_json::json!({
+                        "id": number, "season_number": number, "name": "Season",
+                        "episodes": (1..=count).map(|e| serde_json::json!({
+                            "id": number * 100 + e,
+                            "name": format!("TMDB S{number}E{e}"),
+                            "overview": "Text.",
+                            "season_number": number,
+                            "episode_number": e
+                        })).collect::<Vec<_>>()
+                    }));
+            });
+        }
+        tmdb.mock(|when, then| {
+            when.path(format!("/tv/{series_id}"));
+            then.status(200)
+                .json_body(serde_json::json!({
+                    "id": series_id,
+                    "name": "Show",
+                    "status": "Ended",
+                    "seasons": seasons.iter().map(|(number, count)| serde_json::json!({
+                        "id": number, "name": format!("Season {number}"),
+                        "season_number": number, "episode_count": count
+                    })).collect::<Vec<_>>(),
+                    "episode_groups": { "results": [{ "id": "g", "name": "Seasons" }] }
+                }));
+        });
+    }
+
+    /// A stored series with these episodes, each as its shown season and
+    /// number and its TMDB id, and the ids of their rows.
+    async fn seed_series(
+        ctx: &AppContext,
+        series_id: i64,
+        episodes: &[(i64, i64, i64)],
+    ) -> (db::Media, Vec<Uuid>) {
+        let anchor = format!("tmdb:{series_id}");
+        let series = db::Media {
+            id: common::stable_media_uuid(&db::MediaKind::Series, &anchor),
+            title: "Show".into(),
+            kind: db::MediaKind::Series,
+            external_ids: db::ExternalIds {
+                tmdb: Some(series_id),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut rows = vec![series.clone()];
+        let seasons: std::collections::BTreeSet<i64> = episodes
+            .iter()
+            .map(|e| e.0)
+            .collect();
+        rows.extend(
+            seasons
+                .into_iter()
+                .map(|season| db::Media {
+                    id: db::Media::season_id(&anchor, season),
+                    title: format!("Season {season}"),
+                    kind: db::MediaKind::Season,
+                    idx: Some(season),
+                    parent_id: Some(series.id),
+                    grandparent_id: Some(series.id),
+                    ..Default::default()
+                }),
+        );
+        let mut ids = Vec::new();
+        for &(season, number, tmdb) in episodes {
+            let id = db::Media::episode_id(&anchor, season, number);
+            ids.push(id);
+            rows.push(db::Media {
+                id,
+                title: format!("Stored {tmdb}"),
+                kind: db::MediaKind::Episode,
+                idx: Some(number),
+                parent_idx: Some(season),
+                parent_id: Some(db::Media::season_id(&anchor, season)),
+                grandparent_id: Some(series.id),
+                external_ids: db::ExternalIds {
+                    tmdb: Some(tmdb),
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+        }
+        for row in &rows {
+            db::Media::upsert(&ctx.db, std::slice::from_ref(row))
+                .await
+                .unwrap();
+        }
+        (series, ids)
+    }
+
+    /// The stored episodes as shown season, number and TMDB id.
+    async fn stored_episodes(ctx: &AppContext) -> Vec<(i64, i64, i64)> {
+        sqlx::query_as(
+            "SELECT parent_idx, idx, json_extract(external_ids, '$.tmdb') FROM media \
+             WHERE kind = 'episode' ORDER BY parent_idx, idx",
+        )
+        .fetch_all(&ctx.db)
+        .await
+        .unwrap()
+    }
+
+    /// While TMDB can't say how a split series is split, a refresh leaves its
+    /// seasons alone instead of moving everything back to season 1.
+    #[tokio::test]
+    async fn a_failed_episode_group_call_leaves_the_split_seasons_alone() {
+        let tmdb = httpmock::MockServer::start();
+        mock_series_with_group(&tmdb, 7_200, &[(1, 4)]);
+        // Not a 5xx, which the client would retry for seconds.
+        let group = tmdb.mock(|when, then| {
+            when.path("/tv/episode_group/g");
+            then.status(403);
+        });
+        let guard = ctx_with_tmdb(&tmdb).await;
+        let ctx = &guard.0;
+        let before = [(1, 1, 101), (1, 2, 102), (2, 1, 103), (2, 2, 104)];
+        let (series, _) = seed_series(ctx, 7_200, &before).await;
+
+        ctx.addons
+            .process_meta_batch(vec![series], ctx, true, None)
+            .await
+            .unwrap();
+
+        assert!(group.hits() > 0);
+        assert_eq!(stored_episodes(ctx).await, before);
+    }
+
+    /// The same for a season refreshed while the series' details fail: its
+    /// number alone could name another season at TMDB.
+    #[tokio::test]
+    async fn a_failed_series_call_fails_the_season_listing() {
+        let tmdb = httpmock::MockServer::start();
+        tmdb.mock(|when, then| {
+            when.path("/tv/7201");
+            then.status(403);
+        });
+        let season_call = tmdb.mock(|when, then| {
+            when.path("/tv/7201/season/1");
+            then.status(200)
+                .json_body(season_json(&[(1, "Episode 1", "Text.")]));
+        });
+        let guard = ctx_with_tmdb(&tmdb).await;
+        let ctx = &guard.0;
+        let (series, _) = seed_series(ctx, 7_201, &[]).await;
+        let season = db::Media {
+            kind: db::MediaKind::Season,
+            idx: Some(1),
+            parent_id: Some(series.id),
+            grandparent: Some(Arc::new(series)),
+            ..Default::default()
+        };
+
+        assert!(
+            tmdb_season_episodes(&season, ctx)
+                .await
+                .is_err()
+        );
+        assert_eq!(season_call.hits(), 0);
+    }
+
+    /// A group TMDB no longer has is no group: the series keeps TMDB's seasons.
+    #[tokio::test]
+    async fn a_missing_episode_group_keeps_tmdbs_seasons() {
+        let tmdb = httpmock::MockServer::start();
+        mock_series_with_group(&tmdb, 7_202, &[(1, 3)]);
+        tmdb_not_found(&tmdb, "/tv/episode_group/g");
+        let guard = ctx_with_tmdb(&tmdb).await;
+        let ctx = &guard.0;
+        let (series, _) = seed_series(ctx, 7_202, &[]).await;
+
+        ctx.addons
+            .process_meta_batch(vec![series], ctx, true, None)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            stored_episodes(ctx).await,
+            [(1, 1, 101), (1, 2, 102), (1, 3, 103)]
+        );
+    }
+
+    /// Black Clover in small: cutting TMDB's season 1 in two makes its season
+    /// 2 the third, and part two of season 1 takes over season 2's rows. Watch
+    /// state and playlist entries follow the episodes, not the rows.
+    #[tokio::test]
+    async fn watch_state_follows_an_episode_whose_row_another_one_takes() {
+        let tmdb = httpmock::MockServer::start();
+        mock_series_with_group(&tmdb, 7_203, &[(1, 4), (2, 2)]);
+        let part = |order: i64, episodes: &[(i64, i64)]| {
+            serde_json::json!({
+                "name": format!("Season {order}"), "order": order,
+                "episodes": episodes.iter().enumerate().map(|(i, (s, e))| serde_json::json!({
+                    "season_number": s, "episode_number": e, "order": i
+                })).collect::<Vec<_>>()
+            })
+        };
+        tmdb.mock(|when, then| {
+            when.path("/tv/episode_group/g");
+            then.status(200)
+                .json_body(serde_json::json!({
+                    "id": "g", "name": "Seasons",
+                    "groups": [
+                        part(1, &[(1, 1), (1, 2)]),
+                        part(2, &[(1, 3), (1, 4)]),
+                        part(3, &[(2, 1), (2, 2)]),
+                    ]
+                }));
+        });
+        let guard = ctx_with_tmdb(&tmdb).await;
+        let ctx = &guard.0;
+        let (series, ids) = seed_series(
+            ctx,
+            7_203,
+            &[
+                (1, 1, 101),
+                (1, 2, 102),
+                (1, 3, 103),
+                (1, 4, 104),
+                (2, 1, 201),
+                (2, 2, 202),
+            ],
+        )
+        .await;
+        // Different counts, so a mixed-up or merged state shows. TMDB's S1E4
+        // and S2E2 are unwatched.
+        let (user, playlist) = (Uuid::new_v4(), Uuid::new_v4());
+        for (id, plays) in [(ids[0], 1), (ids[2], 3), (ids[4], 5)] {
+            sqlx::query(
+                "INSERT INTO user_media_state (user_id, media_id, play_count) VALUES (?, ?, ?)",
+            )
+            .bind(user)
+            .bind(id)
+            .bind(plays)
+            .execute(&ctx.db)
+            .await
+            .unwrap();
+            db::MediaRelation::upsert(
+                &ctx.db,
+                &[db::MediaRelation {
+                    left_media_id: playlist,
+                    right_media_id: id,
+                    weight: Some(plays),
+                    role: Some(db::RelationRole::Playlist),
+                    ..Default::default()
+                }],
+            )
+            .await
+            .unwrap();
+        }
+
+        // Twice: a refresh that finds nothing renumbered moves nothing.
+        for _ in 0..2 {
+            ctx.addons
+                .process_meta_batch(vec![series.clone()], ctx, true, None)
+                .await
+                .unwrap();
+
+            assert_eq!(
+                stored_episodes(ctx).await,
+                [
+                    (1, 1, 101),
+                    (1, 2, 102),
+                    (2, 1, 103),
+                    (2, 2, 104),
+                    (3, 1, 201),
+                    (3, 2, 202)
+                ]
+            );
+            let states: Vec<(i64, i64)> = sqlx::query_as(
+                "SELECT json_extract(m.external_ids, '$.tmdb'), s.play_count \
+                 FROM user_media_state s JOIN media m ON m.id = s.media_id \
+                 WHERE s.user_id = ? ORDER BY 1",
+            )
+            .bind(user)
+            .fetch_all(&ctx.db)
+            .await
+            .unwrap();
+            assert_eq!(states, [(101, 1), (103, 3), (201, 5)]);
+            let entries: Vec<(i64, i64)> = sqlx::query_as(
+                "SELECT json_extract(m.external_ids, '$.tmdb'), r.weight \
+                 FROM media_relations r JOIN media m ON m.id = r.right_media_id \
+                 WHERE r.left_media_id = ? ORDER BY r.weight",
+            )
+            .bind(playlist)
+            .fetch_all(&ctx.db)
+            .await
+            .unwrap();
+            assert_eq!(entries, [(101, 1), (103, 3), (201, 5)]);
+        }
     }
 }

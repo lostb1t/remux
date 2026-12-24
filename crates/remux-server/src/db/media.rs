@@ -1316,7 +1316,7 @@ pub struct ExternalIds {
 }
 
 /// The stored episodes a refresh renumbered, each with the written episode it
-/// became (see `Media::remove_renumbered_episodes`). Matched by TMDB, TVDB or
+/// became (see `Media::move_renumbered_episodes`). Matched by TMDB, TVDB or
 /// IMDb id; an id that two written episodes share, or a stored episode that
 /// matches more than one written episode, is ambiguous and left alone.
 fn renumbered_episodes<'a>(
@@ -1352,13 +1352,8 @@ fn renumbered_episodes<'a>(
                 .or_insert(Some(episode));
         }
     }
-    let written_ids: HashSet<Uuid> = written
-        .iter()
-        .map(|e| e.id)
-        .collect();
     stored
         .iter()
-        .filter(|(id, _)| !written_ids.contains(id))
         .filter_map(|(id, ext)| {
             let mut matches = keys(ext)
                 .filter_map(|key| {
@@ -1374,6 +1369,7 @@ fn renumbered_episodes<'a>(
             if matches
                 .next()
                 .is_some()
+                || new_id == *id
             {
                 return None;
             }
@@ -1616,6 +1612,11 @@ impl ExternalIds {
                     ids.push(format!("{cid}:{s}:{e}"));
                 }
                 if let Some(tmdb) = gp_tmdb {
+                    // TMDB's own numbers, which can differ from the shown ones.
+                    let (s, e) = self
+                        .tmdb_season
+                        .zip(self.tmdb_episode)
+                        .unwrap_or((s, e));
                     ids.push(format!("tmdb:{tmdb}:{s}:{e}"));
                 }
                 if let Some(tvdb) = gp_tvdb {
@@ -4465,21 +4466,13 @@ impl Media {
         Ok(())
     }
 
-    /// Removes the episodes of `series_id` that a refresh renumbered, as
-    /// Jellyfin's `RemoveObsoleteEpisodes` does: a stored episode the refresh
-    /// didn't write, whose TMDB, TVDB or IMDb id the refresh wrote under
-    /// another number (TMDB moved S1E13 to S2E1). Its watch state and
-    /// playlist/collection entries move to the episode it became. An episode
-    /// that is merely missing from this refresh stays, so nothing disappears
-    /// because a source left it out. `written` are the episodes the refresh
-    /// wrote; returns how many were removed.
-    pub async fn remove_renumbered_episodes(
+    /// The stored episodes of `series_id` with their external ids. A refresh
+    /// reads them before it writes, for [`Self::move_renumbered_episodes`].
+    pub async fn stored_episode_ids(
         db: &SqlitePool,
         series_id: Uuid,
-        series_ext: &ExternalIds,
-        written: &[Media],
-    ) -> Result<usize> {
-        let stored: Vec<(Uuid, ExternalIds)> = sqlx::query_as::<_, (Uuid, String)>(
+    ) -> Result<Vec<(Uuid, ExternalIds)>> {
+        Ok(sqlx::query_as::<_, (Uuid, String)>(
             "SELECT id, external_ids FROM media WHERE grandparent_id = ? AND kind = 'episode'",
         )
         .bind(series_id)
@@ -4487,24 +4480,78 @@ impl Media {
         .await?
         .into_iter()
         .filter_map(|(id, ext)| Some((id, serde_json::from_str(&ext).ok()?)))
-        .collect();
-        let moves = renumbered_episodes(&stored, written);
+        .collect())
+    }
+
+    /// Follows the episodes a refresh renumbered: a stored episode whose TMDB,
+    /// TVDB or IMDb id the refresh wrote under another number (TMDB moved
+    /// S1E13 to S2E1). Its watch state and playlist/collection entries move to
+    /// the episode it became. Its row is removed, as Jellyfin's
+    /// `RemoveObsoleteEpisodes` does, unless the refresh wrote another episode
+    /// to it. An episode that is merely missing from this refresh stays, so
+    /// nothing disappears because a source left it out. `stored` are the
+    /// episodes from before the refresh (see [`Self::stored_episode_ids`]),
+    /// `written` the ones it wrote; returns how many were renumbered.
+    pub async fn move_renumbered_episodes(
+        db: &SqlitePool,
+        series_ext: &ExternalIds,
+        stored: &[(Uuid, ExternalIds)],
+        written: &[Media],
+    ) -> Result<usize> {
+        let moves = renumbered_episodes(stored, written);
+        if moves.is_empty() {
+            return Ok(0);
+        }
+        let written_ids: HashSet<Uuid> = written
+            .iter()
+            .map(|e| e.id)
+            .collect();
+        let _permit = DB_WRITE_SEMAPHORE
+            .acquire()
+            .await
+            .unwrap();
+        let mut tx = db
+            .begin()
+            .await?;
+        super::UserMediaState::move_rows(&mut tx, &moves, series_ext).await?;
+        // Every entry is parked under an id of its own first, for the same
+        // reason. No episode has that id, so foreign keys wait for the commit.
+        sqlx::query("PRAGMA defer_foreign_keys = ON")
+            .execute(&mut *tx)
+            .await?;
+        let mut parked = Vec::with_capacity(moves.len());
         for &(old_id, new) in &moves {
-            super::UserMediaState::move_rows(db, old_id, new, series_ext).await?;
-            let _permit = DB_WRITE_SEMAPHORE
-                .acquire()
-                .await
-                .unwrap();
-            let mut tx = db
-                .begin()
-                .await?;
+            let parked_id = Uuid::new_v4();
+            let entries = sqlx::query(
+                "UPDATE media_relations SET right_media_id = ? WHERE right_media_id = ?",
+            )
+            .bind(parked_id)
+            .bind(old_id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            if entries > 0 {
+                parked.push((parked_id, new.id));
+            }
+        }
+        for (parked_id, new_id) in parked {
             sqlx::query(
                 "UPDATE OR IGNORE media_relations SET right_media_id = ? WHERE right_media_id = ?",
             )
-            .bind(new.id)
-            .bind(old_id)
+            .bind(new_id)
+            .bind(parked_id)
             .execute(&mut *tx)
             .await?;
+            // Left behind where the list already has the episode.
+            sqlx::query("DELETE FROM media_relations WHERE right_media_id = ?")
+                .bind(parked_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        for (old_id, _) in moves
+            .iter()
+            .filter(|(id, _)| !written_ids.contains(id))
+        {
             sqlx::query("DELETE FROM media_relations WHERE left_media_id = ?")
                 .bind(old_id)
                 .execute(&mut *tx)
@@ -4513,9 +4560,9 @@ impl Media {
                 .bind(old_id)
                 .execute(&mut *tx)
                 .await?;
-            tx.commit()
-                .await?;
         }
+        tx.commit()
+            .await?;
         Ok(moves.len())
     }
 
@@ -14102,16 +14149,15 @@ mod tests {
         .await
         .unwrap();
 
-        let removed = Media::remove_renumbered_episodes(
-            db,
-            series.id,
-            &series_ext,
-            &[new.clone()],
-        )
-        .await
-        .unwrap();
+        let stored = Media::stored_episode_ids(db, series.id)
+            .await
+            .unwrap();
+        let moved =
+            Media::move_renumbered_episodes(db, &series_ext, &stored, &[new.clone()])
+                .await
+                .unwrap();
 
-        assert_eq!(removed, 1);
+        assert_eq!(moved, 1);
         assert!(
             Media::get_by_id(db, &old.id)
                 .await
@@ -15164,6 +15210,34 @@ mod tests {
         let ids = ext.candidate_ids(&MediaKind::Episode, Some(1), Some(3), Some(&gp));
         assert_eq!(ids[0], "yt:xyz123");
         assert_eq!(ids[1], "tt1844624:1:3");
+    }
+
+    /// Jujutsu Kaisen's S3E1 is TMDB's S1E48: only the TMDB id names it so.
+    #[test]
+    fn candidate_ids_episode_names_the_tmdb_id_by_tmdbs_numbers() {
+        let gp = ExternalIds {
+            imdb: NonEmptyString::try_new("tt12343534".to_string()).ok(),
+            tmdb: Some(95479),
+            tvdb: Some(377543),
+            ..Default::default()
+        };
+        let ext = ExternalIds {
+            tmdb_season: Some(1),
+            tmdb_episode: Some(48),
+            ..Default::default()
+        };
+        let ids = ext.candidate_ids(&MediaKind::Episode, Some(3), Some(1), Some(&gp));
+        assert_eq!(
+            ids,
+            vec!["tt12343534:3:1", "tmdb:95479:1:48", "tvdb:377543:3:1"]
+        );
+        let ids = ExternalIds::default().candidate_ids(
+            &MediaKind::Episode,
+            Some(3),
+            Some(1),
+            Some(&gp),
+        );
+        assert_eq!(ids[1], "tmdb:95479:3:1");
     }
 
     #[test]
