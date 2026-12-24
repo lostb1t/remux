@@ -1299,13 +1299,16 @@ async fn items_playbackinfo_inner(
         .map(|source| source.id);
     if !specific_stream_requested && !media_sources.is_empty() {
         media_sources[0].id = id;
-        media_sources[0].e_tag = id;
     }
 
     for (source, extras) in media_sources
-        .iter()
+        .iter_mut()
         .zip(source_extras)
     {
+        // Clients echo the ETag as `tag` in the stream URL. Jellyfin for Android
+        // TV sends no token or session there, so it is all that says which
+        // stream this answer describes (see `StreamService::tagged_stream`).
+        source.e_tag = extras.effective_stream_id;
         let (delivery_source_id, routes) = extras.subtitle_routes;
         // Subtitle URLs carry this id and no PlaySessionId, so the device's
         // selection must be findable under it, refreshed for this answer.
@@ -2189,7 +2192,17 @@ async fn videos_stream_inner(
         q.play_session_id
             .as_deref(),
     );
-    let requested_id = selected.or(media_source_id);
+    // Without a token or session there is no saved selection to find; the tag
+    // still names the stream.
+    let picked = match (
+        selected,
+        q.tag
+            .as_deref(),
+    ) {
+        (None, Some(tag)) => StreamService::tagged_stream(&state.ctx, id, tag).await,
+        _ => selected,
+    };
+    let requested_id = picked.or(media_source_id);
     let device_key = q
         .device_id
         .as_deref();
@@ -4033,6 +4046,126 @@ mod tests {
             .await
             .unwrap();
         (episode.id, ids)
+    }
+
+    /// Jellyfin for Android TV requests its stream with neither token nor
+    /// session, only the item id as source and the source's ETag as `tag`. It
+    /// must get the release PlaybackInfo described, not the first stored one.
+    #[tokio::test]
+    async fn a_stream_request_without_a_token_plays_the_listed_release() {
+        let upstream = httpmock::MockServer::start();
+        for name in ["first", "second", "third"] {
+            upstream.mock(|when, then| {
+                when.method(httpmock::Method::GET)
+                    .path(format!("/{name}.mkv"));
+                then.status(200)
+                    .body(name);
+            });
+        }
+        let (server, guard, token) = authenticated_server().await;
+        let ctx = &guard.0;
+        let auth = HeaderValue::from_str(&auth_header_with_token(&token)).unwrap();
+        let (episode, ids) = episode_with_debrid_releases(
+            ctx,
+            &upstream,
+            "tt0000021",
+            &[
+                ("/first.mkv", true),
+                ("/second.mkv", true),
+                ("/third.mkv", true),
+            ],
+        )
+        .await;
+        let (_, other_ids) = episode_with_debrid_releases(
+            ctx,
+            &upstream,
+            "tt0000022",
+            &[("/third.mkv", true)],
+        )
+        .await;
+        // Only the second release fits the user's bitrate limit, so it leads.
+        for (id, bitrate) in ids
+            .iter()
+            .zip([50_000_000, 5_000_000, 40_000_000])
+        {
+            let mut source = crate::db::Media::get_by_id(&ctx.db, id)
+                .await
+                .unwrap()
+                .unwrap();
+            source
+                .probe_data
+                .as_mut()
+                .unwrap()
+                .bitrate = Some(bitrate);
+            source
+                .save(&ctx.db)
+                .await
+                .unwrap();
+        }
+        let mut user =
+            crate::db::User::get_by_id(&ctx.db, &device_user(ctx, &token).await)
+                .await
+                .unwrap()
+                .unwrap();
+        let mut policy = crate::api::UserPolicy::default();
+        policy.remote_client_bitrate_limit = 8_000_000;
+        user.policy = Some(sqlx::types::Json(policy));
+        user.save(&ctx.db)
+            .await
+            .unwrap();
+
+        let resp = server
+            .post(&format!("/items/{episode}/playbackinfo"))
+            .add_header(http::header::AUTHORIZATION, auth.clone())
+            .json(&json!({}))
+            .await;
+        resp.assert_status_ok();
+        let body: serde_json::Value = resp.json();
+        let source = &body["MediaSources"][0];
+        let item_id = episode
+            .simple()
+            .to_string();
+        assert_eq!(source["Id"], item_id, "clients rely on the item id");
+        let tag = source["ETag"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            tag,
+            ids[1]
+                .simple()
+                .to_string()
+        );
+
+        let play = async |tag: Option<String>, with_token: bool| {
+            let mut request = server
+                .get(&format!("/videos/{episode}/stream"))
+                .add_query_param("static", "true")
+                .add_query_param("mediaSourceId", &item_id);
+            if let Some(tag) = tag {
+                request = request.add_query_param("tag", tag);
+            }
+            if with_token {
+                request = request.add_header(http::header::AUTHORIZATION, auth.clone());
+            }
+            let resp = request.await;
+            resp.assert_status_ok();
+            resp.text()
+        };
+        assert_eq!(play(Some(tag), false).await, "second", "the listed release");
+        assert_eq!(
+            play(Some(ids[2].to_string()), true).await,
+            "second",
+            "with a token the saved pick wins over the tag"
+        );
+        for ignored in [
+            None,
+            Some("not-an-id".to_string()),
+            Some(item_id.clone()),
+            Some(other_ids[0].to_string()),
+        ] {
+            assert_eq!(play(ignored.clone(), false).await, "first", "{ignored:?}");
+        }
     }
 
     /// A user's `RemoteClientBitrateLimit` puts the release under it first, for
@@ -6604,7 +6737,7 @@ mod tests {
     /// A Movie with two Stream children and a specific MediaSourceId:
     /// - must return exactly one source
     /// - source Id must equal the requested MediaSourceId (never the other stream's id)
-    /// - ETag must also match
+    /// - ETag names the stream that plays
     ///
     /// Without MediaSourceId, first source Id must equal the item (Movie) id.
     /// Both paths exercise the unconditional id-stamp that prevents probe fallback
@@ -6773,15 +6906,12 @@ mod tests {
                 .to_string(),
             "without MediaSourceId, first source Id must equal the item id, not a stream's id"
         );
-        assert_eq!(
-            body2["MediaSources"][0]["ETag"]
-                .as_str()
-                .unwrap(),
-            movie
-                .id
-                .simple()
-                .to_string(),
-            "without MediaSourceId, ETag must equal the item id"
+        let tag = body2["MediaSources"][0]["ETag"]
+            .as_str()
+            .unwrap();
+        assert!(
+            [source_a.id, source_b.id].contains(&uuid::Uuid::parse_str(tag).unwrap()),
+            "without MediaSourceId, ETag must name the stream picked, got {tag}"
         );
     }
 
