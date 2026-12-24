@@ -1894,14 +1894,42 @@ pub async fn videos_no_streams() -> impl IntoResponse {
 /// The `Range` header is forwarded to the upstream server. If no `Range` is provided,
 /// the full video is sent.
 ///
-#[get("/items/{id}/file", "/items/{id}/download")]
+#[get("/items/{id}/file")]
 pub async fn items_file(
     headers: headers::HeaderMap,
     State(state): State<AppState>,
     session: auth::AuthSession,
     Path(id): Path<Uuid>,
-    Query(mut q): Query<api::VideoStreamQuery>,
+    Query(q): Query<api::VideoStreamQuery>,
 ) -> Result<impl IntoResponse> {
+    items_file_inner(headers, state, session, id, q).await
+}
+
+/// The same file as `/File`, for users who may download.
+#[get("/items/{id}/download")]
+pub async fn items_download(
+    headers: headers::HeaderMap,
+    State(state): State<AppState>,
+    session: auth::AuthSession,
+    Path(id): Path<Uuid>,
+    Query(q): Query<api::VideoStreamQuery>,
+) -> Result<impl IntoResponse> {
+    if !session
+        .user
+        .can_download()
+    {
+        return Err(anyhow!("Forbidden").context_forbidden("Downloads are not allowed"));
+    }
+    items_file_inner(headers, state, session, id, q).await
+}
+
+async fn items_file_inner(
+    headers: headers::HeaderMap,
+    state: AppState,
+    session: auth::AuthSession,
+    id: Uuid,
+    mut q: api::VideoStreamQuery,
+) -> Result<Response<Body>> {
     q.static_ = Some(true);
     let filename = db::Media::get_by_id(
         &state
@@ -4268,6 +4296,66 @@ mod tests {
                 .len(),
             super::NO_STREAMS_VIDEO.len()
         );
+    }
+
+    /// Without `EnableContentDownloading` only `/Download` is refused: `/File`
+    /// is what apps play from, and Jellyfin leaves it open too.
+    #[tokio::test]
+    async fn download_needs_the_users_permission() {
+        let upstream = httpmock::MockServer::start();
+        upstream.mock(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path("/movie.mkv");
+            then.status(200)
+                .body("movie");
+        });
+        let (server, guard, token) = authenticated_server().await;
+        let ctx = &guard.0;
+        let auth = auth_header_with_token(&token);
+        let (episode, _) = episode_with_debrid_releases(
+            ctx,
+            &upstream,
+            "tt0000006",
+            &[("/movie.mkv", true)],
+        )
+        .await;
+        let mut user =
+            crate::db::User::get_by_id(&ctx.db, &device_user(ctx, &token).await)
+                .await
+                .unwrap()
+                .unwrap();
+        for (allowed, download) in
+            [(true, StatusCode::OK), (false, StatusCode::FORBIDDEN)]
+        {
+            user.policy = Some(sqlx::types::Json(crate::api::UserPolicy {
+                enable_content_downloading: allowed,
+                ..Default::default()
+            }));
+            user.save(&ctx.db)
+                .await
+                .unwrap();
+            for (route, expected) in [("download", download), ("file", StatusCode::OK)]
+            {
+                let request = server
+                    .get(&format!("/items/{episode}/{route}"))
+                    .add_header(
+                        http::header::AUTHORIZATION,
+                        HeaderValue::from_str(&auth).unwrap(),
+                    );
+                let response = if expected == StatusCode::OK {
+                    request.await
+                } else {
+                    request
+                        .expect_failure()
+                        .await
+                };
+                assert_eq!(
+                    response.status_code(),
+                    expected,
+                    "{route}, downloads allowed: {allowed}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -74,11 +74,7 @@ pub(super) fn apply_permissions(item: &mut api::BaseItemDto, user: &db::User) {
             && !crate::api::playlists::WatchlistPlaylist::is(&item.id)
             && item.id != recording::LIBRARY_ID,
     );
-    let allow_download = user
-        .policy
-        .as_ref()
-        .map_or(true, |p| p.enable_content_downloading);
-    if !allow_download {
+    if !user.can_download() {
         item.can_download = Some(false);
     }
 }
