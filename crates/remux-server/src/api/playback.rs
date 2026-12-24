@@ -856,6 +856,7 @@ async fn items_playbackinfo_inner(
             );
         }
 
+        let mut local_routes: Vec<SidecarSubtitleRoute> = Vec::new();
         let external_subtitles = match sidecar_start {
             Some(start) => {
                 let sidecars = local_sidecars(
@@ -868,7 +869,7 @@ async fn items_playbackinfo_inner(
                                 .as_deref()
                         }),
                 );
-                push_local_sidecars(
+                local_routes = push_local_sidecars(
                     &mut source,
                     start,
                     &sidecars,
@@ -1076,6 +1077,11 @@ async fn items_playbackinfo_inner(
             );
         }
         let routes = inject_sidecar_subtitles(&mut source, sidecars);
+        // Local sidecars were pushed above (before the decision), so
+        // their routes join the saved set: the subtitle endpoint and
+        // the HLS rendition snapshot both resolve externals through
+        // it, and it must cover every advertised external track.
+        let routes = [local_routes, routes].concat();
         let subtitle_source_id = source.id;
 
         apply_subtitle_delivery(
@@ -1088,6 +1094,7 @@ async fn items_playbackinfo_inner(
             &cfg.device_profile,
             cfg.subtitle_mode,
             allow_subtitle_extraction,
+            cfg.is_live,
         );
 
         source.transcoding_reasons = transcode_reasons;
@@ -1195,11 +1202,13 @@ async fn items_playbackinfo_inner(
         .subtitle_languages
         .clone()
         .unwrap_or_default();
+    let mut appended_routes: Vec<Vec<SidecarSubtitleRoute>> =
+        Vec::with_capacity(media_sources.len());
     for (source, extras) in media_sources
         .iter_mut()
         .zip(&source_extras)
     {
-        append_external_subtitles(
+        appended_routes.push(append_external_subtitles(
             std::slice::from_mut(source),
             Some(extras.first_free),
             &extras.external_subtitles,
@@ -1211,7 +1220,7 @@ async fn items_playbackinfo_inner(
                 .access_token
                 .expose(),
             subtitle_dedup,
-        );
+        ));
     }
 
     // Re-resolve defaults after external subtitles were injected so language
@@ -1228,6 +1237,44 @@ async fn items_playbackinfo_inner(
             saved_subtitle,
             &saved_languages,
         );
+    }
+
+    // Appended add-on externals were marked with sidecar delivery when
+    // appended (`apply_subtitle_delivery` ran before they existed);
+    // advertise `Hls` for them under the same conditions it uses for
+    // streams it could see, so the advertised method and the
+    // negotiated transcoding URL method agree.
+    if !cfg.is_live
+        && crate::device_profile::profile_declares_subtitle_codec(
+            device_profile.as_ref(),
+            &crate::device_profile::SubtitleCodec::WebVtt,
+            Some(api::SubtitleDeliveryMethod::Hls),
+        )
+    {
+        for source in &mut media_sources {
+            if !source
+                .transcoding_sub_protocol
+                .eq_ignore_ascii_case("hls")
+            {
+                continue;
+            }
+            for stream in &mut source.media_streams {
+                let image_path = crate::conversions::path_looks_like_image_subtitle(
+                    stream
+                        .path
+                        .as_deref()
+                        .unwrap_or(""),
+                );
+                if stream.is_external
+                    && matches!(stream.type_, api::MediaStreamType::Subtitle)
+                    && stream.is_text_subtitle_stream
+                    && !image_path
+                {
+                    stream.delivery_method = Some(api::SubtitleDeliveryMethod::Hls);
+                    stream.delivery_url = None;
+                }
+            }
+        }
     }
 
     // Only the source that will actually play gets a background extraction.
@@ -1302,11 +1349,16 @@ async fn items_playbackinfo_inner(
         media_sources[0].e_tag = id;
     }
 
-    for (source, extras) in media_sources
+    for ((source, extras), appended) in media_sources
         .iter()
         .zip(source_extras)
+        .zip(appended_routes)
     {
-        let (delivery_source_id, routes) = extras.subtitle_routes;
+        let (delivery_source_id, mut routes) = extras.subtitle_routes;
+        // Appended add-on externals join the saved routes too, so
+        // every advertised external track resolves through the one
+        // persisted set (subtitle endpoint and HLS renditions).
+        routes.extend(appended);
         // Subtitle URLs carry this id and no PlaySessionId, so the device's
         // selection must be findable under it, refreshed for this answer.
         StreamService::save_device_selection(
@@ -1339,8 +1391,25 @@ async fn items_playbackinfo_inner(
                 .id,
             id,
             delivery_source_id,
-            routes,
+            routes.clone(),
         );
+        // HLS session creation resolves the effective stream id (the
+        // group candidate actually probed), which for group sources
+        // is neither of the keys above — save under it too, or
+        // rendition creation misses these routes entirely.
+        if extras.effective_stream_id != delivery_source_id
+            && extras.effective_stream_id != source.id
+        {
+            save_sidecar_subtitle_routes(
+                &state.ctx,
+                &session
+                    .device
+                    .id,
+                id,
+                extras.effective_stream_id,
+                routes,
+            );
+        }
     }
 
     // Live TV: apply stream flags on top of whatever the probe/transcoding decided.
