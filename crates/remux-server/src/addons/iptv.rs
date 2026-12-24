@@ -1077,44 +1077,44 @@ fn keep_channel_ids(items: &mut [db::Media], stored: &[StoredChannel]) {
             }),
     );
 
-    let known: Vec<Option<Uuid>> = items
+    // Another channel can have the URL a stored one moved on from.
+    let same_url: HashSet<Uuid> = urls
         .iter()
-        .zip(&urls)
-        .map(|(item, url)| {
+        .filter_map(|url| {
             by_url
                 .get(url.as_str())
                 .copied()
-                .or_else(|| {
-                    keys(url, &item.tvg_id, &item.title)
-                        .iter()
-                        .filter(|key| {
-                            playlist_keys
-                                .get(*key)
-                                .is_some_and(Option::is_some)
-                        })
-                        .find_map(|key| {
-                            stored_keys
-                                .get(key)
-                                .copied()
-                                .flatten()
-                        })
-                })
         })
         .collect();
-    let taken: HashSet<Uuid> = known
-        .iter()
-        .flatten()
-        .copied()
-        .collect();
-    for ((item, url), known) in items
+    for (item, url) in items
         .iter_mut()
         .zip(&urls)
-        .zip(known)
     {
+        let known = by_url
+            .get(url.as_str())
+            .copied()
+            .or_else(|| {
+                keys(url, &item.tvg_id, &item.title)
+                    .iter()
+                    .filter(|key| {
+                        playlist_keys
+                            .get(*key)
+                            .is_some_and(Option::is_some)
+                    })
+                    .find_map(|key| {
+                        stored_keys
+                            .get(key)
+                            .copied()
+                            .flatten()
+                    })
+                    .filter(|id| !same_url.contains(id))
+            });
         if let Some(id) = known {
             item.id = id;
-        } else if stored_ids.contains(&item.id) && taken.contains(&item.id) {
-            // Another channel kept the id this URL once gave.
+            continue;
+        }
+        // A channel that is new here, but whose URL once gave a stored one its id.
+        while stored_ids.contains(&item.id) {
             item.id = Uuid::new_v5(&item.id, url.as_bytes());
         }
     }
@@ -1861,6 +1861,25 @@ mod tests {
         );
         assert_eq!(ids[0], first);
         assert_ne!(ids[1], first);
+
+        // Also when that channel is no longer in the playlist.
+        let ids = run(
+            vec![
+                channel("Film", "http://p/x?t=1"),
+                channel("Sport", "http://p/x?t=3"),
+            ],
+            &[stored(first, "News", "http://p/x?t=2")],
+        );
+        assert!(!ids.contains(&first));
+        assert_ne!(ids[0], ids[1]);
+
+        // The channel that has the stored URL now gets the id, in any order.
+        let film = channel("Film", "http://p/x?ch=1");
+        let news = channel("News", "http://p/x?ch=2");
+        let news_was = [stored(a, "News", "http://p/x?ch=1")];
+        let moved = id("http://p/x?ch=2");
+        assert_eq!(run(vec![film.clone(), news.clone()], &news_was), [a, moved]);
+        assert_eq!(run(vec![news, film], &news_was), [moved, a]);
     }
 
     #[test]
