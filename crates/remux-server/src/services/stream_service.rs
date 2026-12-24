@@ -687,6 +687,23 @@ impl StreamService {
             .then_some(source)
     }
 
+    /// The stream a client's `tag` names: PlaybackInfo sets each source's `ETag`
+    /// to the stream it picked, and clients echo it in the stream URL. `None`
+    /// when it isn't one of `title`'s streams.
+    pub(crate) async fn tagged_stream(
+        ctx: &AppContext,
+        title: Uuid,
+        tag: &str,
+    ) -> Option<Uuid> {
+        let row = db::Media::get_by_id(&ctx.db, &Uuid::parse_str(tag).ok()?)
+            .await
+            .ok()
+            .flatten()?;
+        (row.kind == db::MediaKind::Stream
+            && row.parent_id == Some(Self::persisted_id(ctx, title)))
+        .then_some(row.id)
+    }
+
     /// The row a search or catalog id was persisted as, else `id` itself (see
     /// `MediaResolveService::resolve_item`).
     fn persisted_id(ctx: &AppContext, id: Uuid) -> Uuid {
