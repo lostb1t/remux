@@ -91,6 +91,15 @@ impl User {
             .is_some_and(|p| p.is_disabled)
     }
 
+    /// Whether this user may download media
+    /// (`Policy.EnableContentDownloading`). Like Jellyfin, admins get no
+    /// exception.
+    pub fn can_download(&self) -> bool {
+        self.policy
+            .as_ref()
+            .is_none_or(|p| p.enable_content_downloading)
+    }
+
     /// Whether this user may schedule, cancel and delete recordings
     /// (`Policy.EnableLiveTvManagement`). Admins always may.
     pub fn can_manage_live_tv(&self) -> bool {
