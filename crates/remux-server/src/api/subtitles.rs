@@ -1193,6 +1193,10 @@ fn external_subtitle_response(
             crate::conversions::srt_to_jellyfin_json(&body),
             "application/json; charset=utf-8",
         ),
+        "srt" | "subrip" => (
+            crate::conversions::to_srt(body),
+            "text/plain; charset=utf-8",
+        ),
         _ => (body, "text/plain; charset=utf-8"),
     };
     Response::builder()
@@ -2712,6 +2716,27 @@ mod tests {
             .map(|s| s.index)
             .collect();
         assert_eq!(external, [5]);
+    }
+
+    #[tokio::test]
+    async fn an_srt_link_never_serves_webvtt() {
+        let srt = "1\n00:00:01,000 --> 00:00:02,500\nHello.\n\n";
+        let served = async |body: &'static str| {
+            let response =
+                external_subtitle_response(axum::body::Bytes::from(body), "srt");
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            String::from_utf8(bytes.to_vec()).unwrap()
+        };
+        assert_eq!(served(srt).await, srt, "SRT is passed on as it is");
+        assert_eq!(
+            served(
+                "\u{FEFF}WEBVTT\r\n\r\nNOTE made up\r\n\r\nintro\r\n00:01.000 --> 00:02.500 align:start\r\nHello.\r\n\r\n01:00:03.000 --> 01:00:04.000\r\nTwo\r\nlines...\r\n"
+            )
+            .await,
+            format!("{srt}2\n01:00:03,000 --> 01:00:04,000\nTwo\nlines...\n\n")
+        );
     }
 
     /// The link has to serve the format `Codec` names when the device takes it
