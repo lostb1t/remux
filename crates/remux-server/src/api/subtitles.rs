@@ -2225,8 +2225,15 @@ pub(crate) fn append_external_subtitles(
             let mut stream = crate::conversions::subtitle_to_media_stream(sub);
             let idx = next_idx + i as i64;
             stream.index = idx;
+            let format = crate::device_profile::text_subtitle_format(
+                stream
+                    .codec
+                    .as_deref()
+                    .unwrap_or_default(),
+                device_profile,
+            );
             stream.delivery_url = Some(format!(
-                "/Videos/{item_id}/{source_id}/Subtitles/{idx}/0/Stream.vtt?ApiKey={api_key}",
+                "/Videos/{item_id}/{source_id}/Subtitles/{idx}/0/Stream.{format}?ApiKey={api_key}",
                 source_id = source.id,
             ));
             // No default is chosen here: the list is ranked (release match,
@@ -2705,6 +2712,94 @@ mod tests {
             .map(|s| s.index)
             .collect();
         assert_eq!(external, [5]);
+    }
+
+    /// The link has to serve the format `Codec` names when the device takes it
+    /// (#1030), and WebVTT when it doesn't.
+    #[test]
+    fn external_subtitle_links_match_the_codec_the_device_takes() {
+        let sub = |ext: &str| crate::addons::SubtitleInfo {
+            id: ext.into(),
+            url: Some(crate::stream::StreamDescriptor::Local(
+                format!("/library/Movie.en.{ext}").into(),
+            )),
+            lang: Some("eng".into()),
+            is_forced: false,
+            is_hi: false,
+            filename: Some(format!("Movie.en.{ext}")),
+            from_trusted: None,
+            ai_translated: None,
+        };
+        let formats = |declared: &[&str]| {
+            let profile = api::DeviceProfile {
+                subtitle_profiles: declared
+                    .iter()
+                    .map(|format| api::SubtitleProfile {
+                        format: Some(format.to_string()),
+                        method: Some(api::SubtitleDeliveryMethod::External),
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            ["srt", "ass", "vtt"].map(|ext| {
+                let mut appended = vec![api::MediaSourceInfo {
+                    id: Uuid::new_v4(),
+                    media_streams: vec![api::MediaStream {
+                        type_: api::MediaStreamType::Video,
+                        ..Default::default()
+                    }],
+                    remux: Some(api::MediaSourceRemuxInfo {
+                        source: Some(api::ProbeOrigin::Ffprobe),
+                        provider_info: None,
+                    }),
+                    ..Default::default()
+                }];
+                let mut sidecar = appended[0].clone();
+                append_external_subtitles(
+                    &mut appended,
+                    None,
+                    &[sub(ext)],
+                    &[],
+                    Some(&profile),
+                    Uuid::new_v4(),
+                    "key",
+                    DEDUP_ON,
+                );
+                push_local_sidecars(
+                    &mut sidecar,
+                    1,
+                    &[sub(ext)],
+                    Uuid::new_v4(),
+                    "key",
+                );
+                crate::playback::decision::apply_subtitle_delivery(
+                    &mut sidecar,
+                    Uuid::new_v4(),
+                    "key",
+                    &Some(profile.clone()),
+                    api::EmbeddedSubtitleHandling::Burn,
+                    false,
+                );
+                let [a, b] = [&appended[0], &sidecar].map(|source| {
+                    let url = source.media_streams[1]
+                        .delivery_url
+                        .clone()
+                        .unwrap();
+                    let (path, _) = url
+                        .split_once('?')
+                        .unwrap();
+                    path.rsplit_once('.')
+                        .unwrap()
+                        .1
+                        .to_string()
+                });
+                assert_eq!(a, b, "both lists agree on .{ext}");
+                a
+            })
+        };
+        assert_eq!(formats(&["srt", "subrip", "vtt"]), ["srt", "vtt", "vtt"]);
+        assert_eq!(formats(&["vtt", "ass"]), ["vtt", "ass", "vtt"]);
+        assert_eq!(formats(&[]), ["vtt", "vtt", "vtt"]);
     }
 
     /// A local sidecar outside the preferred languages is listed, but it must
