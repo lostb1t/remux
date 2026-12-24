@@ -1985,8 +1985,10 @@ pub struct GetItemsQuery {
     )]
     pub media_types: Option<Vec<MediaType>>,
     #[serde(
+        deserialize_with = "deserialize_separated_str",
         serialize_with = "serialize_comma_opt",
-        skip_serializing_if = "Option::is_none"
+        skip_serializing_if = "Option::is_none",
+        default
     )]
     pub filters: Option<Vec<ItemFilter>>,
     #[serde(

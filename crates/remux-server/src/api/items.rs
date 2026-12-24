@@ -8322,6 +8322,81 @@ mod tests {
         );
     }
 
+    // Jellyfin splits list parameters on commas, ignores case and skips values it
+    // doesn't know (Litefin's home banner sends `Filters=HasBackdrop,IsUnplayed`).
+    #[tokio::test]
+    async fn list_parameters_split_on_commas_and_skip_unknown_values() {
+        let (server, guard, token) = authenticated_server().await;
+        let auth = auth_header_with_token(&token);
+        let db = &guard
+            .0
+            .db;
+        let played =
+            insert_media(db, "Inception", db::MediaKind::Movie, "tt1375666").await;
+        insert_media(db, "Heat", db::MediaKind::Movie, "tt0113277").await;
+        // Movies without a digital release date are hidden by default.
+        sqlx::query("UPDATE media SET digital_released_at = released_at")
+            .execute(db)
+            .await
+            .unwrap();
+        mark_played(db, &played).await;
+
+        for (filters, expected) in [
+            ("", 2),
+            ("HasBackdrop", 2),
+            ("HasBackdrop,IsUnplayed", 1),
+            ("isunplayed", 1),
+            ("IsUnplayed,IsFavorite", 0),
+        ] {
+            let resp = server
+                .get("/items")
+                .add_header(
+                    http::header::AUTHORIZATION,
+                    HeaderValue::from_str(&auth).unwrap(),
+                )
+                .add_query_params(&[
+                    ("Recursive", "true"),
+                    ("IncludeItemTypes", "Movie"),
+                    ("Filters", filters),
+                ])
+                .await;
+            assert_eq!(resp.status_code(), 200, "Filters={filters}");
+            let body: serde_json::Value = resp.json();
+            assert_eq!(
+                body["TotalRecordCount"], expected,
+                "Filters={filters}: {body}"
+            );
+        }
+
+        for name in [
+            "Fields",
+            "IncludeItemTypes",
+            "ExcludeItemTypes",
+            "SortBy",
+            "SortOrder",
+            "ExcludeIds",
+            "Years",
+            "SeriesStatus",
+            "MediaTypes",
+            "Filters",
+            "ArtistIds",
+            "ContributingArtistIds",
+            "AlbumArtistIds",
+            "AlbumIds",
+            "Ids",
+        ] {
+            let resp = server
+                .get("/items")
+                .add_header(
+                    http::header::AUTHORIZATION,
+                    HeaderValue::from_str(&auth).unwrap(),
+                )
+                .add_query_params(&[(name, "Unknown1,Unknown2")])
+                .await;
+            assert_eq!(resp.status_code(), 200, "{name}");
+        }
+    }
+
     // Mixed IncludeItemTypes=Movie,Episode under a series-only smart collection with
     // Filters=IsPlayed must return only played episodes — movies must be excluded.
     #[tokio::test]
