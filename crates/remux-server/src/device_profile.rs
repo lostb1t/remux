@@ -87,6 +87,34 @@ pub(crate) fn profile_embeds_subtitle_codec(
     )
 }
 
+/// The format a text subtitle's `DeliveryUrl` asks for: its own when the
+/// device takes that, like Jellyfin, else WebVTT. Players such as Jellyfin
+/// for Android choose their parser by the stream's `Codec`, not by the URL,
+/// and show nothing when an SRT track turns out to be WebVTT.
+pub(crate) fn text_subtitle_format(
+    codec: &str,
+    device_profile: Option<&DeviceProfile>,
+) -> &'static str {
+    let codec = SubtitleCodec::from_codec_name(codec);
+    match codec {
+        SubtitleCodec::Srt
+            if profile_declares_subtitle_codec(
+                device_profile,
+                &codec,
+                Some(SubtitleDeliveryMethod::External),
+            ) =>
+        {
+            "srt"
+        }
+        SubtitleCodec::Ass
+            if profile_declares_subtitle_codec(device_profile, &codec, None) =>
+        {
+            "ass"
+        }
+        _ => "vtt",
+    }
+}
+
 /// Whether an embedded subtitle stream with `codec` can actually be
 /// delivered to `device_profile`, given whether on-demand extraction is
 /// feasible for this source right now (`allow_extraction` — only ever true
