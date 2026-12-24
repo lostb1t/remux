@@ -2,7 +2,11 @@ use anyhow::Result;
 use async_trait::async_trait;
 use futures::{Stream, StreamExt};
 use remux_sdks::stremio::MediaType as StremioMediaType;
-use std::{pin::Pin, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    pin::Pin,
+    sync::Arc,
+};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
@@ -964,6 +968,158 @@ fn channel_to_media(
     media
 }
 
+/// A channel an earlier refresh of the playlist stored.
+#[derive(sqlx::FromRow)]
+struct StoredChannel {
+    id: Uuid,
+    title: String,
+    tvg_id: Option<String>,
+    url: String,
+}
+
+impl StoredChannel {
+    async fn of_source(
+        db: &sqlx::SqlitePool,
+        source_id: &str,
+    ) -> sqlx::Result<Vec<Self>> {
+        sqlx::query_as(
+            "SELECT id, title, tvg_id, \
+                    json_extract(stream_info, '$.descriptor.Http.url') AS url \
+             FROM media \
+             WHERE kind = 'tv_channel' \
+               AND json_extract(external_ids, '$.iptv_source_id') = ? \
+               AND json_extract(stream_info, '$.descriptor.Http.url') IS NOT NULL",
+        )
+        .bind(source_id)
+        .fetch_all(db)
+        .await
+    }
+}
+
+/// Gives each channel the id it is stored under when only the query of its URL
+/// changed. Some providers put a new token there every time they make the
+/// playlist, and the id comes from the whole URL, so every refresh would replace
+/// all channels and lose their favourites.
+///
+/// A channel is recognised by its URL, then by the URL without the query, then
+/// by that with its `tvg-id` and name, for playlists that tell channels apart in
+/// the query. The last two only count when one channel has them, stored and in
+/// the playlist.
+fn keep_channel_ids(items: &mut [db::Media], stored: &[StoredChannel]) {
+    type Key = (String, Option<(Option<String>, String)>);
+    fn keys(url: &str, tvg_id: &Option<String>, title: &str) -> [Key; 2] {
+        let path = url
+            .split_once('?')
+            .map_or(url, |(path, _)| path)
+            .to_string();
+        [
+            (path.clone(), None),
+            (path, Some((tvg_id.clone(), title.to_string()))),
+        ]
+    }
+    /// `None` for a key that several channels have.
+    fn unique<T: PartialEq>(
+        entries: impl Iterator<Item = (Key, T)>,
+    ) -> HashMap<Key, Option<T>> {
+        let mut map: HashMap<Key, Option<T>> = HashMap::new();
+        for (key, value) in entries {
+            map.entry(key)
+                .and_modify(|found| {
+                    if found.as_ref() != Some(&value) {
+                        *found = None;
+                    }
+                })
+                .or_insert(Some(value));
+        }
+        map
+    }
+
+    let by_url: HashMap<&str, Uuid> = stored
+        .iter()
+        .map(|ch| {
+            (
+                ch.url
+                    .as_str(),
+                ch.id,
+            )
+        })
+        .collect();
+    let stored_ids: HashSet<Uuid> = stored
+        .iter()
+        .map(|ch| ch.id)
+        .collect();
+    let stored_keys = unique(
+        stored
+            .iter()
+            .flat_map(|ch| {
+                keys(&ch.url, &ch.tvg_id, &ch.title).map(|key| (key, ch.id))
+            }),
+    );
+    let urls: Vec<String> = items
+        .iter()
+        .map(|item| {
+            item.stream_info
+                .as_ref()
+                .and_then(|info| {
+                    info.descriptor
+                        .as_http_url()
+                })
+                .unwrap_or_default()
+                .to_string()
+        })
+        .collect();
+    let playlist_keys = unique(
+        items
+            .iter()
+            .zip(&urls)
+            .flat_map(|(item, url)| {
+                keys(url, &item.tvg_id, &item.title).map(|key| (key, url))
+            }),
+    );
+
+    let known: Vec<Option<Uuid>> = items
+        .iter()
+        .zip(&urls)
+        .map(|(item, url)| {
+            by_url
+                .get(url.as_str())
+                .copied()
+                .or_else(|| {
+                    keys(url, &item.tvg_id, &item.title)
+                        .iter()
+                        .filter(|key| {
+                            playlist_keys
+                                .get(*key)
+                                .is_some_and(Option::is_some)
+                        })
+                        .find_map(|key| {
+                            stored_keys
+                                .get(key)
+                                .copied()
+                                .flatten()
+                        })
+                })
+        })
+        .collect();
+    let taken: HashSet<Uuid> = known
+        .iter()
+        .flatten()
+        .copied()
+        .collect();
+    for ((item, url), known) in items
+        .iter_mut()
+        .zip(&urls)
+        .zip(known)
+    {
+        if let Some(id) = known {
+            item.id = id;
+        } else if stored_ids.contains(&item.id) && taken.contains(&item.id) {
+            // Another channel kept the id this URL once gave.
+            item.id = Uuid::new_v5(&item.id, url.as_bytes());
+        }
+    }
+}
+
 #[async_trait]
 impl AddonKind for IptvAddon {
     fn id(&self) -> &'static str {
@@ -1040,7 +1196,7 @@ impl CatalogAddon for IptvAddon {
 
     async fn catalog_stream(
         &self,
-        _ctx: &AppContext,
+        ctx: &AppContext,
         local_id: &str,
     ) -> Result<Option<Pin<Box<dyn Stream<Item = db::Media> + Send>>>> {
         if local_id != "all" {
@@ -1107,10 +1263,15 @@ impl CatalogAddon for IptvAddon {
                 .await?
                 .error_for_status()?;
             let channels = iptv::parse_m3u_stream(resp).await?;
-            channels
+            let mut items: Vec<db::Media> = channels
                 .iter()
                 .map(|ch| channel_to_media(ch, addon_id, &source_id, enabled(ch)))
-                .collect()
+                .collect();
+            keep_channel_ids(
+                &mut items,
+                &StoredChannel::of_source(&ctx.db, &source_id).await?,
+            );
+            items
         };
         // Number leaves it unset, which also clears a position stored while
         // the add-on was on Provider.
@@ -1549,6 +1710,157 @@ mod tests {
         assert!(!enabled(3).await);
         assert!(!enabled(1).await);
         assert!(enabled(2).await);
+    }
+
+    #[tokio::test]
+    async fn a_new_token_in_the_urls_keeps_the_channels() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let provider = httpmock::MockServer::start();
+        let addon = IptvM3uPreset
+            .from_cfg(
+                Uuid::new_v4(),
+                &json!({ "url": format!("{}/list.m3u", provider.base_url()) }),
+                &crate::Config::default(),
+            )
+            .unwrap()
+            .catalog
+            .unwrap();
+        // One provider with the channel in the path, one with it in the query.
+        let refresh = |token: &'static str| {
+            let mut list = provider.mock(|when, then| {
+                when.path("/list.m3u");
+                then.status(200)
+                    .body(format!(
+                        "#EXTM3U\n\
+                         #EXTINF:-1 tvg-id=\"one\",One\nhttp://a/1/hd.m3u8?token={token}\n\
+                         #EXTINF:-1 tvg-id=\"one\",One\nhttp://a/1/sd.m3u8?token={token}\n\
+                         #EXTINF:-1,Two\nhttp://b/play?ch=2&token={token}\n\
+                         #EXTINF:-1,Three\nhttp://b/play?ch=3&token={token}\n"
+                    ));
+            });
+            let addon = &addon;
+            async move {
+                let channels = addon
+                    .catalog_stream(ctx, "all")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .collect::<Vec<_>>()
+                    .await;
+                list.delete();
+                db::Media::upsert(&ctx.db, &channels)
+                    .await
+                    .unwrap();
+                channels
+                    .into_iter()
+                    .map(|m| m.id)
+                    .collect::<Vec<_>>()
+            }
+        };
+
+        let first = refresh("a").await;
+        assert_eq!(
+            first
+                .iter()
+                .collect::<HashSet<_>>()
+                .len(),
+            4
+        );
+        for token in ["b", "c", "a"] {
+            assert_eq!(refresh(token).await, first, "token {token}");
+        }
+
+        let urls: Vec<String> = sqlx::query_scalar(
+            "SELECT json_extract(stream_info, '$.descriptor.Http.url') FROM media \
+             WHERE kind = 'tv_channel'",
+        )
+        .fetch_all(&ctx.db)
+        .await
+        .unwrap();
+        assert_eq!(urls.len(), 4);
+        refresh("d").await;
+        let current: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM media WHERE kind = 'tv_channel' \
+             AND json_extract(stream_info, '$.descriptor.Http.url') LIKE '%token=d'",
+        )
+        .fetch_one(&ctx.db)
+        .await
+        .unwrap();
+        assert_eq!(current, 4, "a kept channel plays the new URL");
+    }
+
+    #[test]
+    fn channels_that_cannot_be_told_apart_get_their_own_id() {
+        let addon_id = Uuid::new_v4();
+        let channel = |name: &str, url: &str| {
+            let ch = iptv::M3uChannel {
+                name: name.into(),
+                url: url.into(),
+                ..Default::default()
+            };
+            channel_to_media(&ch, addon_id, "source", true)
+        };
+        let stored = |id: Uuid, title: &str, url: &str| StoredChannel {
+            id,
+            title: title.into(),
+            tvg_id: None,
+            url: url.into(),
+        };
+        let run = |mut items: Vec<db::Media>, stored: &[StoredChannel]| {
+            keep_channel_ids(&mut items, stored);
+            items
+                .into_iter()
+                .map(|m| m.id)
+                .collect::<Vec<_>>()
+        };
+        let id = |url: &str| Uuid::new_v5(&addon_id, url.as_bytes());
+
+        // Same name and path twice: the query is all that tells them apart.
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        let twins = [
+            stored(a, "News", "http://p/x?ch=1"),
+            stored(b, "News", "http://p/x?ch=2"),
+        ];
+        assert_eq!(
+            run(
+                vec![
+                    channel("News", "http://p/x?ch=2"),
+                    channel("News", "http://p/x?ch=3"),
+                ],
+                &twins,
+            ),
+            [b, id("http://p/x?ch=3")]
+        );
+
+        // A new channel doesn't take over from one that left.
+        assert_eq!(
+            run(
+                vec![
+                    channel("News", "http://p/x?ch=1"),
+                    channel("Film", "http://p/x?ch=4"),
+                ],
+                &[
+                    stored(a, "News", "http://p/x?ch=1"),
+                    stored(b, "Sport", "http://p/x?ch=2"),
+                ],
+            ),
+            [a, id("http://p/x?ch=4")]
+        );
+
+        // The id a URL once gave is kept by the channel that moved on from it.
+        let first = id("http://p/x?t=1");
+        let ids = run(
+            vec![
+                channel("News", "http://p/x?t=2"),
+                channel("Film", "http://p/x?t=1"),
+            ],
+            &[stored(first, "News", "http://p/x?t=2")],
+        );
+        assert_eq!(ids[0], first);
+        assert_ne!(ids[1], first);
     }
 
     #[test]
