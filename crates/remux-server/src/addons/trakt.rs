@@ -1655,16 +1655,22 @@ mod tests {
             then.status(200)
                 .json_body(json!([]));
         });
-        // Every page is full, so the history never ends within the cap.
-        let pages = server.mock(|when, then| {
-            when.path("/sync/history/episodes");
-            then.status(200)
-                .json_body(json!([{
-                    "id": 1, "watched_at": "2024-02-03T00:00:00.000Z", "action": "scrobble", "type": "episode",
-                    "episode": { "season": 1, "number": 1, "title": null, "ids": {} },
-                    "show": { "title": null, "year": null, "ids": { "trakt": 1388, "tvdb": 81189 } }
-                }]));
-        });
+        // Every page is full and different, so the history never ends within
+        // the cap.
+        let pages: Vec<_> = (1..=MAX_HISTORY_PAGES)
+            .map(|page| {
+                server.mock(|when, then| {
+                    when.path("/sync/history/episodes")
+                        .query_param("page", page.to_string());
+                    then.status(200)
+                        .json_body(json!([{
+                            "id": page, "watched_at": "2024-02-03T00:00:00.000Z", "action": "scrobble", "type": "episode",
+                            "episode": { "season": 1, "number": page, "title": null, "ids": {} },
+                            "show": { "title": null, "year": null, "ids": { "trakt": 1388, "tvdb": 81189 } }
+                        }]));
+                })
+            })
+            .collect();
         server.mock(|when, then| {
             when.path("/sync/playback");
             then.status(200)
@@ -1676,7 +1682,9 @@ mod tests {
             .await
             .unwrap();
 
-        pages.assert_hits(MAX_HISTORY_PAGES as usize);
+        for page in &pages {
+            page.assert();
+        }
         assert!(!history.complete);
         assert_eq!(
             history.watches[0]
