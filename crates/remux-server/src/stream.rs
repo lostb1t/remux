@@ -852,6 +852,11 @@ fn is_aiostreams_downloading_clip(url: &reqwest::Url) -> bool {
         .is_some_and(|(_, clip)| clip == "downloading.mp4")
 }
 
+/// Marks a response that relays the `"downloading.mp4"` clip in place of the
+/// release, so nothing read from its bytes is taken for the release's own.
+#[derive(Clone, Copy)]
+struct DownloadingClip;
+
 /// Archive signatures (RAR, 7z, ZIP) occasionally served by debrid links in
 /// place of the video file; ffmpeg cannot play them.
 const ARCHIVE_MAGIC: &[&[u8]] =
@@ -981,9 +986,9 @@ impl HttpSource {
         // A resolve can fail after any liveness check; AIOStreams then
         // redirects to an error clip, which is not the release. Allow
         // `downloading.mp4` only when explicitly serving an uncached stream.
+        let downloading_clip = is_aiostreams_downloading_clip(upstream.url());
         if is_aiostreams_error_clip(upstream.url())
-            && !(allow_downloading_clip
-                && is_aiostreams_downloading_clip(upstream.url()))
+            && !(allow_downloading_clip && downloading_clip)
         {
             return Err(anyhow::anyhow!(
                 "upstream redirected to an AIOStreams error clip"
@@ -1121,6 +1126,10 @@ impl HttpSource {
                 ))
                 .expect("range is a valid header"),
             );
+            if downloading_clip {
+                resp.extensions_mut()
+                    .insert(DownloadingClip);
+            }
             return Ok(resp);
         }
         let body = if let Some((_, _, length)) = bounded_range {
@@ -1170,6 +1179,10 @@ impl HttpSource {
         }
         out.entry(http::header::ACCEPT_RANGES)
             .or_insert(http::HeaderValue::from_static("bytes"));
+        if downloading_clip {
+            resp.extensions_mut()
+                .insert(DownloadingClip);
+        }
 
         Ok(resp)
     }
@@ -1389,9 +1402,14 @@ fn body_start(response: &Response) -> Option<BodyStart> {
 /// its file, when it is to be read for the length the file states: the
 /// stream has no measured length (see [`crate::trickplay::wants_length`]),
 /// and the body is the file from byte 0, or a range of a file not known to
-/// be in another container than MP4.
+/// be in another container than MP4. Never the clip served while a release
+/// is downloaded ([`DownloadingClip`]): its length is not the release's.
 fn length_tap(stream: &crate::db::Media, response: &Response) -> Option<BodyStart> {
-    if !crate::trickplay::wants_length(stream) {
+    let clip = response
+        .extensions()
+        .get::<DownloadingClip>()
+        .is_some();
+    if clip || !crate::trickplay::wants_length(stream) {
         return None;
     }
     let start = body_start(response)?;
@@ -2391,6 +2409,25 @@ mod tests {
             .await
             .expect("explicit uncached playback should serve downloading.mp4");
         assert_eq!(allowed.status(), http::StatusCode::OK);
+        // The clip's length is never taken for the release's.
+        let unmeasured = crate::db::Media {
+            kind: crate::db::MediaKind::Stream,
+            parent_id: Some(uuid::Uuid::new_v4()),
+            ..Default::default()
+        };
+        assert_eq!(super::length_tap(&unmeasured, &allowed), None);
+        let mut ranged = http::HeaderMap::new();
+        ranged.insert(
+            http::header::RANGE,
+            http::HeaderValue::from_static("bytes=0-3"),
+        );
+        let ranged = uncached
+            .serve_with_downloading_clip(&ranged, true)
+            .await
+            .unwrap();
+        assert_eq!(super::length_tap(&unmeasured, &ranged), None);
+        let release = Response::new(axum::body::Body::empty());
+        assert!(super::length_tap(&unmeasured, &release).is_some());
 
         let hard_error = HttpSource {
             url: server.url("/playback/hard-error"),
