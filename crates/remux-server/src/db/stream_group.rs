@@ -1399,6 +1399,26 @@ mod tests {
         }
     }
 
+    // Such a release is judged by the languages the addon reports, as one with
+    // no probe data is.
+    #[test]
+    fn audio_lang_length_only_matches_addon_languages() {
+        let length_only = crate::api::MediaSourceInfo {
+            run_time_ticks: Some(7200 * 10_000_000),
+            ..Default::default()
+        };
+        let group = group_audio_lang(SetOp::Is, &["spa"]);
+        for (langs, outcome) in [
+            (["eng", "spa"], MatchOutcome::Match),
+            (["eng", "rus"], MatchOutcome::NoMatch),
+        ] {
+            assert_eq!(
+                group.match_outcome(&info_with_addon_langs(&langs), Some(&length_only)),
+                outcome
+            );
+        }
+    }
+
     fn info_with_addon_langs(langs: &[&str]) -> StreamInfo {
         StreamInfo {
             languages: langs
