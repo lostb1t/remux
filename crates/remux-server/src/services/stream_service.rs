@@ -2183,17 +2183,14 @@ fn media_info_from_probe(
                 .external_ids
                 .kitsu,
         });
-        let season = if item.kind == db::MediaKind::Episode {
-            item.parent_idx
-                .map(|v| v as i32)
+        // Shared across servers, so by TMDB's numbers, not where this one
+        // shows the episode.
+        let (season, episode) = if item.kind == db::MediaKind::Episode {
+            item.tmdb_numbers()
+                .map(|(s, e)| (s as i32, e as i32))
+                .unzip()
         } else {
-            None
-        };
-        let episode = if item.kind == db::MediaKind::Episode {
-            item.idx
-                .map(|v| v as i32)
-        } else {
-            None
+            (None, None)
         };
         (kind, ids, season, episode)
     } else {
