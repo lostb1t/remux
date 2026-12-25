@@ -956,26 +956,36 @@ impl MediaTrackerAddon for TraktAddon {
 }
 
 /// One Trakt list, page by page. A page shorter than the first one is the
-/// last; the first one shows how many Trakt really puts on a page.
+/// last; the first one shows how many Trakt really puts on a page. A page
+/// that repeats the previous one is also treated as the end: some Trakt
+/// watched responses keep returning the last page instead of `[]`.
 async fn paged<T, F, Fut>(
     what: &'static str,
     mut fetch: F,
 ) -> MediaTrackerResult<(Vec<T>, bool)>
 where
+    T: serde::Serialize,
     F: FnMut(u32) -> Fut,
     Fut: std::future::Future<Output = Result<Vec<T>, ClientError>>,
 {
     let mut out = Vec::new();
     let mut page_size = None;
+    let mut prev: Option<Vec<u8>> = None;
     for page in 1..=MAX_HISTORY_PAGES {
         let items = fetch(page)
             .await
             .map_err(map_err)?;
         let len = items.len();
-        out.extend(items);
         if len == 0 || len < *page_size.get_or_insert(len) {
+            out.extend(items);
             return Ok((out, true));
         }
+        let finger = serde_json::to_vec(&items).unwrap_or_default();
+        if prev.as_ref() == Some(&finger) {
+            return Ok((out, true));
+        }
+        prev = Some(finger);
+        out.extend(items);
     }
     tracing::warn!(
         pages = MAX_HISTORY_PAGES,
@@ -1724,13 +1734,57 @@ mod tests {
         page2.assert();
         page3.assert_hits(0);
         assert!(history.complete);
+        let got: Vec<_> = history
+            .watches
+            .iter()
+            .map(|w| {
+                w.ids
+                    .tmdb
+            })
+            .collect();
+        assert_eq!(got, vec![Some(1), Some(2), Some(3)]);
+    }
+
+    #[tokio::test]
+    async fn import_stops_when_a_watched_page_repeats() {
+        let server = MockServer::start();
+        let movie = |tmdb: i64| {
+            json!({
+                "plays": 1, "last_watched_at": "2024-01-01T00:00:00.000Z",
+                "movie": { "title": "M", "year": 2000, "ids": { "tmdb": tmdb } }
+            })
+        };
+        // Full pages that never shrink: without a repeat check this would
+        // run to MAX_HISTORY_PAGES.
+        let pages = server.mock(|when, then| {
+            when.path("/sync/watched/movies");
+            then.status(200)
+                .json_body(json!([movie(1), movie(2)]));
+        });
+        server.mock(|when, then| {
+            when.path("/sync/watched/shows");
+            then.status(200)
+                .json_body(json!([]));
+        });
+        server.mock(|when, then| {
+            when.path("/sync/playback");
+            then.status(200)
+                .json_body(json!([]));
+        });
+
+        let history = addon(&server)
+            .import_history(&creds(far_future()), &ctx())
+            .await
+            .unwrap();
+
+        // Page 1 stored, page 2 matches page 1, stop. No further pages.
+        pages.assert_hits(2);
+        assert!(history.complete);
         assert_eq!(
             history
                 .watches
-                .iter()
-                .map(|w| w.ids.tmdb)
-                .collect::<Vec<_>>(),
-            vec![Some(1), Some(2), Some(3)]
+                .len(),
+            2
         );
     }
 
