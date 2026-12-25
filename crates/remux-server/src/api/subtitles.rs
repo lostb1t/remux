@@ -1137,14 +1137,94 @@ pub async fn attachment_stream(
         .unwrap())
 }
 
-/// Fetch the raw bytes of an external subtitle URL through our stream proxy.
-/// A refused/corrupt upstream response (flaky subtitle CDN) is treated as
-/// "subtitle unavailable", not a server error: the caller logs it and answers
-/// 404 to the client instead of aborting the request with a 500.
+/// How long to wait before asking a provider that answered 429 once more.
+const SUBTITLE_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Cache path for a subtitle a provider serves at `url`, next to the extracted
+/// ones, so "Clean Cache Directory" removes it after 30 days too.
+fn external_subtitle_cache_path(
+    data_dir: &std::path::Path,
+    url: &str,
+) -> std::path::PathBuf {
+    data_dir
+        .join("subtitle-cache")
+        .join(format!(
+            "external_{}",
+            Uuid::new_v5(&Uuid::NAMESPACE_URL, url.as_bytes())
+        ))
+}
+
+/// Whether a provider's answer may be kept. Some report a failure as a valid
+/// subtitle with a single line ("error getting sub"), or as a web page; a real
+/// subtitle has more than one line.
+fn is_cacheable_subtitle(bytes: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(bytes);
+    text.lines()
+        .filter(|line| line.contains("-->") || line.starts_with("Dialogue:"))
+        .nth(1)
+        .is_some()
+}
+
+/// The bytes of an external subtitle. One from a provider is kept on disk:
+/// clients ask for every listed track on each play, and providers limit how
+/// often they answer.
 async fn fetch_external_subtitle_bytes(
     state: &AppState,
     descriptor: &crate::stream::StreamDescriptor,
 ) -> anyhow::Result<axum::body::Bytes> {
+    let crate::stream::StreamDescriptor::Http { url, .. } = descriptor else {
+        return request_external_subtitle(state, descriptor)
+            .await?
+            .map_err(|status| anyhow!("upstream subtitle status {status}"));
+    };
+    let path = external_subtitle_cache_path(
+        &state
+            .ctx
+            .config
+            .data_dir,
+        url,
+    );
+    if let Ok(bytes) = tokio::fs::read(&path).await {
+        return Ok(bytes.into());
+    }
+    let mut answer = request_external_subtitle(state, descriptor).await?;
+    if matches!(answer, Err(StatusCode::TOO_MANY_REQUESTS)) {
+        tokio::time::sleep(SUBTITLE_RETRY_DELAY).await;
+        answer = request_external_subtitle(state, descriptor).await?;
+    }
+    let bytes =
+        answer.map_err(|status| anyhow!("upstream subtitle status {status}"))?;
+    if is_cacheable_subtitle(&bytes)
+        && let Err(error) = write_subtitle_cache(&path, &bytes).await
+    {
+        warn!(%error, "failed to cache external subtitle");
+    }
+    Ok(bytes)
+}
+
+/// Writes through a temp file, so a reader never sees half a subtitle.
+async fn write_subtitle_cache(
+    path: &std::path::Path,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        tokio::fs::create_dir_all(dir).await?;
+    }
+    // Its own temp file: two requests may fetch the same subtitle at once.
+    let tmp = path.with_extension(format!("{}.tmp", Uuid::new_v4()));
+    tokio::fs::write(&tmp, bytes).await?;
+    tokio::fs::rename(&tmp, path).await
+}
+
+/// Fetch the raw bytes of an external subtitle URL through our stream proxy,
+/// or the status it was refused with. A refused/corrupt upstream response
+/// (flaky subtitle CDN) is treated as "subtitle unavailable", not a server
+/// error: the caller logs it and answers 404 to the client instead of aborting
+/// the request with a 500.
+async fn request_external_subtitle(
+    state: &AppState,
+    descriptor: &crate::stream::StreamDescriptor,
+) -> anyhow::Result<std::result::Result<axum::body::Bytes, StatusCode>> {
     let resp = match descriptor {
         crate::stream::StreamDescriptor::Opendal { addon_id, .. } => {
             let addon = state
@@ -1172,10 +1252,11 @@ async fn fetch_external_subtitle_bytes(
         .status()
         .is_success()
     {
-        return Err(anyhow!("upstream subtitle status {}", resp.status()));
+        return Ok(Err(resp.status()));
     }
     axum::body::to_bytes(resp.into_body(), usize::MAX)
         .await
+        .map(Ok)
         .map_err(|e| anyhow!("read subtitle bytes: {e}"))
 }
 
@@ -4396,5 +4477,91 @@ mod tests {
             "expected backup English subtitle when #1 returned 404, got: {}",
             resp.text()
         );
+    }
+
+    #[test]
+    fn only_a_subtitle_with_several_lines_is_kept() {
+        let cacheable = super::is_cacheable_subtitle;
+        assert!(cacheable(
+            b"1\n00:00:01,000 --> 00:00:02,000\nA\n\n2\n00:00:03,000 --> 00:00:04,000\nB\n"
+        ));
+        assert!(cacheable(
+            b"[Events]\nDialogue: 0,0:00:01.00,0:00:02.00,A\nDialogue: 0,0:00:03.00,0:00:04.00,B\n"
+        ));
+        assert!(!cacheable(
+            b"WEBVTT\n\n00:00:01.000 --> 02:00:00.000\nerror getting sub, Sub ID:1\n"
+        ));
+        assert!(!cacheable(b"<html>Too many requests</html>"));
+        assert!(!cacheable(b""));
+    }
+
+    #[tokio::test]
+    async fn a_provider_is_asked_once_for_a_subtitle_and_again_after_a_429() {
+        use crate::integration_test::authenticated_server;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        const LINES: &str = "1\n00:00:01,000 --> 00:00:02,000\nA\n\n2\n00:00:03,000 --> 00:00:04,000\nB\n";
+        const ERROR: &str = "WEBVTT\n\n00:00:01.000 --> 02:00:00.000\nerror\n";
+        let good = std::sync::Arc::new(AtomicUsize::new(0));
+        let bad = std::sync::Arc::new(AtomicUsize::new(0));
+        let (good_hits, bad_hits) = (good.clone(), bad.clone());
+        let app = axum::Router::new()
+            .route(
+                "/good.srt",
+                axum::routing::get(move || async move {
+                    match good_hits.fetch_add(1, Ordering::SeqCst) {
+                        0 => (StatusCode::TOO_MANY_REQUESTS, "Too Many Requests"),
+                        _ => (StatusCode::OK, LINES),
+                    }
+                }),
+            )
+            .route(
+                "/bad.srt",
+                axum::routing::get(move || async move {
+                    bad_hits.fetch_add(1, Ordering::SeqCst);
+                    ERROR
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let base = format!(
+            "http://{}",
+            listener
+                .local_addr()
+                .unwrap()
+        );
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let (_server, guard, _token) = authenticated_server().await;
+        let ctx = guard
+            .0
+            .clone();
+        let state = crate::AppState {
+            tasks: crate::tasks::TaskService::new(ctx.clone())
+                .await
+                .unwrap(),
+            ctx,
+        };
+        let fetch = async |file: &str| {
+            super::fetch_external_subtitle_bytes(
+                &state,
+                &crate::stream::StreamDescriptor::http(format!("{base}/{file}")),
+            )
+            .await
+            .unwrap()
+        };
+        for _ in 0..3 {
+            assert_eq!(fetch("good.srt").await, LINES);
+        }
+        assert_eq!(
+            good.load(Ordering::SeqCst),
+            2,
+            "a 429, then the subtitle once"
+        );
+        for _ in 0..2 {
+            assert_eq!(fetch("bad.srt").await, ERROR);
+        }
+        assert_eq!(bad.load(Ordering::SeqCst), 2, "a failure is never kept");
     }
 }
