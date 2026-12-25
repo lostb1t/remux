@@ -522,6 +522,7 @@ impl TrickplayPasses {
             );
             return SlotEnd::Over;
         }
+        let _drop_empty = DropEmpty(dir.clone());
         let min_free_bytes = self
             .inner
             .limits

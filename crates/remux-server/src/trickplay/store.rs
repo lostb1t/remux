@@ -114,6 +114,17 @@ pub(super) fn missing(state: &SetState, expected: u32) -> Vec<u32> {
         .collect()
 }
 
+/// Deletes a set's folder when dropped, if nothing is in it: one left behind
+/// by a pass that made no picture would keep its stream out of the set it
+/// shares with other versions once it is measured (see [`set_for`]).
+pub(super) struct DropEmpty(pub(super) PathBuf);
+
+impl Drop for DropEmpty {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir(&self.0);
+    }
+}
+
 /// Whether a set's folder is marked complete.
 pub(crate) fn is_done(dir: &Path) -> bool {
     dir.join(DONE_MARKER)

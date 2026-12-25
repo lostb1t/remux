@@ -643,6 +643,32 @@ async fn a_run_that_stalls_frees_the_slot_and_counts_as_failed() {
     );
 }
 
+/// A pass that made no picture leaves no folder: a stream's own folder would
+/// keep it out of the set it shares once it is measured.
+#[tokio::test]
+async fn a_pass_that_makes_nothing_leaves_no_folder() {
+    let tmp = tempfile::tempdir().unwrap();
+    let passes = TrickplayPasses::with_limits(fast());
+    let plan = plan(tmp.path(), Uuid::new_v4());
+    let stream_id = plan.stream_id;
+    let runner = Arc::new(FakeRunner {
+        sheets: 29,
+        dead: vec![
+            plan.input
+                .clone(),
+        ],
+        ..Default::default()
+    });
+    passes.register("play-a", Uuid::new_v4(), "device-a");
+    let begun = passes
+        .begin("play-a", plan, runner.clone(), always())
+        .await;
+    assert_eq!(begun, Begin::Queued);
+    until(|| !passes.is_queued(stream_id)).await;
+    assert!(passes.failed_recently(stream_id, Instant::now()));
+    assert!(!set_dir(tmp.path(), stream_id).exists());
+}
+
 /// A source that never ends is stopped a little past the longest file that
 /// gets pictures. The version played keeps its sheets; those of another
 /// version go, as its file is not the set's.
