@@ -148,7 +148,7 @@ pub async fn delete_stream_group(
     Ok(StatusCode::NO_CONTENT)
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(::schemars::JsonSchema, Debug, Deserialize)]
 pub struct PreviewQuery {
     imdb_id: String,
 }

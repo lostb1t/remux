@@ -164,7 +164,7 @@ pub struct PreviewRequest {
     pub trim_whitespace: bool,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(schemars::JsonSchema, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PreviewResponse {
     pub body: String,

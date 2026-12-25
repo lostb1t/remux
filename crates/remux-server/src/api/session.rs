@@ -455,6 +455,22 @@ pub async fn report_playback_progress(
             )
             .await
             .context_internal("failed to update progress")?;
+        // Near the end of an episode the next one is warmed, for autoplay.
+        if let (Some(item_id), Some(position_ticks)) = (item_id, data.position_ticks) {
+            super::playback::warm_next_episode(
+                state
+                    .ctx
+                    .clone(),
+                session
+                    .user
+                    .clone(),
+                session
+                    .device
+                    .clone(),
+                item_id,
+                position_ticks,
+            );
+        }
         if let Some(before) = before.as_ref() {
             crate::services::StreamService::remember_track_choice(
                 &state.ctx,
@@ -808,6 +824,7 @@ pub async fn sessions_capabilities_full_by_id(
 pub struct SessionsQuery {
     #[serde(rename = "activeWithinSeconds", alias = "ActiveWithinSeconds")]
     #[serde_as(as = "Option<DurationSeconds<u64>>")]
+    #[schemars(with = "Option<u64>")]
     active_within: Option<Duration>,
     device_id: Option<String>,
     controllable_by_user_id: Option<Uuid>,
@@ -1352,7 +1369,7 @@ pub(crate) async fn build_session_list(
 }
 
 /// Get all active sessions
-#[get("/sessions")]
+#[get("/sessions", response = Vec<crate::api::SessionInfoDto>)]
 pub async fn get_sessions(
     State(state): State<AppState>,
     _session: auth::AuthSession,

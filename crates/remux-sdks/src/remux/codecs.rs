@@ -53,7 +53,13 @@ impl SubtitleCodec {
 }
 
 #[derive(
-    Debug, Clone, PartialEq, Eq, strum_macros::EnumString, strum_macros::Display,
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    strum_macros::EnumString,
+    strum_macros::Display,
+    strum_macros::EnumIter,
 )]
 #[strum(ascii_case_insensitive)]
 pub enum VideoCodec {
@@ -101,6 +107,12 @@ pub enum VideoCodec {
     Other(String),
 }
 
+open_string_enum_schema!(
+    VideoCodec,
+    Other,
+    "Video codec name, lower-case (for example `h264`, `hevc`). Unrecognised codecs are passed through as-is."
+);
+
 impl VideoCodec {
     pub fn is_hevc(&self) -> bool {
         matches!(self, Self::Hevc)
@@ -125,7 +137,13 @@ impl serde::Serialize for VideoCodec {
 }
 
 #[derive(
-    Debug, Clone, PartialEq, Eq, strum_macros::EnumString, strum_macros::Display,
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    strum_macros::EnumString,
+    strum_macros::Display,
+    strum_macros::EnumIter,
 )]
 #[strum(ascii_case_insensitive)]
 pub enum AudioCodec {
@@ -195,6 +213,12 @@ pub enum AudioCodec {
     Other(String),
 }
 
+open_string_enum_schema!(
+    AudioCodec,
+    Other,
+    "Audio codec name, lower-case (for example `aac`, `eac3`). Unrecognised codecs are passed through as-is."
+);
+
 impl serde::Serialize for AudioCodec {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         s.serialize_str(&self.to_string())
@@ -253,7 +277,13 @@ impl AudioContainer {
 }
 
 #[derive(
-    Debug, Clone, PartialEq, Eq, strum_macros::EnumString, strum_macros::Display,
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    strum_macros::EnumString,
+    strum_macros::Display,
+    strum_macros::EnumIter,
 )]
 #[strum(ascii_case_insensitive)]
 pub enum VideoContainer {
@@ -288,6 +318,12 @@ pub enum VideoContainer {
     #[strum(default, to_string = "{0}")]
     Other(String),
 }
+
+open_string_enum_schema!(
+    VideoContainer,
+    Other,
+    "Video container / file extension, lower-case (for example `mkv`, `mp4`). Unrecognised values are passed through as-is."
+);
 
 impl VideoContainer {
     pub fn mime_type(&self) -> &'static str {
@@ -378,7 +414,13 @@ impl AudioCodec {
 }
 
 #[derive(
-    Debug, Clone, PartialEq, Eq, strum_macros::EnumString, strum_macros::Display,
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    strum_macros::EnumString,
+    strum_macros::Display,
+    strum_macros::EnumIter,
 )]
 #[strum(ascii_case_insensitive)]
 pub enum TranscodingProtocol {
@@ -389,6 +431,12 @@ pub enum TranscodingProtocol {
     #[strum(default, to_string = "{0}")]
     Other(String),
 }
+
+open_string_enum_schema!(
+    TranscodingProtocol,
+    Other,
+    "Transcoding protocol, lower-case (`http` or `hls`). Unrecognised values are passed through as-is."
+);
 
 impl serde::Serialize for TranscodingProtocol {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
@@ -405,7 +453,13 @@ impl<'de> serde::Deserialize<'de> for TranscodingProtocol {
 }
 
 #[derive(
-    Debug, Clone, PartialEq, Eq, strum_macros::EnumString, strum_macros::Display,
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    strum_macros::EnumString,
+    strum_macros::Display,
+    strum_macros::EnumIter,
 )]
 #[strum(ascii_case_insensitive)]
 pub enum DlnaProfileType {
@@ -416,13 +470,25 @@ pub enum DlnaProfileType {
     Other(String),
 }
 
+open_string_enum_schema!(
+    DlnaProfileType,
+    Other,
+    "DLNA profile type, capitalised (`Video`, `Audio`, `Photo`). Unrecognised values are passed through as-is."
+);
+
 /// The stream component constrained by a Jellyfin codec profile.
 ///
 /// This is distinct from [`DlnaProfileType`]: `VideoAudio` describes the
 /// audio stream inside a video source, while `Audio` describes audio-only
 /// media.
 #[derive(
-    Debug, Clone, PartialEq, Eq, strum_macros::EnumString, strum_macros::Display,
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    strum_macros::EnumString,
+    strum_macros::Display,
+    strum_macros::EnumIter,
 )]
 #[strum(ascii_case_insensitive)]
 pub enum CodecProfileType {
@@ -432,6 +498,12 @@ pub enum CodecProfileType {
     #[strum(default, to_string = "{0}")]
     Other(String),
 }
+
+open_string_enum_schema!(
+    CodecProfileType,
+    Other,
+    "Stream a codec profile constrains (`Video`, `VideoAudio`, `Audio`). Unrecognised values are passed through as-is."
+);
 
 impl serde::Serialize for CodecProfileType {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {

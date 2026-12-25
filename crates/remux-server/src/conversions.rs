@@ -103,6 +103,8 @@ fn hunch_video_range_type(
             api::VideoRangeType::DoviWithHdr10Plus
         } else if has("HDR10") {
             api::VideoRangeType::DoviWithHdr10
+        } else if has("HLG") {
+            api::VideoRangeType::DoviWithHlg
         } else {
             api::VideoRangeType::Dovi
         });
@@ -111,6 +113,8 @@ fn hunch_video_range_type(
         Some(api::VideoRangeType::Hdr10Plus)
     } else if has("HDR10") {
         Some(api::VideoRangeType::Hdr10)
+    } else if has("HLG") {
+        Some(api::VideoRangeType::Hlg)
     } else {
         None
     }
@@ -826,6 +830,63 @@ pub fn srt_to_vtt(input: &str) -> String {
     out
 }
 
+/// The text as SRT. A subtitle that turns out to be WebVTT, like the
+/// replacement for one that failed to download, is converted; the rest is kept.
+pub fn to_srt(input: String) -> String {
+    if !input
+        .trim_start_matches('\u{FEFF}')
+        .trim_start()
+        .starts_with("WEBVTT")
+    {
+        return input;
+    }
+    let timestamp = |value: &str| {
+        let value = value.replace('.', ",");
+        if value
+            .matches(':')
+            .count()
+            == 1
+        {
+            format!("00:{value}")
+        } else {
+            value
+        }
+    };
+    let vtt = srt_to_vtt(&input);
+    let mut out = String::new();
+    let mut number = 0;
+    for block in vtt.split("\n\n") {
+        let mut lines = block
+            .lines()
+            .skip_while(|line| !line.contains("-->"));
+        let Some((start, end)) = lines
+            .next()
+            .and_then(|line| line.split_once("-->"))
+        else {
+            continue;
+        };
+        // Cue settings follow the end time; SRT has none.
+        let Some(end) = end
+            .split_whitespace()
+            .next()
+        else {
+            continue;
+        };
+        number += 1;
+        out.push_str(&format!(
+            "{number}\n{} --> {}\n",
+            timestamp(start.trim()),
+            timestamp(end)
+        ));
+        for line in lines {
+            out.push_str(line);
+            out.push('\n');
+        }
+        out.push('\n');
+    }
+    out
+}
+
 /// Some subtitle providers prepend a `WEBVTT` header to otherwise-SRT content.
 /// Browsers reject comma-separated milliseconds in WebVTT timing lines, so
 /// normalize just the timestamp tokens while preserving cue settings and text.
@@ -1189,6 +1250,11 @@ mod tests {
                 R::DoviWithHdr10,
             ),
             ("Movie.2023.2160p.WEB-DL.HDR10.H.265-GRP.mkv", R::Hdr10),
+            ("Movie.2023.2160p.WEB-DL.HDR.HLG.H.265-GRP.mkv", R::Hlg),
+            (
+                "Movie.2023.2160p.WEB-DL.DV.HLG.H.265-GRP.mkv",
+                R::DoviWithHlg,
+            ),
         ] {
             assert_eq!(range(name), Some(expected), "{name}");
         }

@@ -261,6 +261,7 @@ impl Images {
     Eq,
     serde::Deserialize,
     serde::Serialize,
+    ::schemars::JsonSchema,
 )]
 pub enum Status {
     #[serde(rename = "Rumored")]

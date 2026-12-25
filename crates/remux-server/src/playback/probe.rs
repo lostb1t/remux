@@ -1488,6 +1488,30 @@ pub(crate) enum ProbeOutcome {
     Placeholder,
 }
 
+/// One live probe per stream at a time: a PlaybackInfo for a stream a warm-up
+/// is probing waits for that probe instead of starting a second one.
+static PROBE_LOCKS: crate::keyed_lock::KeyedLock<uuid::Uuid> =
+    crate::keyed_lock::KeyedLock::new();
+
+/// `stream` with the probe another request stored since it was loaded, if that
+/// one can be reused.
+async fn with_stored_probe(
+    stream: &db::Media,
+    db: &sqlx::SqlitePool,
+    store: &remux_utils::Store,
+) -> Option<db::Media> {
+    let probe_data = db::Media::get_by_id(db, &stream.id)
+        .await
+        .ok()
+        .flatten()?
+        .probe_data
+        .filter(|cached| reuses_cached_probe(stream, cached, store))?;
+    Some(db::Media {
+        probe_data: Some(probe_data),
+        ..stream.clone()
+    })
+}
+
 /// Resolve probe data for a single source: cache hit → skip → live probe with fallback.
 pub(crate) async fn probe_stream(
     stream: &db::Media,
@@ -1520,6 +1544,42 @@ pub(crate) async fn probe_stream(
             }
         }
         return Ok((info, stream.clone(), ProbeOutcome::Cached));
+    }
+    let failed_before = probe_failed_recently(store, &stream.id);
+    let _probe_guard = PROBE_LOCKS
+        .lock(stream.id)
+        .await;
+    let stored;
+    let stream = if stream
+        .probe_data
+        .as_ref()
+        .is_some_and(|cached| reuses_cached_probe(stream, cached, store))
+    {
+        stream
+    } else if let Some(media) = with_stored_probe(stream, db, store).await {
+        stored = media;
+        &stored
+    } else {
+        stream
+    };
+    // The probe waited for just failed on this stream: take the release it fell
+    // back to rather than sit through the same failure again.
+    if !failed_before && probe_failed_recently(store, &stream.id) {
+        for (candidate, _) in select_candidates(
+            stream,
+            probe_pool,
+            auto_next_stream,
+            max_retries,
+            restrict_resolution,
+            port,
+        ) {
+            if let Some(media) = with_stored_probe(&candidate, db, store).await {
+                debug!(id = %stream.id, fallback = %media.id, "taking the fallback of the probe waited for");
+                let mut info = api::MediaSourceInfo::from(media.clone());
+                apply_video_bitrate_fallback(&mut info.media_streams, info.bitrate);
+                return Ok((info, media, ProbeOutcome::Cached));
+            }
+        }
     }
     // A reusable probe of another file still beats failing playback.
     let can_fallback_to_stale = stream
@@ -2061,12 +2121,14 @@ where
                 // when unknown) — these are typically error/copyright-strike
                 // placeholder videos, not real content. Skip for audio-only
                 // streams since short songs are legitimate, and for trailers,
-                // which are short by nature.
+                // which are short by nature. A recording is what it is.
                 let mut is_placeholder = false;
-                if stream.kind != db::MediaKind::Trailer
-                    && probed
-                        .video_stream()
-                        .is_some()
+                if !matches!(
+                    stream.kind,
+                    db::MediaKind::Trailer | db::MediaKind::Recording
+                ) && probed
+                    .video_stream()
+                    .is_some()
                     && let Some(probed_ticks) = probed.run_time_ticks
                 {
                     let max_threshold = 5_i64
@@ -3665,6 +3727,102 @@ mod probe_tests {
                 sibling.id
             );
         }
+    }
+
+    /// Runs `probe_stream` for `primary` while another probe of it holds the
+    /// lock, and lets `other_probe` store that one's result before releasing.
+    async fn probe_while_locked<Fut: Future<Output = ()>>(
+        primary: &db::Media,
+        pool: &[db::Media],
+        db: &sqlx::SqlitePool,
+        store: &remux_utils::Store,
+        other_probe: impl FnOnce() -> Fut,
+    ) -> (db::Media, ProbeOutcome) {
+        let guard = PROBE_LOCKS
+            .lock(primary.id)
+            .await;
+        let probe = probe_stream(
+            primary,
+            // Nothing listens here: a second live probe would fail.
+            Some("http://127.0.0.1:1/x.mkv".into()),
+            false,
+            5,
+            true,
+            3,
+            ProbeHedging::SEQUENTIAL,
+            pool,
+            false,
+            false,
+            1,
+            db,
+            store,
+        );
+        let release = async {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            other_probe().await;
+            drop(guard);
+        };
+        let (result, ()) = tokio::join!(probe, release);
+        let (_, effective, outcome) = result.unwrap();
+        (effective, outcome)
+    }
+
+    fn torrent_release() -> db::Media {
+        db::Media {
+            kind: db::MediaKind::Stream,
+            ..p2p_media()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_second_probe_takes_the_result_of_the_running_one() {
+        let db = test_db().await;
+        let store = remux_utils::Store::new(100);
+        let mut primary = torrent_release();
+        primary
+            .save(&db)
+            .await
+            .unwrap();
+        let (probed, _) = video_probe().unwrap();
+
+        let (effective, outcome) =
+            probe_while_locked(&primary, &[], &db, &store, || async {
+                db::Media::save_probe_data(&db, &primary.id, &probed)
+                    .await
+                    .unwrap();
+            })
+            .await;
+
+        assert_eq!(effective.id, primary.id);
+        assert_eq!(outcome, ProbeOutcome::Cached);
+    }
+
+    #[tokio::test]
+    async fn a_second_probe_takes_the_fallback_of_the_running_one() {
+        let db = test_db().await;
+        let store = remux_utils::Store::new(100);
+        let mut primary = torrent_release();
+        let mut fallback = torrent_release();
+        for media in [&mut primary, &mut fallback] {
+            media
+                .save(&db)
+                .await
+                .unwrap();
+        }
+        let (probed, _) = video_probe().unwrap();
+
+        let pool = [primary.clone(), fallback.clone()];
+        let (effective, outcome) =
+            probe_while_locked(&primary, &pool, &db, &store, || async {
+                db::Media::save_probe_data(&db, &fallback.id, &probed)
+                    .await
+                    .unwrap();
+                note_failed_probe(&store, &primary.id);
+            })
+            .await;
+
+        assert_eq!(effective.id, fallback.id);
+        assert_eq!(outcome, ProbeOutcome::Cached);
     }
 
     #[test]

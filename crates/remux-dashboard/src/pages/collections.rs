@@ -452,6 +452,7 @@ pub fn CollectionForm(
                 remux_sdks::remux::MediaKind::Track => "music".to_string(),
                 remux_sdks::remux::MediaKind::Collection => "collections".to_string(),
                 remux_sdks::remux::MediaKind::Playlist => "playlists".to_string(),
+                remux_sdks::remux::MediaKind::Recording => "recordings".to_string(),
                 _ => "movies".to_string(),
             };
         }
@@ -1141,9 +1142,14 @@ pub fn CollectionForm(
                     id: "col-type",
                     class: "select-input",
                     value: "{col_type}",
+                    // The built-in recordings library stays what it is.
+                    disabled: col_type() == "recordings",
                     onchange: move |e| {
                         col_type.set(e.value());
                     },
+                    if col_type() == "recordings" {
+                        option { value: "recordings", "Recordings" }
+                    }
                     option { value: "movies",      "Movies"      }
                     option { value: "tvshows",     "TV Shows"    }
                     option { value: "episodes",    "Episodes"    }
@@ -1160,7 +1166,7 @@ pub fn CollectionForm(
                     id: "col-kind",
                     class: "select-input",
                     value: "{col_kind}",
-                    disabled: false,
+                    disabled: col_type() == "recordings",
                     onchange: move |e| col_kind.set(e.value()),
                     option { value: "smart",  "Smart"  }
                     option { value: "manual", "Manual" }

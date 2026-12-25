@@ -40,8 +40,15 @@ impl Drop for TestGuard {
 /// Creates a test server from the given config, seeds an admin user "test"/"test",
 /// and returns the server alongside a [`TestGuard`].
 pub async fn new_test_server_with_config(
-    config: Config,
+    mut config: Config,
 ) -> Result<(TestServer, TestGuard)> {
+    // The default is the data folder of a real server on this machine. A test
+    // must never read, write or clean up there.
+    if config.data_dir == Config::default().data_dir {
+        config.data_dir =
+            std::env::temp_dir().join(format!("remux-tests-{}", std::process::id()));
+        std::fs::create_dir_all(&config.data_dir)?;
+    }
     let (app, ctx) = init_app_with_ctx(config).await?;
     // Route through the same request URI normaliser as the real server
     // (`bind_and_serve`), so tests see the paths production routing sees.

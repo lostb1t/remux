@@ -52,7 +52,47 @@ fn subtitle_query_for(stream: &db::Media) -> crate::addons::SubtitleQuery {
                 .clone()
         }),
         video_size: info.and_then(|info| info.size),
+        video_hash: info.and_then(|info| {
+            info.video_hash
+                .as_deref()
+                .filter(|h| !h.is_empty())
+                .map(String::from)
+        }),
     }
+}
+
+async fn ensure_local_video_hash(
+    db: &sqlx::SqlitePool,
+    stream: &db::Media,
+) -> Option<String> {
+    let crate::stream::StreamDescriptor::Local(path) = &stream
+        .stream_info
+        .as_ref()?
+        .descriptor
+    else {
+        return None;
+    };
+    let path = path.clone();
+    let hash = match tokio::task::spawn_blocking(move || {
+        crate::stream::compute_opensubtitles_hash(&path)
+    })
+    .await
+    {
+        Ok(Ok(Some(hash))) => hash,
+        Ok(Ok(None)) => return None,
+        Ok(Err(e)) => {
+            tracing::debug!(id = %stream.id, error = %e, "failed to compute local video_hash");
+            return None;
+        }
+        Err(e) => {
+            tracing::warn!(id = %stream.id, error = %e, "video_hash task panicked");
+            return None;
+        }
+    };
+    if let Err(e) = db::Media::save_stream_video_hash(db, &stream.id, &hash).await {
+        tracing::warn!(id = %stream.id, error = %e, "failed to save local video_hash");
+    }
+    Some(hash)
 }
 
 impl StreamService {
@@ -66,14 +106,15 @@ impl StreamService {
         background: bool,
         user_id: Option<Uuid>,
     ) -> Vec<crate::addons::SubtitleInfo> {
+        let mut query = subtitle_query_for(stream);
+        if query
+            .video_hash
+            .is_none()
+        {
+            query.video_hash = ensure_local_video_hash(&ctx.db, stream).await;
+        }
         ctx.addons
-            .fetch_subtitles(
-                item,
-                &subtitle_query_for(stream),
-                ctx,
-                background,
-                user_id,
-            )
+            .fetch_subtitles(item, &query, ctx, background, user_id)
             .await
     }
 }
@@ -646,6 +687,23 @@ impl StreamService {
             .then_some(source)
     }
 
+    /// The stream a client's `tag` names: PlaybackInfo sets each source's `ETag`
+    /// to the stream it picked, and clients echo it in the stream URL. `None`
+    /// when it isn't one of `title`'s streams.
+    pub(crate) async fn tagged_stream(
+        ctx: &AppContext,
+        title: Uuid,
+        tag: &str,
+    ) -> Option<Uuid> {
+        let row = db::Media::get_by_id(&ctx.db, &Uuid::parse_str(tag).ok()?)
+            .await
+            .ok()
+            .flatten()?;
+        (row.kind == db::MediaKind::Stream
+            && row.parent_id == Some(Self::persisted_id(ctx, title)))
+        .then_some(row.id)
+    }
+
     /// The row a search or catalog id was persisted as, else `id` itself (see
     /// `MediaResolveService::resolve_item`).
     fn persisted_id(ctx: &AppContext, id: Uuid) -> Uuid {
@@ -1101,6 +1159,18 @@ impl StreamService {
         ranking: Option<SourceRankingContext<'_>>,
         prefs: DefaultStreamPrefs<'_>,
     ) -> anyhow::Result<Option<db::Media>> {
+        self.probe_first_if(ranking, prefs, |_| true)
+            .await
+    }
+
+    /// [`Self::probe_first`], but `None` without probing anything when
+    /// `accept` turns down the release it would probe.
+    pub(crate) async fn probe_first_if(
+        &self,
+        ranking: Option<SourceRankingContext<'_>>,
+        prefs: DefaultStreamPrefs<'_>,
+        accept: impl Fn(&db::Media) -> bool,
+    ) -> anyhow::Result<Option<db::Media>> {
         let mut sel = self.select_streams();
         let (candidates, _) = self
             .rank_candidates(std::mem::take(&mut sel.candidates), ranking, prefs)
@@ -1108,6 +1178,7 @@ impl StreamService {
         let Some(first) = candidates
             .into_iter()
             .next()
+            .filter(accept)
         else {
             return Ok(None);
         };
@@ -2112,17 +2183,14 @@ fn media_info_from_probe(
                 .external_ids
                 .kitsu,
         });
-        let season = if item.kind == db::MediaKind::Episode {
-            item.parent_idx
-                .map(|v| v as i32)
+        // Shared across servers, so by TMDB's numbers, not where this one
+        // shows the episode.
+        let (season, episode) = if item.kind == db::MediaKind::Episode {
+            item.tmdb_numbers()
+                .map(|(s, e)| (s as i32, e as i32))
+                .unzip()
         } else {
-            None
-        };
-        let episode = if item.kind == db::MediaKind::Episode {
-            item.idx
-                .map(|v| v as i32)
-        } else {
-            None
+            (None, None)
         };
         (kind, ids, season, episode)
     } else {
@@ -2381,6 +2449,7 @@ mod tests {
             stream_info: Some(StreamInfo {
                 filename: Some("Show.S01E02.1080p.mkv".into()),
                 size: Some(42),
+                video_hash: Some("8e245d9679d31e12".into()),
                 ..Default::default()
             }),
             ..Default::default()
@@ -2390,11 +2459,206 @@ mod tests {
             crate::addons::SubtitleQuery {
                 filename: Some("Show.S01E02.1080p.mkv".into()),
                 video_size: Some(42),
+                video_hash: Some("8e245d9679d31e12".into()),
             }
+        );
+        let empty_hash = db::Media {
+            stream_info: Some(StreamInfo {
+                video_hash: Some(String::new()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            subtitle_query_for(&empty_hash),
+            crate::addons::SubtitleQuery::default()
         );
         assert_eq!(
             subtitle_query_for(&db::Media::default()),
             crate::addons::SubtitleQuery::default()
+        );
+    }
+
+    #[tokio::test]
+    async fn subtitles_for_stream_computes_persists_and_reuses_local_video_hash() {
+        use std::sync::{Arc, Mutex};
+
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+
+        let seen_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = seen_paths.clone();
+        let app = axum::Router::new()
+            .route(
+                "/manifest.json",
+                axum::routing::get(|| async {
+                    axum::Json(serde_json::json!({
+                        "id": "test.subs",
+                        "version": "1.0.0",
+                        "name": "Test Subs",
+                        "resources": ["subtitles"],
+                        "types": ["movie"]
+                    }))
+                }),
+            )
+            .fallback(move |uri: axum::http::Uri| {
+                let seen = seen_clone.clone();
+                async move {
+                    seen.lock()
+                        .unwrap()
+                        .push(
+                            uri.path()
+                                .to_string(),
+                        );
+                    axum::Json(serde_json::json!({
+                        "subtitles": [{
+                            "id": "sub1",
+                            "url": "http://127.0.0.1/sub1.srt",
+                            "lang": "eng"
+                        }]
+                    }))
+                }
+            });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let addr = listener
+            .local_addr()
+            .unwrap();
+        let _server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let now = chrono::Utc::now().naive_utc();
+        let addon = crate::addons::Addon {
+            id: Uuid::new_v4(),
+            name: "Test Subs".into(),
+            preset: crate::addons::AddonPresetRef {
+                kind: "stremio".into(),
+                config: serde_json::json!({
+                    "manifest_url": format!("http://{addr}/manifest.json")
+                })
+                .into(),
+            },
+            resources: vec![crate::addons::ResourceType::Subtitles],
+            types: Some(vec![db::MediaKind::Movie]),
+            enabled: true,
+            priority: 0,
+            created_at: now,
+            updated_at: now,
+            system: false,
+            is_default: true,
+            http_redirect_stream: false,
+            subtitle_extraction: false,
+            probe_on_scan: false,
+            service_filter: vec![],
+        };
+        addon
+            .insert(&ctx.db)
+            .await
+            .unwrap();
+        ctx.addons
+            .reload(&ctx.db, &ctx.config)
+            .await
+            .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir
+            .path()
+            .join("movie.mkv");
+        let mut data = vec![0u8; 131_072];
+        data[0..8].copy_from_slice(&1u64.to_le_bytes());
+        data[131_064..131_072].copy_from_slice(&2u64.to_le_bytes());
+        std::fs::write(&file_path, &data).unwrap();
+
+        let mut movie = db::Media {
+            id: Uuid::new_v4(),
+            kind: db::MediaKind::Movie,
+            title: "Hash Movie".into(),
+            external_ids: crate::db::ExternalIds {
+                imdb: db::NonEmptyString::try_new("tt0133093".to_string()).ok(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        movie
+            .save(&ctx.db)
+            .await
+            .unwrap();
+
+        // Already-probed local file with no video_hash yet.
+        let mut source = crate::integration_test::insert_test_source(ctx).await;
+        source.parent_id = Some(movie.id);
+        source.stream_info = Some(StreamInfo {
+            descriptor: crate::stream::StreamDescriptor::Local(file_path.clone()),
+            size: Some(131_072),
+            ..Default::default()
+        });
+        source
+            .save(&ctx.db)
+            .await
+            .unwrap();
+
+        let user1 = Uuid::new_v4();
+        let subs1 = StreamService::subtitles_for_stream(
+            ctx,
+            &mut movie,
+            &source,
+            false,
+            Some(user1),
+        )
+        .await;
+        assert_eq!(subs1.len(), 1);
+        let paths1 = seen_paths
+            .lock()
+            .unwrap()
+            .clone();
+        assert!(
+            paths1
+                .iter()
+                .any(|p| p.contains("videoHash=0000000000020003")),
+            "expected videoHash in request path, got {paths1:?}"
+        );
+
+        let persisted = db::Media::get_by_id(&ctx.db, &source.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            persisted
+                .stream_info
+                .as_ref()
+                .and_then(|s| s
+                    .video_hash
+                    .as_deref()),
+            Some("0000000000020003")
+        );
+
+        // Remove the file from disk and fetch for another user: must reuse the
+        // persisted video_hash from DB without re-reading disk.
+        std::fs::remove_file(&file_path).unwrap();
+        let user2 = Uuid::new_v4();
+        let subs2 = StreamService::subtitles_for_stream(
+            ctx,
+            &mut movie,
+            &persisted,
+            false,
+            Some(user2),
+        )
+        .await;
+        assert_eq!(subs2.len(), 1);
+        let paths2 = seen_paths
+            .lock()
+            .unwrap()
+            .clone();
+        assert_eq!(
+            paths2
+                .iter()
+                .filter(|p| p.contains("videoHash=0000000000020003"))
+                .count(),
+            1
         );
     }
 

@@ -64,7 +64,7 @@ fn request_local_address(headers: &HeaderMap, fallback_port: u16) -> String {
     )
 }
 
-#[get("/system/info/public")]
+#[get("/system/info/public", response = crate::api::PublicSystemInfo)]
 pub async fn system_info_public(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -340,6 +340,39 @@ pub async fn update_encoding_configuration(
     Json(opts): Json<api::EncodingOptions>,
 ) -> Result<impl IntoResponse> {
     crate::db::Settings::set_encoding_config(
+        &state
+            .ctx
+            .db,
+        &opts,
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Get live TV configuration
+#[get("/system/configuration/livetv")]
+pub async fn get_live_tv_configuration(
+    State(state): State<AppState>,
+    _session: auth::AdminSession,
+) -> Result<impl IntoResponse> {
+    Ok(Json(
+        db::Settings::get_live_tv_config(
+            &state
+                .ctx
+                .db,
+        )
+        .await?,
+    ))
+}
+
+/// Update live TV configuration
+#[post("/system/configuration/livetv")]
+pub async fn update_live_tv_configuration(
+    State(state): State<AppState>,
+    _session: auth::AdminSession,
+    Json(opts): Json<api::LiveTvOptions>,
+) -> Result<impl IntoResponse> {
+    db::Settings::set_live_tv_config(
         &state
             .ctx
             .db,
@@ -930,7 +963,7 @@ async fn shutdown_server() -> Result<()> {
     std::process::exit(0);
 }
 
-#[get("/system/info")]
+#[get("/system/info", response = crate::api::SystemInfo)]
 pub async fn system_info(
     State(state): State<AppState>,
     session: auth::AuthSession,
