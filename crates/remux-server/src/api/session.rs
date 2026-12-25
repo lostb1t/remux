@@ -226,8 +226,8 @@ pub async fn report_playback_start(
             )
             .await,
         )
-        // A report may name any title: none hidden from its user is read.
-        && !crate::api::trickplay::is_hidden_from(
+        // A report may name any title: only one its user may play is read.
+        && !crate::api::trickplay::is_refused(
             &state.ctx,
             &session.user,
             data.item_id,

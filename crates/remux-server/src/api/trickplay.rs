@@ -24,7 +24,8 @@ pub struct TrickplaySheetQuery {
 /// sheet is not made yet, also when no set can be found yet for this device
 /// and a film or an episode. Answers 404 for a sheet that can never exist:
 /// past the set's picture count, missing from a finished set, of an item that
-/// is neither or that the user's policy hides, and whenever the switch is off.
+/// is neither or that is refused to the user (see [`is_refused`]), and whenever
+/// the switch is off.
 #[get("/videos/{id}/trickplay/{width}/{file}")]
 pub async fn trickplay_sheet(
     State(state): State<AppState>,
@@ -32,7 +33,7 @@ pub async fn trickplay_sheet(
     Path((id, width, file)): Path<(Uuid, u32, String)>,
     Query(q): Query<TrickplaySheetQuery>,
 ) -> Response {
-    if is_hidden_from(&state.ctx, &session.user, id).await {
+    if is_refused(&state.ctx, &session.user, id).await {
         return not_found();
     }
     let root = trickplay::root_dir(
@@ -60,14 +61,18 @@ pub async fn trickplay_sheet(
     .await
 }
 
-/// Whether `user`'s policy hides the title `id` names, itself or by one of its
-/// versions, as it does for the item and its playback. An id that names no
-/// stored title can't be checked and counts as hidden.
-pub(crate) async fn is_hidden_from(
-    ctx: &AppContext,
-    user: &db::User,
-    id: Uuid,
-) -> bool {
+/// Whether `user` may not play the title `id` names, itself or by one of its
+/// versions: media playback is off for them, or their policy hides the title,
+/// as for the item and its playback. An id that names no stored title can't be
+/// checked against a policy that hides titles, and counts as hidden.
+pub(crate) async fn is_refused(ctx: &AppContext, user: &db::User, id: Uuid) -> bool {
+    if user
+        .policy
+        .as_ref()
+        .is_some_and(|p| !p.enable_media_playback)
+    {
+        return true;
+    }
     if db::user_policy_filter(user).is_none() {
         return false;
     }
@@ -586,10 +591,10 @@ mod tests {
         }
     }
 
-    /// What the user's policy hides has no pictures for them either, asked for
-    /// by the title or by one of its versions.
+    /// What the user's policy hides, or a user who may not play anything, has
+    /// no pictures either, asked for by the title or by one of its versions.
     #[tokio::test]
-    async fn a_title_the_policy_hides_is_404() {
+    async fn a_title_the_user_may_not_play_is_404() {
         let dir = tempfile::tempdir().unwrap();
         let (server, guard, token) = server_in(dir.path()).await;
         let ctx = &guard.0;
@@ -604,10 +609,11 @@ mod tests {
         record_selection(ctx, film.id, set_id);
         write_sheet(ctx, set_id, 0);
 
-        for (max_rating, status) in [
-            (None, http::StatusCode::OK),
-            (Some(12), http::StatusCode::NOT_FOUND),
-            (Some(16), http::StatusCode::OK),
+        for (max_rating, enable_media_playback, status) in [
+            (None, true, http::StatusCode::OK),
+            (Some(12), true, http::StatusCode::NOT_FOUND),
+            (Some(16), true, http::StatusCode::OK),
+            (None, false, http::StatusCode::NOT_FOUND),
         ] {
             let mut user = db::User::get_by_username(&ctx.db, "test")
                 .await
@@ -615,6 +621,7 @@ mod tests {
                 .unwrap();
             user.policy = Some(sqlx::types::Json(api::UserPolicy {
                 max_parental_rating: max_rating,
+                enable_media_playback,
                 ..Default::default()
             }));
             user.save(&ctx.db)

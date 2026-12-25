@@ -348,9 +348,11 @@ async fn start_without_play_session_id_is_released() {
     );
 }
 
-/// A play report may name any title: one the user's policy hides is not read.
+/// A play report may name any title: one the user's policy hides is not read,
+/// nor is any for a user who may not play. The same report starts a pass once
+/// the user may play the title.
 #[tokio::test]
-async fn a_report_on_a_title_the_policy_hides_starts_nothing() {
+async fn a_report_on_a_title_the_user_may_not_play_starts_nothing() {
     use crate::integration_test::{auth_header_with_token, authenticated_server};
     use http::{StatusCode, header::HeaderValue};
     use serde_json::json;
@@ -377,33 +379,61 @@ async fn a_report_on_a_title_the_policy_hides_starts_nothing() {
     film.save(&ctx.db)
         .await
         .unwrap();
-    let mut user = db::User::get_by_username(&ctx.db, "test")
-        .await
-        .unwrap()
-        .unwrap();
-    user.policy = Some(sqlx::types::Json(api::UserPolicy {
-        max_parental_rating: Some(12),
+    let mut stream = db::Media {
+        title: "Invented.Film.1080p.mkv".to_string(),
+        kind: db::MediaKind::Stream,
+        parent_id: Some(film.id),
+        stream_info: Some(StreamInfo {
+            descriptor: StreamDescriptor::http(URL),
+            ..Default::default()
+        }),
+        probe_data: Some(api::MediaSourceInfo {
+            run_time_ticks: Some(RUNTIME as i64 * TICKS_PER_SEC),
+            ..Default::default()
+        }),
         ..Default::default()
-    }));
-    user.save(&ctx.db)
+    };
+    stream
+        .save(&ctx.db)
         .await
         .unwrap();
+    for (max_rating, enable_media_playback, registered) in
+        [(Some(12), true, 0), (None, false, 0), (Some(16), true, 1)]
+    {
+        let mut user = db::User::get_by_username(&ctx.db, "test")
+            .await
+            .unwrap()
+            .unwrap();
+        user.policy = Some(sqlx::types::Json(api::UserPolicy {
+            max_parental_rating: max_rating,
+            enable_media_playback,
+            ..Default::default()
+        }));
+        user.save(&ctx.db)
+            .await
+            .unwrap();
 
-    server
-        .post("/sessions/playing")
-        .add_header(
-            http::header::AUTHORIZATION,
-            HeaderValue::from_str(&auth_header_with_token(&token)).unwrap(),
-        )
-        .json(&json!({ "ItemId": film.id, "PositionTicks": 0 }))
-        .await
-        .assert_status(StatusCode::NO_CONTENT);
-    assert_eq!(
-        ctx.sessions
-            .trickplay
-            .registration_count(),
-        0
-    );
+        server
+            .post("/sessions/playing")
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth_header_with_token(&token)).unwrap(),
+            )
+            .json(&json!({
+                "ItemId": film.id,
+                "MediaSourceId": stream.id,
+                "PositionTicks": 0,
+            }))
+            .await
+            .assert_status(StatusCode::NO_CONTENT);
+        assert_eq!(
+            ctx.sessions
+                .trickplay
+                .registration_count(),
+            registered,
+            "rating {max_rating:?}, playback {enable_media_playback}"
+        );
+    }
 }
 
 #[test]
