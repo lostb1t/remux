@@ -5,9 +5,9 @@ use axum::Json;
 use super::subtitles::{
     SidecarSubtitleRoute, SubtitleDedupSettings, append_external_subtitles,
     drop_unsupported_embedded_subtitles_with_external_match,
-    filter_external_subtitles_for_source, inject_sidecar_subtitles, local_sidecars,
-    provider_filename, push_local_sidecars, save_sidecar_subtitle_routes,
-    sidecar_block_start, without_sidecars,
+    filter_external_subtitles_for_source, first_free_index, inject_sidecar_subtitles,
+    local_sidecars, provider_filename, push_local_sidecars,
+    save_sidecar_subtitle_routes, sidecar_block_start, without_sidecars,
 };
 use axum::{
     body::Body,
@@ -19,7 +19,7 @@ use headers;
 use http::{Response, StatusCode};
 use remux_macros::{get, post, query};
 use remux_sdks::remux::VideoContainer;
-use std::io;
+use std::{io, sync::Arc};
 use tracing::{debug, error, info, trace, warn};
 use uuid::Uuid;
 
@@ -28,8 +28,8 @@ use crate::{
     common::{TickUnit, ToRunTimeTicks},
     db,
     db::auth,
-    playback::{codec::CodecTarget, hw_accel},
-    playback_session::{FfmpegTrack, ServedPlayback},
+    playback::{codec::CodecTarget, engine::InputTrack, hw_accel},
+    playback_session::{FfmpegTrack, ProgressiveProgress, ServedPlayback},
 };
 
 use crate::{
@@ -63,6 +63,11 @@ struct SourceExtras {
     /// probe fallback. Recorded for the source that plays so every playback
     /// endpoint serves the stream this answer describes.
     effective_stream_id: Uuid,
+    /// The release the probed stream is from.
+    effective_release: Release,
+    /// The first index after every stream the probe found, before any was
+    /// dropped for the device; addon subtitles are numbered from here.
+    first_free: i64,
     /// Background extraction to start if this ends up the source that plays.
     /// Never started for the other candidates: on a remote source it reads
     /// the whole file.
@@ -154,16 +159,12 @@ pub async fn items_playbackinfo_get(
 async fn load_saved_selections(
     db: &sqlx::SqlitePool,
     user_id: &uuid::Uuid,
-    media_id: &uuid::Uuid,
+    media: Option<&crate::db::Media>,
 ) -> (
     Option<i64>,
     Option<i64>,
     remux_sdks::remux::RememberedLanguages,
 ) {
-    let media = crate::db::Media::get_by_id(db, media_id)
-        .await
-        .ok()
-        .flatten();
     let Some(media) = media else {
         return (None, None, Default::default());
     };
@@ -226,19 +227,53 @@ struct SourceSelection {
     saved_audio: Option<i64>,
     saved_subtitle: Option<i64>,
     saved_languages: remux_sdks::remux::RememberedLanguages,
+    /// The user's bitrate limit, which caps any device's.
+    bitrate_limit: Option<i64>,
+    /// The server's and user's remuxing and transcoding settings.
+    permissions: PlaybackPermissions,
+    /// The item's series and season, when it is an episode.
+    series_id: Option<Uuid>,
+    season_id: Option<Uuid>,
+    /// The add-on binge group the user was last given another episode of the
+    /// series from.
+    binge_group: Option<String>,
+    /// The torrent the user was last given another episode of the season
+    /// from, for add-ons that send no binge group.
+    season_release: Option<String>,
 }
 
 impl SourceSelection {
     async fn load(
-        db: &sqlx::SqlitePool,
+        ctx: &crate::AppContext,
         user: &db::User,
         id: Uuid,
         item_language: Option<String>,
         probe_cfg: &api::ServerConfiguration,
         subtitle_mode: remux_sdks::remux::EmbeddedSubtitleHandling,
+        permissions: PlaybackPermissions,
     ) -> Self {
+        let db = &ctx.db;
+        let item = db::Media::get_by_id(db, &id)
+            .await
+            .ok()
+            .flatten();
         let (saved_audio, saved_subtitle, saved_languages) =
-            load_saved_selections(db, &user.id, &id).await;
+            load_saved_selections(db, &user.id, item.as_ref()).await;
+        let (series_id, season_id) = item
+            .filter(|item| item.kind == db::MediaKind::Episode)
+            .map(|item| (item.grandparent_id, item.parent_id))
+            .unwrap_or_default();
+        let remembered = |key: String| {
+            ctx.store
+                .get::<String>(key)
+                .map(|value| value.to_string())
+        };
+        let binge_group = series_id.and_then(|series| {
+            remembered(crate::store_keys::series_binge_group(user.id, series))
+        });
+        let season_release = season_id.and_then(|season| {
+            remembered(crate::store_keys::season_release(user.id, season))
+        });
         Self {
             sort_mode: probe_cfg
                 .sort_media_sources
@@ -269,6 +304,35 @@ impl SourceSelection {
             saved_audio,
             saved_subtitle,
             saved_languages,
+            bitrate_limit: user.bitrate_limit(),
+            permissions,
+            series_id,
+            season_id,
+            binge_group,
+            season_release,
+        }
+    }
+
+    /// Keeps what the user was given this episode from as what the show's
+    /// other episodes rank first, for a week: the add-on's binge group for
+    /// the series and the torrent for the season.
+    fn remember_release(&self, ctx: &crate::AppContext, release: &Release) {
+        let ttl = std::time::Duration::from_secs(7 * 24 * 3600);
+        if let (Some(series), Some(group)) = (self.series_id, &release.binge_group) {
+            ctx.store
+                .save(
+                    crate::store_keys::series_binge_group(self.user_id, series),
+                    group.clone(),
+                    ttl,
+                );
+        }
+        if let (Some(season), Some(hash)) = (self.season_id, &release.info_hash) {
+            ctx.store
+                .save(
+                    crate::store_keys::season_release(self.user_id, season),
+                    hash.clone(),
+                    ttl,
+                );
         }
     }
 
@@ -300,12 +364,16 @@ impl SourceSelection {
     ) -> Option<SourceRankingContext<'a>> {
         (self.sort_mode != remux_sdks::remux::SortMediaSourcesMode::Disabled).then(
             || SourceRankingContext {
+                permissions: self.permissions,
                 mode: self.sort_mode,
                 device_profile,
                 is_4k_capable,
                 subtitle_mode: self.subtitle_mode,
                 explicit_subtitle_index,
-                max_bitrate,
+                max_bitrate: max_bitrate
+                    .into_iter()
+                    .chain(self.bitrate_limit)
+                    .min(),
             },
         )
     }
@@ -328,6 +396,14 @@ impl SourceSelection {
             remembered_audio: self.saved_audio,
             remembered_subtitle: self.saved_subtitle,
             remembered_languages: &self.saved_languages,
+            continuation: crate::services::Continuation {
+                binge_group: self
+                    .binge_group
+                    .as_deref(),
+                info_hash: self
+                    .season_release
+                    .as_deref(),
+            },
         }
     }
 }
@@ -552,14 +628,13 @@ async fn items_playbackinfo_inner(
     // The user's sort mode, stream filter, preferences and remembered tracks,
     // shared with a download's selection.
     let selection = SourceSelection::load(
-        &state
-            .ctx
-            .db,
+        &state.ctx,
         &session.user,
         id,
         selected_source_language.clone(),
         &probe_cfg,
         subtitle_mode,
+        playback_permissions,
     )
     .await;
     let mut service = selection.service(&state.ctx, id, media_source_id);
@@ -629,9 +704,20 @@ async fn items_playbackinfo_inner(
             service
                 .load(media, ranking, ranking_prefs)
                 .await?;
-            service
+            match service
                 .probe_candidates(ranking, ranking_prefs)
                 .await
+            {
+                Ok(probed) => Ok(probed),
+                Err(err) if !is_live => {
+                    warn!(%id, error = %err, "VOD stream probe failed; returning no-streams placeholder");
+                    Ok(crate::services::stream_service::ProbedStreams {
+                        results: Vec::new(),
+                        specific_requested: false,
+                    })
+                }
+                Err(err) => Err(err),
+            }
         },
         async {
             // `id` is the top-level Movie/Episode UUID even when the request
@@ -726,8 +812,12 @@ async fn items_playbackinfo_inner(
         if has_lyrics {
             api::inject_lyric_stream(&mut source);
         }
+        // Addon subtitles are numbered after every stream the probe found,
+        // like Jellyfin's external ones, so none takes the number of an
+        // embedded stream hidden for the device below.
+        let first_free = first_free_index(&source);
 
-        // Drop an embedded subtitle stream that can't be delivered any way we
+        // Hide an embedded subtitle stream that can't be delivered any way we
         // support (see `subtitle_codec_deliverable`: deliverable via Embed,
         // or via External when extraction is feasible — only ever for a local
         // source; a remote one would mean ffmpeg reading the entire remote
@@ -735,20 +825,21 @@ async fn items_playbackinfo_inner(
         // deliverable, an image (PGS) subtitle can still be burned in
         // (subtitle_mode == Burn) — text subtitles have no burn-in path in
         // the transcode pipeline at all, so those (and everything else in
-        // Strip mode) get dropped entirely, since there's truly nothing we
-        // can do with them.
-        // Must run before resolve_default_streams below, so a dropped stream
-        // can never end up as the resolved default (a dangling index).
-        source
-            .media_streams
-            .retain(|s| {
-                crate::device_profile::keeps_embedded_subtitle(
-                    s,
-                    device_profile.as_ref(),
-                    allow_subtitle_extraction,
-                    subtitle_mode,
-                )
-            });
+        // Strip mode) are hidden, since there's truly nothing we can do with
+        // them. Hidden, not removed: clients expect `Index` to equal the
+        // stream's position (see `hide_subtitle`).
+        // Must run before resolve_default_streams below, so a hidden stream
+        // can never end up as the resolved default.
+        for s in &mut source.media_streams {
+            if !crate::device_profile::keeps_embedded_subtitle(
+                s,
+                device_profile.as_ref(),
+                allow_subtitle_extraction,
+                subtitle_mode,
+            ) {
+                crate::device_profile::hide_subtitle(s);
+            }
+        }
 
         // Independent of subtitle_mode: an embedded subtitle that won't be
         // Embed delivery anyway (slow on-demand HTTP extraction to serve it)
@@ -1065,6 +1156,8 @@ async fn items_playbackinfo_inner(
             external_subtitles,
             stream_id: stream.id,
             effective_stream_id: effective_stream.id,
+            effective_release: Release::of(&effective_stream),
+            first_free,
             subtitle_prefetch,
         });
         media_sources.push(source);
@@ -1082,6 +1175,7 @@ async fn items_playbackinfo_inner(
     {
         append_external_subtitles(
             std::slice::from_mut(source),
+            Some(extras.first_free),
             &extras.external_subtitles,
             &subtitle_languages,
             sort_device_profile.as_ref(),
@@ -1139,6 +1233,7 @@ async fn items_playbackinfo_inner(
             extras.stream_id,
             extras.effective_stream_id,
         );
+        selection.remember_release(&state.ctx, &extras.effective_release);
     }
     if let Some(prefetch) = source_extras
         .get_mut(selected_idx)
@@ -1397,7 +1492,7 @@ async fn download_source(
         .ok()
         .flatten();
     let selection = SourceSelection::load(
-        &ctx.db,
+        ctx,
         user,
         id,
         item_language,
@@ -1405,6 +1500,7 @@ async fn download_source(
         encoding_cfg
             .subtitle_mode
             .unwrap_or_default(),
+        PlaybackPermissions::for_user(&encoding_cfg, Some(user)),
     )
     .await;
     let mut service = selection.service(ctx, id, None);
@@ -1415,13 +1511,13 @@ async fn download_source(
     service
         .load(media, ranking, prefs)
         .await?;
-    service
-        .streams
-        .retain(|s| !is_uncached_debrid(s));
+    // Also out of each group's fallback, so a failed probe never opens one.
+    service.retain_streams(|s| !is_uncached_debrid(s));
     let source = service
         .probe_first(ranking, prefs)
         .await?
         .ok_or_else(|| anyhow!("no source is ready for download: {id}"))?;
+    selection.remember_release(ctx, &Release::of(&source));
     ctx.store
         .save(
             pick_key,
@@ -1431,24 +1527,43 @@ async fn download_source(
     Ok(source)
 }
 
+/// What a source continues from: the add-on's binge group and the torrent
+/// it is a file of, where known.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Release {
+    binge_group: Option<String>,
+    info_hash: Option<String>,
+}
+
+impl Release {
+    fn of(source: &db::Media) -> Self {
+        let si = source
+            .stream_info
+            .as_ref();
+        let non_empty = |value: Option<&String>| {
+            value
+                .filter(|value| !value.is_empty())
+                .cloned()
+        };
+        Self {
+            binge_group: non_empty(si.and_then(|si| {
+                si.binge_group
+                    .as_ref()
+            })),
+            info_hash: non_empty(si.and_then(|si| {
+                si.torrent_info_hash
+                    .as_ref()
+            })),
+        }
+    }
+}
+
 /// A debrid release the service doesn't hold yet.
 fn is_uncached_debrid(source: &db::Media) -> bool {
     source
         .stream_info
         .as_ref()
-        .is_some_and(|si| {
-            !si.descriptor
-                .is_local()
-                && !matches!(
-                    si.descriptor,
-                    crate::stream::StreamDescriptor::Opendal { .. }
-                )
-                && si.service_cached != Some(true)
-                && (si.service_cached == Some(false)
-                    || si
-                        .service_id
-                        .is_some())
-        })
+        .is_some_and(crate::stream::StreamInfo::is_uncached_debrid)
 }
 
 #[get("/videos/no-streams")]
@@ -1655,6 +1770,39 @@ fn can_serve_mkv_source_directly(
     }
 }
 
+/// Compute aspect-preserving, even output dimensions for a progressive stream.
+/// When video is stream-copied (or no downscale cap applies), returns the source dimensions.
+fn progressive_output_dimensions(
+    src_w: Option<i64>,
+    src_h: Option<i64>,
+    max_w: Option<i64>,
+    max_h: Option<i64>,
+    is_copy_video: bool,
+) -> (Option<i32>, Option<i32>) {
+    if is_copy_video {
+        return (src_w.map(|v| v as i32), src_h.map(|v| v as i32));
+    }
+    let (Some(sw), Some(sh)) = (src_w, src_h) else {
+        return (src_w.map(|v| v as i32), src_h.map(|v| v as i32));
+    };
+    if sw <= 0 || sh <= 0 {
+        return (Some(sw as i32), Some(sh as i32));
+    }
+    let mut scale = 1.0_f64;
+    if let Some(mw) = max_w.filter(|&v| v > 0) {
+        scale = scale.min(mw as f64 / sw as f64);
+    }
+    if let Some(mh) = max_h.filter(|&v| v > 0) {
+        scale = scale.min(mh as f64 / sh as f64);
+    }
+    if scale >= 1.0 {
+        return (Some(sw as i32), Some(sh as i32));
+    }
+    let out_w = (((sw as f64 * scale).round() as i64) & !1).max(2) as i32;
+    let out_h = (((sh as f64 * scale).round() as i64) & !1).max(2) as i32;
+    (Some(out_w), Some(out_h))
+}
+
 async fn videos_stream_inner(
     headers: headers::HeaderMap,
     state: AppState,
@@ -1823,7 +1971,8 @@ async fn videos_stream_inner(
                 .sessions
                 .get_by_device(
                     q.device_id
-                        .as_deref()?,
+                        .as_deref()
+                        .or(device_id.as_deref())?,
                 )
                 .filter(|session| session.item_id == id)
                 .map(|session| session.play_session_id)
@@ -1921,6 +2070,19 @@ async fn videos_stream_inner(
                 .context_not_found("addon does not support streams")?
                 .serve_stream(&descriptor, &headers)
                 .await?
+        } else if let crate::stream::StreamDescriptor::Http {
+            url,
+            request_headers,
+            response_headers,
+        } = descriptor
+        {
+            crate::stream::HttpSource {
+                url: url.clone(),
+                request_headers: request_headers.clone(),
+                response_headers: response_headers.clone(),
+            }
+            .serve_with_downloading_clip(&headers, !download)
+            .await?
         } else {
             descriptor
                 .clone()
@@ -1981,6 +2143,9 @@ async fn videos_stream_inner(
     let source_video_range_type = source_video_stream
         .as_ref()
         .and_then(|s| s.video_range_type);
+    let source_frame_rate = source_video_stream
+        .as_ref()
+        .and_then(|s| s.real_frame_rate);
     let source_audio_codec = source_audio.and_then(|s| {
         s.codec
             .clone()
@@ -2046,6 +2211,19 @@ async fn videos_stream_inner(
                 .context_not_found("addon does not support streams")?
                 .serve_stream(&descriptor, &headers)
                 .await?
+        } else if let crate::stream::StreamDescriptor::Http {
+            url,
+            request_headers,
+            response_headers,
+        } = descriptor
+        {
+            crate::stream::HttpSource {
+                url: url.clone(),
+                request_headers: request_headers.clone(),
+                response_headers: response_headers.clone(),
+            }
+            .serve_with_downloading_clip(&headers, !download)
+            .await?
         } else {
             descriptor
                 .clone()
@@ -2057,16 +2235,96 @@ async fn videos_stream_inner(
         return Ok(resp.into_response());
     }
 
-    record_served(ServedPlayback::Ffmpeg {
-        video: FfmpegTrack::new(&video_codec.clone(), source_video_codec.as_deref()),
-        audio: FfmpegTrack::new(&audio_codec.clone(), source_audio_codec.as_deref()),
-    });
+    // The engine transparently promotes copy+mp4 → matroska (no BSF needed for Matroska).
+    // Reflect that in both the progress metadata and Content-Type so players don't get confused.
+    let effective_container = if is_copy_video && container == "mp4" {
+        "mkv"
+    } else {
+        container.as_str()
+    };
 
     let accelerator = hw_accel::for_source(
         &encoding_opts,
         source_video_codec.as_deref(),
         source_video_stream.and_then(crate::playback::probe::stream_bit_depth),
     );
+    let effective_video_br = crate::playback::engine::effective_video_bitrate(
+        media
+            .probe_data
+            .as_ref()
+            .and_then(|p| p.video_bitrate()),
+        q.video_bit_rate,
+        q.max_streaming_bitrate,
+    );
+    let runtime_ticks = media
+        .probe_data
+        .as_ref()
+        .and_then(|p| p.run_time_ticks)
+        .filter(|&ticks| ticks > 0)
+        .or_else(|| {
+            media
+                .runtime
+                .filter(|&secs| secs > 0)
+                .map(|secs| secs.saturating_mul(10_000_000))
+        })
+        .unwrap_or(0);
+    let effective_audio_br = if audio_codec.is_copy() {
+        source_audio
+            .and_then(|s| s.bit_rate)
+            .unwrap_or(0)
+    } else {
+        q.audio_bit_rate
+            .unwrap_or(0)
+    };
+    let progress_bitrate = if is_copy_video {
+        media
+            .probe_data
+            .as_ref()
+            .and_then(|p| p.bitrate)
+    } else {
+        Some(i64::from(effective_video_br).saturating_add(effective_audio_br))
+    };
+    let (progress_width, progress_height) = progressive_output_dimensions(
+        source_video_stream.and_then(|s| s.width),
+        source_video_stream.and_then(|s| s.height),
+        q.max_width,
+        q.max_height,
+        is_copy_video,
+    );
+    let source_audio_channels = source_audio.and_then(|s| s.channels);
+    let progress_audio_channels = if audio_codec.is_copy() {
+        source_audio_channels
+    } else {
+        match (q.audio_channels, source_audio_channels) {
+            (Some(req), Some(src)) => Some(req.min(src)),
+            (Some(req), None) => Some(req),
+            (None, src) => src,
+        }
+    }
+    .map(|v| v as i32);
+    let progress_hw_accel = (!is_copy_video && accelerator.is_hw()).then(|| {
+        accelerator
+            .as_type()
+            .to_string()
+    });
+    let progress = Arc::new(ProgressiveProgress::new(
+        runtime_ticks,
+        q.start_time_ticks
+            .unwrap_or(0),
+        effective_container,
+        progress_bitrate,
+        progress_width,
+        progress_height,
+        progress_audio_channels,
+        progress_hw_accel,
+    ));
+
+    record_served(ServedPlayback::Ffmpeg {
+        video: FfmpegTrack::new(&video_codec.clone(), source_video_codec.as_deref()),
+        audio: FfmpegTrack::new(&audio_codec.clone(), source_audio_codec.as_deref()),
+        progress: Some(progress.clone()),
+    });
+
     let params = crate::playback::engine::ProgressiveTranscodeParams {
         input_url: url,
         input_is_hls: media.probes_as_hls(),
@@ -2080,33 +2338,31 @@ async fn videos_stream_inner(
         max_height: q
             .max_height
             .map(|v| v as u32),
-        video_bitrate: Some(crate::playback::engine::effective_video_bitrate(
-            media
-                .probe_data
-                .as_ref()
-                .and_then(|p| p.video_bitrate()),
-            q.video_bit_rate,
-            q.max_streaming_bitrate,
-        )),
+        video_bitrate: Some(effective_video_br),
         audio_bitrate: q
             .audio_bit_rate
             .map(|v| v as u32),
         audio_channels: q
             .audio_channels
             .map(|v| v as u32),
-        audio_stream_index: q
-            .audio_stream_index
-            .map(|v| v as i32)
-            .filter(|&v| v >= 0),
-        subtitle_stream_index: q
-            .subtitle_stream_index
-            .map(|v| v as i32),
+        // ffmpeg maps the probed streams by their place in the file, never
+        // by the client's index (see `InputTrack`).
+        audio_track: media
+            .probe_data
+            .as_ref()
+            .zip(source_audio)
+            .and_then(|(probe, audio)| InputTrack::of(probe, audio)),
+        subtitle_track: media
+            .probe_data
+            .as_ref()
+            .and_then(|probe| InputTrack::subtitle(probe, q.subtitle_stream_index)),
         burn_subtitle: burn_subtitle_prog,
         subtitle_width: None,
         subtitle_height: None,
         encoding_preset: encoding_opts.encoding_preset,
         source_video_codec,
         source_audio_codec,
+        source_frame_rate,
         hevc_copy_tag: q
             .video_codec_tag
             .clone(),
@@ -2141,16 +2397,10 @@ async fn videos_stream_inner(
             .unwrap_or(false),
     };
 
-    let stream = crate::playback::engine::start_progressive_transcode(params)?;
+    let stream =
+        crate::playback::engine::start_progressive_transcode(params, Some(progress))?;
     let body = Body::from_stream(stream);
 
-    // The engine transparently promotes copy+mp4 → matroska (no BSF needed for Matroska).
-    // Reflect that in the Content-Type so players don't get confused.
-    let effective_container = if is_copy_video && container == "mp4" {
-        "mkv"
-    } else {
-        container.as_str()
-    };
     let content_type = match effective_container {
         "ts" | "mpegts" => "video/mp2t",
         "webm" => "video/webm",
@@ -2385,6 +2635,134 @@ mod tests {
         insert_test_source, insert_test_source_of_kind,
         insert_test_source_with_external_subtitle, new_test_server,
     };
+
+    /// The binge group one episode was served from is what the series' other
+    /// episodes rank first, and its torrent what the season's other episodes
+    /// rank first, for that user only.
+    #[tokio::test]
+    async fn selection_remembers_the_release_per_user_series_and_season() {
+        use super::{Release, SourceSelection};
+        use crate::{db, integration_test::seed_episode};
+
+        let (_server, guard, _token) = authenticated_server().await;
+        let ctx = &guard.0;
+        let user = db::User::get_by_username(&ctx.db, "test")
+            .await
+            .unwrap()
+            .unwrap();
+        let first = seed_episode(ctx).await;
+        let episode = |parent_id, idx, parent_idx| db::Media {
+            title: format!("Episode {parent_idx}x{idx}"),
+            kind: db::MediaKind::Episode,
+            parent_id,
+            grandparent_id: first.grandparent_id,
+            idx: Some(idx),
+            parent_idx: Some(parent_idx),
+            ..Default::default()
+        };
+        let mut second = episode(first.parent_id, 2, 1);
+        second
+            .save(&ctx.db)
+            .await
+            .unwrap();
+        let mut season_two = db::Media {
+            title: "Season 2".into(),
+            kind: db::MediaKind::Season,
+            parent_id: first.grandparent_id,
+            grandparent_id: first.grandparent_id,
+            idx: Some(2),
+            ..Default::default()
+        };
+        season_two
+            .save(&ctx.db)
+            .await
+            .unwrap();
+        let mut next_season = episode(Some(season_two.id), 1, 2);
+        next_season
+            .save(&ctx.db)
+            .await
+            .unwrap();
+        let movie = insert_test_source(ctx).await;
+        let cfg = crate::api::ServerConfiguration::default();
+        let load = async |user: &db::User, id| {
+            SourceSelection::load(
+                ctx,
+                user,
+                id,
+                None,
+                &cfg,
+                Default::default(),
+                Default::default(),
+            )
+            .await
+        };
+        let release = Release {
+            binge_group: Some("addon|1080p|GROUP".into()),
+            info_hash: Some("abc123".into()),
+        };
+
+        assert_eq!(
+            load(&user, second.id)
+                .await
+                .prefs(None, None)
+                .continuation,
+            Default::default()
+        );
+        load(&user, first.id)
+            .await
+            .remember_release(ctx, &release);
+        let continuation = |selection: &SourceSelection| {
+            let prefs = selection.prefs(None, None);
+            (
+                prefs
+                    .continuation
+                    .binge_group
+                    .map(str::to_string),
+                prefs
+                    .continuation
+                    .info_hash
+                    .map(str::to_string),
+            )
+        };
+        assert_eq!(
+            continuation(&load(&user, second.id).await),
+            (
+                release
+                    .binge_group
+                    .clone(),
+                release
+                    .info_hash
+                    .clone()
+            ),
+            "a sibling continues the group and the season's torrent"
+        );
+        assert_eq!(
+            continuation(&load(&user, next_season.id).await),
+            (
+                release
+                    .binge_group
+                    .clone(),
+                None
+            ),
+            "the next season continues the group, not the pack"
+        );
+        let other_user = db::User {
+            id: uuid::Uuid::new_v4(),
+            ..user.clone()
+        };
+        assert_eq!(
+            continuation(&load(&other_user, second.id).await),
+            (None, None)
+        );
+
+        let selection = load(&user, movie.id).await;
+        selection.remember_release(ctx, &release);
+        assert_eq!(
+            (selection.series_id, selection.season_id),
+            (None, None),
+            "a movie has no series"
+        );
+    }
 
     #[tokio::test]
     async fn bitrate_test_returns_exactly_the_requested_size() {
@@ -3148,6 +3526,101 @@ mod tests {
         (episode.id, ids)
     }
 
+    /// A user's `RemoteClientBitrateLimit` puts the release under it first, for
+    /// PlaybackInfo and a download alike, on a device that sets no ceiling of
+    /// its own. Zero is no limit.
+    #[tokio::test]
+    async fn a_user_bitrate_limit_picks_the_version_that_fits() {
+        let upstream = httpmock::MockServer::start();
+        for (path, body) in [("/heavy.mkv", "heavy"), ("/light.mkv", "light")] {
+            upstream.mock(|when, then| {
+                when.method(httpmock::Method::GET)
+                    .path(path);
+                then.status(200)
+                    .body(body);
+            });
+        }
+
+        let (server, guard, token) = authenticated_server().await;
+        let ctx = &guard.0;
+        let auth = HeaderValue::from_str(&auth_header_with_token(&token)).unwrap();
+        let episode = async |imdb: &str| {
+            let (episode, ids) = episode_with_debrid_releases(
+                ctx,
+                &upstream,
+                imdb,
+                &[("/heavy.mkv", true), ("/light.mkv", true)],
+            )
+            .await;
+            for (id, bitrate) in ids
+                .into_iter()
+                .zip([50_000_000, 5_000_000])
+            {
+                let mut source = crate::db::Media::get_by_id(&ctx.db, &id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if let Some(probe) = source
+                    .probe_data
+                    .as_mut()
+                {
+                    probe.bitrate = Some(bitrate);
+                }
+                source
+                    .save(&ctx.db)
+                    .await
+                    .unwrap();
+            }
+            episode
+        };
+        let set_limit = async |limit: i64| {
+            let mut user =
+                crate::db::User::get_by_id(&ctx.db, &device_user(ctx, &token).await)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let mut policy = crate::api::UserPolicy::default();
+            policy.remote_client_bitrate_limit = limit;
+            user.policy = Some(sqlx::types::Json(policy));
+            user.save(&ctx.db)
+                .await
+                .unwrap();
+        };
+        let ranked = async |id: uuid::Uuid| {
+            let resp = server
+                .post(&format!("/items/{id}/playbackinfo"))
+                .add_header(http::header::AUTHORIZATION, auth.clone())
+                .json(&json!({}))
+                .await;
+            resp.assert_status_ok();
+            let body: serde_json::Value = resp.json();
+            body["MediaSources"][0]["Bitrate"]
+                .as_i64()
+                .unwrap()
+        };
+        let download = async |id: uuid::Uuid| {
+            let resp = server
+                .get(&format!("/items/{id}/download"))
+                .add_header(http::header::AUTHORIZATION, auth.clone())
+                .await;
+            resp.assert_status_ok();
+            resp.text()
+        };
+
+        let playback = episode("tt0000011").await;
+        set_limit(0).await;
+        assert_eq!(
+            ranked(playback).await,
+            50_000_000,
+            "no limit: the heavier leads"
+        );
+        assert_eq!(download(episode("tt0000012").await).await, "heavy");
+
+        set_limit(8_000_000).await;
+        assert_eq!(ranked(playback).await, 5_000_000);
+        assert_eq!(download(episode("tt0000013").await).await, "light");
+    }
+
     #[tokio::test]
     async fn download_without_playback_info_keeps_one_cached_release() {
         let upstream = httpmock::MockServer::start();
@@ -3205,6 +3678,46 @@ mod tests {
         response.assert_status_ok();
         assert_eq!(response.text(), "cached a");
         assert_eq!(uncached.hits(), 0);
+    }
+
+    /// A version picked in PlaybackInfo is what a later download of the item
+    /// (no MediaSourceId, as jellyfin-web sends it) serves (#449).
+    #[tokio::test]
+    async fn download_serves_the_version_picked_in_playback_info() {
+        let upstream = httpmock::MockServer::start();
+        for (path, body) in [("/a.mkv", "cached a"), ("/b.mkv", "cached b")] {
+            upstream.mock(|when, then| {
+                when.method(httpmock::Method::GET)
+                    .path(path);
+                then.status(200)
+                    .body(body);
+            });
+        }
+
+        let (server, guard, token) = authenticated_server().await;
+        let ctx = &guard.0;
+        let auth = HeaderValue::from_str(&auth_header_with_token(&token)).unwrap();
+        let (episode, ids) = episode_with_debrid_releases(
+            ctx,
+            &upstream,
+            "tt0000014",
+            &[("/a.mkv", true), ("/b.mkv", true)],
+        )
+        .await;
+
+        server
+            .post(&format!("/items/{episode}/playbackinfo"))
+            .add_header(http::header::AUTHORIZATION, auth.clone())
+            .json(&json!({ "MediaSourceId": ids[1].simple().to_string() }))
+            .await
+            .assert_status_ok();
+
+        let response = server
+            .get(&format!("/items/{episode}/download"))
+            .add_header(http::header::AUTHORIZATION, auth)
+            .await;
+        response.assert_status_ok();
+        assert_eq!(response.text(), "cached b");
     }
 
     #[tokio::test]
@@ -3881,6 +4394,7 @@ mod tests {
                         &"copy".into(),
                         Some("aac"),
                     ),
+                    progress: None,
                 },
             );
 
@@ -3918,6 +4432,89 @@ mod tests {
             info.audio_codec
                 .as_deref(),
             Some("aac")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_sessions_progressive_transcode_reports_live_progress_and_metadata() {
+        let (server, guard, token) = authenticated_server().await;
+        let auth = auth_header_with_token(&token);
+        let play_session_id = "progressive-live-progress";
+
+        server
+            .post("/sessions/playing")
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth).unwrap(),
+            )
+            .json(&json!({
+                "ItemId": "80ce1832bb797ffafaf65059b8b3dc9e",
+                "PlaySessionId": play_session_id,
+                "PlayMethod": "Transcode"
+            }))
+            .await
+            .assert_status(StatusCode::NO_CONTENT);
+
+        let progress =
+            std::sync::Arc::new(crate::playback_session::ProgressiveProgress::new(
+                600_i64 * 10_000_000,
+                0,
+                "mp4",
+                Some(4_192_000),
+                Some(1920),
+                Some(1080),
+                Some(2),
+                Some("nvenc".to_string()),
+            ));
+        progress.update_from_progress_line("out_time_us=300000000");
+        progress.update_from_progress_line("fps=59.94");
+
+        guard
+            .0
+            .sessions
+            .record_server_play_method(
+                play_session_id,
+                crate::playback_session::ServedPlayback::Ffmpeg {
+                    video: crate::playback_session::FfmpegTrack::new(
+                        &"h264".into(),
+                        Some("hevc"),
+                    ),
+                    audio: crate::playback_session::FfmpegTrack::new(
+                        &"aac".into(),
+                        Some("eac3"),
+                    ),
+                    progress: Some(progress),
+                },
+            );
+
+        let resp = server
+            .get("/sessions")
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth).unwrap(),
+            )
+            .await;
+        resp.assert_status_ok();
+        let sessions: Vec<crate::api::SessionInfoDto> = resp.json();
+        let info = sessions[0]
+            .transcoding_info
+            .as_ref()
+            .expect("progressive FFmpeg stream must carry TranscodingInfo");
+        assert_eq!(info.completion_percentage, Some(50.0));
+        assert_eq!(
+            info.container
+                .as_deref(),
+            Some("mp4")
+        );
+        assert_eq!(info.bitrate, Some(4_192_000));
+        assert_eq!(info.framerate, Some(59.94_f32));
+        assert_eq!(info.width, Some(1920));
+        assert_eq!(info.height, Some(1080));
+        assert_eq!(info.audio_channels, Some(2));
+        assert_eq!(
+            info.hardware_acceleration_type
+                .as_deref(),
+            Some("nvenc")
         );
     }
 
@@ -7203,5 +7800,68 @@ mod tests {
             .assert_status(StatusCode::PARTIAL_CONTENT);
 
         let _ = tokio::fs::remove_file(fixture).await;
+    }
+
+    #[tokio::test]
+    async fn uncached_stream_probe_failure_returns_ok_with_placeholder_instead_of_500()
+    {
+        let upstream = httpmock::MockServer::start();
+        upstream.mock(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path("/uncached.mkv");
+            then.status(503)
+                .body("not cached yet");
+        });
+
+        let (server, guard, token) = authenticated_server().await;
+        let auth = auth_header_with_token(&token);
+        let ctx = &guard.0;
+        let now = chrono::Utc::now().naive_utc();
+
+        let movie = crate::integration_test::seed_movie(ctx).await;
+        sqlx::query("UPDATE media SET streams_refreshed_at = ? WHERE id = ?")
+            .bind(now)
+            .bind(movie.id)
+            .execute(&ctx.db)
+            .await
+            .unwrap();
+
+        let mut source = crate::db::Media {
+            title: "TestMovie.2026.1080p.WEB.mkv".to_string(),
+            kind: crate::db::MediaKind::Stream,
+            parent_id: Some(movie.id),
+            idx: Some(0),
+            stream_info: Some(crate::stream::StreamInfo {
+                descriptor: crate::stream::StreamDescriptor::http(
+                    upstream.url("/uncached.mkv"),
+                ),
+                filename: Some("TestMovie.2026.1080p.WEB.mkv".to_string()),
+                service_id: Some("realdebrid".to_string()),
+                service_cached: Some(false),
+                ..Default::default()
+            }),
+            created_at: now,
+            updated_at: now,
+            ..Default::default()
+        };
+        source
+            .save(&ctx.db)
+            .await
+            .unwrap();
+
+        let resp = server
+            .post(&format!("/items/{}/playbackinfo", movie.id))
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth).unwrap(),
+            )
+            .json(&json!({ "MediaSourceId": source.id.simple().to_string() }))
+            .await;
+        resp.assert_status_ok();
+        let body: serde_json::Value = resp.json();
+        assert_eq!(
+            body["MediaSources"][0]["Name"].as_str(),
+            Some("No streams found")
+        );
     }
 }

@@ -15,7 +15,7 @@ use crate::{
     AppContext,
     addons::media_tracker::{
         MediaTrackerAddon, MediaTrackerCredentials, MediaTrackerCtx, MediaTrackerError,
-        MediaTrackerEvent, MediaTrackerEventKind, MediaTrackerTarget, RemoteWatch,
+        MediaTrackerEvent, MediaTrackerTarget, RemoteWatch,
     },
     db,
     signals::{Event, EventType, Subscriber, backoff_seconds},
@@ -36,20 +36,29 @@ fn describe(media: &db::Media, series: Option<&db::Media>) -> MediaTrackerTarget
             .external_ids
             .clone(),
         series: series.map(|s| Box::new(describe(s, None))),
-        season: media.parent_idx,
-        episode: media.idx,
+        season: match media.kind {
+            db::MediaKind::Season => media.idx,
+            _ => media.parent_idx,
+        },
+        episode: match media.kind {
+            db::MediaKind::Season => None,
+            _ => media.idx,
+        },
+        episodes: Vec::new(),
         runtime_secs: media.runtime,
     }
 }
 
-/// The series an episode hangs off. The ancestor walk follows `parent_id`, so
-/// an episode saved without a season row above it falls back to the
-/// `grandparent_id` its row names, which `Media::validate` requires of it.
+/// The series an episode or season hangs off, so a provider that keys on the
+/// show (plus season number) can name a whole season too. The ancestor walk
+/// follows `parent_id`, so an episode saved without a season row above it
+/// falls back to the `grandparent_id` its row names, which `Media::validate`
+/// requires of it.
 pub(crate) async fn series_of(
     ctx: &AppContext,
     media: &db::Media,
 ) -> Result<Option<db::Media>> {
-    if media.kind != db::MediaKind::Episode {
+    if !matches!(media.kind, db::MediaKind::Episode | db::MediaKind::Season) {
         return Ok(None);
     }
     if let Some(series) = db::Media::get_ancestors(&ctx.db, &media.id)
@@ -80,7 +89,10 @@ pub async fn resolve_target(
     // or Kitsu error must not hold up an event that was already deliverable, so
     // it is surfaced below only if it turns out to be why nothing matched.
     let mut completion_err: Option<Error> = None;
-    if let Some(series) = series.as_mut() {
+    if let Some(series) = series
+        .as_mut()
+        .filter(|_| media.kind == db::MediaKind::Episode)
+    {
         if let Err(e) = crate::services::MediaResolveService::complete_episode_ids(
             media, series, ctx,
         )
@@ -90,7 +102,24 @@ pub async fn resolve_target(
         }
     }
 
-    let target = describe(media, series.as_ref());
+    let mut target = describe(media, series.as_ref());
+    if matches!(media.kind, db::MediaKind::Season | db::MediaKind::Series) {
+        // Only what marking it played marks: a season still airing must not
+        // reach the tracker as finished.
+        let threshold = db::Settings::get_config_or_default(&ctx.db)
+            .await
+            .release_date_threshold();
+        target.episodes = media
+            .released_episode_numbers(&ctx.db, threshold)
+            .await?;
+        if media.kind == db::MediaKind::Season {
+            target.episode = target
+                .episodes
+                .iter()
+                .map(|&(_, e)| e)
+                .max();
+        }
+    }
     if !target.is_matchable() {
         if let Some(e) = completion_err {
             return Err(e);
@@ -253,6 +282,16 @@ fn tracked_item(watch: &RemoteWatch) -> Option<db::TrackedItem> {
     })
 }
 
+/// Whether a play here has any date recorded.
+fn has_play_date(state: &db::UserMediaState) -> bool {
+    state
+        .played_at
+        .is_some()
+        || state
+            .last_played_at
+            .is_some()
+}
+
 /// [`apply_remote_watches`], also returning what was found watched, so
 /// mirroring un-watched items needs no lookups of its own.
 async fn apply_watches(
@@ -321,7 +360,12 @@ async fn apply_watches(
                 || state
                     .played_at
                     .is_some();
-            if is_played || (restores && state.playback_position > 0) {
+            let fills_date = watch.watched
+                && watch
+                    .watched_at
+                    .is_some()
+                && !has_play_date(state);
+            if (is_played && !fills_date) || (restores && state.playback_position > 0) {
                 continue;
             }
         }
@@ -336,6 +380,19 @@ async fn apply_watches(
                 .is_some();
         if watch.watched {
             if is_played {
+                // Played here with no date at all: take the tracker's, so
+                // date-based rules see the play. A date already here wins,
+                // and the play count is left alone.
+                if let Some(at) = watch
+                    .watched_at
+                    .filter(|_| !has_play_date(&state))
+                {
+                    state.played_at = Some(at);
+                    state.last_played_at = Some(at);
+                    state
+                        .save(&ctx.db)
+                        .await?;
+                }
                 continue;
             }
             let at = watch
@@ -865,12 +922,13 @@ impl MediaTrackerSubscriber {
 
         // A scrobble only means something while the item plays: one sent
         // minutes late would show it playing after it stopped. Only a
-        // retryable failure of a lasting change is tried again.
+        // retryable failure of a lasting change is tried again, and a finished
+        // stop is one: nothing else tells the tracker the item was watched.
         let playback = matches!(
-            kind,
-            MediaTrackerEventKind::PlaybackStart
-                | MediaTrackerEventKind::PlaybackProgress
-                | MediaTrackerEventKind::PlaybackStop
+            tracker_event,
+            MediaTrackerEvent::PlaybackStart { .. }
+                | MediaTrackerEvent::PlaybackProgress { .. }
+                | MediaTrackerEvent::PlaybackStop { played: false, .. }
         );
         let mut failed = Vec::new();
         for tracker in &wanted {
@@ -1020,6 +1078,70 @@ mod tests {
             .unwrap()
             .unwrap()
             .id
+    }
+
+    /// A provider that keys on the show plus numbers can then name a whole
+    /// season, even when the season row carries no ids of its own.
+    #[tokio::test]
+    async fn a_season_carries_its_series_and_its_number() {
+        let (_s, guard) = new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let episode = crate::integration_test::seed_episode_with(
+            ctx,
+            db::ExternalIds {
+                tmdb: Some(1438),
+                ..Default::default()
+            },
+        )
+        .await;
+        // Episode 1 aired last week, episode 2 airs next week.
+        let now = chrono::Utc::now().naive_utc();
+        let mut aired = episode.clone();
+        aired.released_at = Some(now - chrono::Duration::days(7));
+        aired
+            .save(&ctx.db)
+            .await
+            .unwrap();
+        let mut upcoming = db::Media {
+            id: uuid::Uuid::new_v4(),
+            idx: Some(2),
+            released_at: Some(now + chrono::Duration::days(7)),
+            ..aired.clone()
+        };
+        upcoming
+            .save(&ctx.db)
+            .await
+            .unwrap();
+        let mut season = db::Media::get_by_id(
+            &ctx.db,
+            &episode
+                .parent_id
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        let target = resolve_target(ctx, &mut season)
+            .await
+            .unwrap()
+            .expect("a season is matchable through its series");
+
+        assert_eq!(target.kind, db::MediaKind::Season);
+        // Its number, and how far its released episodes go: not to the one
+        // that hasn't aired.
+        assert_eq!((target.season, target.episode), (Some(1), Some(1)));
+        assert_eq!(target.episodes, vec![(1, 1)]);
+        assert_eq!(
+            target
+                .series
+                .unwrap()
+                .ids
+                .tmdb,
+            Some(1438)
+        );
     }
 
     /// The walk to the series follows `parent_id`, which an episode saved
@@ -1495,6 +1617,84 @@ mod tests {
         assert_eq!(state.playback_position, 0);
     }
 
+    /// An item that is played here but has no play date at all (an older
+    /// import that only had a play count, say) takes the tracker's date, so
+    /// date-based rules can see it. The play count is left as it is.
+    #[tokio::test]
+    async fn a_played_item_with_no_date_takes_the_tracker_date() {
+        let (_s, guard) = new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let movie = crate::integration_test::seed_movie(ctx).await;
+        let user = test_user(ctx).await;
+        let mut state = state_of(ctx, &movie).await;
+        state.play_count = 2;
+        state.played_at = None;
+        state.last_played_at = None;
+        state
+            .save(&ctx.db)
+            .await
+            .unwrap();
+        let watch = remote(
+            movie
+                .external_ids
+                .clone(),
+            None,
+            None,
+        );
+
+        let summary = apply_remote_watches(ctx, &user, std::slice::from_ref(&watch))
+            .await
+            .unwrap();
+
+        assert_eq!(summary.marked_played, 0);
+        let state = state_of(ctx, &movie).await;
+        assert_eq!(state.play_count, 2);
+        assert_eq!(state.played_at, watch.watched_at);
+        assert_eq!(state.last_played_at, watch.watched_at);
+    }
+
+    /// A date already here came from a real play and is never replaced.
+    #[tokio::test]
+    async fn an_existing_play_date_is_never_overwritten() {
+        let (_s, guard) = new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let movie = crate::integration_test::seed_movie(ctx).await;
+        let user = test_user(ctx).await;
+        let local = chrono::NaiveDate::from_ymd_opt(2025, 6, 7)
+            .and_then(|d| d.and_hms_opt(8, 9, 10));
+        let mut state = state_of(ctx, &movie).await;
+        state.play_count = 1;
+        state.played_at = None;
+        state.last_played_at = local;
+        state
+            .save(&ctx.db)
+            .await
+            .unwrap();
+
+        apply_remote_watches(
+            ctx,
+            &user,
+            &[remote(
+                movie
+                    .external_ids
+                    .clone(),
+                None,
+                None,
+            )],
+        )
+        .await
+        .unwrap();
+
+        let state = state_of(ctx, &movie).await;
+        assert_eq!(state.play_count, 1);
+        assert_eq!(state.played_at, None);
+        assert_eq!(state.last_played_at, local);
+    }
+
     /// Hands back one watch for Heat and swaps the token on refresh.
     struct ImportingTracker;
 
@@ -1865,6 +2065,7 @@ mod tests {
                 history_import: true,
                 supported_events: vec![
                     MediaTrackerEventKind::PlaybackStart,
+                    MediaTrackerEventKind::PlaybackStop,
                     MediaTrackerEventKind::MarkPlayed,
                 ],
                 ..Default::default()
@@ -1935,6 +2136,7 @@ mod tests {
             Default::default(),
             vec![
                 MediaTrackerEventKind::PlaybackStart,
+                MediaTrackerEventKind::PlaybackStop,
                 MediaTrackerEventKind::MarkPlayed,
             ],
         );
@@ -2081,7 +2283,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_failed_scrobble_is_recorded_and_dropped_but_a_mark_is_retried() {
+    async fn a_failed_scrobble_is_recorded_and_dropped_but_a_mark_or_finish_is_retried()
+    {
         let (_s, guard) = new_test_server()
             .await
             .unwrap();
@@ -2108,9 +2311,24 @@ mod tests {
             .deliver(uid, media.id, &MediaTrackerEvent::MarkPlayed, None)
             .await
             .unwrap();
+        let stop = |played| MediaTrackerEvent::PlaybackStop {
+            position_ticks: 0,
+            played,
+        };
+        let abandoned = sub
+            .deliver(uid, media.id, &stop(false), None)
+            .await
+            .unwrap();
+        let finished = sub
+            .deliver(uid, media.id, &stop(true), None)
+            .await
+            .unwrap();
 
         assert!(scrobble.is_empty(), "a late scrobble is worse than none");
+        assert!(abandoned.is_empty());
         assert_eq!(mark, vec![row.id], "a played mark is worth retrying");
+        // Nothing else tells the tracker a finished item was watched.
+        assert_eq!(finished, vec![row.id]);
         let stored = UserMediaTracker::get(&ctx.db, row.id)
             .await
             .unwrap()

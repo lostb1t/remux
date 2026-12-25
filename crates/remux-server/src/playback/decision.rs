@@ -15,13 +15,55 @@ use uuid::Uuid;
 /// here so playback negotiation and the endpoints that actually start FFmpeg
 /// cannot disagree about what is allowed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct PlaybackPermissions {
+pub struct PlaybackPermissions {
     pub remuxing: bool,
     pub video_transcoding: bool,
     pub audio_transcoding: bool,
 }
 
+/// Everything allowed, as with no server setting or user policy against it.
+impl Default for PlaybackPermissions {
+    fn default() -> Self {
+        Self {
+            remuxing: true,
+            video_transcoding: true,
+            audio_transcoding: true,
+        }
+    }
+}
+
 impl PlaybackPermissions {
+    /// Whether playing a source with these transcode `reasons` needs a step
+    /// these permissions turn off: re-encoding its video, converting its
+    /// audio, or (with nothing to re-encode) remuxing it into another
+    /// container. Playback then serves the source as it is, which the
+    /// device can't play. A subtitle burn-in doesn't count: without video
+    /// transcoding playback leaves the subtitle out instead.
+    pub fn forbid(self, reasons: &remux_sdks::remux::TranscodeReasons) -> bool {
+        use remux_sdks::remux::TranscodeReason;
+        let reasons = || {
+            reasons
+                .0
+                .iter()
+                .filter(|reason| {
+                    !matches!(reason, TranscodeReason::SubtitleCodecNotSupported(_))
+                })
+        };
+        let video = reasons().any(|reason| {
+            reason.is_video()
+                || matches!(reason, TranscodeReason::ContainerBitrateExceedsLimit)
+        });
+        let audio = reasons().any(TranscodeReason::is_audio);
+        let remux_only = !video
+            && !audio
+            && reasons()
+                .next()
+                .is_some();
+        (video && !self.video_transcoding)
+            || (audio && !self.audio_transcoding)
+            || (remux_only && !self.remuxing)
+    }
+
     pub(crate) fn for_user(
         encoding: &EncodingOptions,
         user: Option<&db::User>,
@@ -413,6 +455,36 @@ fn build_video_transcode(
                 profile.video_transcoding_profile()
             }
         });
+    // Jellyfin copies audio into a transcode only when the transcoding
+    // profile lists the source codec. Safari's HLS profile has no DTS, so a
+    // copied DTS track would leave its segments unplayable.
+    let source_audio_codec = selected_audio_stream(
+        source,
+        q.audio_stream_index
+            .or(source.default_audio_stream_index),
+    )
+    .and_then(|s| {
+        s.codec
+            .as_deref()
+    });
+    let mut reasons = reasons.clone();
+    let audio_codec = if audio_codec.is_copy()
+        && permissions.audio_transcoding
+        && !crate::api::hls::client_accepts_audio(
+            source_audio_codec,
+            trans_profile.and_then(|p| {
+                p.audio_codec
+                    .as_deref()
+            }),
+        ) {
+        reasons.insert(api::TranscodeReason::AudioCodecNotSupported(format!(
+            "source={}",
+            source_audio_codec.unwrap_or_default()
+        )));
+        CodecTarget::Transcode("aac".into())
+    } else {
+        audio_codec
+    };
     let (container, protocol) = trans_profile
         .map(|p| {
             (
@@ -537,10 +609,28 @@ fn build_video_transcode(
         .filter(|_| is_hevc_copy)
         .map(|p| format!("&VideoCodecTag={}", p.hevc_copy_tag(source)))
         .unwrap_or_default();
+    // A re-encode is sized to what the client's profile allows, as Jellyfin
+    // does; the HLS request has no profile of its own, so the size travels on
+    // the URL. A copy keeps the source's size.
+    let (max_width, max_height) = match (
+        &video_codec,
+        cfg.device_profile
+            .as_ref(),
+    ) {
+        (CodecTarget::Transcode(codec), Some(profile)) => {
+            profile.transcode_size_limit(source, codec)
+        }
+        _ => (None, None),
+    };
+    let max_size = max_width
+        .map(|w| format!("&MaxWidth={w}"))
+        .into_iter()
+        .chain(max_height.map(|h| format!("&MaxHeight={h}")))
+        .collect::<String>();
 
     let url = if let Some(segment_container) = segment_container {
         format!(
-            "/videos/{}/master.m3u8?PlaySessionId={}&MediaSourceId={}&VideoCodec={}&AudioCodec={}&SegmentContainer={}{}{}{}{}{}{}{}{}&ApiKey={}",
+            "/videos/{}/master.m3u8?PlaySessionId={}&MediaSourceId={}&VideoCodec={}&AudioCodec={}&SegmentContainer={}{}{}{}{}{}{}{}{}{}&ApiKey={}",
             cfg.item_id,
             cfg.play_session_id,
             source.id,
@@ -555,6 +645,7 @@ fn build_video_transcode(
             start_time,
             max_channels,
             video_codec_tag,
+            max_size,
             session
                 .device
                 .access_token
@@ -562,7 +653,7 @@ fn build_video_transcode(
         )
     } else {
         format!(
-            "/videos/{}/stream.{}?PlaySessionId={}&MediaSourceId={}&VideoCodec={}&AudioCodec={}{}{}{}{}{}{}{}{}&ApiKey={}",
+            "/videos/{}/stream.{}?PlaySessionId={}&MediaSourceId={}&VideoCodec={}&AudioCodec={}{}{}{}{}{}{}{}{}{}&ApiKey={}",
             cfg.item_id,
             container,
             cfg.play_session_id,
@@ -577,6 +668,7 @@ fn build_video_transcode(
             start_time,
             max_channels,
             video_codec_tag,
+            max_size,
             session
                 .device
                 .access_token
@@ -890,6 +982,63 @@ mod tests {
             enable_direct_play: Some(false),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn forbid_names_the_turned_off_step_a_source_needs() {
+        use remux_sdks::remux::{TranscodeReason, TranscodeReasons};
+        let reasons = |list: &[TranscodeReason]| {
+            let mut reasons = TranscodeReasons::default();
+            for reason in list {
+                reasons.insert(reason.clone());
+            }
+            reasons
+        };
+        let container = TranscodeReason::ContainerNotSupported("mkv".to_string());
+        let audio = TranscodeReason::AudioCodecNotSupported("truehd".to_string());
+        let video = TranscodeReason::VideoCodecNotSupported("vc1".to_string());
+        let burn_in = TranscodeReason::SubtitleCodecNotSupported("pgssub".to_string());
+        let all = PlaybackPermissions::default();
+        let none = PlaybackPermissions {
+            remuxing: false,
+            video_transcoding: false,
+            audio_transcoding: false,
+        };
+
+        assert!(!none.forbid(&reasons(&[])), "direct play needs nothing");
+        assert!(
+            !none.forbid(&reasons(&[burn_in.clone()])),
+            "the subtitle is left out"
+        );
+        for list in [
+            vec![container.clone()],
+            vec![audio.clone()],
+            vec![video.clone()],
+            vec![TranscodeReason::ContainerBitrateExceedsLimit],
+        ] {
+            assert!(!all.forbid(&reasons(&list)));
+            assert!(none.forbid(&reasons(&list)));
+        }
+        let no_remuxing = PlaybackPermissions {
+            remuxing: false,
+            ..all
+        };
+        assert!(no_remuxing.forbid(&reasons(&[container.clone(), burn_in])));
+        assert!(
+            !no_remuxing.forbid(&reasons(&[container.clone(), audio.clone()])),
+            "converting the audio rewrites the container anyway"
+        );
+        let no_audio = PlaybackPermissions {
+            audio_transcoding: false,
+            ..all
+        };
+        assert!(no_audio.forbid(&reasons(&[container.clone(), audio])));
+        assert!(!no_audio.forbid(&reasons(&[container.clone(), video.clone()])));
+        let no_video = PlaybackPermissions {
+            video_transcoding: false,
+            ..all
+        };
+        assert!(no_video.forbid(&reasons(&[container, video])));
     }
 
     #[test]
@@ -1368,6 +1517,64 @@ mod tests {
         assert_eq!(outcome.container, "ts");
     }
 
+    fn dts_outcome(transcode_audio: Vec<remux_sdks::remux::AudioCodec>) -> String {
+        let session =
+            make_session_with_policy(remux_sdks::remux::UserPolicy::default());
+        let mut source = make_video_source(VideoContainer::Mkv);
+        source.media_streams[1].codec = Some("dts".to_string());
+        let mut reasons = api::TranscodeReasons::default();
+        reasons.insert(api::TranscodeReason::ContainerNotSupported(
+            "source=mkv".to_string(),
+        ));
+        let cfg = PlaybackConfig {
+            device_profile: Some(api::DeviceProfile {
+                transcoding_profiles: vec![remux_sdks::remux::TranscodingProfile {
+                    container: Some(VideoContainer::Mp4),
+                    protocol: Some(TranscodingProtocol::Hls),
+                    type_: Some(DlnaProfileType::Video),
+                    audio_codec: Some(transcode_audio),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..base_cfg(EncodingOptions::default())
+        };
+        let TranscodeDecision::Transcode(outcome) = build_transcode_decision(
+            &source,
+            &reasons,
+            None,
+            &force_transcode_query(),
+            &session,
+            &cfg,
+            true,
+        ) else {
+            panic!("an mkv the client cannot play must be transcoded");
+        };
+        outcome.url
+    }
+
+    #[test]
+    fn audio_the_transcoding_profile_does_not_list_is_converted() {
+        use remux_sdks::remux::AudioCodec;
+        let url = dts_outcome(vec![
+            AudioCodec::Aac,
+            AudioCodec::Mp3,
+            AudioCodec::Ac3,
+            AudioCodec::Eac3,
+        ]);
+        assert!(url.contains("AudioCodec=aac"), "{url}");
+        assert!(url.contains("AudioCodecNotSupported"), "{url}");
+    }
+
+    #[test]
+    fn audio_the_transcoding_profile_lists_is_copied() {
+        use remux_sdks::remux::AudioCodec;
+        let url = dts_outcome(vec![AudioCodec::Aac, AudioCodec::Dts]);
+        assert!(url.contains("AudioCodec=copy"), "{url}");
+        let url = dts_outcome(vec![]);
+        assert!(url.contains("AudioCodec=copy"), "{url}");
+    }
+
     #[test]
     fn video_profile_not_supported_forces_a_real_video_transcode() {
         // Detecting the reason is not enough — build_video_transcode must also
@@ -1400,6 +1607,105 @@ mod tests {
             "VideoProfileNotSupported must force real video re-encoding, not copy: {}",
             outcome.url
         );
+    }
+
+    fn size_limited_outcome(
+        limit_codec: Option<&str>,
+        reason: api::TranscodeReason,
+    ) -> String {
+        use remux_sdks::remux::{
+            CodecProfile, CodecProfileType, ProfileCondition, ProfileConditionProperty,
+            ProfileConditionType,
+        };
+        let at_most = |property, value: &str| ProfileCondition {
+            condition: Some(ProfileConditionType::LessThanEqual),
+            property: Some(property),
+            value: Some(value.to_string()),
+            is_required: Some(false),
+        };
+        let session =
+            make_session_with_policy(remux_sdks::remux::UserPolicy::default());
+        let mut source = make_video_source(VideoContainer::Mkv);
+        source.media_streams[0].codec = Some("hevc".to_string());
+        source.media_streams[0].width = Some(3840);
+        source.media_streams[0].height = Some(2160);
+        let mut reasons = api::TranscodeReasons::default();
+        reasons.insert(reason);
+        let cfg = PlaybackConfig {
+            device_profile: Some(api::DeviceProfile {
+                transcoding_profiles: vec![remux_sdks::remux::TranscodingProfile {
+                    container: Some(VideoContainer::Ts),
+                    protocol: Some(TranscodingProtocol::Hls),
+                    type_: Some(DlnaProfileType::Video),
+                    ..Default::default()
+                }],
+                codec_profiles: vec![CodecProfile {
+                    type_: Some(CodecProfileType::Video),
+                    codec: limit_codec.map(|c| vec![c.to_string()]),
+                    conditions: vec![
+                        at_most(ProfileConditionProperty::Width, "1920"),
+                        at_most(ProfileConditionProperty::Height, "1080"),
+                    ],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..base_cfg(EncodingOptions::default())
+        };
+        let TranscodeDecision::Transcode(outcome) = build_transcode_decision(
+            &source,
+            &reasons,
+            None,
+            &force_transcode_query(),
+            &session,
+            &cfg,
+            true,
+        ) else {
+            panic!("a source the client cannot play must be transcoded");
+        };
+        outcome.url
+    }
+
+    #[test]
+    fn a_video_transcode_is_sized_to_the_profiles_width_and_height() {
+        // A 1080p screen that can't decode 4K: the re-encode has to come out
+        // at 1080p, or the client can't play it either.
+        let url = size_limited_outcome(
+            None,
+            api::TranscodeReason::VideoResolutionNotSupported("3840".to_string()),
+        );
+        assert!(url.contains("VideoCodec=h264"), "{url}");
+        assert!(url.contains("&MaxWidth=1920&MaxHeight=1080"), "{url}");
+    }
+
+    #[test]
+    fn the_size_limit_follows_the_codec_it_is_declared_for() {
+        let url = size_limited_outcome(
+            Some("h264"),
+            api::TranscodeReason::VideoResolutionNotSupported("3840".to_string()),
+        );
+        assert!(url.contains("&MaxWidth=1920&MaxHeight=1080"), "{url}");
+
+        // A limit on HEVC alone says nothing about the H.264 the transcode makes.
+        let url = size_limited_outcome(
+            Some("hevc"),
+            api::TranscodeReason::VideoResolutionNotSupported("3840".to_string()),
+        );
+        assert!(url.contains("VideoCodec=h264"), "{url}");
+        assert!(!url.contains("MaxWidth"), "{url}");
+        assert!(!url.contains("MaxHeight"), "{url}");
+    }
+
+    #[test]
+    fn a_video_copy_carries_no_size_limit() {
+        // Only the audio is converted; the video is copied at its own size.
+        let url = size_limited_outcome(
+            None,
+            api::TranscodeReason::AudioCodecNotSupported("dts".to_string()),
+        );
+        assert!(url.contains("VideoCodec=copy"), "{url}");
+        assert!(!url.contains("MaxWidth"), "{url}");
+        assert!(!url.contains("MaxHeight"), "{url}");
     }
 
     #[test]

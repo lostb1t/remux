@@ -721,6 +721,22 @@ pub(crate) fn redact_urls_in(text: &str) -> String {
     out
 }
 
+thread_local! {
+    /// Set by a hedged probe on the blocking thread it runs on: once raised,
+    /// the ffprobe of a probe that lost the race is killed instead of reading
+    /// the losing torrent until its deadline.
+    static PROBE_CANCEL: std::cell::RefCell<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn probe_cancelled() -> bool {
+    PROBE_CANCEL.with(|c| {
+        c.borrow()
+            .as_ref()
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+    })
+}
+
 /// Runs ffprobe to completion, killing the process once `deadline` passes so a
 /// hung source can't leave it running after the caller has given up.
 fn run_ffprobe(
@@ -764,7 +780,8 @@ fn run_ffprobe(
         if let Some(status) = child.try_wait()? {
             break Some(status);
         }
-        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+        if deadline.is_some_and(|d| std::time::Instant::now() >= d) || probe_cancelled()
+        {
             let _ = child.kill();
             let _ = child.wait();
             break None;
@@ -1405,6 +1422,30 @@ fn can_fallback_to_stale_probe_cache(cached: &api::MediaSourceInfo) -> bool {
                 .is_some())
 }
 
+/// How long a release whose probe failed (dead, an error clip, too short, or
+/// timed out) is ranked below the others: as long as the stream lists are
+/// usually kept, so a broken release that still looks best on its filename
+/// isn't probed again on every PlaybackInfo before the fallback that plays.
+const FAILED_PROBE_TTL: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+fn failed_probe_key(id: &uuid::Uuid) -> String {
+    format!("probe_failed:{id}")
+}
+
+/// Whether `id`'s last probe failed within [`FAILED_PROBE_TTL`].
+pub(crate) fn probe_failed_recently(
+    store: &remux_utils::Store,
+    id: &uuid::Uuid,
+) -> bool {
+    store
+        .get::<()>(failed_probe_key(id))
+        .is_some()
+}
+
+fn note_failed_probe(store: &remux_utils::Store, id: &uuid::Uuid) {
+    store.save(failed_probe_key(id), (), FAILED_PROBE_TTL);
+}
+
 /// How long a probe of another file than listed is reused before probing
 /// again, in case the resolver now serves the listed file.
 const MISMATCHED_PROBE_TTL: std::time::Duration =
@@ -1442,6 +1483,9 @@ fn reuses_cached_probe(
 pub(crate) enum ProbeOutcome {
     Cached,
     Probed,
+    /// Explicitly selected uncached stream served a short "downloading" clip.
+    /// Must not be persisted to SQLite `probe_data` or submitted to RemuxDB.
+    Placeholder,
 }
 
 /// Resolve probe data for a single source: cache hit → skip → live probe with fallback.
@@ -1452,8 +1496,10 @@ pub(crate) async fn probe_stream(
     timeout_secs: u64,
     auto_next_stream: bool,
     max_retries: usize,
+    hedging: ProbeHedging,
     probe_pool: &[db::Media],
     restrict_resolution: bool,
+    allow_downloading_clip: bool,
     port: u16,
     db: &sqlx::SqlitePool,
     store: &remux_utils::Store,
@@ -1508,14 +1554,16 @@ pub(crate) async fn probe_stream(
             debug!(id = %stream.id, "probe cache stale, filename-guess only or of another file, re-probing");
         }
     }
-    let result = probe_with_fallback(
+    let result = probe_with_fallback_options(
         stream.clone(),
         url_opt,
         timeout_secs,
         auto_next_stream,
         max_retries,
+        hedging,
         probe_pool,
         restrict_resolution,
+        allow_downloading_clip,
         port,
         db,
         move |url, headers| {
@@ -1528,7 +1576,8 @@ pub(crate) async fn probe_stream(
     )
     .await;
 
-    if let Ok((probed, effective)) = &result
+    if let Ok((probed, effective, is_placeholder)) = &result
+        && !is_placeholder
         && effective
             .stream_info
             .as_ref()
@@ -1542,8 +1591,16 @@ pub(crate) async fn probe_stream(
         );
         store.save(mismatched_probe_key(effective), (), MISMATCHED_PROBE_TTL);
     }
+    match &result {
+        Ok((_, effective, _)) if effective.id != stream.id => {
+            note_failed_probe(store, &stream.id)
+        }
+        Err(_) => note_failed_probe(store, &stream.id),
+        Ok(_) => {}
+    }
     match result {
-        Ok((info, effective)) => Ok((info, effective, ProbeOutcome::Probed)),
+        Ok((info, effective, true)) => Ok((info, effective, ProbeOutcome::Placeholder)),
+        Ok((info, effective, false)) => Ok((info, effective, ProbeOutcome::Probed)),
         Err(error) if can_fallback_to_stale => {
             warn!(
                 id = %stream.id,
@@ -1581,6 +1638,14 @@ fn select_candidates(
         .iter()
         .filter(|c| {
             if c.id == primary.id {
+                return false;
+            }
+            // Never trigger downloads on confirmed uncached debrid siblings during automatic fallback
+            // (unknown cache state `None` remains eligible so non-reporting addons still failover).
+            if c.stream_info
+                .as_ref()
+                .is_some_and(|si| si.service_cached == Some(false))
+            {
                 return false;
             }
             let c_p2p = c
@@ -1661,6 +1726,84 @@ fn has_playable_stream(probed: &api::MediaSourceInfo) -> bool {
             .is_some()
 }
 
+/// How fallback probes overlap: when the running probes have not answered
+/// within `delay`, the next candidate starts alongside them, up to
+/// `max_inflight` at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ProbeHedging {
+    pub delay: std::time::Duration,
+    pub max_inflight: std::num::NonZeroUsize,
+}
+
+impl ProbeHedging {
+    /// One probe at a time, each until it answers or times out.
+    pub const SEQUENTIAL: Self = Self {
+        delay: std::time::Duration::MAX,
+        max_inflight: std::num::NonZeroUsize::MIN,
+    };
+
+    /// An explicit pick is never hedged: the user chose that release, so a
+    /// slow swarm must not hand them another one.
+    pub fn for_request(specific_requested: bool) -> Self {
+        if specific_requested {
+            Self::SEQUENTIAL
+        } else {
+            Self::default()
+        }
+    }
+}
+
+/// When the next hedge may start; a delay too large to add means never.
+fn hedge_deadline(delay: std::time::Duration) -> tokio::time::Instant {
+    let now = tokio::time::Instant::now();
+    now.checked_add(delay)
+        .unwrap_or_else(|| now + std::time::Duration::from_secs(86_400 * 365))
+}
+
+/// A torrent probe that has not answered in 5 s is usually waiting on a slow
+/// or dead swarm; three at once keeps the extra swarms a Play connects to few.
+impl Default for ProbeHedging {
+    fn default() -> Self {
+        Self {
+            delay: std::time::Duration::from_secs(5),
+            max_inflight: std::num::NonZeroUsize::new(3)
+                .unwrap_or(std::num::NonZeroUsize::MIN),
+        }
+    }
+}
+
+/// Cancels every probe it handed a flag to when dropped, so whichever way
+/// `probe_with_fallback` returns, no losing ffprobe keeps running.
+#[derive(Default)]
+struct CancelOnDrop(
+    std::sync::Mutex<Vec<std::sync::Arc<std::sync::atomic::AtomicBool>>>,
+);
+
+impl CancelOnDrop {
+    fn add(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(flag.clone());
+        flag
+    }
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        for flag in self
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+        {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 async fn probe_with_fallback<F>(
     primary: db::Media,
     primary_url: Option<String>,
@@ -1673,6 +1816,48 @@ async fn probe_with_fallback<F>(
     db: &sqlx::SqlitePool,
     probe_fn: F,
 ) -> axum_anyhow::ApiResult<(api::MediaSourceInfo, db::Media)>
+where
+    F: Fn(
+            String,
+            Option<String>,
+        )
+            -> anyhow::Result<(api::MediaSourceInfo, remux_sdks::remux::MediaSegments)>
+        + Clone
+        + Send
+        + 'static,
+{
+    let (info, stream, _) = probe_with_fallback_options(
+        primary,
+        primary_url,
+        timeout_secs,
+        auto_next_stream,
+        max_retries,
+        ProbeHedging::default(),
+        probe_pool,
+        restrict_resolution,
+        false,
+        port,
+        db,
+        probe_fn,
+    )
+    .await?;
+    Ok((info, stream))
+}
+
+async fn probe_with_fallback_options<F>(
+    primary: db::Media,
+    primary_url: Option<String>,
+    timeout_secs: u64,
+    auto_next_stream: bool,
+    max_retries: usize,
+    hedging: ProbeHedging,
+    probe_pool: &[db::Media],
+    restrict_resolution: bool,
+    allow_downloading_clip: bool,
+    port: u16,
+    db: &sqlx::SqlitePool,
+    probe_fn: F,
+) -> axum_anyhow::ApiResult<(api::MediaSourceInfo, db::Media, bool)>
 where
     F: Fn(
             String,
@@ -1705,43 +1890,170 @@ where
     // final error (see `is_rejected_master_playlist`).
     let mut primary_error: Option<anyhow::Error> = None;
 
-    for (stream, url_opt) in all_to_try {
-        let is_retry = stream.id != primary.id;
-        let url = match url_opt {
-            Some(u) => u,
-            None => {
+    // Hedged probing: when the running probes have not answered within the
+    // hedge delay, the next candidate starts alongside them (up to
+    // `max_inflight`). The first usable probe wins and the others are
+    // cancelled, so a dead or slow torrent no longer costs a whole timeout
+    // before the next one is tried. `max_inflight = 1` probes one at a time.
+    let hedge = hedging.delay;
+    let max_inflight = hedging
+        .max_inflight
+        .get();
+    // A hedge starts a candidate while the ones before it may still answer,
+    // so it only takes torrents of the primary's resolution: a slow primary
+    // must not lose to another quality, and HTTP or debrid candidates are not
+    // opened (or added to an account) just because the primary is slow. An
+    // explicit pick, the one request that may serve the downloading clip, is
+    // never hedged. Fallback after a failure still walks the whole pool.
+    let primary_tag = primary
+        .stream_info
+        .as_ref()
+        .and_then(|si| si.resolution_tag());
+    let hedgeable = |s: &db::Media| {
+        !allow_downloading_clip
+            && primary
+                .stream_info
+                .as_ref()
+                .is_some_and(|si| si.is_p2p())
+            && s.stream_info
+                .as_ref()
+                .is_some_and(|si| si.is_p2p() && si.resolution_tag() == primary_tag)
+    };
+    let mut queue = all_to_try
+        .into_iter()
+        .peekable();
+    let mut running = futures::stream::FuturesUnordered::new();
+    let cancels = CancelOnDrop::default();
+    // Starts the next candidate; as a hedge only if it qualifies. Returns
+    // whether candidates remain.
+    let mut start_next = |running: &mut futures::stream::FuturesUnordered<_>,
+                          attempts: &mut usize,
+                          as_hedge: bool|
+     -> bool {
+        loop {
+            if as_hedge
+                && !queue
+                    .peek()
+                    .is_some_and(|(s, _)| hedgeable(s))
+            {
+                return queue
+                    .peek()
+                    .is_some();
+            }
+            let Some((stream, url_opt)) = queue.next() else {
+                return false;
+            };
+            let Some(url) = url_opt else {
                 warn!(id = %stream.id, "skipping stream with no URL");
                 continue;
+            };
+            *attempts += 1;
+            if as_hedge {
+                info!(
+                    waiting_on = %primary.id,
+                    next_id = %stream.id,
+                    next_url = %redact_url(&url),
+                    inflight = running.len(),
+                    "probe still running, probing next matching stream alongside"
+                );
+            } else if stream.id != primary.id {
+                info!(
+                    failed_id = %primary.id,
+                    next_id = %stream.id,
+                    next_url = %redact_url(&url),
+                    "probe failed, trying next matching stream"
+                );
+            }
+            // Headers belong to the stream being probed, not to the one that
+            // started the cascade: a fallback candidate may need different ones.
+            let headers = stream
+                .stream_info
+                .as_ref()
+                .and_then(|si| {
+                    si.descriptor
+                        .request_headers_string()
+                });
+            let f = probe_fn.clone();
+            let cancel = cancels.add();
+            let url2 = url.clone();
+            let attempt = *attempts;
+            running.push(async move {
+                let started = std::time::Instant::now();
+                let result = tokio::time::timeout(
+                    std::time::Duration::from_secs(timeout_secs),
+                    tokio::task::spawn_blocking(move || {
+                        /// Clears the flag however the probe ends, a panic
+                        /// included: blocking threads are reused, and a flag
+                        /// left behind would kill an unrelated ffprobe.
+                        struct ClearCancel;
+                        impl Drop for ClearCancel {
+                            fn drop(&mut self) {
+                                PROBE_CANCEL.with(|c| *c.borrow_mut() = None);
+                            }
+                        }
+                        PROBE_CANCEL.with(|c| *c.borrow_mut() = Some(cancel));
+                        let _clear = ClearCancel;
+                        f(url2, headers)
+                    }),
+                )
+                .await;
+                (stream, url, attempt, started.elapsed(), result)
+            });
+            return queue
+                .peek()
+                .is_some();
+        }
+    };
+
+    let mut queue_left = start_next(&mut running, &mut attempts, false);
+    let mut next_hedge = hedge_deadline(hedge);
+    // Set when a probe ended without a winner: its replacement starts at once.
+    let mut replace_finished = false;
+    loop {
+        if queue_left && (running.is_empty() || replace_finished) {
+            queue_left = start_next(&mut running, &mut attempts, false);
+            next_hedge = hedge_deadline(hedge);
+        }
+        replace_finished = false;
+        enum Event<T> {
+            Done(T),
+            Hedge,
+            Idle,
+        }
+        let event = {
+            let can_hedge = queue_left && running.len() < max_inflight;
+            tokio::select! {
+                done = futures::StreamExt::next(&mut running), if !running.is_empty() => {
+                    done.map_or(Event::Idle, Event::Done)
+                }
+                _ = tokio::time::sleep_until(next_hedge), if can_hedge => Event::Hedge,
+                else => Event::Idle,
             }
         };
-        attempts += 1;
-        if is_retry {
-            info!(
-                failed_id = %primary.id,
-                next_id = %stream.id,
-                next_url = %redact_url(&url),
-                "probe failed, trying next matching stream"
-            );
-        }
-        let url2 = url.clone();
-        // Headers belong to the stream being probed, not to the one that
-        // started the cascade: a fallback candidate may need different ones.
-        let headers = stream
-            .stream_info
-            .as_ref()
-            .and_then(|si| {
-                si.descriptor
-                    .request_headers_string()
-            });
+        let (stream, url, attempt, elapsed, probe_result) = match event {
+            Event::Done(done) => {
+                // Unless this one wins (and returns), it ended without a usable
+                // probe.
+                replace_finished = true;
+                done
+            }
+            Event::Hedge => {
+                queue_left = start_next(&mut running, &mut attempts, true);
+                next_hedge = hedge_deadline(hedge);
+                continue;
+            }
+            Event::Idle => break,
+        };
+        let is_retry = stream.id != primary.id;
         let stream2 = stream.clone();
         let db2 = db.clone();
-        let f = probe_fn.clone();
-        let probe_result = tokio::time::timeout(
-            std::time::Duration::from_secs(timeout_secs),
-            tokio::task::spawn_blocking(move || f(url2, headers)),
-        )
-        .await;
-
+        debug!(
+            attempt,
+            ok = matches!(probe_result, Ok(Ok(Ok(_)))),
+            probe_ms = elapsed.as_millis() as u64,
+            inflight = running.len(),
+            "probe finished"
+        );
         match probe_result {
             Ok(Ok(Ok((mut probed, segments)))) => {
                 // Reject streams whose probed duration is suspiciously short
@@ -1750,6 +2062,7 @@ where
                 // placeholder videos, not real content. Skip for audio-only
                 // streams since short songs are legitimate, and for trailers,
                 // which are short by nature.
+                let mut is_placeholder = false;
                 if stream.kind != db::MediaKind::Trailer
                     && probed
                         .video_stream()
@@ -1769,15 +2082,40 @@ where
                             .unwrap_or(0),
                     };
                     if probed_ticks < threshold_ticks {
-                        warn!(
-                            id = %stream.id,
-                            url = %redact_url(&url),
-                            probed_ticks,
-                            threshold_ticks,
-                            known_runtime_secs = ?stream.runtime,
-                            "stream is suspiciously short, treating as probe failure"
-                        );
-                        continue;
+                        let is_downloading_clip = !is_retry
+                            && allow_downloading_clip
+                            && has_playable_stream(&probed)
+                            && match stream
+                                .stream_info
+                                .as_ref()
+                                .map(|si| &si.descriptor)
+                            {
+                                Some(descriptor) => {
+                                    descriptor
+                                        .resolves_to_downloading_clip()
+                                        .await
+                                }
+                                None => false,
+                            };
+                        if is_downloading_clip {
+                            info!(
+                                id = %stream.id,
+                                url = %redact_url(&url),
+                                probed_ticks,
+                                "specifically requested stream resolved to downloading.mp4; playing without persisting probe data"
+                            );
+                            is_placeholder = true;
+                        } else {
+                            warn!(
+                                id = %stream.id,
+                                url = %redact_url(&url),
+                                probed_ticks,
+                                threshold_ticks,
+                                known_runtime_secs = ?stream.runtime,
+                                "stream is suspiciously short, treating as probe failure"
+                            );
+                            continue;
+                        }
                     }
                 }
 
@@ -1799,10 +2137,12 @@ where
                 if !segments.is_empty() {
                     probed.segments = Some(segments);
                 }
-                if let Err(e) =
-                    db::Media::save_probe_data(&db2, &stream2.id, &probed).await
-                {
-                    warn!(id = %stream2.id, error = %e, "failed to save probe data");
+                if !is_placeholder {
+                    if let Err(e) =
+                        db::Media::save_probe_data(&db2, &stream2.id, &probed).await
+                    {
+                        warn!(id = %stream2.id, error = %e, "failed to save probe data");
+                    }
                 }
                 if is_retry {
                     info!(
@@ -1811,7 +2151,7 @@ where
                         "probe succeeded on fallback stream"
                     );
                 }
-                return Ok((probed, stream));
+                return Ok((probed, stream, is_placeholder));
             }
             Ok(Ok(Err(e))) => {
                 warn!(url = %redact_url(&url), error = %e, "probe failed");
@@ -2666,6 +3006,75 @@ mod probe_tests {
         assert_eq!(effective.id, primary_id);
     }
 
+    /// A torrent of the primary's resolution starts alongside a primary that
+    /// has not answered by the hedge delay; the first usable probe wins and the
+    /// primary's ffprobe is told to stop.
+    #[tokio::test]
+    async fn hedged_torrent_probe_wins_and_cancels_the_slow_primary() {
+        let db = test_db().await;
+        let torrent = |filename: &str| {
+            let mut m = p2p_media();
+            m.id = uuid::Uuid::new_v4();
+            m.stream_info
+                .as_mut()
+                .unwrap()
+                .filename = Some(filename.to_string());
+            m
+        };
+        let primary = torrent("Movie.2024.1080p.WEB.mkv");
+        let hedge = torrent("Movie.2024.1080p.BluRay.mkv");
+        let hedge_id = hedge.id;
+        let all = vec![primary.clone(), hedge];
+
+        let primary_cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = primary_cancelled.clone();
+        let probe = move |url: String, _headers: Option<String>| {
+            if url != "primary" {
+                return video_probe();
+            }
+            let give_up =
+                std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while std::time::Instant::now() < give_up {
+                if probe_cancelled() {
+                    seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                    return Err(anyhow!("cancelled"));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(anyhow!("primary was never cancelled"))
+        };
+
+        let (_, effective, _) = probe_with_fallback_options(
+            primary,
+            Some("primary".to_string()),
+            30,
+            true,
+            1,
+            ProbeHedging {
+                delay: std::time::Duration::from_millis(50),
+                max_inflight: std::num::NonZeroUsize::new(2).unwrap(),
+            },
+            &all,
+            true,
+            false,
+            3000,
+            &db,
+            probe,
+        )
+        .await
+        .unwrap();
+        assert_eq!(effective.id, hedge_id, "the hedged probe answered first");
+
+        let give_up = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !primary_cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+            assert!(
+                std::time::Instant::now() < give_up,
+                "the primary's probe never saw its cancel flag"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
     /// An empty probe is not a success: a source whose segments are gone would
     /// otherwise be handed to playback, which starts a transcode that produces
     /// no stream instead of trying the next source.
@@ -2828,6 +3237,198 @@ mod probe_tests {
         .await
         .unwrap();
         assert_eq!(effective.id, trailer_id);
+    }
+
+    #[test]
+    fn select_candidates_skips_uncached_debrid_streams() {
+        let primary = http_media("http://a.example.com");
+        let mut uncached = http_media("http://uncached.example.com");
+        if let Some(si) = uncached
+            .stream_info
+            .as_mut()
+        {
+            si.service_id = Some("realdebrid".to_string());
+            si.service_cached = Some(false);
+        }
+        let mut cached = http_media("http://cached.example.com");
+        if let Some(si) = cached
+            .stream_info
+            .as_mut()
+        {
+            si.service_id = Some("realdebrid".to_string());
+            si.service_cached = Some(true);
+        }
+        let mut unknown = http_media("http://unknown.example.com");
+        if let Some(si) = unknown
+            .stream_info
+            .as_mut()
+        {
+            si.service_id = Some("torbox".to_string());
+            si.service_cached = None;
+        }
+        let all = vec![primary.clone(), uncached, cached.clone(), unknown.clone()];
+        let result = select_candidates(&primary, &all, true, 5, false, 3000);
+        assert_eq!(
+            result
+                .iter()
+                .map(|(m, _)| m.id)
+                .collect::<Vec<_>>(),
+            vec![cached.id, unknown.id]
+        );
+    }
+
+    #[tokio::test]
+    async fn downloading_clip_placeholder_succeeds_even_when_marked_cached() {
+        let server = httpmock::MockServer::start();
+        server.mock(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path("/playback/evicted");
+            then.status(307)
+                .header("Location", "/static/downloading.mp4");
+        });
+        server.mock(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path("/static/downloading.mp4");
+            then.status(200)
+                .body("caching clip");
+        });
+
+        let db = test_db().await;
+        let url = server.url("/playback/evicted");
+        let mut primary = http_media(&url);
+        primary.kind = db::MediaKind::Stream;
+        primary.runtime = Some(7200);
+        if let Some(si) = primary
+            .stream_info
+            .as_mut()
+        {
+            si.service_id = Some("realdebrid".to_string());
+            si.service_cached = Some(true);
+        }
+        primary
+            .save(&db)
+            .await
+            .unwrap();
+
+        let short_clip = api::MediaSourceInfo {
+            run_time_ticks: Some(15_i64 * 10_000_000),
+            media_streams: vec![api::MediaStream {
+                type_: api::MediaStreamType::Video,
+                codec: Some("h264".to_string()),
+                index: 0,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let all = vec![primary.clone()];
+        let (probed, effective, is_placeholder) = probe_with_fallback_options(
+            primary.clone(),
+            Some(url.clone()),
+            10,
+            false,
+            0,
+            ProbeHedging::default(),
+            &all,
+            false,
+            true,
+            3000,
+            &db,
+            queued_probe(vec![Ok((short_clip.clone(), Default::default()))]),
+        )
+        .await
+        .unwrap();
+
+        assert!(is_placeholder);
+        assert_eq!(effective.id, primary.id);
+        assert_eq!(probed.run_time_ticks, Some(15_i64 * 10_000_000));
+        let stored = db::Media::get_by_id(&db, &primary.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            stored
+                .probe_data
+                .is_none(),
+            "short caching clip must not be persisted into probe_data"
+        );
+
+        let rejected = probe_with_fallback_options(
+            primary.clone(),
+            Some(url),
+            10,
+            false,
+            0,
+            ProbeHedging::default(),
+            &all,
+            false,
+            false,
+            3000,
+            &db,
+            queued_probe(vec![Ok((short_clip, Default::default()))]),
+        )
+        .await;
+        assert!(
+            rejected.is_err(),
+            "auto-play (allow_downloading_clip = false) must still reject downloading.mp4"
+        );
+    }
+
+    #[tokio::test]
+    async fn non_downloading_short_clip_is_rejected_even_when_specifically_requested() {
+        let server = httpmock::MockServer::start();
+        server.mock(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path("/playback/error");
+            then.status(307)
+                .header("Location", "/static/500.mp4");
+        });
+        server.mock(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path("/static/500.mp4");
+            then.status(200)
+                .body("error clip");
+        });
+
+        let db = test_db().await;
+        let url = server.url("/playback/error");
+        let mut primary = http_media(&url);
+        primary.kind = db::MediaKind::Stream;
+        primary.runtime = Some(7200);
+        primary
+            .save(&db)
+            .await
+            .unwrap();
+
+        let short_clip = api::MediaSourceInfo {
+            run_time_ticks: Some(15_i64 * 10_000_000),
+            media_streams: vec![api::MediaStream {
+                type_: api::MediaStreamType::Video,
+                codec: Some("h264".to_string()),
+                index: 0,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let all = vec![primary.clone()];
+        let rejected = probe_with_fallback_options(
+            primary,
+            Some(url),
+            10,
+            false,
+            0,
+            ProbeHedging::default(),
+            &all,
+            false,
+            true,
+            3000,
+            &db,
+            queued_probe(vec![Ok((short_clip, Default::default()))]),
+        )
+        .await;
+        assert!(
+            rejected.is_err(),
+            "non-downloading short clip (500.mp4) must be rejected even when specifically requested"
+        );
     }
 
     #[tokio::test]
@@ -3087,6 +3688,14 @@ mod probe_tests {
 #[cfg(test)]
 mod timeout_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_sequential_hedge_deadline_does_not_overflow() {
+        assert!(
+            hedge_deadline(ProbeHedging::SEQUENTIAL.delay)
+                > tokio::time::Instant::now()
+        );
+    }
 
     #[test]
     fn probe_of_a_hung_source_is_killed_at_the_timeout() {

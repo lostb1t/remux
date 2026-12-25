@@ -77,8 +77,10 @@ impl AddonPreset for IptvM3uPreset {
     fn metadata(&self) -> AddonMetadata {
         AddonMetadata {
             id: "iptv-m3u".to_string(),
-            display_name: "M3U Playlist".to_string(),
-            description: "Import live TV channels from an M3U playlist URL."
+            display_name: "IPTV (M3U)".to_string(),
+            description: "Import live TV channels from an M3U playlist URL. For a \
+                          link with a username and password in it, use IPTV \
+                          (Xtream) instead."
                 .to_string(),
             icon: None,
             supported_resources: vec![
@@ -145,6 +147,8 @@ impl AddonPreset for IptvM3uPreset {
             sync_vod: false,
             sync_series: false,
             vod_as_streams: false,
+            max_streams: 0,
+            provider_max_streams: false,
             new_channels,
             provider_order,
             vod_versions: VodVersions::default(),
@@ -176,8 +180,10 @@ impl AddonPreset for IptvXstreamPreset {
     fn metadata(&self) -> AddonMetadata {
         AddonMetadata {
             id: "iptv-xtream".to_string(),
-            display_name: "Xtream Codes".to_string(),
-            description: "Import live TV channels from an Xtream Codes provider."
+            display_name: "IPTV (Xtream)".to_string(),
+            description: "Import live TV channels, movies and series from an IPTV \
+                          provider that gives you a server, username and password, \
+                          or a link with get.php?username=…&password=… in it."
                 .to_string(),
             icon: None,
             supported_resources: vec![AddonMetadata::simple_resource(ResourceType::Stream), AddonMetadata::simple_resource(ResourceType::Catalog)],
@@ -190,7 +196,8 @@ impl AddonPreset for IptvXstreamPreset {
                     id: "server_url".to_string(),
                     name: "Server URL".to_string(),
                     description: Some(
-                        "Base URL of the Xtream Codes server (e.g. http://provider.com:8080)."
+                        "Base URL of the provider's server (e.g. http://provider.com:8080). \
+                         For a get.php link, the part before /get.php."
                             .to_string(),
                     ),
                     required: true,
@@ -253,6 +260,34 @@ impl AddonPreset for IptvXstreamPreset {
                     default: Some(serde_json::Value::Bool(false)),
                     kind: AddonOptionType::Boolean,
                 },
+                AddonOption {
+                    id: "max_streams".to_string(),
+                    name: "Max concurrent streams".to_string(),
+                    description: Some(
+                        "How many streams the account may play at once. While that many \
+                         play this provider's versions, its versions are not offered for \
+                         other titles. 0 or empty: no limit."
+                            .to_string(),
+                    ),
+                    required: false,
+                    default: None,
+                    kind: AddonOptionType::Number {
+                        min: Some(0),
+                        max: None,
+                    },
+                },
+                AddonOption {
+                    id: "provider_max_streams".to_string(),
+                    name: "Use the provider's connection limit".to_string(),
+                    description: Some(
+                        "When Max concurrent streams is empty or 0, use the account's \
+                         max_connections the provider reports. Read by Refresh IPTV."
+                            .to_string(),
+                    ),
+                    required: false,
+                    default: Some(serde_json::Value::Bool(false)),
+                    kind: AddonOptionType::Boolean,
+                },
                 enable_new_channels_option(),
                 enable_new_channels_groups_option(),
                 enable_new_channels_skip_groups_option(),
@@ -299,6 +334,12 @@ impl AddonPreset for IptvXstreamPreset {
         let vod_as_streams = cfg["vod_as_streams"]
             .as_bool()
             .unwrap_or(false);
+        let max_streams = cfg["max_streams"]
+            .as_u64()
+            .unwrap_or(0) as usize;
+        let provider_max_streams = cfg["provider_max_streams"]
+            .as_bool()
+            .unwrap_or(false);
         let new_channels = NewChannels::from_cfg(cfg);
         let provider_order = provider_order(cfg);
 
@@ -312,6 +353,8 @@ impl AddonPreset for IptvXstreamPreset {
             sync_vod,
             sync_series,
             vod_as_streams,
+            max_streams,
+            provider_max_streams,
             new_channels,
             provider_order,
             vod_versions: VodVersions::from_cfg(cfg),
@@ -491,6 +534,10 @@ pub(crate) struct IptvAddon {
     pub(crate) sync_series: bool,
     /// Offer VOD movies as stream versions of the matching library movies.
     pub(crate) vod_as_streams: bool,
+    /// Streams the account may play at once (0: no limit set).
+    pub(crate) max_streams: usize,
+    /// Without `max_streams`, take the limit the provider reports.
+    pub(crate) provider_max_streams: bool,
     /// Which live channels are saved enabled the first time they are imported.
     pub(crate) new_channels: NewChannels,
     /// Channel order is Provider: channels are listed in the provider's
@@ -498,6 +545,18 @@ pub(crate) struct IptvAddon {
     pub(crate) provider_order: bool,
     /// How the VOD copies are filtered, named, collapsed and ordered.
     pub(crate) vod_versions: VodVersions,
+}
+
+/// Each Xtream add-on's account `max_connections`, as its provider last
+/// reported it to Refresh IPTV (`None`: not reported yet). Saved in the
+/// settings table so it holds across restarts; this caches it.
+static PROVIDER_MAX_STREAMS: std::sync::LazyLock<
+    dashmap::DashMap<Uuid, Option<usize>>,
+> = std::sync::LazyLock::new(dashmap::DashMap::new);
+
+/// The settings key the provider's limit for `addon_id` is saved under.
+fn provider_max_streams_key(addon_id: Uuid) -> String {
+    format!("iptv_max_connections:{}", addon_id.simple())
 }
 
 impl IptvAddon {
@@ -900,7 +959,7 @@ fn channel_to_media(
         .logo
         .clone()
     {
-        media.set_image(db::ImageKind::Primary, url);
+        media.set_image(db::ImageKind::Primary, url.into_inner());
     }
     media
 }
@@ -939,6 +998,21 @@ impl AddonKind for IptvAddon {
 #[async_trait]
 impl CatalogAddon for IptvAddon {
     async fn refresh_stream_index(&self, ctx: &AppContext) -> Result<usize> {
+        if self.is_xtream && self.provider_max_streams {
+            let (user, pass) = self.credentials();
+            // A failed request keeps the last value.
+            if let Some(max) =
+                iptv::fetch_max_connections(&IPTV_CLIENT, &self.m3u_url, user, pass)
+                    .await
+            {
+                let key = provider_max_streams_key(self.addon_id);
+                if let Err(e) = db::Settings::set(&ctx.db, &key, &max.to_string()).await
+                {
+                    warn!("iptv: saving the provider's connection limit failed: {e}");
+                }
+                PROVIDER_MAX_STREAMS.insert(self.addon_id, Some(max));
+            }
+        }
         if !(self.is_xtream && self.vod_as_streams) {
             // Switched off: drop what an earlier refresh stored.
             db::IptvVod::clear(&ctx.db, self.addon_id).await?;
@@ -1025,10 +1099,13 @@ impl CatalogAddon for IptvAddon {
             }
         } else {
             debug!(url = %crate::playback::probe::redact_url(&self.m3u_url), "fetching M3U playlist");
+            // A refused or failed download (a panel blocking the request, a
+            // wrong link) is an error, not an empty playlist.
             let resp = client
                 .get(&self.m3u_url)
                 .send()
-                .await?;
+                .await?
+                .error_for_status()?;
             let channels = iptv::parse_m3u_stream(resp).await?;
             channels
                 .iter()
@@ -1122,6 +1199,30 @@ impl StreamAddon for IptvAddon {
             db::MediaKind::Movie | db::MediaKind::Episode => self.vod_as_streams,
             _ => false,
         }
+    }
+
+    async fn max_concurrent_streams(&self, ctx: &AppContext) -> Option<usize> {
+        if self.max_streams > 0 {
+            return Some(self.max_streams);
+        }
+        if !self.provider_max_streams {
+            return None;
+        }
+        if let Some(max) = PROVIDER_MAX_STREAMS.get(&self.addon_id) {
+            return *max;
+        }
+        // First ask since start: the value the last refresh saved.
+        let key = provider_max_streams_key(self.addon_id);
+        let max = db::Settings::get(&ctx.db, &key)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|v| {
+                v.parse()
+                    .ok()
+            });
+        PROVIDER_MAX_STREAMS.insert(self.addon_id, max);
+        max
     }
 
     async fn get_streams(
@@ -1233,6 +1334,56 @@ mod tests {
         );
     }
 
+    /// A playlist the provider refuses is an error, not an empty playlist, so
+    /// a blocked or wrong link shows up instead of reading as zero channels.
+    #[tokio::test]
+    async fn a_refused_playlist_is_an_error() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let provider = httpmock::MockServer::start();
+        provider.mock(|when, then| {
+            when.path("/list.m3u");
+            then.status(403)
+                .body("#EXTM3U\n");
+        });
+        provider.mock(|when, then| {
+            when.path("/player_api.php")
+                .query_param("action", "get_live_streams");
+            then.status(403)
+                .json_body(json!([]));
+        });
+        let config = crate::Config::default();
+        let m3u = IptvM3uPreset
+            .from_cfg(
+                Uuid::new_v4(),
+                &json!({ "url": format!("{}/list.m3u", provider.base_url()) }),
+                &config,
+            )
+            .unwrap();
+        let xtream = IptvXstreamPreset
+            .from_cfg(
+                Uuid::new_v4(),
+                &json!({
+                    "server_url": provider.base_url(),
+                    "username": "user",
+                    "password": "pass",
+                }),
+                &config,
+            )
+            .unwrap();
+        for caps in [m3u, xtream] {
+            assert!(
+                caps.catalog
+                    .unwrap()
+                    .catalog_stream(ctx, "all")
+                    .await
+                    .is_err()
+            );
+        }
+    }
+
     #[tokio::test]
     async fn fetched_channels_follow_the_option() {
         let (_server, guard) = crate::integration_test::new_test_server()
@@ -1325,6 +1476,7 @@ mod tests {
             max_items: None,
             tags: vec![],
             collection: false,
+            window: None,
         };
         db::Media {
             id: collection_id,

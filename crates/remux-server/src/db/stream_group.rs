@@ -6,11 +6,12 @@ use remux_sdks::remux::{
     language_label, normalize_lang_code,
 };
 use sqlx::SqlitePool;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 use crate::{
     api::MediaStreamType,
+    common,
     db::{Media, Settings, StreamGroupData},
     stream::StreamInfo,
 };
@@ -255,41 +256,42 @@ impl StreamGroup {
     /// Filter a list of media sources by the enabled stream groups.
     ///
     /// Returns one representative source per matching group (the first
-    /// match by priority order), plus any unmatched sources when
-    /// `show_ungrouped` is true.  When no groups are enabled the original
-    /// list is returned unchanged.
+    /// match by priority order), followed by the streams in `sources` order:
+    /// the unmatched ones when `show_ungrouped` is true, and the ones a shown
+    /// group matched when `list_grouped` is true. A hidden group's matches
+    /// never stay. When no groups are enabled the original list is returned
+    /// unchanged.
     pub async fn filter_sources(
         db: &SqlitePool,
         sources: Vec<Media>,
         show_ungrouped: bool,
+        list_grouped: bool,
     ) -> Vec<Media> {
-        let enabled = match Self::list_enabled(db).await {
-            Ok(g) => g,
-            Err(_) => return sources,
-        };
+        match Self::list_enabled(db).await {
+            Ok(enabled) => {
+                Self::lay_out(&enabled, sources, show_ungrouped, list_grouped)
+            }
+            Err(_) => sources,
+        }
+    }
+
+    /// [`Self::filter_sources`] with the enabled groups already loaded.
+    pub fn lay_out(
+        enabled: &[StreamGroup],
+        sources: Vec<Media>,
+        show_ungrouped: bool,
+        list_grouped: bool,
+    ) -> Vec<Media> {
         if enabled.is_empty() {
             return sources;
         }
 
         let mut result: Vec<Media> = vec![];
         let mut matched_ids: HashSet<Uuid> = HashSet::new();
+        let mut hidden_ids: HashSet<Uuid> = HashSet::new();
 
-        for group in &enabled {
-            let matching: Vec<&Media> = sources
-                .iter()
-                .filter(|s| {
-                    s.stream_info
-                        .as_ref()
-                        .map_or(false, |info| {
-                            group.match_outcome_with_runtime(
-                                info,
-                                s.probe_data
-                                    .as_ref(),
-                                s.runtime,
-                            ) == MatchOutcome::Match
-                        })
-                })
-                .collect();
+        for group in enabled {
+            let matching = group.matching(&sources);
 
             if matching.is_empty() {
                 continue;
@@ -297,6 +299,9 @@ impl StreamGroup {
 
             for s in &matching {
                 matched_ids.insert(s.id);
+                if group.hidden {
+                    hidden_ids.insert(s.id);
+                }
             }
 
             if !group.hidden {
@@ -310,15 +315,74 @@ impl StreamGroup {
             }
         }
 
-        if show_ungrouped {
+        if show_ungrouped || list_grouped {
             for s in &sources {
-                if !matched_ids.contains(&s.id) {
+                let stays = if matched_ids.contains(&s.id) {
+                    list_grouped && !hidden_ids.contains(&s.id)
+                } else {
+                    show_ungrouped
+                };
+                if stays {
                     result.push(s.clone());
                 }
             }
         }
 
         result
+    }
+
+    /// The streams among `sources` this group matches, in `sources` order.
+    fn matching<'a>(&self, sources: &'a [Media]) -> Vec<&'a Media> {
+        sources
+            .iter()
+            .filter(|s| {
+                s.stream_info
+                    .as_ref()
+                    .map_or(false, |info| {
+                        self.match_outcome_with_runtime(
+                            info,
+                            s.probe_data
+                                .as_ref(),
+                            s.runtime,
+                        ) == MatchOutcome::Match
+                    })
+            })
+            .collect()
+    }
+
+    /// For each listed group, the streams a probe of its representative falls
+    /// back to, as an explicit pick of the group gets them
+    /// (`StreamService::resolve_stream_group`): the group's own matches, then
+    /// those of each later enabled group, in `sources` order (best first when
+    /// `sources` is ranked), each stream once. Auto-play plays the first
+    /// listed representative, so without this a dead one has nothing to fall
+    /// back to: the list holds one stream per group.
+    pub fn fallback_pools(
+        enabled: &[StreamGroup],
+        sources: &[Media],
+    ) -> HashMap<Uuid, Vec<Media>> {
+        let per_group: Vec<(&StreamGroup, Vec<&Media>)> = enabled
+            .iter()
+            .map(|group| (group, group.matching(sources)))
+            .collect();
+        let mut pools = HashMap::new();
+        for (i, (group, matching)) in per_group
+            .iter()
+            .enumerate()
+        {
+            if group.hidden || matching.is_empty() {
+                continue;
+            }
+            let mut seen: HashSet<Uuid> = HashSet::new();
+            let pool: Vec<Media> = per_group[i..]
+                .iter()
+                .flat_map(|(_, streams)| streams)
+                .filter(|s| seen.insert(s.id))
+                .map(|s| (*s).clone())
+                .collect();
+            pools.insert(group.id, pool);
+        }
+        pools
     }
 }
 
@@ -458,40 +522,61 @@ impl StreamGroup {
                     let hit = values.contains(codec);
                     bool_to_outcome(matches!(op, SetOp::In | SetOp::Is) == hit)
                 }
-                // No probe data → PassThrough: we can't confirm or deny the
-                // language, so the source must not be absorbed by the group
-                // (which shows only one representative) but also must not be
-                // hidden — it stays visible via the ungrouped list. Probe
-                // data with no tracks (only a length) knows no more.
+                // Probe data wins. Without it, or with probe data that has no
+                // tracks (only a length), judge the languages the addon
+                // reports for the release, else those hunch reads from the
+                // release name. When none of them says anything → PassThrough:
+                // we can't confirm or deny the language, so the source must not
+                // be absorbed by the group (which shows only one
+                // representative) but also must not be hidden — it stays
+                // visible via the ungrouped list.
                 StreamRule::AudioLanguage { op, values } => {
-                    match probe_data.filter(|pd| {
+                    let positive = matches!(op, SetOp::In | SetOp::Is);
+                    let wanted: Vec<String> = values
+                        .iter()
+                        .map(|v| normalize_lang_code(v))
+                        .collect();
+                    let is_wanted = |code: &str| {
+                        let code = normalize_lang_code(code);
+                        !is_unspecified_language(&code) && wanted.contains(&code)
+                    };
+                    if let Some(pd) = probe_data.filter(|pd| {
                         !pd.media_streams
                             .is_empty()
                     }) {
-                        None => MatchOutcome::PassThrough,
-                        Some(pd) => {
-                            let wanted: Vec<String> = values
-                                .iter()
-                                .map(|v| normalize_lang_code(v))
-                                .collect();
-                            let hit = pd
-                                .media_streams
-                                .iter()
-                                .any(|s| {
-                                    s.type_ == MediaStreamType::Audio
-                                        && s.language
-                                            .as_deref()
-                                            .map_or(false, |l| {
-                                                let l = normalize_lang_code(l);
-                                                !matches!(
-                                                    l.as_str(),
-                                                    "und" | "mis" | "zxx" | "mul"
-                                                ) && wanted.contains(&l)
-                                            })
-                                });
-                            bool_to_outcome(matches!(op, SetOp::In | SetOp::Is) == hit)
-                        }
+                        let hit = pd
+                            .media_streams
+                            .iter()
+                            .any(|s| {
+                                s.type_ == MediaStreamType::Audio
+                                    && s.language
+                                        .as_deref()
+                                        .is_some_and(&is_wanted)
+                            });
+                        return bool_to_outcome(positive == hit);
                     }
+                    // A listed language decides the rule. A "Multi" / "Dual
+                    // Audio" marker means there is more audio than listed, so
+                    // a miss can't rule the wanted language out.
+                    let judge = |codes: &[String]| -> Option<MatchOutcome> {
+                        if codes.is_empty() {
+                            return None;
+                        }
+                        let hit = codes
+                            .iter()
+                            .any(|c| is_wanted(c));
+                        let incomplete = codes
+                            .iter()
+                            .any(|c| is_unspecified_language(&normalize_lang_code(c)));
+                        Some(if !hit && incomplete {
+                            MatchOutcome::PassThrough
+                        } else {
+                            bool_to_outcome(positive == hit)
+                        })
+                    };
+                    judge(&info.languages)
+                        .or_else(|| judge(&release_name_audio_languages(info)))
+                        .unwrap_or(MatchOutcome::PassThrough)
                 }
                 // Unknown size (None) passes through, consistent with Size's
                 // original semantics and the AudioLanguage behavior above.
@@ -712,6 +797,74 @@ impl StreamGroup {
     }
 }
 
+/// Audio languages hunch reads from the release name (the filename, else the
+/// name; every line of a multi-line one), as ISO 639-2/B codes, deduplicated.
+/// `mul` / `und` are kept: they mark more audio than listed ("MULTi", "Dual
+/// Audio"). Subtitle tags (e.g. "VOSTFR") are hunch's subtitle languages and
+/// don't count.
+fn release_name_audio_languages(info: &StreamInfo) -> Vec<String> {
+    let Some(raw) = info
+        .filename
+        .as_deref()
+        .or(info
+            .name
+            .as_deref())
+    else {
+        return Vec::new();
+    };
+    let mut codes: Vec<String> = Vec::new();
+    for line in raw
+        .lines()
+        .filter(|l| {
+            !l.trim()
+                .is_empty()
+        })
+    {
+        let parsed = common::hunch().run(line);
+        let names = parsed.languages();
+        // hunch can miss a "MULTi" that sits right after the year
+        // ("Film.2020.MULTi.FRENCH..." → only "French"); without the marker
+        // a French + English release would be judged French-only.
+        let marker = has_multi_audio_marker(line).then_some("mul");
+        for name in names
+            .into_iter()
+            .chain(marker)
+        {
+            if let Some(code) = remux_sdks::remux::language_code_from_name(name) {
+                if !codes
+                    .iter()
+                    .any(|c| c == code)
+                {
+                    codes.push(code.to_string());
+                }
+            }
+        }
+    }
+    codes
+}
+
+/// Whether a release name carries a "more audio than listed" tag: `MULTi`,
+/// `MULTiLANG`, `MULTi-AUDiO`, `Dual Audio` (any case, any separator).
+fn has_multi_audio_marker(name: &str) -> bool {
+    let tokens: Vec<String> = name
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .map(|t| t.to_ascii_lowercase())
+        .collect();
+    tokens
+        .iter()
+        .enumerate()
+        .any(|(i, t)| match t.as_str() {
+            "multi" | "multilang" | "multilanguage" | "multiaudio" | "dualaudio" => {
+                true
+            }
+            "dual" => tokens
+                .get(i + 1)
+                .is_some_and(|n| n == "audio"),
+            _ => false,
+        })
+}
+
 /// Picks the lowest of hunch's screen-size candidates.
 ///
 /// Filenames like "UHD BluRay 1080p ... x265" parse to multiple screen_size
@@ -747,7 +900,7 @@ pub(crate) fn detect_stream_quality(
 
     let (best_raw, best) = candidates
         .iter()
-        .map(|s| (*s, hunch::hunch(s)))
+        .map(|s| (*s, common::hunch().run(s)))
         .max_by_key(|(_, p)| {
             (p.screen_size()
                 .is_some() as u8)
@@ -775,15 +928,7 @@ pub(crate) fn detect_stream_quality(
     Some((resolution, source, codec))
 }
 
-/// Coarse pre-probe "how good does this look" weight — higher is better.
-/// Used only to choose probe attempt order before real technical specs are
-/// available. It must not be used to mutate the persisted addon source order.
-pub(crate) trait PreProbeQualityExt {
-    fn quality_weight(&self) -> (u8, u8);
-}
-
-/// Release-source weight — higher is better — shared by the pre-probe
-/// candidate ordering (`quality_weight`) and the post-probe capability rank
+/// Release-source weight — higher is better — used by the capability rank
 /// (`device_profile::capability_rank`), so "remux beats BluRay beats WEB-DL"
 /// means the same thing in both places.
 pub(crate) fn source_quality_weight(quality: &StreamQuality) -> u8 {
@@ -798,40 +943,12 @@ pub(crate) fn source_quality_weight(quality: &StreamQuality) -> u8 {
     }
 }
 
-fn resolution_weight(resolution: &StreamResolution) -> u8 {
-    match resolution {
-        StreamResolution::R2160p => 5,
-        StreamResolution::R1080p => 4,
-        StreamResolution::R720p => 3,
-        StreamResolution::R480p => 2,
-        StreamResolution::R360p => 1,
-        StreamResolution::Other => 0,
-    }
-}
-
-/// Same filename-derived source-quality weight as `quality_weight`, usable
-/// wherever only a `StreamInfo` (not a full `Media` row) is on hand — e.g.
+/// The filename-derived source-quality weight of a `StreamInfo`, e.g. for
 /// scoring an already-probed `MediaSourceInfo` in `device_profile.rs`.
 pub(crate) fn detect_source_quality_weight(info: Option<&StreamInfo>) -> u8 {
     info.and_then(detect_stream_quality)
         .map(|(_resolution, quality, _codec)| source_quality_weight(&quality))
         .unwrap_or(0)
-}
-
-impl PreProbeQualityExt for Media {
-    fn quality_weight(&self) -> (u8, u8) {
-        let Some((resolution, quality, _codec)) = self
-            .stream_info
-            .as_ref()
-            .and_then(detect_stream_quality)
-        else {
-            return (0, 0);
-        };
-        (
-            resolution_weight(&resolution),
-            source_quality_weight(&quality),
-        )
-    }
 }
 
 /// The release's resolution as a standard tag (`1080p`), tolerant of cropped
@@ -1282,6 +1399,176 @@ mod tests {
         }
     }
 
+    fn info_with_addon_langs(langs: &[&str]) -> StreamInfo {
+        StreamInfo {
+            languages: langs
+                .iter()
+                .map(|l| l.to_string())
+                .collect(),
+            ..info("a.mkv")
+        }
+    }
+
+    // Without probe data, the languages the addon reports decide the rule.
+    #[test]
+    fn audio_lang_unprobed_matches_addon_languages() {
+        let group = group_audio_lang(SetOp::Is, &["spa"]);
+        assert_eq!(
+            group.match_outcome(&info_with_addon_langs(&["eng", "spa"]), None),
+            MatchOutcome::Match
+        );
+    }
+
+    #[test]
+    fn audio_lang_unprobed_rejects_other_addon_languages() {
+        let group = group_audio_lang(SetOp::Is, &["spa"]);
+        assert_eq!(
+            group.match_outcome(&info_with_addon_langs(&["eng"]), None),
+            MatchOutcome::NoMatch
+        );
+        let group = group_audio_lang(SetOp::NotIn, &["spa"]);
+        assert_eq!(
+            group.match_outcome(&info_with_addon_langs(&["eng"]), None),
+            MatchOutcome::Match
+        );
+    }
+
+    #[test]
+    fn audio_lang_unprobed_without_addon_languages_is_passthrough() {
+        let group = group_audio_lang(SetOp::Is, &["spa"]);
+        assert_eq!(
+            group.match_outcome(&info_with_addon_langs(&[]), None),
+            MatchOutcome::PassThrough
+        );
+    }
+
+    // Without probe data or addon languages, the release name decides.
+    #[test]
+    fn audio_lang_unprobed_falls_back_to_release_name() {
+        let group = group_audio_lang(SetOp::In, &["eng"]);
+        assert_eq!(
+            group.match_outcome(
+                &info("Film.2020.ENGLiSH.1080p.WEB-DL.x264-GRP.mkv"),
+                None
+            ),
+            MatchOutcome::Match
+        );
+        assert_eq!(
+            group.match_outcome(
+                &info("Film.2020.FRENCH.1080p.WEB-DL.x264-GRP.mkv"),
+                None
+            ),
+            MatchOutcome::NoMatch
+        );
+        // A subtitle tag is not an audio language.
+        assert_eq!(
+            group.match_outcome(
+                &info("Film.2020.VOSTFR.1080p.WEB-DL.x264-GRP.mkv"),
+                None
+            ),
+            MatchOutcome::PassThrough
+        );
+        // Nothing in the name → PassThrough.
+        assert_eq!(
+            group.match_outcome(&info("Film.2020.1080p.WEB-DL.x264-GRP.mkv"), None),
+            MatchOutcome::PassThrough
+        );
+    }
+
+    // Addon languages win over the release name.
+    #[test]
+    fn audio_lang_addon_languages_win_over_release_name() {
+        let group = group_audio_lang(SetOp::In, &["eng"]);
+        let info = StreamInfo {
+            languages: vec!["spa".to_string()],
+            ..info("Film.2020.ENGLiSH.1080p.WEB-DL.x264-GRP.mkv")
+        };
+        assert_eq!(group.match_outcome(&info, None), MatchOutcome::NoMatch);
+    }
+
+    // "Multi" / "Dual Audio" mean more audio than listed: a hit matches, a
+    // miss passes through instead of being dropped.
+    #[test]
+    fn audio_lang_multi_marker_keeps_misses_passthrough() {
+        let group = group_audio_lang(SetOp::In, &["eng"]);
+        assert_eq!(
+            group.match_outcome(&info_with_addon_langs(&["mul", "fre"]), None),
+            MatchOutcome::PassThrough
+        );
+        assert_eq!(
+            group.match_outcome(&info_with_addon_langs(&["mul", "eng"]), None),
+            MatchOutcome::Match
+        );
+        assert_eq!(
+            group.match_outcome(
+                &info("Film.2020.MULTi.FRENCH.1080p.WEB-DL.x264-GRP.mkv"),
+                None
+            ),
+            MatchOutcome::PassThrough
+        );
+        assert_eq!(
+            group.match_outcome(&info("[Grp] Show - 01 [1080p][Dual Audio].mkv"), None),
+            MatchOutcome::PassThrough
+        );
+        let group = group_audio_lang(SetOp::In, &["fre"]);
+        assert_eq!(
+            group.match_outcome(
+                &info("Film.2020.MULTi.FRENCH.1080p.WEB-DL.x264-GRP.mkv"),
+                None
+            ),
+            MatchOutcome::Match
+        );
+        // NotIn: a hit still rules the release out, a miss can't confirm it.
+        let group = group_audio_lang(SetOp::NotIn, &["eng"]);
+        assert_eq!(
+            group.match_outcome(&info_with_addon_langs(&["mul", "eng"]), None),
+            MatchOutcome::NoMatch
+        );
+        assert_eq!(
+            group.match_outcome(&info_with_addon_langs(&["mul", "fre"]), None),
+            MatchOutcome::PassThrough
+        );
+    }
+
+    #[test]
+    fn multi_audio_marker_in_release_names() {
+        for name in [
+            "Film.2020.MULTi.FRENCH.1080p.WEB-DL.x264-GRP.mkv",
+            "Film 2020 MULTi-AUDiO 1080p",
+            "[Grp] Show - 01 [1080p][Dual Audio].mkv",
+            "Show.S01E01.Dual-Audio.1080p.mkv",
+        ] {
+            assert!(has_multi_audio_marker(name), "{name}");
+        }
+        for name in [
+            "Film.2020.1080p.WEB-DL.x264-GRP.mkv",
+            "Multiverse.2020.1080p.mkv",
+            "Dual.2022.1080p.mkv",
+        ] {
+            assert!(!has_multi_audio_marker(name), "{name}");
+        }
+    }
+
+    // Probe data, when present, wins over what the addon reports.
+    #[test]
+    fn audio_lang_probe_data_wins_over_addon_languages() {
+        let group = group_audio_lang(SetOp::Is, &["spa"]);
+        assert_eq!(
+            group.match_outcome(
+                &info_with_addon_langs(&["spa"]),
+                Some(&probe_with_langs(&["eng"]))
+            ),
+            MatchOutcome::NoMatch
+        );
+        assert_eq!(
+            group.match_outcome(
+                &info_with_addon_langs(&["eng"]),
+                Some(&probe_with_langs(&["spa"]))
+            ),
+            MatchOutcome::Match
+        );
+    }
+
     #[test]
     fn audio_lang_case_insensitive_and_any_track() {
         let group = group_audio_lang(SetOp::In, &["rus"]);
@@ -1545,7 +1832,7 @@ mod tests {
         );
     }
 
-    // --- detect_stream_quality / quality_weight (pre-probe ordering) ---
+    // --- detect_stream_quality ---
 
     #[test]
     fn detect_stream_quality_parses_resolution_and_quality_from_filename() {
@@ -1572,40 +1859,141 @@ mod tests {
         assert!(detect_stream_quality(&info).is_none());
     }
 
-    fn stream_media(filename: Option<&str>) -> Media {
+    /// A group by resolution, with its own id so pools can be looked up.
+    fn resolution_group(resolution: StreamResolution, hidden: bool) -> StreamGroup {
+        StreamGroup {
+            id: Uuid::new_v4(),
+            name: format!("{resolution:?}"),
+            filter: StreamFilter {
+                match_mode: FilterMatchMode::All,
+                rules: vec![StreamRule::Resolution {
+                    op: SetOp::In,
+                    values: vec![resolution],
+                }],
+            },
+            priority: 0,
+            enabled: true,
+            hidden,
+            created_at: String::new(),
+        }
+    }
+
+    fn release(filename: &str) -> Media {
         Media {
-            stream_info: filename.map(|f| info(f)),
+            id: Uuid::new_v4(),
+            stream_info: Some(info(filename)),
             ..Default::default()
         }
     }
 
+    /// Auto-play plays a group's representative; a dead one must fall back as
+    /// an explicit pick of the group does (#910): the group's other streams,
+    /// then each later group's, best first, each once. A hidden group lists no
+    /// representative, so it has no pool of its own.
     #[test]
-    fn quality_weight_ranks_2160p_above_1080p_above_720p() {
-        let m2160 = stream_media(Some(
-            "The Martian 2015 UHD BluRay 2160p HDR10 DoVi Atmos x265-GROUP.mkv",
-        ));
-        let m1080 = stream_media(Some("Movie.2024.1080p.WEBRip.mkv"));
-        let m720 = stream_media(Some("Movie.2024.720p.WEBRip.mkv"));
-        assert!(m2160.quality_weight() > m1080.quality_weight());
-        assert!(m1080.quality_weight() > m720.quality_weight());
+    fn a_group_falls_back_to_its_streams_then_later_groups() {
+        let hd = resolution_group(StreamResolution::R1080p, false);
+        let uhd = resolution_group(StreamResolution::R2160p, false);
+        let sd = resolution_group(StreamResolution::R720p, true);
+        let hd_a = release("Show.S01E01.1080p.WEB-DL.x264-A.mkv");
+        let uhd_a = release("Show.S01E01.2160p.WEB-DL.x265-A.mkv");
+        let hd_b = release("Show.S01E01.1080p.WEB-DL.x264-B.mkv");
+        let sd_a = release("Show.S01E01.720p.WEB-DL.x264-A.mkv");
+        let sources = vec![hd_a.clone(), uhd_a.clone(), hd_b.clone(), sd_a.clone()];
+        let groups = vec![hd.clone(), uhd.clone(), sd.clone()];
+
+        let listed = StreamGroup::lay_out(&groups, sources.clone(), false, false);
+        assert_eq!(
+            listed
+                .iter()
+                .map(|s| s.id)
+                .collect::<Vec<_>>(),
+            vec![hd_a.id, uhd_a.id],
+            "one representative per shown group"
+        );
+
+        let pools = StreamGroup::fallback_pools(&groups, &sources);
+        let ids = |group: &StreamGroup| {
+            pools
+                .get(&group.id)
+                .map(|pool| {
+                    pool.iter()
+                        .map(|s| s.id)
+                        .collect::<Vec<_>>()
+                })
+        };
+        assert_eq!(ids(&hd), Some(vec![hd_a.id, hd_b.id, uhd_a.id, sd_a.id]));
+        assert_eq!(ids(&uhd), Some(vec![uhd_a.id, sd_a.id]));
+        assert_eq!(ids(&sd), None);
     }
 
+    /// "List grouped streams too": the groups stay on top, one entry each,
+    /// then every stream in list order, the ones a group stands in for
+    /// included. A hidden group's matches still leave the list, and
+    /// `show_ungrouped` alone still decides the unmatched streams.
     #[test]
-    fn quality_weight_ranks_bluray_above_webdl_above_webrip() {
-        let bluray = stream_media(Some(
-            "The Martian 2015 Extended Cut UHD BluRay 1080p DD Atmos 5 1 DoVi HDR10 x265-SM737.mkv",
-        ));
-        let webdl = stream_media(Some("Movie.2024.1080p.WEB-DL.x264-GROUP.mkv"));
-        let webrip = stream_media(Some("Movie.2024.1080p.WEBRip.mkv"));
-        assert!(bluray.quality_weight() > webdl.quality_weight());
-        assert!(webdl.quality_weight() > webrip.quality_weight());
-    }
+    fn list_grouped_keeps_a_groups_streams_below_the_groups() {
+        let hd = resolution_group(StreamResolution::R1080p, false);
+        let uhd = resolution_group(StreamResolution::R2160p, false);
+        let sd = resolution_group(StreamResolution::R720p, true);
+        let hd_a = release("Show.S01E01.1080p.WEB-DL.x264-A.mkv");
+        let uhd_a = release("Show.S01E01.2160p.WEB-DL.x265-A.mkv");
+        let hd_b = release("Show.S01E01.1080p.WEB-DL.x264-B.mkv");
+        let sd_a = release("Show.S01E01.720p.WEB-DL.x264-A.mkv");
+        let other = release("Show.S01E01.480p.WEB-DL.x264-A.mkv");
+        let sources = vec![
+            hd_a.clone(),
+            uhd_a.clone(),
+            hd_b.clone(),
+            sd_a.clone(),
+            other.clone(),
+        ];
+        let groups = vec![hd.clone(), uhd.clone(), sd.clone()];
+        let layout = |show_ungrouped, list_grouped| {
+            StreamGroup::lay_out(&groups, sources.clone(), show_ungrouped, list_grouped)
+                .iter()
+                .map(|s| (s.id, s.group_id))
+                .collect::<Vec<_>>()
+        };
 
-    #[test]
-    fn quality_weight_of_unparseable_stream_is_worst_but_does_not_panic() {
-        let unknown = stream_media(None);
-        let known = stream_media(Some("Movie.2024.1080p.WEBRip.mkv"));
-        assert!(known.quality_weight() > unknown.quality_weight());
+        assert_eq!(
+            layout(true, true),
+            vec![
+                (hd_a.id, Some(hd.id)),
+                (uhd_a.id, Some(uhd.id)),
+                (hd_a.id, None),
+                (uhd_a.id, None),
+                (hd_b.id, None),
+                (other.id, None),
+            ],
+            "groups first, then every stream but the hidden group's"
+        );
+        assert_eq!(
+            layout(false, true),
+            vec![
+                (hd_a.id, Some(hd.id)),
+                (uhd_a.id, Some(uhd.id)),
+                (hd_a.id, None),
+                (uhd_a.id, None),
+                (hd_b.id, None),
+            ],
+            "unmatched streams still follow show_ungrouped"
+        );
+        assert_eq!(
+            layout(true, false),
+            vec![
+                (hd_a.id, Some(hd.id)),
+                (uhd_a.id, Some(uhd.id)),
+                (other.id, None),
+            ],
+            "off: a group stands in for its streams, as before"
+        );
+        let first = StreamGroup::lay_out(&groups, sources.clone(), true, true);
+        assert_eq!(
+            first[0].title,
+            hd.display_name(),
+            "auto-play: the first group's representative"
+        );
     }
 
     fn group_with(rules: Vec<StreamRule>, match_mode: FilterMatchMode) -> StreamGroup {

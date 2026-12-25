@@ -2,7 +2,9 @@
 //! media types it serves; user-added instances are rows in the `addons` table.
 
 pub mod addon;
+pub mod anilist;
 pub mod betterposters;
+pub mod catalog_window;
 pub mod deezer;
 pub mod eclipse;
 pub mod introdb;
@@ -103,6 +105,20 @@ pub struct ResolvedCatalog {
     pub tags: Vec<String>,
     /// Keep a manual collection in sync with this catalog.
     pub collection: bool,
+    /// Days of the year the catalog is in season; `None` is all year.
+    pub window: Option<catalog_window::YearlyWindow>,
+}
+
+impl ResolvedCatalog {
+    /// Whether the catalog is in season on `date`. An out-of-season catalog
+    /// is not imported and its members are dropped.
+    pub fn in_season(&self, date: chrono::NaiveDate) -> bool {
+        catalog_window::in_season(
+            self.window
+                .as_ref(),
+            date,
+        )
+    }
 }
 
 /// Whether a catalog stream ran to a genuine end. A source flips it to
@@ -1262,6 +1278,13 @@ pub trait StreamAddon: Send + Sync {
             .detail("serve_stream not implemented for this addon")
             .build())
     }
+
+    /// How many streams from this addon may play at once (an IPTV account's
+    /// connection limit). While that many sessions play its versions, its
+    /// versions are left out of other titles' lists. `None` or 0: no limit.
+    async fn max_concurrent_streams(&self, _ctx: &AppContext) -> Option<usize> {
+        None
+    }
 }
 
 #[async_trait]
@@ -1272,6 +1295,18 @@ pub trait SegmentAddon: Send + Sync {
         media: &db::Media,
         ctx: &AppContext,
     ) -> Result<MediaSegments>;
+    /// The segments of one release of `media`, the one a client was given to
+    /// play. Addons that mark the title rather than a file (IntroDb's
+    /// timestamps for an episode) answer as for the title.
+    async fn segment_fetch_for_release(
+        &self,
+        media: &db::Media,
+        _release: Uuid,
+        ctx: &AppContext,
+    ) -> Result<MediaSegments> {
+        self.segment_fetch(media, ctx)
+            .await
+    }
 }
 
 #[async_trait]
@@ -1378,6 +1413,7 @@ impl AddonRuntime {
                     name: info.name,
                     media_kind: info.media_kind,
                     collection_media_kind: info.collection_media_kind,
+                    window: state.and_then(|s| s.window),
                 }
             })
             .collect())
@@ -1485,6 +1521,116 @@ fn stale_stream_addons(media_id: Uuid, addons: &[Uuid], ttl_secs: i64) -> Vec<Uu
                 .is_some_and(|r| (now - *r).num_seconds() < ttl_secs)
         })
         .collect()
+}
+
+/// [`stream_ids`] without the addons whose concurrent-stream limit
+/// ([`StreamAddon::max_concurrent_streams`]) is used up by sessions playing
+/// other titles, so a full IPTV account's versions are not offered. Sessions
+/// on `item_id` itself are not counted: a client asking again about the title
+/// it plays keeps its version. Scans sessions only when a limit is set.
+async fn stream_ids_with_capacity(
+    addons: &[AddonRuntime],
+    item_id: Uuid,
+    ctx: &AppContext,
+) -> Arc<[Uuid]> {
+    let ids = stream_ids(addons);
+    let mut limits: HashMap<Uuid, usize> = HashMap::new();
+    for r in addons {
+        let Some(stream) = r
+            .caps
+            .stream
+            .as_ref()
+        else {
+            continue;
+        };
+        if let Some(max) = stream
+            .max_concurrent_streams(ctx)
+            .await
+            .filter(|max| *max > 0)
+        {
+            limits.insert(
+                r.row
+                    .id,
+                max,
+            );
+        }
+    }
+    if limits.is_empty() {
+        return ids;
+    }
+    let mut playing: HashMap<Uuid, usize> = HashMap::new();
+    for session in ctx
+        .sessions
+        .get_all()
+        .into_iter()
+        .filter(|s| s.item_id != item_id)
+    {
+        // The version played, else the item itself: a live channel's
+        // session has no separate version.
+        let release = crate::services::StreamService::played_release(
+            ctx,
+            &session.play_session_id,
+            session.item_id,
+            session
+                .media_source_id
+                .as_deref(),
+        );
+        let mut addon = None;
+        for id in release
+            .into_iter()
+            .chain((release != Some(session.item_id)).then_some(session.item_id))
+        {
+            addon = db::Media::get_by_id(&ctx.db, &id)
+                .await
+                .ok()
+                .flatten()
+                .as_ref()
+                .and_then(playing_addon);
+            if addon.is_some() {
+                break;
+            }
+        }
+        if let Some(addon) = addon.filter(|a| limits.contains_key(a)) {
+            *playing
+                .entry(addon)
+                .or_default() += 1;
+        }
+    }
+    ids.iter()
+        .copied()
+        .filter(|id| {
+            limits
+                .get(id)
+                .is_none_or(|max| {
+                    playing
+                        .get(id)
+                        .copied()
+                        .unwrap_or(0)
+                        < *max
+                })
+        })
+        .collect()
+}
+
+/// The addon whose connection playing `media` uses: a version's own addon,
+/// or for a live channel (saved without one) the IPTV addon it came from.
+fn playing_addon(media: &db::Media) -> Option<Uuid> {
+    media
+        .stream_info
+        .as_ref()
+        .and_then(|si| si.addon_id)
+        .or_else(|| {
+            if media.kind != db::MediaKind::TvChannel {
+                return None;
+            }
+            Uuid::parse_str(
+                media
+                    .external_ids
+                    .iptv_source_id
+                    .as_deref()?,
+            )
+            .ok()
+        })
 }
 
 /// The ids of the stream addons among `addons`, in the same order.
@@ -4028,6 +4174,7 @@ impl AddonService {
             .as_ref()
             .unwrap()
             .get_streams(media, ctx, id_prefixes.as_deref())
+            .instrument(tracing::info_span!("stream_addon", addon = %name))
             .await
         {
             Ok(mut streams) => {
@@ -4422,8 +4569,17 @@ fn match_probe_version<'a>(
     // Torrent: match by info_hash + file_idx. Covers both raw Torrent descriptors and
     // debrid Http streams where the hash comes from AIOStreams streamData.
     if let Some((hash, hash_file_idx)) = si.torrent_identity() {
+        // RemuxDB can tie a hash to a probe of another file (a client that
+        // failed over to another release reported it under this hash). Its
+        // tracks then map to the wrong input streams, so a version whose size
+        // the listing cannot explain is never this release.
+        let versions: Vec<&remuxdb::MediaInfo> = versions
+            .iter()
+            .filter(|v| !crate::stream::sizes_disagree(si.size, v.size))
+            .collect();
         if let Some(v) = versions
             .iter()
+            .copied()
             .find(|v| {
                 v.sources
                     .iter()
@@ -4437,6 +4593,23 @@ fn match_probe_version<'a>(
         {
             return Some(v);
         }
+        // The file index is not always known on both sides, so fall back to size
+        // or filename, but only among versions of the same release (same hash).
+        // Sizes from scrapers are often rounded; another release never matches.
+        let same_release: Vec<&remuxdb::MediaInfo> = versions
+            .iter()
+            .copied()
+            .filter(|v| {
+                v.sources
+                    .iter()
+                    .any(|s| {
+                        s.torrent_info_hash
+                            .as_deref()
+                            == Some(hash)
+                    })
+            })
+            .collect();
+        return match_probe_version_by_size_or_name(&same_release, si);
     }
 
     // Usenet: match by indexer_guid (+ indexer name when available) against version sources
@@ -4461,10 +4634,21 @@ fn match_probe_version<'a>(
         }
     }
 
+    let all: Vec<&remuxdb::MediaInfo> = versions
+        .iter()
+        .collect();
+    match_probe_version_by_size_or_name(&all, si)
+}
+
+fn match_probe_version_by_size_or_name<'a>(
+    versions: &[&'a remuxdb::MediaInfo],
+    si: &crate::stream::StreamInfo,
+) -> Option<&'a remuxdb::MediaInfo> {
     // HTTP: match by exact file size
     if let Some(size) = si.size {
         if let Some(v) = versions
             .iter()
+            .copied()
             .find(|v| v.size == Some(size))
         {
             return Some(v);
@@ -4478,6 +4662,7 @@ fn match_probe_version<'a>(
     let stem = strip_video_ext(filename);
     versions
         .iter()
+        .copied()
         .find(|v| {
             v.sources
                 .iter()
@@ -4510,7 +4695,8 @@ impl AddonService {
         let scoped = self
             .scoped(&ctx.db, user_id)
             .await;
-        media.stream_scope = Some(stream_ids(&scoped));
+        media.stream_scope =
+            Some(stream_ids_with_capacity(&scoped, media.id, ctx).await);
 
         // A trailer plays its own URL; no addon has streams for it.
         if media.kind == db::MediaKind::Trailer {
@@ -4542,13 +4728,24 @@ impl AddonService {
         }
 
         // Acquire per-media lock to prevent concurrent refreshes.
+        let asked_at = chrono::Utc::now().naive_utc();
         let _guard = STREAM_LOCKS
             .lock(media.id)
             .await;
 
         // Re-check after acquiring lock — another task may have just fetched
-        // some of these addons.
-        let stale = stale_stream_addons(media.id, &candidates, ttl_secs);
+        // some of these addons. One whose fetch failed while this request
+        // waited is not asked again here: this request takes that answer, so
+        // requests queued behind a slow failure don't each wait for it again.
+        let failed_meanwhile = db::Media::stream_addons_failed_at(media.id);
+        let stale: Vec<Uuid> = stale_stream_addons(media.id, &candidates, ttl_secs)
+            .into_iter()
+            .filter(|id| {
+                !failed_meanwhile
+                    .get(id)
+                    .is_some_and(|at| *at >= asked_at)
+            })
+            .collect();
         if stale.is_empty() {
             return Ok(());
         }
@@ -4729,17 +4926,25 @@ impl AddonService {
         if !sources.is_empty() {
             db::Media::upsert(&ctx.db, &sources).await?;
         }
-        // Stamp every addon that was due, including those that returned
-        // nothing or failed: their older rows stop being served (except a
-        // failed addon's torrents, see `Media::streams`), and they are asked
+        // Stamp every addon that answered, including those that returned
+        // nothing: their older rows stop being served, and they are asked
         // again once the TTL runs out (sooner for an empty answer, see
-        // `stale_stream_addons`) rather than on every request.
+        // `stale_stream_addons`) rather than on every request. A failed fetch
+        // (a timeout, a 429, a 5xx) is not stamped: its older rows stop being
+        // served too (except its torrents, see `Media::streams`), but the next
+        // request asks the addon again instead of reusing a failure as if it
+        // were an answer.
         let failed_ids: Vec<Uuid> = failed
             .iter()
             .map(|(id, _)| *id)
             .collect();
+        let answered: Vec<Uuid> = stale
+            .iter()
+            .copied()
+            .filter(|id| !failed_ids.contains(id))
+            .collect();
         db::Media::record_failed_stream_fetches(media.id, &stale, &failed_ids);
-        db::Media::record_stream_fetches(media.id, &stale, now);
+        db::Media::record_stream_fetches(media.id, &answered, now);
         db::Media::record_empty_stream_fetches(media.id, &stale, &empty);
         media.sources = None;
 
@@ -4787,12 +4992,35 @@ impl AddonService {
             }
             media.sources = None;
         }
+        // Stamped last, still under the lock, so every request that queued
+        // behind this fetch sees it (see `asked_at` above).
+        db::Media::record_failed_stream_attempts(
+            media.id,
+            &failed_ids,
+            chrono::Utc::now().naive_utc(),
+        );
         Ok(())
     }
 
     pub async fn fetch_segments(
         &self,
         media: &db::Media,
+        ctx: &AppContext,
+        background: bool,
+    ) -> MediaSegments {
+        self.fetch_segments_for(media, None, ctx, background)
+            .await
+    }
+
+    /// The item's segments as `release` marks them, where a client was given
+    /// that release to play: a film's cuts and an episode's releases put the
+    /// intro and credits at different times, so another release's chapters
+    /// would put Skip Credits in the middle of the film. Without a release,
+    /// every addon's answer for the item.
+    pub async fn fetch_segments_for(
+        &self,
+        media: &db::Media,
+        release: Option<Uuid>,
         ctx: &AppContext,
         background: bool,
     ) -> MediaSegments {
@@ -4834,10 +5062,19 @@ impl AddonService {
         let instant = Instant::now();
         let mut merged = MediaSegments::default();
         for (name, addon) in addons {
-            match addon
-                .segment_fetch(media, ctx)
-                .await
-            {
+            let fetched = match release {
+                Some(release) => {
+                    addon
+                        .segment_fetch_for_release(media, release, ctx)
+                        .await
+                }
+                None => {
+                    addon
+                        .segment_fetch(media, ctx)
+                        .await
+                }
+            };
+            match fetched {
                 Ok(segs) if !segs.is_empty() => merged.merge_from(segs),
                 Ok(_) => {}
                 Err(e) => {
@@ -7780,9 +8017,11 @@ mod tests {
         /// 0 serves `url`, 1 serves nothing, 2 fails, 3 serves two copies
         /// (`url` and a second path) with no filename or size, like an IPTV
         /// provider listing two versions of a title, 4 serves a torrent with
-        /// `url` as its info hash.
+        /// `url` as its info hash, 5 fails after 200 ms, like a timeout.
         mode: std::sync::atomic::AtomicU8,
         calls: std::sync::atomic::AtomicUsize,
+        /// [`StreamAddon::max_concurrent_streams`]; 0: none.
+        max_streams: std::sync::atomic::AtomicUsize,
     }
 
     impl FixedStream {
@@ -7800,6 +8039,12 @@ mod tests {
     impl StreamAddon for FixedStream {
         fn supports(&self, _media: &db::Media) -> bool {
             true
+        }
+        async fn max_concurrent_streams(&self, _ctx: &AppContext) -> Option<usize> {
+            Some(
+                self.max_streams
+                    .load(std::sync::atomic::Ordering::SeqCst),
+            )
         }
         async fn get_streams(
             &self,
@@ -7841,6 +8086,10 @@ mod tests {
                     },
                     ..Default::default()
                 }]),
+                5 => {
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    Err(anyhow!("addon timed out"))
+                }
                 _ => Err(anyhow!("addon down")),
             }
         }
@@ -7883,6 +8132,7 @@ mod tests {
                 url,
                 mode: Default::default(),
                 calls: Default::default(),
+                max_streams: Default::default(),
             });
             runtimes.push(AddonRuntime {
                 row,
@@ -8035,6 +8285,147 @@ mod tests {
         assert_eq!(stubs[0].calls(), 1);
     }
 
+    // An addon with a concurrent-stream limit (an IPTV account's connections)
+    // is left out of other titles' version lists while that many sessions play
+    // its streams, and comes back once one stops. Sessions on the title itself
+    // don't count, so a client asking again keeps the version it plays.
+    #[tokio::test]
+    async fn a_full_addon_is_left_out_of_other_titles_versions() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let (ids, stubs, movie) =
+            stream_fixture(ctx, &["http://iptv/coco.mkv", "http://other/coco.mkv"])
+                .await;
+        let user = user_with_addons(ctx, "earl", &ids).await;
+        stubs[0]
+            .max_streams
+            .store(1, std::sync::atomic::Ordering::SeqCst);
+        let both = ["http://iptv/coco.mkv", "http://other/coco.mkv"];
+        assert_eq!(urls_for(ctx, movie, user).await, both);
+
+        // One session plays the IPTV version of another title.
+        let playing = db::Media::get_by_id(&ctx.db, &movie)
+            .await
+            .unwrap()
+            .unwrap()
+            .streams(&ctx.db)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|s| {
+                s.stream_info
+                    .as_ref()
+                    .and_then(|si| si.addon_id)
+                    == Some(ids[0])
+            })
+            .unwrap();
+        let elsewhere = Uuid::new_v4();
+        ctx.sessions
+            .insert(crate::playback_session::PlaybackSession::playing_for_test(
+                "ps-iptv",
+                elsewhere,
+                Some(
+                    playing
+                        .id
+                        .to_string(),
+                ),
+            ))
+            .await;
+        assert_eq!(urls_for(ctx, movie, user).await, ["http://other/coco.mkv"]);
+
+        // A session on this title itself is not counted against it.
+        ctx.sessions
+            .stop("ps-iptv")
+            .await;
+        ctx.sessions
+            .insert(crate::playback_session::PlaybackSession::playing_for_test(
+                "ps-same",
+                movie,
+                Some(
+                    playing
+                        .id
+                        .to_string(),
+                ),
+            ))
+            .await;
+        assert_eq!(urls_for(ctx, movie, user).await, both);
+
+        // No limit: offered whatever plays.
+        stubs[0]
+            .max_streams
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        ctx.sessions
+            .insert(crate::playback_session::PlaybackSession::playing_for_test(
+                "ps-iptv",
+                elsewhere,
+                Some(
+                    playing
+                        .id
+                        .to_string(),
+                ),
+            ))
+            .await;
+        assert_eq!(urls_for(ctx, movie, user).await, both);
+    }
+
+    // A live channel uses one of the account's connections too: channel rows
+    // carry no addon in their stream info, so the session is matched to the
+    // addon through the channel's IPTV source.
+    #[tokio::test]
+    async fn a_live_channel_counts_towards_its_addons_limit() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let (ids, stubs, movie) =
+            stream_fixture(ctx, &["http://iptv/coco.mkv", "http://other/coco.mkv"])
+                .await;
+        let user = user_with_addons(ctx, "earl", &ids).await;
+        stubs[0]
+            .max_streams
+            .store(1, std::sync::atomic::Ordering::SeqCst);
+        let channel = db::Media {
+            id: Uuid::new_v4(),
+            title: "News".to_string(),
+            kind: db::MediaKind::TvChannel,
+            stream_info: Some(crate::stream::StreamInfo {
+                descriptor: crate::stream::StreamDescriptor::http(
+                    "http://iptv/live/1.ts".to_string(),
+                ),
+                ..Default::default()
+            }),
+            external_ids: db::ExternalIds {
+                iptv_source_id: Some(
+                    ids[0]
+                        .simple()
+                        .to_string(),
+                ),
+                ..Default::default()
+            },
+            enabled: true,
+            ..Default::default()
+        };
+        db::Media::upsert(&ctx.db, &[channel.clone()])
+            .await
+            .unwrap();
+        ctx.sessions
+            .insert(crate::playback_session::PlaybackSession::playing_for_test(
+                "ps-live", channel.id, None,
+            ))
+            .await;
+        assert_eq!(urls_for(ctx, movie, user).await, ["http://other/coco.mkv"]);
+
+        ctx.sessions
+            .stop("ps-live")
+            .await;
+        assert_eq!(
+            urls_for(ctx, movie, user).await,
+            ["http://iptv/coco.mkv", "http://other/coco.mkv"]
+        );
+    }
+
     // With nothing configured, an addon's streams are reused for 60 s.
     #[tokio::test]
     async fn stream_ttl_defaults_to_60_seconds() {
@@ -8102,9 +8493,8 @@ mod tests {
         assert_eq!(stubs[0].calls(), 3);
     }
 
-    // An addon that returns nothing, or fails, gets its fetch stamped like any
-    // other: its older rows stop being served, to every scope, and the addons
-    // that answered aren't asked again.
+    // An addon that returns nothing, or fails, stops serving its older rows,
+    // to every scope, and the addons that answered aren't asked again.
     #[tokio::test]
     async fn empty_or_failing_addon_hides_its_old_rows() {
         let (_server, guard) = crate::integration_test::new_test_server()
@@ -8135,11 +8525,13 @@ mod tests {
             );
             assert_eq!(stubs[1].calls(), b_calls + 1);
             // B's old row is gone for the users who share B too, and A, still
-            // current, is not fetched again.
+            // current, is not fetched again. An empty answer is reused; a
+            // failure is not, so the next request that has B asks it again.
             assert_eq!(urls_for(ctx, movie, both).await, ["http://a/coco.mkv"]);
             assert_eq!(urls_for(ctx, movie, only_a).await, ["http://a/coco.mkv"]);
             assert_eq!(stubs[0].calls(), 1);
-            assert_eq!(stubs[1].calls(), b_calls + 1);
+            let asked_again = usize::from(mode == 2);
+            assert_eq!(stubs[1].calls(), b_calls + 1 + asked_again, "mode {mode}");
             // B answers again after its TTL.
             expire_addon(movie, ids[1]);
             stubs[1].set_mode(0);
@@ -8195,6 +8587,58 @@ mod tests {
         stubs[1].set_mode(2);
         assert_eq!(urls_for(ctx, movie, both).await, ["http://a/coco.mkv"]);
         assert_eq!(stubs[0].calls(), 1);
+    }
+
+    // A failed or timed-out fetch is not reused as if it were an answer: the
+    // next request asks the addon again, so a play right after a detail view
+    // whose fetch timed out doesn't get "no streams" from that failure. Once
+    // the addon answers, its list holds for the TTL as usual.
+    #[tokio::test]
+    async fn a_failed_fetch_is_asked_again_on_the_next_request() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let (ids, stubs, movie) = stream_fixture(ctx, &["http://a/coco.mkv"]).await;
+        let user = user_with_addons(ctx, "user", &ids).await;
+
+        stubs[0].set_mode(5);
+        assert!(
+            urls_for(ctx, movie, user)
+                .await
+                .is_empty()
+        );
+        assert_eq!(stubs[0].calls(), 1);
+        stubs[0].set_mode(0);
+        assert_eq!(urls_for(ctx, movie, user).await, ["http://a/coco.mkv"]);
+        assert_eq!(stubs[0].calls(), 2);
+        urls_for(ctx, movie, user).await;
+        assert_eq!(stubs[0].calls(), 2);
+    }
+
+    // Requests that queued behind a fetch that then failed take that answer
+    // instead of each asking the addon again, one after the other.
+    #[tokio::test]
+    async fn requests_waiting_on_a_failing_fetch_share_its_answer() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let (ids, stubs, movie) = stream_fixture(ctx, &["http://a/coco.mkv"]).await;
+        let user = user_with_addons(ctx, "user", &ids).await;
+
+        stubs[0].set_mode(5);
+        let (a, b, c) = tokio::join!(
+            urls_for(ctx, movie, user),
+            urls_for(ctx, movie, user),
+            urls_for(ctx, movie, user)
+        );
+        assert!(a.is_empty() && b.is_empty() && c.is_empty());
+        assert_eq!(stubs[0].calls(), 1);
+        // A request that comes after the failure asks again.
+        stubs[0].set_mode(0);
+        assert_eq!(urls_for(ctx, movie, user).await, ["http://a/coco.mkv"]);
+        assert_eq!(stubs[0].calls(), 2);
     }
 
     // A failed addon's torrents are kept for a day at most, the age stream
@@ -8742,5 +9186,126 @@ mod tests {
                 .unwrap()
                 <= Instant::now() + crate::trickplay::PREVIEW_RETRY_WAIT
         );
+    }
+
+    fn probe_version(
+        hash: &str,
+        file_idx: i32,
+        filename: &str,
+        size: i64,
+    ) -> remuxdb::MediaInfo {
+        remuxdb::MediaInfo {
+            content_hash: None,
+            container: None,
+            duration: None,
+            size: Some(size),
+            bitrate: None,
+            virtual_chapters: false,
+            chapters: Vec::new(),
+            sources: vec![remuxdb::ProbeSource {
+                kind: "torrent".to_string(),
+                filename: Some(filename.to_string()),
+                indexer: None,
+                indexer_guid: None,
+                torrent_info_hash: Some(hash.to_string()),
+                torrent_file_idx: Some(file_idx),
+            }],
+            tracks: Vec::new(),
+        }
+    }
+
+    fn sized(mut media: db::Media, size: i64) -> db::Media {
+        if let Some(si) = media
+            .stream_info
+            .as_mut()
+        {
+            si.size = Some(size);
+        }
+        media
+    }
+
+    #[test]
+    fn probe_version_matches_a_torrent_by_hash() {
+        let versions = vec![
+            probe_version("aaa", 0, "Show.S01E01.mkv", 3_575_560_274),
+            probe_version("bbb", 0, "Show.S01E01.mkv", 3_575_560_274),
+        ];
+        let stream = sized(torrent_stream("bbb", "Show.S01E01.mkv", 0), 3_575_560_274);
+        let found = match_probe_version(&versions, &stream).unwrap();
+        assert_eq!(
+            found.sources[0]
+                .torrent_info_hash
+                .as_deref(),
+            Some("bbb")
+        );
+    }
+
+    // Scraper sizes are often rounded (e.g. "3.33 GB"), so unrelated releases of
+    // the same episode share a size and a filename. A torrent whose hash RemuxDB
+    // has never seen must not borrow another release's probe.
+    #[test]
+    fn probe_version_does_not_match_another_torrent_by_size_or_filename() {
+        let versions = vec![probe_version("aaa", 0, "Show.S01E01.mkv", 3_575_560_274)];
+        let stream = sized(torrent_stream("ccc", "Show.S01E01.mkv", 0), 3_575_560_274);
+        assert!(match_probe_version(&versions, &stream).is_none());
+    }
+
+    // The same release can arrive with a different or unknown file index (some
+    // debrid HTTP streams carry none); the filename then picks the episode.
+    #[test]
+    fn probe_version_matches_same_hash_when_file_idx_is_unknown() {
+        let versions = vec![
+            probe_version("aaa", 3, "Show.S01E02.mkv", 2_000_000_000),
+            probe_version("aaa", 4, "Show.S01E03.mkv", 3_575_560_274),
+        ];
+        let stream = db::Media {
+            stream_info: Some(crate::stream::StreamInfo {
+                torrent_info_hash: Some("aaa".to_string()),
+                torrent_file_idx: None,
+                filename: Some("Show.S01E03.mkv".to_string()),
+                size: Some(1),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let found = match_probe_version(&versions, &stream).unwrap();
+        assert_eq!(found.sources[0].torrent_file_idx, Some(4));
+    }
+
+    // The Odyssey (2026): RemuxDB tied hash 43a8f04c, file 0 (45 270 005 987 B,
+    // four Russian dubs then English) to a 45 767 690 727 B probe with five, so
+    // ffmpeg was told to map `0:a:5`, which does not exist.
+    #[test]
+    fn probe_version_rejects_same_hash_with_another_files_size() {
+        let versions = vec![probe_version(
+            "aaa",
+            0,
+            "Movie.2026.1080p.Remux.mkv",
+            45_767_690_727,
+        )];
+        let stream = sized(
+            torrent_stream("aaa", "Movie.2026.1080p.Remux.mkv", 0),
+            45_270_005_987,
+        );
+        assert!(match_probe_version(&versions, &stream).is_none());
+        // Listing rounding (three significant digits) still matches.
+        let rounded = sized(
+            torrent_stream("aaa", "Movie.2026.1080p.Remux.mkv", 0),
+            45_800_000_000,
+        );
+        assert!(match_probe_version(&versions, &rounded).is_some());
+    }
+
+    #[test]
+    fn probe_version_still_matches_a_plain_http_stream_by_size() {
+        let versions = vec![probe_version("aaa", 0, "Show.S01E01.mkv", 3_575_560_274)];
+        let stream = db::Media {
+            stream_info: Some(crate::stream::StreamInfo {
+                size: Some(3_575_560_274),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(match_probe_version(&versions, &stream).is_some());
     }
 }

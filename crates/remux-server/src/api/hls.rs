@@ -24,6 +24,7 @@ use crate::{
     playback::{
         codec::CodecTarget,
         decision::{PlaybackPermissions, audio_is_passthrough, selected_audio_stream},
+        engine::InputTrack,
         hw_accel,
         session::{SegmentContainer, TranscodeSession, TranscodeState},
     },
@@ -60,6 +61,15 @@ async fn version_as_source(
     id
 }
 
+/// Segment length for a request that names none, as in Jellyfin's
+/// `StreamState.SegmentLength`: 3 s when the video is transcoded, 6 s when it
+/// is copied. The first segment is written whole before it is served, so its
+/// length is a floor under time to first frame. A copy can only cut on the
+/// source's keyframes, so a shorter target buys little there.
+fn default_segment_length(video_codec: &crate::playback::codec::CodecTarget) -> u32 {
+    if video_codec.is_copy() { 6 } else { 3 }
+}
+
 /// Whether a session's ffmpeg starts with the playlist request rather than
 /// waiting for its first segment request.
 ///
@@ -67,8 +77,8 @@ async fn version_as_source(
 /// segment, because the segment URL's `runtimeTicks` is what tells us where to
 /// start. An fMP4 client asks for `init.mp4` (the `EXT-X-MAP`) before any
 /// media segment, so a recorded fMP4 session has to start here too: otherwise
-/// the init file waits 10 s for an ffmpeg no segment request has started and
-/// answers 404, and no segment request follows.
+/// the init file waits out `init_wait` for an ffmpeg no segment request has
+/// started and answers 404, and no segment request follows.
 fn starts_on_playlist(is_live: bool, use_fmp4: bool) -> bool {
     is_live || use_fmp4
 }
@@ -147,7 +157,7 @@ async fn create_hls_session(
     let burn_subtitle = resolved_codecs.burn_subtitle;
     let segment_length = q
         .segment_length
-        .unwrap_or(6) as u32;
+        .map_or_else(|| default_segment_length(&video_codec), |secs| secs as u32);
 
     // A playlist request never starts or moves the transcode. `StartTimeTicks`
     // is the client's resume position, not a new start: the playlist is always
@@ -385,6 +395,23 @@ async fn create_hls_session(
                 selected_audio_stream(
                     p,
                     q.audio_stream_index
+                        .map(i64::from),
+                )
+            });
+        // ffmpeg maps the probed streams by their place in the file, never
+        // by the client's index (see `InputTrack`).
+        let audio_track = resolved_media
+            .probe_data
+            .as_ref()
+            .zip(source_audio)
+            .and_then(|(probe, audio)| InputTrack::of(probe, audio));
+        let subtitle_track = resolved_media
+            .probe_data
+            .as_ref()
+            .and_then(|probe| {
+                InputTrack::subtitle(
+                    probe,
+                    q.subtitle_stream_index
                         .map(i64::from),
                 )
             });
@@ -689,9 +716,17 @@ async fn create_hls_session(
                 .await;
             session.audio_channels = audio_channels;
             session.source_audio_index = source_audio.map(|s| s.index as i32);
+            session.audio_track = audio_track;
+            session.subtitle_track = subtitle_track;
             session.segment_container = Some(segment_container);
             session.input_is_hls = resolved_media.probes_as_hls();
             session.source_video_bit_depth = source_video_bit_depth;
+            session.max_width = q
+                .max_width
+                .map(|v| v as u32);
+            session.max_height = q
+                .max_height
+                .map(|v| v as u32);
         }
         if !state
             .ctx
@@ -737,13 +772,8 @@ async fn create_hls_session(
                 .audio_bit_rate
                 .map(|v| v as u32),
             audio_channels,
-            audio_stream_index: q
-                .audio_stream_index
-                .map(|v| v as i32)
-                .filter(|&v| v >= 0),
-            subtitle_stream_index: q
-                .subtitle_stream_index
-                .map(|v| v as i32),
+            audio_track,
+            subtitle_track,
             burn_subtitle,
             subtitle_width: None,
             subtitle_height: None,
@@ -897,6 +927,7 @@ async fn create_hls_session(
                     .source_audio_codec
                     .as_deref(),
             ),
+            progress: None,
         }
     };
     state
@@ -1068,7 +1099,7 @@ fn hls_transcoding_profile(
 /// can be copied into the segments. No list (or an empty one) means the client
 /// declared no restriction, and a source without a codec is left alone. A codec
 /// that cannot be recognised is not accepted when the client listed codecs.
-fn client_accepts_audio(
+pub(crate) fn client_accepts_audio(
     source_audio_codec: Option<&str>,
     client_audio_codecs: Option<&[AudioCodec]>,
 ) -> bool {
@@ -1674,6 +1705,79 @@ async fn wait_for_file_ready(
     matches!(tokio::fs::metadata(path).await, Ok(m) if m.len() > 0)
 }
 
+/// Whether ffmpeg reports segment `idx` done: it has opened a later one,
+/// which it does only after closing this one, or the run has ended.
+fn segment_complete(opened: Option<u32>, idx: u32, state: &TranscodeState) -> bool {
+    opened.is_some_and(|newest| newest > idx)
+        || !matches!(state, TranscodeState::Starting | TranscodeState::Running)
+}
+
+/// Holds a segment request until the segment can be served: at once when
+/// ffmpeg reports it done ([`segment_complete`]), woken by ffmpeg's own
+/// report rather than a poll, or else once its size has held for two polls,
+/// as [`wait_for_file_ready`] does. ffmpeg closes a segment only when it
+/// reads the next keyframe, which over a stalling torrent can come seconds
+/// after the segment's last bytes are written; the size check serves those
+/// sooner. Without the report, a segment ffmpeg had long finished still
+/// waited out the two polls.
+async fn wait_for_segment(
+    path: &std::path::Path,
+    idx: u32,
+    segment_rx: &mut tokio::sync::watch::Receiver<Option<u32>>,
+    state_rx: &mut tokio::sync::watch::Receiver<TranscodeState>,
+    timeout: std::time::Duration,
+) -> bool {
+    const POLL: std::time::Duration = std::time::Duration::from_millis(250);
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut last_size: Option<u64> = None;
+    let mut stable = 0u32;
+    let mut next_poll = tokio::time::Instant::now() + POLL;
+    let mut events = true;
+    loop {
+        if events {
+            let opened = *segment_rx.borrow_and_update();
+            let state = state_rx
+                .borrow_and_update()
+                .clone();
+            if segment_complete(opened, idx, &state) {
+                break;
+            }
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        if now >= next_poll {
+            next_poll = now + POLL;
+            match tokio::fs::metadata(path).await {
+                Ok(meta) if meta.len() > 0 => {
+                    if Some(meta.len()) == last_size {
+                        stable += 1;
+                        if stable >= 2 {
+                            return true;
+                        }
+                    } else {
+                        stable = 0;
+                    }
+                    last_size = Some(meta.len());
+                }
+                _ => {
+                    last_size = None;
+                    stable = 0;
+                }
+            }
+            continue;
+        }
+        let wake = next_poll.min(deadline);
+        tokio::select! {
+            r = segment_rx.changed(), if events => events &= r.is_ok(),
+            r = state_rx.changed(), if events => events &= r.is_ok(),
+            _ = tokio::time::sleep_until(wake) => {}
+        }
+    }
+    matches!(tokio::fs::metadata(path).await, Ok(m) if m.len() > 0)
+}
+
 /// How long to hold a segment request while ffmpeg finishes writing it.
 ///
 /// ffmpeg writes a segment in well under a second, so a few seconds covers
@@ -1686,6 +1790,13 @@ fn segment_wait(is_live: bool) -> std::time::Duration {
     const LIVE_SECS: u64 = 3;
     const VOD_SECS: u64 = 60;
     std::time::Duration::from_secs(if is_live { LIVE_SECS } else { VOD_SECS })
+}
+
+/// How long a request for `init.mp4` waits for ffmpeg to write it: as long as
+/// a media segment, but never less than the 10 s it always had, which a live
+/// re-request after an ffmpeg restart still needs.
+fn init_wait(is_live: bool) -> std::time::Duration {
+    segment_wait(is_live).max(std::time::Duration::from_secs(10))
 }
 
 async fn hls_segment_inner(
@@ -1732,11 +1843,15 @@ async fn hls_segment_inner(
         // is not enough: ffmpeg creates init.mp4 before buffering its content
         // out, so serving it in that window yields an empty init segment that
         // breaks the browser's decoder. Wait until the file is non-empty and
-        // stable.
-        if session.is_some() {
-            if !wait_for_file_ready(&init_path, std::time::Duration::from_secs(10))
+        // stable, as long as for a media segment: a torrent can take longer
+        // than 10 s to deliver its first bytes, and a 404 here makes the web
+        // client give up and start the whole playback over.
+        if let Some(s) = &session {
+            let is_live = s
+                .read()
                 .await
-            {
+                .is_live;
+            if !wait_for_file_ready(&init_path, init_wait(is_live)).await {
                 None::<()>.context_not_found("fMP4 init segment not ready")?;
             }
         } else if !init_path.exists() {
@@ -1854,11 +1969,14 @@ async fn hls_segment_inner(
                 let audio_codec = s
                     .audio_codec
                     .clone();
-                let audio_stream_index = s.audio_stream_index;
+                let audio_track = s.audio_track;
                 let audio_channels = s.audio_channels;
-                let subtitle_stream_index = s.subtitle_stream_index;
+                let subtitle_track = s.subtitle_track;
                 let burn_subtitle = s.burn_subtitle;
                 let video_bitrate = s.video_bitrate;
+                // The VOD playlist's segment URLs carry no size: keep the
+                // session's, unless this request names one itself.
+                let (max_width, max_height) = (s.max_width, s.max_height);
                 drop(s);
 
                 // Kill running FFmpeg and clean up stale segments (params
@@ -1912,17 +2030,19 @@ async fn hls_segment_inner(
                     start_time_ticks: Some(start_time_ticks),
                     max_width: q
                         .max_width
-                        .map(|v| v as u32),
+                        .map(|v| v as u32)
+                        .or(max_width),
                     max_height: q
                         .max_height
-                        .map(|v| v as u32),
+                        .map(|v| v as u32)
+                        .or(max_height),
                     video_bitrate,
                     audio_bitrate: q
                         .audio_bit_rate
                         .map(|v| v as u32),
                     audio_channels,
-                    audio_stream_index,
-                    subtitle_stream_index,
+                    audio_track,
+                    subtitle_track,
                     burn_subtitle,
                     subtitle_width: None,
                     subtitle_height: None,
@@ -2010,10 +2130,18 @@ async fn hls_segment_inner(
                 }
 
                 let start_secs = (start_time_ticks / 10_000_000) as u32;
+                let resolution = match (params.max_width, params.max_height) {
+                    (Some(w), Some(h)) => format!("{w}x{h}"),
+                    (Some(w), None) => format!("{w}w"),
+                    (None, Some(h)) => format!("{h}h"),
+                    _ => "native".to_string(),
+                };
                 info!(
                     play_session_id = %play_session_id,
                     requested_idx,
                     start_secs,
+                    resolution,
+                    video_bitrate = ?params.video_bitrate,
                     "▶ Playback started (transcode)"
                 );
                 // Start it here rather than in a detached task: the state
@@ -2044,10 +2172,34 @@ async fn hls_segment_inner(
         }
         None => false,
     };
-    if session.is_some()
-        && !wait_for_file_ready(&segment_path, segment_wait(is_live)).await
-    {
-        // fall through to the not-found error below
+    if let Some(session) = &session {
+        match requested_idx {
+            Some(idx) => {
+                let (mut segment_rx, mut state_rx) = {
+                    let s = session
+                        .read()
+                        .await;
+                    (
+                        s.segment_tx
+                            .subscribe(),
+                        s.state_tx
+                            .subscribe(),
+                    )
+                };
+                wait_for_segment(
+                    &segment_path,
+                    idx,
+                    &mut segment_rx,
+                    &mut state_rx,
+                    segment_wait(is_live),
+                )
+                .await;
+            }
+            None => {
+                wait_for_file_ready(&segment_path, segment_wait(is_live)).await;
+            }
+        }
+        // a segment still missing falls through to the not-found error below
     }
 
     if !segment_path.exists() {
@@ -2088,6 +2240,162 @@ mod tests {
     use super::SegmentContainer::{Fmp4, Ts};
     use crate::playback::codec::CodecTarget;
     use remux_sdks::remux::VideoContainer;
+
+    /// A request without `SegmentLength` gets Jellyfin's default: 3 s for a
+    /// transcode, 6 s for a copy.
+    #[test]
+    fn segment_length_defaults_follow_jellyfin() {
+        assert_eq!(super::default_segment_length(&CodecTarget::Copy), 6);
+        assert_eq!(
+            super::default_segment_length(&CodecTarget::Transcode("h264".into())),
+            3
+        );
+    }
+
+    /// ffmpeg reports a segment done once it has moved past it or stopped.
+    #[test]
+    fn a_segment_is_complete_once_ffmpeg_moved_on_or_stopped() {
+        use crate::playback::session::TranscodeState::*;
+        assert!(!super::segment_complete(None, 3, &Running));
+        assert!(!super::segment_complete(Some(3), 3, &Running));
+        assert!(!super::segment_complete(Some(3), 3, &Starting));
+        assert!(super::segment_complete(Some(4), 3, &Running));
+        assert!(super::segment_complete(Some(1195), 3, &Running));
+        assert!(super::segment_complete(Some(3), 3, &Complete));
+        assert!(super::segment_complete(None, 3, &Error("x".into())));
+    }
+
+    #[tokio::test]
+    async fn segment_wait_serves_on_ffmpegs_report_or_a_settled_size() {
+        use crate::playback::session::TranscodeState;
+        let dir = tempfile::tempdir().unwrap();
+        let seg = dir
+            .path()
+            .join("segment_00003.ts");
+        std::fs::write(&seg, b"partial").unwrap();
+        let (segment_tx, mut segment_rx) = tokio::sync::watch::channel(Some(3));
+        let (_state_tx, mut state_rx) =
+            tokio::sync::watch::channel(TranscodeState::Running);
+
+        // Not reported done: served once its size held for two polls.
+        let t = std::time::Instant::now();
+        assert!(
+            super::wait_for_segment(
+                &seg,
+                3,
+                &mut segment_rx,
+                &mut state_rx,
+                std::time::Duration::from_secs(5),
+            )
+            .await
+        );
+        let waited = t.elapsed();
+        assert!(
+            waited >= std::time::Duration::from_millis(500),
+            "{waited:?}"
+        );
+        assert!(waited < std::time::Duration::from_millis(900), "{waited:?}");
+
+        // Still growing: held until it stops.
+        let grow = seg.clone();
+        let writer = tokio::spawn(async move {
+            for _ in 0..6 {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                let mut f = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&grow)
+                    .unwrap();
+                std::io::Write::write_all(&mut f, b"more").unwrap();
+            }
+        });
+        let t = std::time::Instant::now();
+        assert!(
+            super::wait_for_segment(
+                &seg,
+                3,
+                &mut segment_rx,
+                &mut state_rx,
+                std::time::Duration::from_secs(5),
+            )
+            .await
+        );
+        assert!(t.elapsed() >= std::time::Duration::from_millis(600));
+        writer
+            .await
+            .unwrap();
+
+        // ffmpeg opens segment 4: served on that report, not after a delay.
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            segment_tx.send_replace(Some(4));
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        });
+        let t = std::time::Instant::now();
+        assert!(
+            super::wait_for_segment(
+                &seg,
+                3,
+                &mut segment_rx,
+                &mut state_rx,
+                std::time::Duration::from_secs(5),
+            )
+            .await
+        );
+        let waited = t.elapsed();
+        assert!(waited >= std::time::Duration::from_millis(100));
+        assert!(waited < std::time::Duration::from_millis(150), "{waited:?}");
+    }
+
+    #[tokio::test]
+    async fn segment_wait_wakes_when_the_run_ends() {
+        use crate::playback::session::TranscodeState;
+        let dir = tempfile::tempdir().unwrap();
+        let seg = dir
+            .path()
+            .join("segment_00009.ts");
+        std::fs::write(&seg, b"last").unwrap();
+        let (_segment_tx, mut segment_rx) = tokio::sync::watch::channel(Some(9));
+        let (state_tx, mut state_rx) =
+            tokio::sync::watch::channel(TranscodeState::Running);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let _ = state_tx.send(TranscodeState::Complete);
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        });
+        let t = std::time::Instant::now();
+        assert!(
+            super::wait_for_segment(
+                &seg,
+                9,
+                &mut segment_rx,
+                &mut state_rx,
+                std::time::Duration::from_secs(5),
+            )
+            .await
+        );
+        assert!(t.elapsed() < std::time::Duration::from_millis(150));
+    }
+
+    /// A run that ended without writing the segment is not found, at once.
+    #[tokio::test]
+    async fn segment_wait_does_not_serve_a_missing_file() {
+        use crate::playback::session::TranscodeState;
+        let dir = tempfile::tempdir().unwrap();
+        let (_segment_tx, mut segment_rx) = tokio::sync::watch::channel(None);
+        let (_state_tx, mut state_rx) =
+            tokio::sync::watch::channel(TranscodeState::Error("x".into()));
+        assert!(
+            !super::wait_for_segment(
+                &dir.path()
+                    .join("segment_00001.ts"),
+                1,
+                &mut segment_rx,
+                &mut state_rx,
+                std::time::Duration::from_secs(5),
+            )
+            .await
+        );
+    }
 
     /// A recorded title starts ffmpeg on its first segment request, and moves
     /// it only when the client jumps outside what the current run has buffered.
@@ -2446,6 +2754,51 @@ mod tests {
         drop(session);
         ctx.sessions
             .stop_transcode("hls-selection")
+            .await;
+    }
+
+    /// The transcoding URL's size limit is kept on the session: the VOD
+    /// playlist's segment URLs carry only the play session id, and the
+    /// transcode starts on the first segment request (and again on a seek),
+    /// so a 1080p TV was sent the 4K source's size.
+    #[tokio::test]
+    async fn hls_session_keeps_the_transcode_size_limit() {
+        use http::header::HeaderValue;
+
+        use crate::integration_test::{
+            auth_header_with_token, authenticated_server, seed_probe_fallback,
+        };
+
+        let (server, guard, token) = authenticated_server().await;
+        let ctx = &guard.0;
+        let fixture = seed_probe_fallback(ctx, &token, "hls-size", "hevc").await;
+        let owner = &fixture.owner;
+
+        server
+            .get(&format!(
+                "/videos/{}/master.m3u8?PlaySessionId=hls-size&VideoCodec=h264&MaxWidth=1920&MaxHeight=1080",
+                owner.id
+            ))
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth_header_with_token(&token)).unwrap(),
+            )
+            .await
+            .assert_status_ok();
+
+        let session = ctx
+            .sessions
+            .get_transcode("hls-size")
+            .expect("HLS session");
+        let stored = {
+            let session = session
+                .read()
+                .await;
+            (session.max_width, session.max_height)
+        };
+        assert_eq!(stored, (Some(1920), Some(1080)));
+        ctx.sessions
+            .stop_transcode("hls-size")
             .await;
     }
 
@@ -2843,6 +3196,16 @@ mod tests {
         assert!(super::starts_on_playlist(false, true));
         assert!(super::starts_on_playlist(true, false));
         assert!(super::starts_on_playlist(true, true));
+    }
+
+    #[test]
+    fn init_segment_waits_as_long_as_a_media_segment_and_at_least_10_s() {
+        use std::time::Duration;
+        // VOD: a torrent can take longer than 10 s to deliver its first
+        // bytes, and a 404 for init.mp4 makes the web client start over.
+        assert_eq!(super::init_wait(false), super::segment_wait(false));
+        assert!(super::init_wait(false) > Duration::from_secs(10));
+        assert_eq!(super::init_wait(true), Duration::from_secs(10));
     }
 
     #[test]

@@ -27,9 +27,11 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           CURRENT_SHA=$(git rev-parse --short HEAD)
-          LAST_TITLE=$(gh release view nightly --json name --jq '.name' 2>/dev/null || echo "")
+          # Each nightly is its own pre-release, tagged with its version.
+          LAST_TAG=$(gh release list --limit 50 --json tagName \
+            --jq '[.[] | select(.tagName | contains("-nightly."))][0].tagName // ""')
 
-          if echo "$LAST_TITLE" | grep -qF "$CURRENT_SHA"; then
+          if echo "$LAST_TAG" | grep -qF ".g${CURRENT_SHA}"; then
             echo "No changes since last nightly (${CURRENT_SHA}), skipping."
             echo "has_changes=false" >> "$GITHUB_OUTPUT"
           else
@@ -160,28 +162,17 @@ jobs:
           (cd jellyfin-web-dist && zip -r "../jellyfin-web-${VERSION}.zip" .)
           (cd remux-web-dist   && zip -r "../remux-web-${VERSION}.zip" .)
 
-      - name: Delete existing nightly release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          if gh release view nightly >/dev/null 2>&1; then
-            gh release delete nightly \
-              --cleanup-tag \
-              --yes
-          else
-            echo "No existing nightly release to delete"
-          fi
-
       - name: Create nightly release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           VERSION="${{ needs.version.outputs.version }}"
-          gh release create nightly \
+          gh release create "${VERSION}" \
             --target "$GITHUB_SHA" \
             --title "Nightly ${VERSION}" \
             --notes-file release-notes.md \
             --prerelease \
+            --latest=false \
             "remux-${VERSION}-linux-amd64" \
             "remux-${VERSION}-linux-arm64" \
             "remux-desktop-${VERSION}-linux-x86_64.deb" \

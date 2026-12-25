@@ -200,6 +200,10 @@ pub struct TranscodeSession {
     pub state: TranscodeState,
     /// Broadcasts state transitions so waiters can react immediately.
     pub state_tx: Arc<watch::Sender<TranscodeState>>,
+    /// The newest segment the current ffmpeg run has opened, as ffmpeg
+    /// reports it. ffmpeg opens a segment only after closing the one before,
+    /// so every segment below it is complete. `None` until the run opens one.
+    pub segment_tx: Arc<watch::Sender<Option<u32>>>,
     pub created_at: Instant,
     pub video_codec: crate::playback::codec::CodecTarget,
     pub audio_codec: crate::playback::codec::CodecTarget,
@@ -209,6 +213,11 @@ pub struct TranscodeSession {
     /// Stream index of the audio track the session actually maps, which is the
     /// source's default when the client named none.
     pub source_audio_index: Option<i32>,
+    /// The input audio track ffmpeg maps, from the probe (see
+    /// `engine::InputTrack`); kept for seek restarts.
+    pub audio_track: Option<crate::playback::engine::InputTrack>,
+    /// The input subtitle ffmpeg burns in, from the probe.
+    pub subtitle_track: Option<crate::playback::engine::InputTrack>,
     /// The segment container chosen from the client's profile (see
     /// `SegmentContainer::for_client`), or `None` for the HEVC rule of
     /// `SegmentContainer::for_codecs`.
@@ -261,6 +270,12 @@ pub struct TranscodeSession {
     pub source_frame_rate: Option<f32>,
     /// Target output video bitrate in bps (None for direct-copy or unknown).
     pub video_bitrate: Option<u32>,
+    /// The output size limit from the client's transcoding URL (`MaxWidth` /
+    /// `MaxHeight`). Kept on the session because the segment URLs of the VOD
+    /// playlist carry only the play session id, and every transcode that a
+    /// segment request starts (the first one, a seek, a resume) needs it.
+    pub max_width: Option<u32>,
+    pub max_height: Option<u32>,
     /// Hardware acceleration type used for this transcode, e.g. "VAAPI", "QSV".
     pub hardware_acceleration_type: Option<String>,
 }
@@ -305,12 +320,15 @@ impl TranscodeSession {
             input_url,
             state: TranscodeState::Starting,
             state_tx: Arc::new(state_tx),
+            segment_tx: Arc::new(watch::channel(None).0),
             created_at: Instant::now(),
             video_codec,
             audio_codec,
             audio_stream_index,
             audio_channels: None,
             source_audio_index: None,
+            audio_track: None,
+            subtitle_track: None,
             segment_container: None,
             input_is_hls: false,
             subtitle_stream_index,
@@ -336,6 +354,8 @@ impl TranscodeSession {
             source_video_height,
             source_frame_rate,
             video_bitrate,
+            max_width: None,
+            max_height: None,
             hardware_acceleration_type,
         }))
     }

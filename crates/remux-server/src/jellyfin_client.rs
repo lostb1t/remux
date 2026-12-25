@@ -49,6 +49,7 @@ pub struct Plezy;
 pub struct Swiftfin;
 pub struct SenPlayer;
 pub struct Infuse;
+pub struct JellyfinWeb;
 pub struct GenericClient;
 
 impl JellyfinClient for Plezy {
@@ -123,6 +124,42 @@ impl JellyfinClient for Infuse {
     }
 }
 
+impl JellyfinClient for JellyfinWeb {
+    fn is_default_sort(&self, q: &GetItemsQuery) -> bool {
+        // jellyfin-web's built-in defaults, all ascending:
+        // - a collection's own page sends no SortBy
+        //   (apps/legacy/controllers/itemDetails/index.js)
+        // - the library pages send SortName, or SeriesSortName on the
+        //   Episodes tab (apps/modern/features/libraries/utils/settings.ts)
+        // - the older Movies page sends SortName,ProductionYear
+        //   (apps/legacy/controllers/movies/movies.js)
+        // - the folder view sends IsFolder,SortName (apps/legacy/controllers/list.js)
+        // Any other sort is one the user picked, and beats the collection's.
+        let ascending = q
+            .sort_order
+            .as_deref()
+            .is_none_or(|order| {
+                order
+                    .iter()
+                    .all(|o| *o == SortOrder::Ascending)
+            });
+        let Some(sort_by) = q
+            .sort_by
+            .as_deref()
+        else {
+            return true;
+        };
+        ascending
+            && matches!(
+                sort_by,
+                [] | [ItemSortBy::SortName]
+                    | [ItemSortBy::SeriesSortName]
+                    | [ItemSortBy::SortName, ItemSortBy::ProductionYear]
+                    | [ItemSortBy::IsFolder, ItemSortBy::SortName]
+            )
+    }
+}
+
 impl JellyfinClient for GenericClient {}
 
 pub fn from_device(device: &Device) -> Box<dyn JellyfinClient> {
@@ -133,6 +170,7 @@ pub fn from_device(device: &Device) -> Box<dyn JellyfinClient> {
         "Plezy" => Box::new(Plezy),
         s if s.contains("Swiftfin") => Box::new(Swiftfin),
         "SenPlayer" => Box::new(SenPlayer),
+        "Jellyfin Web" => Box::new(JellyfinWeb),
         s if s
             .to_ascii_lowercase()
             .starts_with("infuse") =>
@@ -194,6 +232,54 @@ mod tests {
         assert!(
             !GenericClient.is_default_sort(&q(Some(vec![ItemSortBy::CommunityRating])))
         );
+    }
+
+    #[test]
+    fn jellyfin_webs_built_in_sorts_are_its_only_defaults() {
+        let web = from_device(&Device {
+            app_name: "Jellyfin Web".into(),
+            ..Default::default()
+        });
+        let q = |sort_by: Option<Vec<ItemSortBy>>,
+                 sort_order: Option<Vec<SortOrder>>| {
+            GetItemsQuery {
+                sort_by,
+                sort_order,
+                ..Default::default()
+            }
+        };
+        let asc = || Some(vec![SortOrder::Ascending]);
+
+        // What web sends before the user picks a sort.
+        assert!(web.is_default_sort(&q(None, None)));
+        assert!(web.is_default_sort(&q(Some(vec![ItemSortBy::SortName]), asc())));
+        assert!(web.is_default_sort(&q(Some(vec![ItemSortBy::SeriesSortName]), asc())));
+        assert!(web.is_default_sort(&q(
+            Some(vec![ItemSortBy::SortName, ItemSortBy::ProductionYear]),
+            asc()
+        )));
+        assert!(web.is_default_sort(&q(
+            Some(vec![ItemSortBy::IsFolder, ItemSortBy::SortName]),
+            None
+        )));
+
+        // A sort the user picked beats the collection's.
+        assert!(!web.is_default_sort(&q(
+            Some(vec![ItemSortBy::DateCreated, ItemSortBy::SortName]),
+            asc()
+        )));
+        assert!(!web.is_default_sort(&q(
+            Some(vec![ItemSortBy::DatePlayed, ItemSortBy::SortName]),
+            asc()
+        )));
+        assert!(!web.is_default_sort(&q(
+            Some(vec![ItemSortBy::CommunityRating, ItemSortBy::SortName]),
+            asc()
+        )));
+        assert!(!web.is_default_sort(&q(
+            Some(vec![ItemSortBy::SortName]),
+            Some(vec![SortOrder::Descending])
+        )));
     }
 
     #[test]

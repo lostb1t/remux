@@ -101,7 +101,10 @@ pub(crate) fn StreamingPreviewsRoute() -> Element {
 #[component]
 pub(crate) fn SettingsGeneralRoute() -> Element {
     let app_state = use_context::<AppState>();
-    rsx! { ServerSettingsCard { app_state } }
+    rsx! {
+        ServerSettingsCard { app_state: app_state.clone() }
+        DatabaseBackupSettingsCard { app_state }
+    }
 }
 
 #[component]

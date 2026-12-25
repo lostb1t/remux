@@ -45,6 +45,14 @@ impl Task for RefreshIptvTask {
             .catalogs_for_kinds(&ctx, &[db::MediaKind::TvChannel])
             .await;
 
+        // A server without IPTV has nothing to refresh, so it reports no
+        // change and clients don't reload. Channels left by a source that is
+        // gone still go through the prune below once.
+        if iptv_runtimes.is_empty() && !has_channels(&ctx.db).await {
+            progress.set(100.0);
+            return Ok(LibraryChange::Unchanged);
+        }
+
         let global_max = db::Settings::get_config_or_default(&ctx.db)
             .await
             .catalog_max_items
@@ -291,6 +299,17 @@ impl Task for RefreshIptvTask {
     }
 }
 
+/// Whether any IPTV channel is stored. On error it answers yes, so the task
+/// runs as before.
+async fn has_channels(db: &sqlx::SqlitePool) -> bool {
+    sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT 1 FROM media WHERE kind = 'tv_channel')",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap_or(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -302,6 +321,32 @@ mod tests {
         format!(
             r#"<?xml version="1.0"?><tv><programme start="20990101120000 +0000" stop="20990101130000 +0000" channel="ch1"><title>{title}</title></programme></tv>"#
         )
+    }
+
+    /// A server without IPTV reports no library change, so clients don't
+    /// reload after each scheduled run.
+    #[tokio::test]
+    async fn a_server_without_iptv_reports_no_change() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = guard
+            .0
+            .clone();
+        let tasks = Arc::new(
+            TaskService::new(ctx.clone())
+                .await
+                .unwrap(),
+        );
+        let change = RefreshIptvTask
+            .run(
+                ctx.clone(),
+                tasks,
+                ProgressReporter::new(Default::default()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(change, LibraryChange::Unchanged);
     }
 
     /// An Xtream add-on with an EPG URL takes its guide from that URL instead

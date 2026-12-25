@@ -4,6 +4,9 @@ use http::{HeaderMap, HeaderValue, Method, header};
 use serde::{Deserialize, Serialize};
 
 pub const API_URL: &str = "https://api.trakt.tv";
+/// Host for every `/oauth` call. Trakt moved sign-in off the API host and
+/// stops serving it there from 2027-02-01.
+pub const AUTH_URL: &str = "https://auth.trakt.tv";
 
 /// Trakt's out-of-band redirect, which the device-code flow's refresh requires.
 const OOB_REDIRECT_URI: &str = "urn:ietf:wg:oauth:2.0:oob";
@@ -195,7 +198,9 @@ impl TraktToken {
 pub struct DeviceTokenEndpoint {
     pub device_code: String,
     pub client_id: String,
-    pub client_secret: String,
+    /// `None` for apps Trakt issued without a secret. Trakt has deprecated
+    /// the secret for user sign-in and treats it as optional.
+    pub client_secret: Option<String>,
 }
 
 impl Endpoint for DeviceTokenEndpoint {
@@ -210,12 +215,25 @@ impl Endpoint for DeviceTokenEndpoint {
     }
 
     fn body(&self) -> Body {
-        Body::Json(serde_json::json!({
-            "code": self.device_code,
-            "client_id": self.client_id,
-            "client_secret": self.client_secret,
-        }))
+        Body::Json(with_secret(
+            serde_json::json!({
+                "code": self.device_code,
+                "client_id": self.client_id,
+            }),
+            self.client_secret
+                .as_deref(),
+        ))
     }
+}
+
+/// Adds `client_secret` to an `/oauth` body only when the app has one: Trakt
+/// no longer issues a secret to new apps, so the key is left out rather than
+/// sent blank.
+fn with_secret(mut body: serde_json::Value, secret: Option<&str>) -> serde_json::Value {
+    if let (Some(secret), Some(map)) = (secret, body.as_object_mut()) {
+        map.insert("client_secret".into(), secret.into());
+    }
+    body
 }
 
 /// What a non-200 answer to [`DeviceTokenEndpoint`] means.
@@ -245,7 +263,9 @@ impl DevicePollStatus {
 pub struct RefreshTokenEndpoint {
     pub refresh_token: String,
     pub client_id: String,
-    pub client_secret: String,
+    /// `None` for apps Trakt issued without a secret. Trakt has deprecated
+    /// the secret for user sign-in and treats it as optional.
+    pub client_secret: Option<String>,
 }
 
 impl Endpoint for RefreshTokenEndpoint {
@@ -260,13 +280,16 @@ impl Endpoint for RefreshTokenEndpoint {
     }
 
     fn body(&self) -> Body {
-        Body::Json(serde_json::json!({
-            "refresh_token": self.refresh_token,
-            "client_id": self.client_id,
-            "client_secret": self.client_secret,
-            "redirect_uri": OOB_REDIRECT_URI,
-            "grant_type": "refresh_token",
-        }))
+        Body::Json(with_secret(
+            serde_json::json!({
+                "refresh_token": self.refresh_token,
+                "client_id": self.client_id,
+                "redirect_uri": OOB_REDIRECT_URI,
+                "grant_type": "refresh_token",
+            }),
+            self.client_secret
+                .as_deref(),
+        ))
     }
 }
 
@@ -275,7 +298,9 @@ impl Endpoint for RefreshTokenEndpoint {
 pub struct RevokeTokenEndpoint {
     pub access_token: String,
     pub client_id: String,
-    pub client_secret: String,
+    /// `None` for apps Trakt issued without a secret. Trakt has deprecated
+    /// the secret for user sign-in and treats it as optional.
+    pub client_secret: Option<String>,
 }
 
 impl Endpoint for RevokeTokenEndpoint {
@@ -290,11 +315,14 @@ impl Endpoint for RevokeTokenEndpoint {
     }
 
     fn body(&self) -> Body {
-        Body::Json(serde_json::json!({
-            "token": self.access_token,
-            "client_id": self.client_id,
-            "client_secret": self.client_secret,
-        }))
+        Body::Json(with_secret(
+            serde_json::json!({
+                "token": self.access_token,
+                "client_id": self.client_id,
+            }),
+            self.client_secret
+                .as_deref(),
+        ))
     }
 }
 
@@ -735,7 +763,7 @@ mod tests {
             .execute(DeviceTokenEndpoint {
                 device_code: "dev".into(),
                 client_id: "cid".into(),
-                client_secret: "secret".into(),
+                client_secret: Some("secret".into()),
             })
             .await
             .err()
@@ -759,7 +787,7 @@ mod tests {
             .execute(RefreshTokenEndpoint {
                 refresh_token: "rt".into(),
                 client_id: "cid".into(),
-                client_secret: "secret".into(),
+                client_secret: Some("secret".into()),
             })
             .await;
 
@@ -825,7 +853,7 @@ mod tests {
             .execute(DeviceTokenEndpoint {
                 device_code: "dev".into(),
                 client_id: "cid".into(),
-                client_secret: "secret".into(),
+                client_secret: Some("secret".into()),
             })
             .await
             .unwrap();
@@ -851,7 +879,7 @@ mod tests {
             .execute(DeviceTokenEndpoint {
                 device_code: "dev".into(),
                 client_id: "cid".into(),
-                client_secret: "secret".into(),
+                client_secret: Some("secret".into()),
             })
             .await
             .err()
@@ -912,13 +940,113 @@ mod tests {
             .execute(RefreshTokenEndpoint {
                 refresh_token: "rt".into(),
                 client_id: "cid".into(),
-                client_secret: "secret".into(),
+                client_secret: Some("secret".into()),
             })
             .await
             .unwrap();
 
         mock.assert();
         assert_eq!(token.access_token, "at2");
+    }
+
+    /// Apps created since Trakt stopped issuing secrets have none: the
+    /// field must be left out, not sent blank. `json_body` matches the whole
+    /// body, so an extra `client_secret` key fails these.
+    #[tokio::test]
+    async fn an_app_without_a_secret_polls_with_only_code_and_client_id() {
+        let server = MockServer::start();
+        let mock = server.mock(|when, then| {
+            when.method(POST)
+                .path("/oauth/device/token")
+                .json_body(json!({ "code": "dev", "client_id": "cid" }));
+            then.status(200)
+                .json_body(json!({
+                    "access_token": "at",
+                    "token_type": "bearer",
+                    "expires_in": 604800,
+                    "refresh_token": "rt",
+                    "scope": "public",
+                    "created_at": 1_700_000_000
+                }));
+        });
+
+        let token = oauth_client(&server)
+            .execute(DeviceTokenEndpoint {
+                device_code: "dev".into(),
+                client_id: "cid".into(),
+                client_secret: None,
+            })
+            .await
+            .unwrap();
+
+        mock.assert();
+        assert_eq!(token.access_token, "at");
+    }
+
+    #[tokio::test]
+    async fn an_app_without_a_secret_refreshes_without_one() {
+        let server = MockServer::start();
+        let mock = server.mock(|when, then| {
+            when.method(POST)
+                .path("/oauth/token")
+                .json_body(json!({
+                    "refresh_token": "rt",
+                    "client_id": "cid",
+                    "redirect_uri": "urn:ietf:wg:oauth:2.0:oob",
+                    "grant_type": "refresh_token"
+                }));
+            then.status(200)
+                .json_body(json!({
+                    "access_token": "at2",
+                    "refresh_token": "rt2",
+                    "expires_in": 604800,
+                    "created_at": 1
+                }));
+        });
+
+        let token = oauth_client(&server)
+            .execute(RefreshTokenEndpoint {
+                refresh_token: "rt".into(),
+                client_id: "cid".into(),
+                client_secret: None,
+            })
+            .await
+            .unwrap();
+
+        mock.assert();
+        assert_eq!(token.refresh_token, "rt2");
+    }
+
+    #[tokio::test]
+    async fn revoke_sends_the_secret_only_when_there_is_one() {
+        let server = MockServer::start();
+        let without = server.mock(|when, then| {
+            when.method(POST)
+                .path("/oauth/revoke")
+                .json_body(json!({ "token": "at", "client_id": "cid" }));
+            then.status(200);
+        });
+        let with = server.mock(|when, then| {
+            when.method(POST)
+                .path("/oauth/revoke")
+                .json_body(
+                    json!({ "token": "at", "client_id": "cid", "client_secret": "s" }),
+                );
+            then.status(200);
+        });
+
+        for secret in [None, Some("s".to_string())] {
+            let _ = oauth_client(&server)
+                .execute(RevokeTokenEndpoint {
+                    access_token: "at".into(),
+                    client_id: "cid".into(),
+                    client_secret: secret,
+                })
+                .await;
+        }
+
+        without.assert_hits(1);
+        with.assert_hits(1);
     }
 
     #[tokio::test]

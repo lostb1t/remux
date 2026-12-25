@@ -1,19 +1,22 @@
 pub mod codecs;
+pub mod discover_catalog;
 pub mod metadata_language;
 pub mod provider_ids;
+pub mod tmdb_lookup;
 pub use codecs::{
     AudioCodec, AudioContainer, CodecProfileType, DlnaProfileType, SubtitleCodec,
     TranscodingProtocol, VideoCodec, VideoContainer,
 };
+pub use discover_catalog::*;
 pub use metadata_language::{InvalidMetadataLanguage, MetadataLanguage};
 pub use provider_ids::{AnyProviderIds, ExternalIdProvider};
+pub use tmdb_lookup::*;
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use http::{HeaderValue, Method};
 use nutype::nutype;
 use remux_macros::{dto, query};
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_alias::serde_alias;
 use serde_aux::prelude::*;
 use serde_with::{serde_as, skip_serializing_none};
 use std::{collections::HashMap, str::FromStr};
@@ -318,6 +321,9 @@ pub enum AddonOptionType {
     },
     /// Repeatable input — e.g. multiple Deezer playlist IDs on one addon.
     StringList,
+    /// TMDB discover catalog definitions, stored as JSON text like
+    /// `Textarea` and edited with a form in the dashboard.
+    DiscoverCatalogs,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -483,6 +489,8 @@ pub struct AddonCatalogDto {
     /// is kept in sync on every library refresh.
     #[serde(default)]
     pub collection: bool,
+    /// Days of the year the catalog is in season; `None` is all year.
+    pub window: Option<YearlyWindow>,
 }
 
 /// Per-catalog settings update — one entry in `POST /addons/{id}/catalogs`.
@@ -499,6 +507,8 @@ pub struct UpdateAddonCatalogRequest {
     /// Keep a manual collection in sync with this catalog. `None` keeps the
     /// current setting.
     pub collection: Option<bool>,
+    /// Days of the year the catalog is in season; `None` is all year.
+    pub window: Option<YearlyWindow>,
 }
 
 fn deserialize_optional<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
@@ -535,7 +545,7 @@ pub enum DefaultWebClient {
 }
 
 impl DefaultWebClient {
-    pub const ALL: [Self; 2] = [Self::Jellyfin, Self::Remux];
+    pub const ALL: [Self; 2] = [Self::Remux, Self::Jellyfin];
 
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -733,6 +743,12 @@ pub struct ServerConfiguration {
     pub cache_path: Option<String>,
     #[default(Some(3))]
     pub log_file_retention_days: Option<i32>,
+    /// Directory the Backup Database task writes to; unset means `<data dir>/backups`.
+    #[default(None)]
+    pub database_backup_path: Option<String>,
+    /// How many database backups the Backup Database task keeps (at least 1).
+    #[default(Some(3))]
+    pub database_backup_keep: Option<i32>,
     #[default(Some(false))]
     pub is_startup_wizard_completed: Option<bool>,
     #[default(Some(DefaultWebClient::Jellyfin))]
@@ -802,6 +818,10 @@ pub struct ServerConfiguration {
     /// Show streams that don't match any group individually (default true).
     #[default(Some(true))]
     pub stream_groups_show_ungrouped: Option<bool>,
+    /// Keep the streams a group stands in for listed below the groups too, so
+    /// the groups act as shortcuts above the full list (default false).
+    #[default(Some(false))]
+    pub stream_groups_list_grouped: Option<bool>,
     /// Rank the stream groups themselves with the media source sort mode, by
     /// the best stream in each. Off keeps the order set on the groups page.
     #[default(Some(false))]
@@ -1687,16 +1707,7 @@ pub struct SpecialViewOptionDto {
 }
 
 // ordering of macros is very important. keep as is
-#[serde_alias(
-    CamelCase,
-    PascalCase,
-    LowerCase,
-    UpperCase,
-    SnakeCase,
-    ScreamingSnakeCase,
-    KebabCase,
-    ScreamingKebabCase
-)]
+#[query]
 #[serde_as]
 #[derive(default2::Default, Debug, Serialize, Deserialize, Clone)]
 #[serde(rename_all(serialize = "PascalCase"))]
@@ -1804,6 +1815,8 @@ pub struct GetItemsQuery {
     pub enable_rewatching: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_option_bool_from_anything")]
     pub disable_first_episode: Option<bool>,
+    #[serde(skip)]
+    pub exclude_ids: Option<Vec<Uuid>>,
     #[serde(default, deserialize_with = "deserialize_next_up_date_cutoff")]
     pub next_up_date_cutoff: Option<String>,
     #[serde(
@@ -1841,6 +1854,14 @@ pub struct GetItemsQuery {
         default
     )]
     pub tags: Option<Vec<String>>,
+    /// Jellyfin `SeriesStatus`: `Continuing`, `Ended` or `Unreleased`.
+    #[serde(
+        deserialize_with = "deserialize_separated_str",
+        serialize_with = "serialize_comma_opt",
+        skip_serializing_if = "Option::is_none",
+        default
+    )]
+    pub series_status: Option<Vec<Status>>,
     #[serde(
         deserialize_with = "deserialize_separated_str",
         serialize_with = "serialize_comma_opt",
@@ -4134,6 +4155,7 @@ pub struct MediaStream {
     #[serde(default)]
     pub index: i64,
     pub is_anamorphic: Option<bool>,
+    #[serde(rename = "IsAVC", alias = "IsAvc")]
     pub is_avc: Option<bool>,
     /// Always sent: Jellyfin 12 clients' models require it.
     #[serde(default)]
@@ -4714,6 +4736,107 @@ pub enum FilterRule {
     Upcoming {
         value: bool,
     },
+    /// Recommends titles for the requesting user from what they played
+    /// lately (their play history, including history a media tracker
+    /// imported; an episode counts as its series) and their favorites. Those
+    /// titles give a weight to each attribute of `dimension` they carry: a
+    /// title counts by how much the user liked it (their own rating, else
+    /// its rating; ignored titles not at all), double as a favorite, more
+    /// when newer, and a series by how much of it was played; an attribute
+    /// counts more the fewer titles share it (the rarity weight Similar
+    /// uses). Attributes most of the library has are dropped and only the
+    /// strongest are kept. A title of the same kind as one of those plays
+    /// matches when it shares enough of them (in `genre` mode, also a person
+    /// in common; in `mixed` mode, an actor, director or writer), the
+    /// user may see it and hasn't played it; its rating,
+    /// weighted by its vote count, scales its score. The best `limit`
+    /// matches are kept. The collection lists them best first unless it or
+    /// the client picks another sort. Every field has a default, so
+    /// `{"field": "for_you", "dimension": "director"}` is a full rule.
+    /// Without a requesting user nothing matches.
+    ///
+    /// With `fill_with_genres` (`mixed` mode only, off by default) a row
+    /// the person matches leave shorter than `limit` is topped up with
+    /// titles that share the user's strongest genres, rated and ranked the
+    /// same way. They always come after every person match.
+    ForYou {
+        #[serde(default)]
+        dimension: ForYouDimension,
+        /// How many of the most recent distinct plays to start from
+        /// (default 50), plus up to as many favorites.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seeds: Option<u32>,
+        /// Ignore plays older than this many days.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window_days: Option<u32>,
+        /// How many of the strongest attributes to keep (default 12, 4 for
+        /// genres). In `mixed` mode, per dimension, genres keeping at most 4.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        top_attributes: Option<u32>,
+        /// Drop attributes carried by more than this share (0-1) of the
+        /// titles of a kind.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_share: Option<f64>,
+        /// How many of the kept attributes a title must share (default 1, 2
+        /// for genres).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_overlap: Option<u32>,
+        /// How many of the best matches to keep; 0 keeps them all.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+        /// In `mixed` mode, fill the row up to `limit` with genre matches
+        /// (no person in common) when the person matches fall short. Off by
+        /// default.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fill_with_genres: Option<bool>,
+    },
+    /// One recommendation row per seed: titles like one thing the requesting
+    /// user played lately, ranked the way `ForYou` ranks them. `seed` picks
+    /// what the row is about and `index` which one (1 = the first):
+    /// - `title`: the `index`th most recent distinct play (an episode counts
+    ///   as its series). A title of the same kind matches when it shares at
+    ///   least `min_overlap` of that play's genres, top-billed cast,
+    ///   directors and creators, writers and studios, each weighted by rarity.
+    /// - `genre`, `actor`, `director`, `writer`, `studio`: the `index`th
+    ///   strongest attribute of that dimension in the user's recent plays (as
+    ///   `ForYou` weighs them). A title matches when it has it. With
+    ///   `of_title`, the seed is instead the `index`th of that dimension on
+    ///   the `of_title`th most recent distinct play, in billing order (e.g.
+    ///   "More with {seed}" next to "Because you watched {seed}").
+    ///
+    /// Only plays of the kinds the collection lists count. `name`, when set,
+    /// is the collection's name for the requesting user, with `{seed}`
+    /// replaced by the seed's name (e.g. "Because you watched {seed}").
+    /// Without a requesting user, or a seed at `index`, nothing matches.
+    RecentSeed {
+        #[serde(default)]
+        seed: RecentSeedKind,
+        /// Which seed, from 1.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        index: Option<u32>,
+        /// For an attribute seed: take it from this recent play (from 1, as
+        /// `title` counts them) rather than from the user's whole taste.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        of_title: Option<u32>,
+        /// The collection's name for the requesting user; `{seed}` is
+        /// replaced by the seed's name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        /// Ignore plays older than this many days.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window_days: Option<u32>,
+        /// For `title`: how many of the play's attributes a title must share.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_overlap: Option<u32>,
+        /// How many of the best matches to keep; 0 keeps them all.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+        /// For `title`: when fewer than `limit` titles share `min_overlap`
+        /// attributes, fill the row up to `limit` with titles sharing at
+        /// least one, ranked after every full match. Off by default.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fill_with_partial_matches: Option<bool>,
+    },
 }
 
 /// Whether all rules must match (AND) or any rule must match (OR).
@@ -4723,6 +4846,54 @@ pub enum FilterMatchMode {
     #[default]
     All,
     Any,
+}
+
+/// Which attribute of a title a `ForYou` rule recommends by.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForYouDimension {
+    #[default]
+    Genre,
+    /// The top-billed cast.
+    Actor,
+    /// Directors, and the creators of series.
+    Director,
+    Writer,
+    Studio,
+    /// All of the above at once: the strongest attributes of each
+    /// dimension, each weighted by rarity, so a match shares several kinds
+    /// of taste rather than one.
+    Mixed,
+}
+
+/// What a `RecentSeed` row is about.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecentSeedKind {
+    /// One recently played title.
+    #[default]
+    Title,
+    Genre,
+    /// A top-billed actor.
+    Actor,
+    /// A director, or the creator of a series.
+    Director,
+    Writer,
+    Studio,
+}
+
+impl RecentSeedKind {
+    /// The `ForYou` dimension of an attribute seed; `None` for `Title`.
+    pub fn dimension(self) -> Option<ForYouDimension> {
+        match self {
+            Self::Title => None,
+            Self::Genre => Some(ForYouDimension::Genre),
+            Self::Actor => Some(ForYouDimension::Actor),
+            Self::Director => Some(ForYouDimension::Director),
+            Self::Writer => Some(ForYouDimension::Writer),
+            Self::Studio => Some(ForYouDimension::Studio),
+        }
+    }
 }
 
 impl FilterRule {
@@ -4755,8 +4926,36 @@ impl CollectionFilter {
                         | FilterRule::Favorite { .. }
                         | FilterRule::Watchlist { .. }
                         | FilterRule::Played { .. }
+                        | FilterRule::ForYou { .. }
+                        | FilterRule::RecentSeed { .. }
                 )
             })
+    }
+
+    /// The first ranked rule (`ForYou` or `RecentSeed`) in the filter. A
+    /// collection with one lists its matches best first unless it or the
+    /// client chose another order.
+    pub fn for_you_rule(&self) -> Option<&FilterRule> {
+        self.groups
+            .iter()
+            .flat_map(|g| {
+                g.rules
+                    .iter()
+            })
+            .find(|r| {
+                matches!(r, FilterRule::ForYou { .. } | FilterRule::RecentSeed { .. })
+            })
+    }
+
+    /// The first `RecentSeed` rule with a `name` template.
+    pub fn recent_seed_name_rule(&self) -> Option<&FilterRule> {
+        self.groups
+            .iter()
+            .flat_map(|g| {
+                g.rules
+                    .iter()
+            })
+            .find(|r| matches!(r, FilterRule::RecentSeed { name: Some(_), .. }))
     }
 
     /// Whether every item this filter returns is upcoming, which makes the
@@ -5118,6 +5317,7 @@ pub struct BaseItemDto {
     #[serde(default)]
     pub genre_items: Vec<NameIdPair>,
     pub parent_logo_item_id: Option<Uuid>,
+    pub parent_logo_image_tag: Option<String>,
     pub parent_backdrop_item_id: Option<Uuid>,
     pub parent_backdrop_image_tags: Option<Vec<String>>,
     pub local_trailer_count: Option<i64>,
@@ -5274,10 +5474,98 @@ pub struct PlayerStateInfo {
     pub playback_order: String,
 }
 
+/// Jellyfin's `GeneralCommandType`. Parsed case-insensitively and always
+/// serialized in Jellyfin's spelling.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, strum_macros::EnumString, strum_macros::Display,
+)]
+#[strum(ascii_case_insensitive)]
+pub enum GeneralCommandType {
+    MoveUp,
+    MoveDown,
+    MoveLeft,
+    MoveRight,
+    PageUp,
+    PageDown,
+    PreviousLetter,
+    NextLetter,
+    ToggleOsd,
+    ToggleContextMenu,
+    Select,
+    Back,
+    TakeScreenshot,
+    SendKey,
+    SendString,
+    GoHome,
+    GoToSettings,
+    VolumeUp,
+    VolumeDown,
+    Mute,
+    Unmute,
+    ToggleMute,
+    SetVolume,
+    SetAudioStreamIndex,
+    SetSubtitleStreamIndex,
+    ToggleFullscreen,
+    DisplayContent,
+    GoToSearch,
+    DisplayMessage,
+    SetRepeatMode,
+    ChannelUp,
+    ChannelDown,
+    Guide,
+    ToggleStats,
+    PlayMediaSource,
+    PlayTrailers,
+    SetShuffleQueue,
+    PlayState,
+    PlayNext,
+    ToggleOsdMenu,
+    Play,
+    SetMaxStreamingBitrate,
+    SetPlaybackOrder,
+}
+
+impl Serialize for GeneralCommandType {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for GeneralCommandType {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        value
+            .parse()
+            .map_err(|_| serde::de::Error::unknown_variant(&value, &[]))
+    }
+}
+
+/// Reads a list of command names, skipping any that are not a
+/// `GeneralCommandType`.
+fn deserialize_known_commands<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<GeneralCommandType>, D::Error> {
+    let values = Vec::<String>::deserialize(deserializer)?;
+    Ok(values
+        .iter()
+        .filter_map(|v| {
+            v.parse()
+                .ok()
+        })
+        .collect())
+}
+
 #[dto]
 pub struct ClientCapabilitiesDto {
     pub playable_media_types: Vec<String>,
-    pub supported_commands: Vec<String>,
+    #[serde(deserialize_with = "deserialize_known_commands")]
+    pub supported_commands: Vec<GeneralCommandType>,
     pub supports_media_control: bool,
     pub supports_persistent_identifier: bool,
     #[serde(default)]
@@ -5324,7 +5612,8 @@ pub struct SessionInfoDto {
     pub playlist_item_id: Option<String>,
     pub server_id: String,
     pub user_primary_image_tag: Option<String>,
-    pub supported_commands: Vec<String>,
+    #[serde(deserialize_with = "deserialize_known_commands")]
+    pub supported_commands: Vec<GeneralCommandType>,
 }
 
 #[dto]
@@ -6424,6 +6713,18 @@ impl Endpoint for PublicSystemInfo {
 
     fn path(&self) -> String {
         "/system/info/public".into()
+    }
+}
+
+/// `GET /system/info`. `ProgramDataPath` is filled for admins only.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct GetSystemInfo;
+
+impl Endpoint for GetSystemInfo {
+    type Output = SystemInfo;
+
+    fn path(&self) -> String {
+        "/system/info".into()
     }
 }
 
@@ -7990,6 +8291,295 @@ impl Endpoint for SetUserAddons {
     }
 }
 
+/// What a tracking service can be sent, and what a connection is sent.
+#[derive(
+    strum_macros::EnumString,
+    strum_macros::Display,
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum MediaTrackerEventKind {
+    PlaybackStart,
+    PlaybackProgress,
+    PlaybackStop,
+    MarkPlayed,
+    MarkUnplayed,
+    MarkFavorite,
+    UnmarkFavorite,
+    Rating,
+}
+
+/// The state of a user's connection to a tracker.
+#[derive(
+    strum_macros::EnumString,
+    strum_macros::Display,
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Default,
+    Serialize,
+    Deserialize,
+)]
+#[cfg_attr(
+    feature = "sqlx",
+    derive(sqlx::Type),
+    sqlx(type_name = "TEXT", rename_all = "snake_case")
+)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum MediaTrackerStatus {
+    #[default]
+    Disconnected,
+    Connected,
+    /// Last sync failed for a reason the user cannot fix.
+    Error,
+    /// Credentials rejected. The UI offers a reconnect.
+    AuthExpired,
+}
+
+/// Whether a tracker's last failure was a blip (retryable) or needs
+/// attention (permanent).
+#[derive(
+    strum_macros::EnumString,
+    strum_macros::Display,
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+)]
+#[cfg_attr(
+    feature = "sqlx",
+    derive(sqlx::Type),
+    sqlx(type_name = "TEXT", rename_all = "snake_case")
+)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum MediaTrackerErrorKind {
+    Retryable,
+    Permanent,
+}
+
+/// How a tracker signs in, which decides the connect UI.
+#[derive(
+    strum_macros::EnumString,
+    strum_macros::Display,
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+)]
+pub enum TrackerAuthFlow {
+    /// The user pastes a value, described by `connect_fields`.
+    #[serde(rename = "token")]
+    #[strum(serialize = "token")]
+    Token,
+    /// The user enters a code on the provider's site; the server polls.
+    #[serde(rename = "oauth_device_code")]
+    #[strum(serialize = "oauth_device_code")]
+    OAuthDeviceCode,
+    /// Redirect plus callback. Needs a publicly reachable server.
+    #[serde(rename = "oauth_redirect")]
+    #[strum(serialize = "oauth_redirect")]
+    OAuthRedirect,
+}
+
+/// A user's connection to one enabled tracker addon (#207), as listed by
+/// `GET /remux/users/{id}/trackers`. Addons the user has not connected are
+/// listed too, as `Disconnected`, so a client knows what it can offer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackerConnection {
+    pub addon_id: Uuid,
+    pub name: String,
+    /// Which connect UI to show.
+    pub auth_flow: TrackerAuthFlow,
+    /// For `token`: the form to fill in, sent back keyed by field id.
+    #[serde(default)]
+    pub connect_fields: Vec<AddonOption>,
+    pub status: MediaTrackerStatus,
+    pub last_success_at: Option<NaiveDateTime>,
+    pub last_error_at: Option<NaiveDateTime>,
+    pub last_error: Option<String>,
+    pub last_error_kind: Option<MediaTrackerErrorKind>,
+    /// What the tracker can be sent.
+    #[serde(default)]
+    pub supported_events: Vec<MediaTrackerEventKind>,
+    /// What this connection is sent. Empty turns pushing off. Before a
+    /// connection exists, what a new one would be sent.
+    #[serde(default)]
+    pub event_filters: Vec<MediaTrackerEventKind>,
+    /// Whether an item no longer watched on the tracker is un-played here,
+    /// when an earlier import found it watched there. Off by default.
+    #[serde(default)]
+    pub mirror_unwatched: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackerDeviceCode {
+    pub verification_url: String,
+    pub user_code: String,
+    /// Send back to the poll endpoint.
+    pub poll_token: String,
+    /// Seconds. Poll no faster than this.
+    pub interval: u64,
+    /// Seconds until the code expires.
+    pub expires_in: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrackerDevicePollStatus {
+    /// Not approved yet. Poll again after `interval`.
+    Pending,
+    /// Declined or expired. Start over.
+    Denied,
+    Connected,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackerDevicePoll {
+    pub status: TrackerDevicePollStatus,
+    /// Set once `connected`.
+    pub connection: Option<TrackerConnection>,
+}
+
+#[derive(Debug, Clone)]
+pub struct GetUserTrackers {
+    pub user_id: Uuid,
+}
+
+impl Endpoint for GetUserTrackers {
+    type Output = Vec<TrackerConnection>;
+    fn path(&self) -> String {
+        format!("/remux/users/{}/trackers", self.user_id)
+    }
+}
+
+/// Connects a tracker that signs in with a pasted token. `fields` holds its
+/// `connectFields`, keyed by id.
+#[derive(Debug, Clone)]
+pub struct ConnectTrackerWithToken {
+    pub user_id: Uuid,
+    pub addon_id: Uuid,
+    pub fields: serde_json::Value,
+}
+
+impl Endpoint for ConnectTrackerWithToken {
+    type Output = TrackerConnection;
+    fn path(&self) -> String {
+        format!(
+            "/remux/users/{}/trackers/{}/token",
+            self.user_id, self.addon_id
+        )
+    }
+    fn method(&self) -> Method {
+        Method::POST
+    }
+    fn body(&self) -> Body {
+        Body::Json(
+            self.fields
+                .clone(),
+        )
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct BeginTrackerDeviceCode {
+    pub user_id: Uuid,
+    pub addon_id: Uuid,
+}
+
+impl Endpoint for BeginTrackerDeviceCode {
+    type Output = TrackerDeviceCode;
+    fn path(&self) -> String {
+        format!(
+            "/remux/users/{}/trackers/{}/device",
+            self.user_id, self.addon_id
+        )
+    }
+    fn method(&self) -> Method {
+        Method::POST
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PollTrackerDeviceCode {
+    pub user_id: Uuid,
+    pub addon_id: Uuid,
+    pub poll_token: String,
+}
+
+impl Endpoint for PollTrackerDeviceCode {
+    type Output = TrackerDevicePoll;
+    fn path(&self) -> String {
+        format!(
+            "/remux/users/{}/trackers/{}/device/poll",
+            self.user_id, self.addon_id
+        )
+    }
+    fn method(&self) -> Method {
+        Method::POST
+    }
+    fn body(&self) -> Body {
+        Body::Json(serde_json::json!({ "pollToken": self.poll_token }))
+    }
+}
+
+/// Chooses which events a connection is sent.
+#[derive(Debug, Clone)]
+pub struct SetTrackerEvents {
+    pub user_id: Uuid,
+    pub addon_id: Uuid,
+    pub event_filters: Vec<MediaTrackerEventKind>,
+}
+
+impl Endpoint for SetTrackerEvents {
+    type Output = TrackerConnection;
+    fn path(&self) -> String {
+        format!("/remux/users/{}/trackers/{}", self.user_id, self.addon_id)
+    }
+    fn method(&self) -> Method {
+        Method::PUT
+    }
+    fn body(&self) -> Body {
+        Body::Json(serde_json::json!({ "eventFilters": self.event_filters }))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DisconnectTracker {
+    pub user_id: Uuid,
+    pub addon_id: Uuid,
+}
+
+impl Endpoint for DisconnectTracker {
+    type Output = ();
+    fn path(&self) -> String {
+        format!("/remux/users/{}/trackers/{}", self.user_id, self.addon_id)
+    }
+    fn method(&self) -> Method {
+        Method::DELETE
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StreamResolution {
@@ -8156,6 +8746,79 @@ pub fn common_audio_languages() -> &'static [(&'static str, &'static str)] {
     ]
 }
 
+/// ISO 639-2/B code for a language named in English, as add-ons and the
+/// release-name parser report the audio languages of a release (e.g.
+/// AIOStreams' `parsedFile.languages`: "English", "Spanish", "Latino",
+/// "Portuguese (Brazil)"). Regional variants map to their base language
+/// ("Latino" is Latin American Spanish). Labels that say the release has more
+/// audio than listed ("Multi", "Dual Audio", hunch's `mul` / `und`) map to
+/// `mul` / `und`, so callers can tell the list is incomplete. Other labels
+/// ("Dubbed", "Original", "Unknown") and unknown names return `None`.
+pub fn language_code_from_name(name: &str) -> Option<&'static str> {
+    let name = name.trim();
+    const INCOMPLETE: &[(&str, &str)] = &[
+        ("mul", "mul"),
+        ("Multi", "mul"),
+        ("Multi Audio", "mul"),
+        ("Multi-Audio", "mul"),
+        ("Dual Audio", "mul"),
+        ("Dual-Audio", "mul"),
+        ("Dual Language", "mul"),
+        ("und", "und"),
+    ];
+    if let Some((_, code)) = INCOMPLETE
+        .iter()
+        .find(|(label, _)| label.eq_ignore_ascii_case(name))
+    {
+        return Some(code);
+    }
+    if let Some((code, _)) = common_audio_languages()
+        .iter()
+        .find(|(_, label)| label.eq_ignore_ascii_case(name))
+    {
+        return Some(code);
+    }
+    const OTHER: &[(&str, &str)] = &[
+        ("Latino", "spa"),
+        ("Portuguese (Brazil)", "por"),
+        ("Bengali", "ben"),
+        ("Bulgarian", "bul"),
+        ("Catalan", "cat"),
+        ("Croatian", "hrv"),
+        ("Czech", "cze"),
+        ("Danish", "dan"),
+        ("Dutch", "dut"),
+        ("Estonian", "est"),
+        ("Finnish", "fin"),
+        ("Flemish", "dut"),
+        ("nl-be", "dut"),
+        ("Greek", "gre"),
+        ("Gujarati", "guj"),
+        ("Hungarian", "hun"),
+        ("Indonesian", "ind"),
+        ("Kannada", "kan"),
+        ("Latvian", "lav"),
+        ("Lithuanian", "lit"),
+        ("Malay", "may"),
+        ("Malayalam", "mal"),
+        ("Marathi", "mar"),
+        ("Norwegian", "nor"),
+        ("Persian", "per"),
+        ("Punjabi", "pan"),
+        ("Serbian", "srp"),
+        ("Slovak", "slo"),
+        ("Slovenian", "slv"),
+        ("Swedish", "swe"),
+        ("Tamil", "tam"),
+        ("Telugu", "tel"),
+        ("Thai", "tha"),
+    ];
+    OTHER
+        .iter()
+        .find(|(label, _)| label.eq_ignore_ascii_case(name))
+        .map(|(_, code)| *code)
+}
+
 pub fn normalize_lang_code(code: &str) -> String {
     match code
         .to_ascii_lowercase()
@@ -8234,7 +8897,11 @@ pub enum StreamRule {
     },
     /// Audio track language (ISO 639-2/B code, e.g. "rus", "eng"). Matches if any
     /// audio stream in `probe_data` has a listed language. A stream with no probe
-    /// data passes the rule so unprobed sources are not silently dropped.
+    /// data is judged on the audio languages its add-on reports for the release,
+    /// else on those parsed from the release name; when none says anything, it
+    /// passes the rule so unprobed sources are not silently dropped. A listed
+    /// "Multi" / "Dual Audio" marker means the list is incomplete: a listed
+    /// language still matches, but a miss passes through. Probe data wins.
     AudioLanguage {
         op: SetOp,
         values: Vec<String>,
@@ -8585,19 +9252,24 @@ impl Endpoint for GetItemsFilters {
 }
 
 /// Query of `GET /Items/Latest` (Jellyfin `UserLibraryController.GetLatestMedia`).
+#[query]
 #[derive(Debug, Clone, Default, Serialize)]
-#[serde(rename_all = "PascalCase")]
+#[serde(rename_all(serialize = "PascalCase"))]
 pub struct ItemsLatestQuery {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user_id: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<Uuid>,
     #[serde(
+        default,
+        deserialize_with = "deserialize_separated_str",
         serialize_with = "serialize_comma_opt",
         skip_serializing_if = "Option::is_none"
     )]
     pub fields: Option<Vec<ItemFields>>,
     #[serde(
+        default,
+        deserialize_with = "deserialize_separated_str",
         serialize_with = "serialize_comma_opt",
         skip_serializing_if = "Option::is_none"
     )]
@@ -8609,6 +9281,8 @@ pub struct ItemsLatestQuery {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image_type_limit: Option<i64>,
     #[serde(
+        default,
+        deserialize_with = "deserialize_separated_str",
         serialize_with = "serialize_comma_opt",
         skip_serializing_if = "Option::is_none"
     )]
@@ -8619,6 +9293,33 @@ pub struct ItemsLatestQuery {
     pub limit: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub group_items: Option<bool>,
+}
+
+impl From<ItemsLatestQuery> for GetItemsQuery {
+    fn from(q: ItemsLatestQuery) -> Self {
+        let filters = q
+            .is_played
+            .map(|played| {
+                vec![if played {
+                    ItemFilter::IsPlayed
+                } else {
+                    ItemFilter::IsUnplayed
+                }]
+            });
+        Self {
+            user_id: q.user_id,
+            parent_id: q.parent_id,
+            fields: q.fields,
+            include_item_types: q.include_item_types,
+            enable_images: q.enable_images,
+            image_type_limit: q.image_type_limit,
+            enable_image_types: q.enable_image_types,
+            enable_user_data: q.enable_user_data,
+            limit: q.limit,
+            filters,
+            ..Default::default()
+        }
+    }
 }
 
 /// Recently added items. Unlike the other list endpoints the response is a bare array.
@@ -8713,8 +9414,9 @@ impl Endpoint for GetGenres {
 }
 
 /// Query of `GET /Shows/NextUp` (Jellyfin `TvShowsController.GetNextUp`).
+#[query]
 #[derive(Debug, Clone, Default, Serialize)]
-#[serde(rename_all = "PascalCase")]
+#[serde(rename_all(serialize = "PascalCase"))]
 pub struct NextUpQuery {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user_id: Option<Uuid>,
@@ -8723,6 +9425,8 @@ pub struct NextUpQuery {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
     #[serde(
+        default,
+        deserialize_with = "deserialize_separated_str",
         serialize_with = "serialize_comma_opt",
         skip_serializing_if = "Option::is_none"
     )]
@@ -8732,16 +9436,21 @@ pub struct NextUpQuery {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub disable_first_episode: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub enable_images: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image_type_limit: Option<i64>,
     #[serde(
+        default,
+        deserialize_with = "deserialize_separated_str",
         serialize_with = "serialize_comma_opt",
         skip_serializing_if = "Option::is_none"
     )]
     pub enable_image_types: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enable_user_data: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_next_up_date_cutoff")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_up_date_cutoff: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -8750,6 +9459,283 @@ pub struct NextUpQuery {
     pub enable_resumable: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enable_rewatching: Option<bool>,
+}
+
+impl From<NextUpQuery> for GetItemsQuery {
+    fn from(q: NextUpQuery) -> Self {
+        Self {
+            user_id: q.user_id,
+            start_index: q.start_index,
+            limit: q.limit,
+            fields: q.fields,
+            series_id: q.series_id,
+            parent_id: q.parent_id,
+            disable_first_episode: q.disable_first_episode,
+            enable_images: q.enable_images,
+            image_type_limit: q.image_type_limit,
+            enable_image_types: q.enable_image_types,
+            enable_user_data: q.enable_user_data,
+            next_up_date_cutoff: q.next_up_date_cutoff,
+            enable_total_record_count: q.enable_total_record_count,
+            enable_resumable: q.enable_resumable,
+            enable_rewatching: q.enable_rewatching,
+            ..Default::default()
+        }
+    }
+}
+
+/// Query of `GET /Users/{userId}/Items/Resume` and `/UserItems/Resume`.
+#[query]
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all(serialize = "PascalCase"))]
+pub struct ResumeItemsQuery {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_index: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub search_term: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub series_id: Option<Uuid>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_separated_str",
+        serialize_with = "serialize_comma_opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub fields: Option<Vec<ItemFields>>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_separated_str",
+        serialize_with = "serialize_comma_opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub media_types: Option<Vec<MediaType>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enable_user_data: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_type_limit: Option<i64>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_separated_str",
+        serialize_with = "serialize_comma_opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub enable_image_types: Option<Vec<String>>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_separated_str",
+        serialize_with = "serialize_comma_opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub exclude_item_types: Option<Vec<MediaType>>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_separated_str",
+        serialize_with = "serialize_comma_opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub include_item_types: Option<Vec<MediaType>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enable_total_record_count: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enable_images: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recursive: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_favorite: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exclude_active_sessions: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_separated_str",
+        serialize_with = "serialize_comma_opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub ids: Option<Vec<Uuid>>,
+}
+
+impl From<ResumeItemsQuery> for GetItemsQuery {
+    fn from(q: ResumeItemsQuery) -> Self {
+        Self {
+            user_id: q.user_id,
+            start_index: q.start_index,
+            limit: q.limit,
+            search_term: q.search_term,
+            parent_id: q.parent_id,
+            series_id: q.series_id,
+            fields: q.fields,
+            media_types: q.media_types,
+            enable_user_data: q.enable_user_data,
+            image_type_limit: q.image_type_limit,
+            enable_image_types: q.enable_image_types,
+            exclude_item_types: q.exclude_item_types,
+            include_item_types: q.include_item_types,
+            enable_total_record_count: q.enable_total_record_count,
+            enable_images: q.enable_images,
+            recursive: q
+                .recursive
+                .unwrap_or(false),
+            is_favorite: q.is_favorite,
+            ids: q.ids,
+            ..Default::default()
+        }
+    }
+}
+
+/// Query of `GET /Shows/{id}/Seasons`.
+#[query]
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all(serialize = "PascalCase"))]
+pub struct SeasonsQuery {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<Uuid>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_separated_str",
+        serialize_with = "serialize_comma_opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub fields: Option<Vec<ItemFields>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub adjacent_to: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enable_images: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_type_limit: Option<i64>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_separated_str",
+        serialize_with = "serialize_comma_opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub enable_image_types: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enable_user_data: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_index: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_separated_str",
+        serialize_with = "serialize_comma_opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub sort_by: Option<Vec<ItemSortBy>>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_separated_str",
+        serialize_with = "serialize_comma_opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub sort_order: Option<Vec<SortOrder>>,
+}
+
+impl From<SeasonsQuery> for GetItemsQuery {
+    fn from(q: SeasonsQuery) -> Self {
+        Self {
+            user_id: q.user_id,
+            fields: q.fields,
+            adjacent_to: q.adjacent_to,
+            enable_images: q.enable_images,
+            image_type_limit: q.image_type_limit,
+            enable_image_types: q.enable_image_types,
+            enable_user_data: q.enable_user_data,
+            start_index: q.start_index,
+            limit: q.limit,
+            sort_by: q.sort_by,
+            sort_order: q.sort_order,
+            ..Default::default()
+        }
+    }
+}
+
+/// Query of `GET /Shows/{id}/Episodes`.
+#[query]
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all(serialize = "PascalCase"))]
+pub struct EpisodesQuery {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<Uuid>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_separated_str",
+        serialize_with = "serialize_comma_opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub fields: Option<Vec<ItemFields>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub season: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub season_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_index_number: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub adjacent_to: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_item_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_index: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enable_images: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_type_limit: Option<i64>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_separated_str",
+        serialize_with = "serialize_comma_opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub enable_image_types: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enable_user_data: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_separated_str",
+        serialize_with = "serialize_comma_opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub sort_by: Option<Vec<ItemSortBy>>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_separated_str",
+        serialize_with = "serialize_comma_opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub sort_order: Option<Vec<SortOrder>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enable_total_record_count: Option<bool>,
+}
+
+impl From<EpisodesQuery> for GetItemsQuery {
+    fn from(q: EpisodesQuery) -> Self {
+        Self {
+            user_id: q.user_id,
+            fields: q.fields,
+            season: q.season,
+            season_id: q.season_id,
+            parent_index_number: q.parent_index_number,
+            adjacent_to: q.adjacent_to,
+            start_item_id: q.start_item_id,
+            start_index: q.start_index,
+            limit: q.limit,
+            enable_images: q.enable_images,
+            image_type_limit: q.image_type_limit,
+            enable_image_types: q.enable_image_types,
+            enable_user_data: q.enable_user_data,
+            sort_by: q.sort_by,
+            sort_order: q.sort_order,
+            enable_total_record_count: q.enable_total_record_count,
+            ..Default::default()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -9137,6 +10123,39 @@ impl Endpoint for RegenerateCollectionImage {
 mod tests {
     use super::*;
 
+    /// Kodi JellyCon sends `"Playstate"`; Jellyfin's spelling is `PlayState`.
+    #[test]
+    fn supported_commands_are_canonicalised_and_unknown_ones_dropped() {
+        let caps: ClientCapabilitiesDto = serde_json::from_str(
+            r#"{"SupportedCommands":["MoveUp","Playstate","playnext","NotACommand"]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            caps.supported_commands,
+            vec![
+                GeneralCommandType::MoveUp,
+                GeneralCommandType::PlayState,
+                GeneralCommandType::PlayNext,
+            ]
+        );
+
+        let out = serde_json::to_value(&caps).unwrap();
+        assert_eq!(
+            out["SupportedCommands"],
+            serde_json::json!(["MoveUp", "PlayState", "PlayNext"])
+        );
+    }
+
+    #[test]
+    fn supported_commands_default_to_empty_when_missing() {
+        let caps: ClientCapabilitiesDto =
+            serde_json::from_str(r#"{"PlayableMediaTypes":["Video"]}"#).unwrap();
+        assert!(
+            caps.supported_commands
+                .is_empty()
+        );
+    }
+
     /// Jellyfin for Android sends `"MediaSourceId": ""` on every Play (#893).
     #[test]
     fn playback_info_reads_an_empty_media_source_id_as_unset() {
@@ -9319,6 +10338,13 @@ mod tests {
                 "SearchTerm",
                 "IsWatchlist",
             ),
+            (
+                "includeitemtypes",
+                "parentid",
+                "startindex",
+                "searchterm",
+                "iswatchlist",
+            ),
         ] {
             let qs = format!(
                 "{types}=Movie,Series&{parent}={id}&{start}=5&{term}=matrix&{watch}=true"
@@ -9351,6 +10377,79 @@ mod tests {
 
         // Internal constructions are not limited.
         assert_eq!(GetItemsQuery::default().limit, None);
+    }
+
+    #[test]
+    fn endpoint_queries_convert_into_get_items_query() {
+        let uid = Uuid::new_v4();
+        let pid = Uuid::new_v4();
+        let sid = Uuid::new_v4();
+
+        let latest_played = GetItemsQuery::from(ItemsLatestQuery {
+            user_id: Some(uid),
+            parent_id: Some(pid),
+            is_played: Some(true),
+            limit: None,
+            ..Default::default()
+        });
+        assert_eq!(latest_played.user_id, Some(uid));
+        assert_eq!(latest_played.parent_id, Some(pid));
+        assert_eq!(latest_played.filters, Some(vec![ItemFilter::IsPlayed]));
+        assert_eq!(latest_played.limit, None);
+
+        let latest_unplayed = GetItemsQuery::from(ItemsLatestQuery {
+            is_played: Some(false),
+            limit: Some(12),
+            ..Default::default()
+        });
+        assert_eq!(latest_unplayed.filters, Some(vec![ItemFilter::IsUnplayed]));
+        assert_eq!(latest_unplayed.limit, Some(12));
+
+        let next_up = GetItemsQuery::from(NextUpQuery {
+            series_id: Some(sid),
+            disable_first_episode: Some(true),
+            enable_resumable: Some(false),
+            enable_rewatching: Some(true),
+            ..Default::default()
+        });
+        assert_eq!(next_up.series_id, Some(sid));
+        assert_eq!(next_up.disable_first_episode, Some(true));
+        assert_eq!(next_up.enable_resumable, Some(false));
+        assert_eq!(next_up.enable_rewatching, Some(true));
+        assert_eq!(next_up.limit, None);
+
+        let resume = GetItemsQuery::from(ResumeItemsQuery {
+            is_favorite: Some(true),
+            recursive: None,
+            limit: None,
+            ..Default::default()
+        });
+        assert_eq!(resume.is_favorite, Some(true));
+        assert!(!resume.recursive);
+        assert_eq!(resume.limit, None);
+
+        let seasons = GetItemsQuery::from(SeasonsQuery {
+            adjacent_to: Some("season-1".into()),
+            limit: Some(5),
+            ..Default::default()
+        });
+        assert_eq!(
+            seasons
+                .adjacent_to
+                .as_deref(),
+            Some("season-1")
+        );
+        assert_eq!(seasons.limit, Some(5));
+
+        let episodes = GetItemsQuery::from(EpisodesQuery {
+            season_id: Some(pid),
+            season: Some(2),
+            limit: Some(250),
+            ..Default::default()
+        });
+        assert_eq!(episodes.season_id, Some(pid));
+        assert_eq!(episodes.season, Some(2));
+        assert_eq!(episodes.limit, Some(250));
     }
 
     #[test]
@@ -9696,6 +10795,27 @@ mod tests {
         assert_eq!(language_label("fra"), "French");
         assert_eq!(language_label("deu"), "German");
         assert_eq!(language_label("xxx"), "xxx");
+    }
+
+    #[test]
+    fn language_code_from_name_maps_addon_language_names() {
+        assert_eq!(language_code_from_name("English"), Some("eng"));
+        assert_eq!(language_code_from_name("spanish"), Some("spa"));
+        assert_eq!(language_code_from_name("Latino"), Some("spa"));
+        assert_eq!(language_code_from_name("Portuguese (Brazil)"), Some("por"));
+        assert_eq!(language_code_from_name("French"), Some("fre"));
+        assert_eq!(language_code_from_name("Dutch"), Some("dut"));
+        // Names hunch gives for release-name tags.
+        assert_eq!(language_code_from_name("Catalan"), Some("cat"));
+        assert_eq!(language_code_from_name("nl-be"), Some("dut"));
+        // Markers of more audio than listed.
+        for label in ["Multi", "MULTi", "Dual Audio", "mul"] {
+            assert_eq!(language_code_from_name(label), Some("mul"), "{label}");
+        }
+        assert_eq!(language_code_from_name("und"), Some("und"));
+        for label in ["Dubbed", "Original", "Unknown", ""] {
+            assert_eq!(language_code_from_name(label), None, "{label}");
+        }
     }
 
     #[test]
@@ -10853,8 +11973,161 @@ mod tests {
         assert!(with(FilterRule::Watchlist { value: true }).is_per_user());
         assert!(with(FilterRule::Favorite { value: true }).is_per_user());
         assert!(with(FilterRule::Played { value: false }).is_per_user());
+        assert!(
+            with(FilterRule::ForYou {
+                dimension: ForYouDimension::Genre,
+                seeds: None,
+                window_days: None,
+                top_attributes: None,
+                max_share: None,
+                min_overlap: None,
+                limit: None,
+                fill_with_genres: None,
+            })
+            .is_per_user()
+        );
         assert!(!with(FilterRule::HasTrailer { value: true }).is_per_user());
         assert!(!CollectionFilter::default().is_per_user());
+    }
+
+    #[test]
+    fn for_you_rule_needs_only_its_field() {
+        let rule: FilterRule = serde_json::from_str(r#"{"field":"for_you"}"#).unwrap();
+        assert_eq!(
+            rule,
+            FilterRule::ForYou {
+                dimension: ForYouDimension::Genre,
+                seeds: None,
+                window_days: None,
+                top_attributes: None,
+                max_share: None,
+                min_overlap: None,
+                limit: None,
+                fill_with_genres: None,
+            }
+        );
+        let rule: FilterRule = serde_json::from_str(
+            r#"{"field":"for_you","dimension":"director","seeds":5}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(&rule).unwrap(),
+            serde_json::json!({"field": "for_you", "dimension": "director", "seeds": 5})
+        );
+        let filter = CollectionFilter {
+            groups: vec![FilterGroup {
+                rules: vec![rule.clone()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(filter.for_you_rule(), Some(&rule));
+        assert_eq!(CollectionFilter::default().for_you_rule(), None);
+    }
+
+    #[test]
+    fn for_you_mixed_dimension_round_trips() {
+        let mixed: FilterRule =
+            serde_json::from_str(r#"{"field":"for_you","dimension":"mixed"}"#).unwrap();
+        assert!(matches!(
+            mixed,
+            FilterRule::ForYou {
+                dimension: ForYouDimension::Mixed,
+                min_overlap: None,
+                ..
+            }
+        ));
+        assert_eq!(
+            serde_json::to_value(&mixed).unwrap(),
+            serde_json::json!({"field": "for_you", "dimension": "mixed"})
+        );
+    }
+
+    #[test]
+    fn recent_seed_rule_round_trips_of_title() {
+        let json = serde_json::json!({
+            "field": "recent_seed",
+            "seed": "director",
+            "of_title": 3,
+            "name": "More from {seed}"
+        });
+        let rule: FilterRule = serde_json::from_value(json.clone()).unwrap();
+        assert!(matches!(
+            rule,
+            FilterRule::RecentSeed {
+                seed: RecentSeedKind::Director,
+                index: None,
+                of_title: Some(3),
+                ..
+            }
+        ));
+        assert_eq!(serde_json::to_value(&rule).unwrap(), json);
+    }
+
+    #[test]
+    fn recent_seed_rule_round_trips_and_is_per_user() {
+        let rule: FilterRule = serde_json::from_str(
+            r#"{"field":"recent_seed","seed":"actor","index":2,"name":"More with {seed}"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            rule,
+            FilterRule::RecentSeed {
+                seed: RecentSeedKind::Actor,
+                index: Some(2),
+                of_title: None,
+                name: Some("More with {seed}".into()),
+                window_days: None,
+                min_overlap: None,
+                limit: None,
+                fill_with_partial_matches: None,
+            }
+        );
+        assert_eq!(
+            serde_json::to_value(&rule).unwrap(),
+            serde_json::json!({"field": "recent_seed", "seed": "actor", "index": 2, "name": "More with {seed}"})
+        );
+        let fill: FilterRule = serde_json::from_str(
+            r#"{"field":"recent_seed","fill_with_partial_matches":true}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            fill,
+            FilterRule::RecentSeed {
+                fill_with_partial_matches: Some(true),
+                ..
+            }
+        ));
+        assert_eq!(
+            serde_json::to_value(&fill).unwrap(),
+            serde_json::json!({"field": "recent_seed", "seed": "title", "fill_with_partial_matches": true})
+        );
+        let bare: FilterRule =
+            serde_json::from_str(r#"{"field":"recent_seed"}"#).unwrap();
+        assert!(matches!(
+            bare,
+            FilterRule::RecentSeed {
+                seed: RecentSeedKind::Title,
+                name: None,
+                ..
+            }
+        ));
+        let filter = |rule: FilterRule| CollectionFilter {
+            groups: vec![FilterGroup {
+                rules: vec![rule],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(filter(rule.clone()).is_per_user());
+        assert_eq!(filter(rule.clone()).for_you_rule(), Some(&rule));
+        assert_eq!(filter(rule.clone()).recent_seed_name_rule(), Some(&rule));
+        assert_eq!(filter(bare).recent_seed_name_rule(), None);
+        assert_eq!(RecentSeedKind::Title.dimension(), None);
+        assert_eq!(
+            RecentSeedKind::Director.dimension(),
+            Some(ForYouDimension::Director)
+        );
     }
 
     #[test]
@@ -11063,5 +12336,18 @@ mod tests {
             url.query(),
             Some(format!("Static=true&MediaSourceId={}&ApiKey=secret", id(8)).as_str())
         );
+    }
+
+    #[test]
+    fn media_stream_is_avc_serializes_with_jellyfin_casing() {
+        let stream = MediaStream {
+            is_avc: Some(true),
+            ..Default::default()
+        };
+        let value = serde_json::to_value(&stream).unwrap();
+        assert_eq!(value.get("IsAVC"), Some(&serde_json::json!(true)));
+        let parsed: MediaStream =
+            serde_json::from_value(serde_json::json!({ "IsAVC": true })).unwrap();
+        assert_eq!(parsed.is_avc, Some(true));
     }
 }

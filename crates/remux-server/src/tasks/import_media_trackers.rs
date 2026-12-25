@@ -44,6 +44,10 @@ impl Task for ImportMediaTrackersTask {
             return Ok(LibraryChange::Unchanged);
         }
         let trackers = db::UserMediaTracker::list_connected(&ctx.db).await?;
+        let skipped = db::UserMediaTracker::count_not_connected(&ctx.db).await?;
+        if let Some(note) = skipped_note(trackers.len(), &skipped) {
+            warn!("{note}");
+        }
         let total = trackers.len();
         let mut failed = 0_usize;
         for (idx, tracker) in trackers
@@ -78,6 +82,32 @@ impl Task for ImportMediaTrackersTask {
         info!(total, failed, "tracker history import finished");
         progress.set(100.0);
         Ok(LibraryChange::Changed)
+    }
+}
+
+/// Why an import imports less than an admin may expect. `None` when every
+/// connection is being imported.
+fn skipped_note(
+    connected: usize,
+    skipped: &[(db::MediaTrackerStatus, i64)],
+) -> Option<String> {
+    let skipped: Vec<String> = skipped
+        .iter()
+        .filter(|(_, n)| *n > 0)
+        .map(|(status, n)| format!("{n} {status}"))
+        .collect();
+    match (connected, skipped.is_empty()) {
+        (_, false) => Some(format!(
+            "tracker connections skipped until they are reconnected: {}",
+            skipped.join(", ")
+        )),
+        (0, true) => Some(
+            "no user has connected a tracker account yet: enabling the add-on is \
+             not enough, each user's own account has to be connected (Tracking, \
+             on the user's page in the dashboard)"
+                .to_string(),
+        ),
+        _ => None,
     }
 }
 
@@ -130,7 +160,8 @@ mod tests {
     ) {
         let addon = TraktAddon::new(
             "cid".into(),
-            "secret".into(),
+            Some("secret".into()),
+            &server.base_url(),
             &server.base_url(),
             remux_sdks::SharedRateLimit::new(),
         )
@@ -196,6 +227,45 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(live_movies.hits(), 1);
+    }
+
+    #[test]
+    fn an_import_with_nothing_to_do_says_why() {
+        use db::MediaTrackerStatus::{AuthExpired, Error};
+        assert!(
+            skipped_note(0, &[])
+                .unwrap()
+                .contains("no user has connected")
+        );
+        assert_eq!(
+            skipped_note(1, &[(AuthExpired, 2), (Error, 1)]).as_deref(),
+            Some(
+                "tracker connections skipped until they are reconnected: \
+                 2 auth_expired, 1 error"
+            )
+        );
+        assert_eq!(skipped_note(3, &[]), None);
+    }
+
+    #[tokio::test]
+    async fn skipped_connections_are_counted_by_status() {
+        let (_s, guard) = new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let user = db::User::get_by_username(&ctx.db, "test")
+            .await
+            .unwrap()
+            .unwrap();
+        let server = MockServer::start();
+        connect(ctx, &server, &user, MediaTrackerStatus::Connected).await;
+        connect(ctx, &server, &user, MediaTrackerStatus::AuthExpired).await;
+
+        let skipped = UserMediaTracker::count_not_connected(&ctx.db)
+            .await
+            .unwrap();
+
+        assert_eq!(skipped, vec![(MediaTrackerStatus::AuthExpired, 1)]);
     }
 
     #[tokio::test]

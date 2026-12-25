@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 
 pub mod changes;
 pub use changes::*;
+pub mod lookup;
+pub use lookup::*;
 pub mod movie;
 pub use movie::*;
 pub mod series;
@@ -406,7 +408,9 @@ pub struct DiscoverQuery {
     pub watch_region: Option<String>,
     pub with_genres: Option<String>,
     pub with_keywords: Option<String>,
+    #[serde(rename = "with_runtime.gte")]
     pub with_runtime_gte: Option<u32>,
+    #[serde(rename = "with_runtime.lte")]
     pub with_runtime_lte: Option<u32>,
     pub with_original_language: Option<String>,
     pub without_genres: Option<String>,
@@ -416,9 +420,12 @@ pub struct DiscoverQuery {
     pub with_type: Option<String>,
     pub with_networks: Option<String>,
     pub with_companies: Option<String>,
+    pub with_people: Option<String>,
     pub with_origin_country: Option<String>,
     #[serde(rename = "vote_count.gte")]
     pub vote_count_gte: Option<u32>,
+    #[serde(rename = "vote_count.lte")]
+    pub vote_count_lte: Option<u32>,
     #[serde(rename = "vote_average.gte")]
     pub vote_average_gte: Option<f32>,
 
@@ -431,18 +438,26 @@ pub struct DiscoverQuery {
     pub include_adult: Option<bool>,
     pub include_video: Option<bool>,
     pub primary_release_year: Option<u32>,
+    #[serde(rename = "primary_release_date.gte")]
     pub primary_release_date_gte: Option<String>,
+    #[serde(rename = "primary_release_date.lte")]
     pub primary_release_date_lte: Option<String>,
+    #[serde(rename = "release_date.gte")]
     pub release_date_gte: Option<String>,
+    #[serde(rename = "release_date.lte")]
     pub release_date_lte: Option<String>,
     pub with_release_type: Option<String>,
     pub year: Option<u32>,
 
     // TV-specific parameters
     pub first_air_date_year: Option<u32>,
+    #[serde(rename = "first_air_date.gte")]
     pub first_air_date_gte: Option<String>,
+    #[serde(rename = "first_air_date.lte")]
     pub first_air_date_lte: Option<String>,
+    #[serde(rename = "air_date.gte")]
     pub air_date_gte: Option<String>,
+    #[serde(rename = "air_date.lte")]
     pub air_date_lte: Option<String>,
     pub screened_theatrically: Option<bool>,
 }
@@ -776,6 +791,37 @@ impl Endpoint for AllMovieWatchProvidersEndpoint {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// TMDB names its range filters with a dot (`first_air_date.gte`); the
+    /// unset filters are left out of the query.
+    #[test]
+    fn discover_query_uses_tmdb_range_parameter_names() {
+        let endpoint = DiscoverTvEndpoint {
+            query: DiscoverQuery {
+                first_air_date_gte: Some("2025-12-01".into()),
+                primary_release_date_lte: Some("2026-01-01".into()),
+                with_runtime_gte: Some(20),
+                with_people: Some("287".into()),
+                vote_count_gte: Some(50),
+                vote_count_lte: Some(800),
+                ..Default::default()
+            },
+        };
+        let mut query = endpoint.query();
+        query.sort();
+        assert_eq!(
+            query,
+            [
+                ("first_air_date.gte", "2025-12-01"),
+                ("primary_release_date.lte", "2026-01-01"),
+                ("vote_count.gte", "50"),
+                ("vote_count.lte", "800"),
+                ("with_people", "287"),
+                ("with_runtime.gte", "20"),
+            ]
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+        );
+    }
 
     #[test]
     fn youtube_trailers_put_the_language_and_official_ones_first() {

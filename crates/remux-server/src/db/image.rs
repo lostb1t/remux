@@ -144,6 +144,48 @@ impl MediaImage {
         Ok(())
     }
 
+    /// Rotate the UUID `id` on all remote (`http...`) image rows for the
+    /// given `media_ids` so explicit image/full refreshes bust client and
+    /// server caches even when an addon returns the exact same remote URL.
+    /// Local uploads (`path NOT LIKE 'http%'`) are never touched.
+    pub async fn rotate_remote_ids(
+        db: &SqlitePool,
+        media_ids: &[Uuid],
+    ) -> Result<u64, sqlx::Error> {
+        if media_ids.is_empty() {
+            return Ok(0);
+        }
+        let mut rotated = 0u64;
+        let mut tx = db
+            .begin()
+            .await?;
+        for chunk in media_ids.chunks(500) {
+            let mut qb = sqlx::QueryBuilder::new(
+                "SELECT id FROM media_images WHERE path LIKE 'http%' AND media_id IN (",
+            );
+            let mut sep = qb.separated(", ");
+            for id in chunk {
+                sep.push_bind(id);
+            }
+            qb.push(")");
+            let row_ids: Vec<Uuid> = qb
+                .build_query_scalar()
+                .fetch_all(&mut *tx)
+                .await?;
+            for row_id in row_ids {
+                let res = sqlx::query("UPDATE media_images SET id = ? WHERE id = ?")
+                    .bind(Uuid::new_v4())
+                    .bind(row_id)
+                    .execute(&mut *tx)
+                    .await?;
+                rotated += res.rows_affected();
+            }
+        }
+        tx.commit()
+            .await?;
+        Ok(rotated)
+    }
+
     /// When the default `kind` image (index 0) was stored, if there is one.
     pub async fn created_at(
         db: &SqlitePool,
@@ -717,5 +759,70 @@ mod tests {
                 .await
                 .unwrap();
         assert!(dropped.is_empty());
+    }
+
+    #[tokio::test]
+    async fn rotate_remote_ids_changes_remote_ids_only_and_keeps_local() {
+        let db = test_db().await;
+        let media_id = insert_stub_media(&db).await;
+
+        MediaImage::sync_from_media(
+            &db,
+            media_id,
+            &MediaImages {
+                primary: vec![MediaImage {
+                    id: Uuid::new_v4(),
+                    media_id: Uuid::nil(),
+                    image_type: ImageKind::Primary.to_string(),
+                    image_index: 0,
+                    path: "https://tmdb.org/poster.jpg".into(),
+                    width: None,
+                    height: None,
+                }],
+                backdrop: vec![MediaImage {
+                    id: Uuid::new_v4(),
+                    media_id: Uuid::nil(),
+                    image_type: ImageKind::Backdrop.to_string(),
+                    image_index: 0,
+                    path: "/data/img/local-backdrop.jpg".into(),
+                    width: None,
+                    height: None,
+                }],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let before = MediaImage::get_for_media(&db, &media_id)
+            .await
+            .unwrap();
+        let remote_id_before = before
+            .get(ImageKind::Primary)
+            .unwrap()
+            .id;
+        let local_id_before = before
+            .get(ImageKind::Backdrop)
+            .unwrap()
+            .id;
+
+        let rotated = MediaImage::rotate_remote_ids(&db, &[media_id])
+            .await
+            .unwrap();
+        assert_eq!(rotated, 1);
+
+        let after = MediaImage::get_for_media(&db, &media_id)
+            .await
+            .unwrap();
+        let remote_after = after
+            .get(ImageKind::Primary)
+            .unwrap();
+        let local_after = after
+            .get(ImageKind::Backdrop)
+            .unwrap();
+        assert_eq!(remote_after.path, "https://tmdb.org/poster.jpg");
+        assert_ne!(remote_after.id, remote_id_before);
+        assert_eq!(local_after.id, local_id_before);
+        assert_eq!(local_after.path, "/data/img/local-backdrop.jpg");
     }
 }

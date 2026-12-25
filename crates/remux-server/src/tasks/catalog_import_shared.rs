@@ -647,6 +647,24 @@ pub async fn sync_catalog_collection(
     Ok(change)
 }
 
+/// Empty the manual collection kept in sync with an out-of-season catalog,
+/// once its members are gone. Unlike `sync_catalog_collection` this never
+/// creates the collection: a catalog that has not been in season yet has
+/// nothing to hide.
+pub async fn empty_catalog_collection(
+    db: &sqlx::SqlitePool,
+    catalog: &ResolvedCatalog,
+) -> Result<LibraryChange> {
+    let id = catalog_collection_id(&catalog.collection_id);
+    if db::Media::get_by_id(db, &id)
+        .await?
+        .is_none()
+    {
+        return Ok(LibraryChange::Unchanged);
+    }
+    sync_catalog_collection(db, catalog).await
+}
+
 /// Every collection that has catalog members. Served by the partial index
 /// `idx_media_relations_catalog`, so it reads the catalog rows only.
 const CATALOG_COLLECTIONS_SQL: &str =
@@ -816,6 +834,7 @@ mod tests {
             max_items: None,
             tags: vec![],
             collection: false,
+            window: None,
         };
         let mut collection = db::Media {
             id: collection_id,
@@ -961,6 +980,7 @@ mod tests {
             max_items: None,
             tags: vec![],
             collection: false,
+            window: None,
         };
         let imdb = db::NonEmptyString::try_new("tt446301".to_string()).unwrap();
         let mut stored = db::Media {
@@ -1054,6 +1074,7 @@ mod tests {
             max_items: None,
             tags: vec![],
             collection: false,
+            window: None,
         };
         db::Media {
             id: collection_id,
@@ -1165,6 +1186,7 @@ mod tests {
             max_items: None,
             tags: vec![],
             collection: false,
+            window: None,
         };
         let mut collection = db::Media {
             id: collection_id,
@@ -1387,6 +1409,7 @@ mod tests {
             max_items: None,
             tags: vec![],
             collection: true,
+            window: None,
         };
         let mut movies = Vec::new();
         for (n, title) in ["First", "Second", "Third", "Fourth"]
@@ -1464,6 +1487,7 @@ mod tests {
             max_items: None,
             tags: vec![],
             collection: true,
+            window: None,
         };
         let mut movie = db::Media {
             kind: db::MediaKind::Movie,
@@ -1522,6 +1546,7 @@ mod tests {
             max_items: None,
             tags: vec![],
             collection: true,
+            window: None,
         };
         db::Media {
             id: collection_id,

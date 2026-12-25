@@ -56,8 +56,14 @@ fn ensure_data_dirs(config: &remux_server::Config) -> Result<()> {
 }
 
 fn main() -> Result<()> {
+    // Same arguments as the server binary (`--port`, `--datadir`, ...); they
+    // win over the environment.
+    let cli = remux_server::cli::Cli::parse_lenient();
+    cli.set_tool_paths();
+    let find_ffmpeg = !cli.has_tool_paths();
     let mut config = remux_server::load_config_from_env()?;
     config.data_dir = data_dir();
+    cli.apply(&mut config);
     let config = config.resolve();
     let log_dir = remux_server::logging::prepare_log_dir(
         config.log_file_enabled,
@@ -71,6 +77,8 @@ fn main() -> Result<()> {
         config
             .otlp_endpoint
             .as_deref(),
+        config.otlp_traces,
+        config.otlp_protocol,
     );
     if let Some(log_dir) = &log_dir {
         remux_server::logging::cleanup_old_logs(
@@ -102,7 +110,10 @@ fn main() -> Result<()> {
                     cleanup_retention,
                 );
             }
-            if let Err(e) = ffmpeg::ensure_ffmpeg(&data_dir_for_ffmpeg).await {
+            // Skipped when `--ffmpeg` and `--ffprobe` were given.
+            if find_ffmpeg
+                && let Err(e) = ffmpeg::ensure_ffmpeg(&data_dir_for_ffmpeg).await
+            {
                 tracing::warn!(
                     "ffmpeg could not be downloaded and was not found on this system: {e:#}. \
                      Transcoding will not work. Install ffmpeg manually \

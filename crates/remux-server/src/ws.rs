@@ -21,6 +21,11 @@ use crate::{
     signals::{Event, EventType, Subscriber},
 };
 
+/// Seconds a client may go without a `KeepAlive`, sent in `ForceKeepAlive`
+/// when a socket opens, as Jellyfin does. Clients start their keep-alive
+/// pings from that message.
+const KEEP_ALIVE_TIMEOUT_SECS: u32 = 60;
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 pub enum SessionMessageType {
     ForceKeepAlive,
@@ -128,6 +133,16 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, session: AuthSess
     let mut sessions_deadline: Option<Instant> = None;
     let mut sessions_interval_ms: u64 = 10_000;
 
+    if !send_msg(
+        &mut socket,
+        SessionMessageType::ForceKeepAlive,
+        Some(KEEP_ALIVE_TIMEOUT_SECS),
+    )
+    .await
+    {
+        return;
+    }
+
     loop {
         // Copy so the async block can capture without holding a borrow.
         let tick_at = sessions_deadline;
@@ -196,26 +211,16 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, session: AuthSess
                         }
                     }
                     Ok(WsEvent::UserDataChanged { user_id, item_id }) if user_id == session.user.id => {
-                        if let Ok(Some(media)) = db::Media::get_by_id(&state.ctx.db, &item_id).await {
-                            let user_data_list = db::UserMediaState::get_by_user_and_media(
-                                &state.ctx.db,
-                                &session.user,
-                                &media,
-                            )
-                            .await
-                            .ok()
-                            .flatten()
-                            .map(|user_data| vec![api::db_state_to_dto(user_data, &media)])
-                            .unwrap_or_default();
-                            if !send_msg(
+                        let user_data_list = user_data_change_list(&state.ctx.db, &session.user, item_id).await;
+                        if !user_data_list.is_empty()
+                            && !send_msg(
                                 &mut socket,
                                 SessionMessageType::UserDataChanged,
                                 Some(UserDataChangeInfo { user_id, user_data_list }),
                             )
                             .await
-                            {
-                                return;
-                            }
+                        {
+                            return;
                         }
                     }
                     Ok(WsEvent::UserDataChanged { .. }) => {}
@@ -265,6 +270,69 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, session: AuthSess
             }
         }
     }
+}
+
+/// The user data a `UserDataChanged` message carries for a change to
+/// `item_id`: the item's, then its parent's, as Jellyfin's
+/// `UserDataChangeNotifier` goes "up one level for indicators", so a season's
+/// unplayed count follows its episodes. Read through `get_by_filter`, as item
+/// responses are, so folders carry their counts under the release threshold.
+/// That threshold also leaves out rows themselves (an item with no date, a
+/// recent theatrical movie), and those still get their own user data.
+async fn user_data_change_list(
+    db: &sqlx::SqlitePool,
+    user: &db::User,
+    item_id: Uuid,
+) -> Vec<api::UserItemDataDto> {
+    let Ok(Some(media)) = db::Media::get_by_id(db, &item_id).await else {
+        return vec![];
+    };
+    let ids: Vec<Uuid> = std::iter::once(media.id)
+        .chain(media.parent_id)
+        .collect();
+    let release_threshold = db::Settings::get_config_or_default(db)
+        .await
+        .release_date_threshold();
+    let filtered = db::Media::get_by_filter(
+        db,
+        &db::MediaFilter {
+            id: Some(ids.clone()),
+            include_user_state: true,
+            user_id: Some(user.id),
+            digital_released_before: release_threshold,
+            ..Default::default()
+        },
+    )
+    .await
+    .map(|result| result.records)
+    .unwrap_or_default();
+    let mut list = Vec::with_capacity(ids.len());
+    for id in ids {
+        if let Some(row) = filtered
+            .iter()
+            .find(|m| m.id == id)
+        {
+            list.push(api::user_data_dto(row));
+            continue;
+        }
+        let row = if id == media.id {
+            Some(media.clone())
+        } else {
+            db::Media::get_by_id(db, &id)
+                .await
+                .ok()
+                .flatten()
+        };
+        let Some(mut row) = row else {
+            continue;
+        };
+        row.user_state = db::UserMediaState::get_by_user_and_media(db, user, &row)
+            .await
+            .ok()
+            .flatten();
+        list.push(api::user_data_dto(&row));
+    }
+    list
 }
 
 async fn send_msg<T: Serialize>(
@@ -337,6 +405,7 @@ impl Subscriber for WebSocketSubscriber {
             EventType::MarkFavorite,
             EventType::UnmarkFavorite,
             EventType::UserFlagChanged,
+            EventType::UserDataSaved,
             EventType::Rating,
             EventType::PlaybackStopped,
             EventType::LibraryChanged,
@@ -368,6 +437,10 @@ impl Subscriber for WebSocketSubscriber {
                 item_id: i.media_id,
             },
             Event::UserFlagChanged(i) => WsEvent::UserDataChanged {
+                user_id: i.user_id,
+                item_id: i.media_id,
+            },
+            Event::UserDataSaved(i) => WsEvent::UserDataChanged {
                 user_id: i.user_id,
                 item_id: i.media_id,
             },
@@ -435,6 +508,92 @@ mod tests {
         assert_eq!(value["FoldersRemovedFrom"], serde_json::json!([]));
         assert_eq!(value["CollectionFolders"], serde_json::json!([]));
         assert_eq!(value["IsEmpty"], true);
+    }
+
+    #[test]
+    fn force_keep_alive_carries_the_timeout_in_seconds() {
+        let value = serde_json::to_value(OutboundMessage {
+            message_type: SessionMessageType::ForceKeepAlive,
+            message_id: Uuid::new_v4(),
+            data: Some(KEEP_ALIVE_TIMEOUT_SECS),
+        })
+        .unwrap();
+
+        assert_eq!(value["MessageType"], "ForceKeepAlive");
+        assert_eq!(value["Data"], 60);
+    }
+
+    async fn test_user(ctx: &crate::AppContext) -> db::User {
+        sqlx::query_as("SELECT * FROM users LIMIT 1")
+            .fetch_one(&ctx.db)
+            .await
+            .unwrap()
+    }
+
+    /// An episode's change lists the episode, then its season with the
+    /// season's unplayed count, as Jellyfin goes up one level.
+    #[tokio::test]
+    async fn a_change_lists_the_item_then_its_parent_with_its_count() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let user = test_user(ctx).await;
+        let mut episode = crate::integration_test::seed_episode(ctx).await;
+        // Released, so the season counts it as unplayed.
+        episode.released_at =
+            Some(chrono::Utc::now().naive_utc() - chrono::Duration::days(30));
+        episode
+            .save(&ctx.db)
+            .await
+            .unwrap();
+        let season = episode
+            .parent_id
+            .unwrap();
+
+        let list = user_data_change_list(&ctx.db, &user, episode.id).await;
+
+        let ids: Vec<Uuid> = list
+            .iter()
+            .map(|d| d.item_id)
+            .collect();
+        assert_eq!(ids, vec![episode.id, season]);
+        assert_eq!(list[1].unplayed_item_count, Some(1));
+    }
+
+    /// The release threshold leaves out an item with no date, and a theatrical
+    /// movie under a year old with no digital date: their change still goes
+    /// out with their own user data.
+    #[tokio::test]
+    async fn a_change_to_an_item_the_threshold_leaves_out_still_lists_it() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let user = test_user(ctx).await;
+        let episode = crate::integration_test::seed_episode(ctx).await;
+        let mut movie = crate::integration_test::seed_movie(ctx).await;
+        movie.released_at =
+            Some(chrono::Utc::now().naive_utc() - chrono::Duration::days(30));
+        movie.digital_released_at = None;
+        movie
+            .save(&ctx.db)
+            .await
+            .unwrap();
+
+        for media in [&episode, &movie] {
+            media
+                .mark_favorite(&ctx.db, &user)
+                .await
+                .unwrap();
+            let list = user_data_change_list(&ctx.db, &user, media.id).await;
+
+            let item = list
+                .first()
+                .unwrap_or_else(|| panic!("{} not listed", media.title));
+            assert_eq!(item.item_id, media.id);
+            assert!(item.is_favorite, "{}", media.title);
+        }
     }
 
     #[test]

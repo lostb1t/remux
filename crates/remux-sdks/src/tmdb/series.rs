@@ -214,6 +214,9 @@ pub struct Episode {
     pub external_ids: Option<super::ExternalIds>,
     #[serde_as(as = "Option<VecSkipError<_>>")]
     pub guest_stars: Option<Vec<super::CastMember>>,
+    /// The episode's directors and writers, as a season answer lists them.
+    #[serde_as(as = "Option<VecSkipError<_>>")]
+    pub crew: Option<Vec<super::CrewMember>>,
     /// Populated when `append_to_response=images` is requested.
     /// Episodes return `stills` (high-res frames).
     pub images: Option<super::Images>,

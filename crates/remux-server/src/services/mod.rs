@@ -11,6 +11,6 @@ pub(crate) mod version_id;
 
 pub use resolve::MediaResolveService;
 pub(crate) use stream_service::{
-    DefaultStreamPrefs, ProbeResult, StreamService, StreamServiceConfig,
+    Continuation, DefaultStreamPrefs, ProbeResult, StreamService, StreamServiceConfig,
 };
 pub(crate) use version_id::VersionId;

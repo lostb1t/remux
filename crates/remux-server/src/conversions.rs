@@ -77,15 +77,43 @@ fn parse_channel_count(s: &str) -> Option<i64> {
     )
 }
 
-fn hunch_video_range_type(other: &[&str]) -> Option<api::VideoRangeType> {
-    other
-        .iter()
-        .find_map(|&o| match o {
-            "Dolby Vision" => Some(api::VideoRangeType::Dovi),
-            "HDR10+" => Some(api::VideoRangeType::Hdr10Plus),
-            "HDR10" => Some(api::VideoRangeType::Hdr10),
-            _ => None,
-        })
+/// The dynamic range a release name implies. A Dolby Vision name is read the
+/// way releases are labelled, so it gets the profile Jellyfin would name:
+/// "DV" with "HDR10" (or "HDR") is a profile 8 file with an HDR10 base layer,
+/// "DV" with "HDR10+" the same with HDR10+ metadata, and "DV" alone a profile
+/// 5 file (`DOVI`). A Dolby Vision Blu-ray remux keeps the disc's profile 7, an
+/// HDR10 base layer with an enhancement layer (and HDR10+ when named); a
+/// Blu-ray encode drops the enhancement layer, so its HDR tags decide as for a
+/// web release. Calling every one of
+/// them `DOVI` made a client that turns down only profile 5 transcode files
+/// it plays (#604). A real probe replaces the guess.
+fn hunch_video_range_type(
+    other: &[&str],
+    source: Option<&str>,
+) -> Option<api::VideoRangeType> {
+    let has = |tag: &str| other.contains(&tag);
+    if has("Dolby Vision") {
+        let blu_ray_remux =
+            has("Remux") && source.is_some_and(|s| s.contains("Blu-ray"));
+        return Some(if blu_ray_remux && has("HDR10+") {
+            api::VideoRangeType::DoviWithElHdr10Plus
+        } else if blu_ray_remux {
+            api::VideoRangeType::DoviWithEl
+        } else if has("HDR10+") {
+            api::VideoRangeType::DoviWithHdr10Plus
+        } else if has("HDR10") {
+            api::VideoRangeType::DoviWithHdr10
+        } else {
+            api::VideoRangeType::Dovi
+        });
+    }
+    if has("HDR10+") {
+        Some(api::VideoRangeType::Hdr10Plus)
+    } else if has("HDR10") {
+        Some(api::VideoRangeType::Hdr10)
+    } else {
+        None
+    }
 }
 
 /// Coarse `VideoRange` companion for `VideoRangeType`, mirroring how the real
@@ -117,7 +145,7 @@ pub(crate) fn guess_media_source_from_filename(filename: &str) -> FilenameProbeG
         .and_then(screen_size_to_dimensions)
         .map(|(w, h)| (Some(w), Some(h)))
         .unwrap_or((None, None));
-    let video_range_type = hunch_video_range_type(&parsed.other());
+    let video_range_type = hunch_video_range_type(&parsed.other(), parsed.source());
     let bit_depth = parsed
         .color_depth()
         .and_then(|s| {
@@ -460,10 +488,16 @@ impl From<db::Media> for api::MediaSourceInfo {
             .probe_data
             .as_ref()
             .and_then(|p| p.bitrate);
-        let probe_size = source
+        let size = source
             .probe_data
             .as_ref()
-            .and_then(|p| p.size);
+            .and_then(|p| p.size)
+            .or_else(|| {
+                source
+                    .stream_info
+                    .as_ref()
+                    .and_then(|si| si.size)
+            });
         let media_attachments = source
             .probe_data
             .as_ref()
@@ -563,7 +597,7 @@ impl From<db::Media> for api::MediaSourceInfo {
             required_http_headers: Some(HashMap::new()),
             run_time_ticks,
             bitrate: probe_bitrate,
-            size: probe_size,
+            size,
             media_streams,
             media_attachments,
             // `default_audio_stream_index` / `default_subtitle_stream_index` are
@@ -684,11 +718,26 @@ pub fn subtitle_to_media_stream(sub: &SubtitleInfo) -> api::MediaStream {
             .lang
             .clone(),
         display_title: Some({
-            let lang = sub
+            let mut parts: Vec<String> = Vec::new();
+            let lang_label = sub
                 .lang
-                .clone()
-                .unwrap_or_else(|| "und".into());
-            format!("{} - {} - External", lang, codec.to_uppercase())
+                .as_deref()
+                .filter(|s| {
+                    !s.trim()
+                        .is_empty()
+                })
+                .map(api::language_label)
+                .unwrap_or_else(|| "Undefined".to_string());
+            parts.push(lang_label);
+            if sub.is_hi {
+                parts.push("Hearing Impaired".to_string());
+            }
+            if sub.is_forced {
+                parts.push("Forced".to_string());
+            }
+            parts.push(codec.to_uppercase());
+            parts.push("External".to_string());
+            parts.join(" - ")
         }),
         is_default: false,
         is_forced: sub.is_forced,
@@ -1014,6 +1063,7 @@ mod tests {
             ..Default::default()
         };
         let ranking = SourceRankingContext {
+            permissions: Default::default(),
             mode: SortMediaSourcesMode::Best,
             device_profile: Some(&profile),
             is_4k_capable: false,
@@ -1090,6 +1140,58 @@ mod tests {
                 .media_streams
                 .is_empty()
         );
+    }
+
+    /// A Dolby Vision name gets the profile its labels imply, not always
+    /// `DOVI` (profile 5), which a client that turns down only profile 5
+    /// transcodes (#604).
+    #[test]
+    fn dolby_vision_names_get_the_profile_their_labels_imply() {
+        let range = |name: &str| {
+            guess_media_source_from_filename(name)
+                .media_streams
+                .into_iter()
+                .find(|s| s.type_ == api::MediaStreamType::Video)
+                .and_then(|v| v.video_range_type)
+        };
+        use api::VideoRangeType as R;
+        for (name, expected) in [
+            (
+                "Movie.2023.2160p.WEB-DL.DV.HDR10.H.265-GRP.mkv",
+                R::DoviWithHdr10,
+            ),
+            (
+                "Movie.2023.2160p.WEB-DL.DV.HDR.H.265-GRP.mkv",
+                R::DoviWithHdr10,
+            ),
+            (
+                "Movie.2023.2160p.WEB-DL.Dolby.Vision.HDR10.HEVC-GRP.mkv",
+                R::DoviWithHdr10,
+            ),
+            (
+                "Movie.2023.2160p.NF.WEB-DL.DDP5.1.Atmos.DV.H.265-GRP.mkv",
+                R::Dovi,
+            ),
+            (
+                "Movie.2023.2160p.UHD.BluRay.REMUX.DV.HEVC.TrueHD-GRP.mkv",
+                R::DoviWithEl,
+            ),
+            (
+                "Movie.2023.2160p.BluRay.REMUX.DV.HDR10.HEVC.TrueHD.7.1-GRP.mkv",
+                R::DoviWithEl,
+            ),
+            (
+                "Movie.2023.2160p.BluRay.REMUX.DV.HDR10+.HEVC.TrueHD.7.1-GRP.mkv",
+                R::DoviWithElHdr10Plus,
+            ),
+            (
+                "Movie.2023.2160p.BluRay.DV.HDR10.x265-GRP.mkv",
+                R::DoviWithHdr10,
+            ),
+            ("Movie.2023.2160p.WEB-DL.HDR10.H.265-GRP.mkv", R::Hdr10),
+        ] {
+            assert_eq!(range(name), Some(expected), "{name}");
+        }
     }
 
     #[test]
@@ -1376,5 +1478,82 @@ mod tests {
             2
         );
         assert_eq!(output["TrackEvents"][1]["Text"], "World");
+    }
+
+    #[test]
+    fn media_source_info_from_media_falls_back_to_stream_info_size() {
+        let with_probe_no_size = db::Media {
+            id: uuid::Uuid::new_v4(),
+            kind: db::MediaKind::Stream,
+            stream_info: Some(crate::stream::StreamInfo {
+                size: Some(4_200_000_000),
+                ..Default::default()
+            }),
+            probe_data: Some(api::MediaSourceInfo {
+                size: None,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let info = api::MediaSourceInfo::from(with_probe_no_size);
+        assert_eq!(info.size, Some(4_200_000_000));
+
+        let without_probe = db::Media {
+            id: uuid::Uuid::new_v4(),
+            kind: db::MediaKind::Stream,
+            stream_info: Some(crate::stream::StreamInfo {
+                size: Some(1_500_000_000),
+                ..Default::default()
+            }),
+            probe_data: None,
+            ..Default::default()
+        };
+        let info = api::MediaSourceInfo::from(without_probe);
+        assert_eq!(info.size, Some(1_500_000_000));
+
+        let probe_size_wins = db::Media {
+            id: uuid::Uuid::new_v4(),
+            kind: db::MediaKind::Stream,
+            stream_info: Some(crate::stream::StreamInfo {
+                size: Some(1_500_000_000),
+                ..Default::default()
+            }),
+            probe_data: Some(api::MediaSourceInfo {
+                size: Some(1_500_123_456),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let info = api::MediaSourceInfo::from(probe_size_wins);
+        assert_eq!(info.size, Some(1_500_123_456));
+    }
+
+    #[test]
+    fn external_forced_subtitle_display_title_includes_language_and_flags() {
+        let sub = SubtitleInfo {
+            id: "sub-1".to_string(),
+            url: Some(StreamDescriptor::Local("movie.en.forced.srt".into())),
+            lang: Some("eng".to_string()),
+            is_forced: true,
+            is_hi: false,
+            filename: None,
+            from_trusted: None,
+            ai_translated: None,
+        };
+        let stream = subtitle_to_media_stream(&sub);
+        assert_eq!(
+            stream
+                .display_title
+                .as_deref(),
+            Some("English - Forced - SUBRIP - External")
+        );
+
+        let sub_both = SubtitleInfo { is_hi: true, ..sub };
+        assert_eq!(
+            subtitle_to_media_stream(&sub_both)
+                .display_title
+                .as_deref(),
+            Some("English - Hearing Impaired - Forced - SUBRIP - External")
+        );
     }
 }

@@ -589,6 +589,34 @@ pub async fn report_playback_stopped(
                 None => 0,
             }
         };
+        let release = changed_item_id.and_then(|item_id| {
+            crate::services::StreamService::played_release(
+                &state.ctx,
+                psid,
+                item_id,
+                data.media_source_id
+                    .as_deref()
+                    .or(playback
+                        .as_ref()
+                        .and_then(|p| {
+                            p.media_source_id
+                                .as_deref()
+                        })),
+            )
+            .filter(|id| *id != item_id)
+            .or_else(|| {
+                state
+                    .ctx
+                    .store
+                    .get::<uuid::Uuid>(crate::store_keys::device_stream(
+                        item_id,
+                        &session
+                            .device
+                            .id,
+                    ))
+                    .map(|id| *id)
+            })
+        });
         let pctx =
             PlaybackContext::from_parts(&session, &data, playback.as_ref(), Some(psid));
         // Whether this counted as a watch is decided by the threshold check
@@ -597,14 +625,7 @@ pub async fn report_playback_stopped(
         let played = state
             .ctx
             .sessions
-            .stopped(
-                &state
-                    .ctx
-                    .db,
-                &session.user,
-                psid,
-                &data,
-            )
+            .stopped(&state.ctx, &session.user, psid, &data, release)
             .await
             .context_internal("failed to record stop")?;
         state
@@ -667,13 +688,29 @@ pub async fn report_playback_stopped(
         let position_ticks = data
             .position_ticks
             .unwrap_or(0);
+        let release = data
+            .media_source_id
+            .as_deref()
+            .and_then(|id| uuid::Uuid::parse_str(id).ok())
+            .filter(|id| *id != data.item_id)
+            .or_else(|| {
+                state
+                    .ctx
+                    .store
+                    .get::<uuid::Uuid>(crate::store_keys::device_stream(
+                        data.item_id,
+                        &session
+                            .device
+                            .id,
+                    ))
+                    .map(|id| *id)
+            });
         let played = playback_session::PlaybackSessionManager::persist_stop(
-            &state
-                .ctx
-                .db,
+            &state.ctx,
             &session.user,
             Some(data.item_id),
             data.position_ticks,
+            release,
         )
         .await
         .context_internal("failed to record stop")?;
@@ -832,27 +869,29 @@ pub(crate) async fn build_session_list(
             None
         };
 
-        // Load the source being played directly by media_source_id.
+        // Load the source being played: the release PlaybackInfo selected,
+        // else the reported media_source_id. The reported id alone can be the
+        // item's own, as auto-play answers stamp it on the first source.
         // The source has probe_data with MediaStreams from ffprobe.
-        let mut source_media = if let Some(msid) = ps.and_then(|p| {
-            p.media_source_id
-                .as_ref()
+        let mut source_media = match ps.and_then(|p| {
+            crate::services::StreamService::played_release(
+                &state.ctx,
+                &p.play_session_id,
+                p.item_id,
+                p.media_source_id
+                    .as_deref(),
+            )
         }) {
-            if let Ok(source_id) = msid.parse::<Uuid>() {
-                db::Media::get_by_id(
-                    &state
-                        .ctx
-                        .db,
-                    &source_id,
-                )
-                .await
-                .ok()
-                .flatten()
-            } else {
-                None
-            }
-        } else {
-            None
+            Some(source_id) => db::Media::get_by_id(
+                &state
+                    .ctx
+                    .db,
+                &source_id,
+            )
+            .await
+            .ok()
+            .flatten(),
+            None => None,
         };
 
         // Fallback: if media_source_id didn't yield probe data, try the first
@@ -887,6 +926,17 @@ pub(crate) async fn build_session_list(
                         source_media = Some(s);
                     }
                 }
+            }
+        }
+
+        // The played source stands in for the stub sources, so the
+        // now-playing item's source is the version being played.
+        if let (Some(m), Some(source)) = (media.as_mut(), source_media.as_ref()) {
+            if m.sources
+                .is_none()
+                && source.parent_id == Some(m.id)
+            {
+                m.sources = Some(vec![source.clone()]);
             }
         }
 
@@ -1070,7 +1120,34 @@ pub(crate) async fn build_session_list(
             // VideoCodec as audio-only output — so a re-encoded video must be
             // named, or it would show as a remux.
             .or_else(|| match ps.and_then(|ps| ps.served()) {
-                Some(ServedPlayback::Ffmpeg { video, audio }) => {
+                Some(ServedPlayback::Ffmpeg {
+                    video,
+                    audio,
+                    progress,
+                }) => {
+                    let video_stream = probe_data.and_then(|p| {
+                        p.media_streams
+                            .iter()
+                            .find(|s| s.type_ == api::MediaStreamType::Video)
+                    });
+                    let probe_width = video_stream.and_then(|v| {
+                        v.width
+                            .map(|x| x as i32)
+                    });
+                    let probe_height = video_stream.and_then(|v| {
+                        v.height
+                            .map(|x| x as i32)
+                    });
+                    let probe_audio_channels = probe_data.and_then(|p| {
+                        p.media_streams
+                            .iter()
+                            .find(|s| s.type_ == api::MediaStreamType::Audio)
+                            .and_then(|a| {
+                                a.channels
+                                    .map(|x| x as i32)
+                            })
+                    });
+                    let prog = progress.as_deref();
                     Some(api::TranscodingInfo {
                         video_codec: video
                             .codec
@@ -1078,8 +1155,39 @@ pub(crate) async fn build_session_list(
                         audio_codec: audio
                             .codec
                             .clone(),
+                        container: prog.map(|p| {
+                            p.container
+                                .clone()
+                        }),
                         is_video_direct: video.copied,
                         is_audio_direct: audio.copied,
+                        bitrate: prog.and_then(|p| p.bitrate),
+                        framerate: prog.and_then(|p| p.framerate()),
+                        completion_percentage: prog
+                            .and_then(|p| p.completion_percentage()),
+                        width: prog
+                            .and_then(|p| p.width)
+                            .or_else(|| {
+                                video
+                                    .copied
+                                    .then_some(probe_width)
+                                    .flatten()
+                            }),
+                        height: prog
+                            .and_then(|p| p.height)
+                            .or_else(|| {
+                                video
+                                    .copied
+                                    .then_some(probe_height)
+                                    .flatten()
+                            }),
+                        audio_channels: prog
+                            .and_then(|p| p.audio_channels)
+                            .or(probe_audio_channels),
+                        hardware_acceleration_type: prog.and_then(|p| {
+                            p.hardware_acceleration_type
+                                .clone()
+                        }),
                         ..Default::default()
                     })
                 }
@@ -1767,6 +1875,7 @@ mod e2e_tests {
             MediaTrackerCtx, MediaTrackerEvent, MediaTrackerEventKind,
             MediaTrackerResult, MediaTrackerTarget,
         },
+        db,
         integration_test::{
             AUTH_HEADER, auth_header_with_token, authenticated_server,
             insert_test_source, seed_movie,
@@ -1981,6 +2090,95 @@ mod e2e_tests {
                 .name
                 .as_deref(),
             Some("Second user's profile")
+        );
+    }
+
+    /// The release that played is judged by its own probed length, which can
+    /// differ from the item's metadata runtime (another cut, or a runtime that
+    /// counts something else).
+    #[tokio::test]
+    async fn a_stop_is_judged_against_the_played_release_length() {
+        let (server, ctx, token) = authenticated_server().await;
+        let auth = auth_header_with_token(&token);
+        let media = seed_movie(&ctx.0).await;
+        let runtime = media
+            .runtime
+            .unwrap();
+        let mut release = insert_test_source(&ctx.0).await;
+        release
+            .probe_data
+            .as_mut()
+            .unwrap()
+            .run_time_ticks = Some(runtime / 2 * 10_000_000);
+        release
+            .save(
+                &ctx.0
+                    .db,
+            )
+            .await
+            .unwrap();
+        let user = crate::db::User::get_by_username(
+            &ctx.0
+                .db,
+            "test",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        // 97 % of the release, under half of the metadata runtime.
+        let position_ticks = runtime / 2 * 97 / 100 * 10_000_000;
+
+        let stop = |source: Option<String>| {
+            let mut body = json!({
+                "ItemId": media.id.simple().to_string(),
+                "PositionTicks": position_ticks,
+                "CanSeek": true,
+                "IsPaused": false,
+                "IsMuted": false,
+            });
+            if let Some(source) = source {
+                body["MediaSourceId"] = json!(source);
+            }
+            server
+                .post("/sessions/playing/stopped")
+                .add_header(
+                    http::header::AUTHORIZATION,
+                    HeaderValue::from_str(&auth).unwrap(),
+                )
+                .json(&body)
+        };
+        let played = || async {
+            crate::db::UserMediaState::get_by_user_and_media(
+                &ctx.0
+                    .db,
+                &user,
+                &media,
+            )
+            .await
+            .unwrap()
+            .is_some_and(|state| {
+                state
+                    .played_at
+                    .is_some()
+            })
+        };
+
+        stop(None)
+            .await
+            .assert_status(StatusCode::NO_CONTENT);
+        assert!(!played().await, "against the runtime it is half watched");
+
+        stop(Some(
+            release
+                .id
+                .simple()
+                .to_string(),
+        ))
+        .await
+        .assert_status(StatusCode::NO_CONTENT);
+        assert!(
+            played().await,
+            "against the release that played it is watched"
         );
     }
 
@@ -2605,6 +2803,100 @@ mod e2e_tests {
         assert!(!stopped(&ts).await);
     }
 
+    /// A movie with two sources; returns it and the second source's id.
+    async fn movie_with_two_sources(ctx: &AppContext) -> (crate::db::Media, Uuid) {
+        let movie = seed_movie(ctx).await;
+        let mut second = None;
+        for (idx, title) in ["1080p WEB-DL", "2160p BluRay"]
+            .into_iter()
+            .enumerate()
+        {
+            let mut source = insert_test_source(ctx).await;
+            source.id = Uuid::new_v4();
+            source.title = title.to_string();
+            source.parent_id = Some(movie.id);
+            source.idx = Some(idx as i64);
+            source
+                .save(&ctx.db)
+                .await
+                .unwrap();
+            second = Some(source.id);
+        }
+        (movie, second.unwrap())
+    }
+
+    /// The now-playing item's source is the version being played, not a stub.
+    #[tokio::test]
+    async fn sessions_show_the_played_source() {
+        let (server, guard, token) = authenticated_server().await;
+        let ctx = &guard.0;
+        let auth = auth_header_with_token(&token);
+        let (movie, played) = movie_with_two_sources(ctx).await;
+
+        let start = json!({
+            "ItemId": movie.id,
+            "MediaSourceId": played.simple().to_string(),
+            "PlayMethod": "DirectPlay",
+        });
+        report(&server, &auth, "/sessions/playing", start).await;
+
+        let sources = device_session(&server, &auth)
+            .await
+            .now_playing_item
+            .and_then(|i| i.media_sources)
+            .unwrap();
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].id, movie.id);
+        assert_eq!(
+            sources[0]
+                .name
+                .as_deref(),
+            Some("2160p BluRay")
+        );
+        assert!(
+            !sources[0]
+                .media_streams
+                .is_empty()
+        );
+    }
+
+    /// An auto-play answer stamps the item's id on the first source, so the
+    /// client reports that; the release PlaybackInfo selected is shown.
+    #[tokio::test]
+    async fn sessions_show_the_release_selected_for_an_auto_play() {
+        let (server, guard, token) = authenticated_server().await;
+        let ctx = &guard.0;
+        let auth = auth_header_with_token(&token);
+        let (movie, selected) = movie_with_two_sources(ctx).await;
+        ctx.store
+            .save(
+                crate::store_keys::session_selected_stream("autoplay", movie.id),
+                selected,
+                std::time::Duration::from_secs(60),
+            );
+
+        let start = json!({
+            "ItemId": movie.id,
+            "MediaSourceId": movie.id.simple().to_string(),
+            "PlaySessionId": "autoplay",
+            "PlayMethod": "DirectPlay",
+        });
+        report(&server, &auth, "/sessions/playing", start).await;
+
+        let sources = device_session(&server, &auth)
+            .await
+            .now_playing_item
+            .and_then(|i| i.media_sources)
+            .unwrap();
+        assert_eq!(sources.len(), 1);
+        assert_eq!(
+            sources[0]
+                .name
+                .as_deref(),
+            Some("2160p BluRay")
+        );
+    }
+
     /// jellyfin-web's audio switch during a transcode: new PlaySessionId and
     /// transcode, DELETE of the old encoding, then progress only under the
     /// new id. That progress makes the new id the user's playback, and
@@ -2730,6 +3022,481 @@ mod e2e_tests {
             ctx.sessions
                 .attach_transcode("after", "test-device", ts)
                 .await
+        );
+    }
+
+    async fn seed_stream_with_outro(
+        ctx: &crate::AppContext,
+        parent_id: Uuid,
+        runtime_secs: i64,
+        outro_start_secs: Option<i64>,
+    ) -> db::Media {
+        use remux_sdks::remux::{MediaSegments, MediaSourceInfo, Segment};
+        let segments = outro_start_secs.map(|s| MediaSegments {
+            outro: Some(Segment {
+                start_ticks: s * 10_000_000,
+                end_ticks: runtime_secs * 10_000_000,
+            }),
+            ..Default::default()
+        });
+        let mut stream = db::Media {
+            kind: db::MediaKind::Stream,
+            parent_id: Some(parent_id),
+            runtime: Some(runtime_secs),
+            probe_data: Some(MediaSourceInfo {
+                run_time_ticks: Some(runtime_secs * 10_000_000),
+                segments,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        stream
+            .save(&ctx.db)
+            .await
+            .unwrap();
+        stream
+    }
+
+    async fn resume_ids(
+        server: &axum_test::TestServer,
+        auth: &str,
+        user_id: Uuid,
+    ) -> Vec<String> {
+        let resp: serde_json::Value = server
+            .get(&format!("/users/{user_id}/items/resume"))
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(auth).unwrap(),
+            )
+            .await
+            .json();
+        resp["Items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|it| {
+                it["Id"]
+                    .as_str()
+                    .and_then(|s| Uuid::parse_str(s).ok())
+                    .map(|id| id.to_string())
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn stop_in_outro_marks_episode_played_and_clears_resume() {
+        let (server, guard, token) = authenticated_server().await;
+        let ctx = &guard.0;
+        let auth = auth_header_with_token(&token);
+        let user = db::User::get_by_username(&ctx.db, "test")
+            .await
+            .unwrap()
+            .unwrap();
+
+        let mut series = db::Media {
+            kind: db::MediaKind::Series,
+            title: "Test Series".into(),
+            external_ids: db::ExternalIds {
+                tmdb: Some(9_001_001),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        series
+            .save(&ctx.db)
+            .await
+            .unwrap();
+        let mut ep = crate::integration_test::seed_movie(ctx).await;
+        ep.kind = db::MediaKind::Episode;
+        ep.grandparent_id = Some(series.id);
+        ep.parent_id = Some(series.id);
+        ep.parent_idx = Some(1);
+        ep.idx = Some(1);
+        ep.runtime = Some(1000);
+        ep.save(&ctx.db)
+            .await
+            .unwrap();
+        // Outro starts at 800s (80% < 90% MaxResumePct).
+        let stream = seed_stream_with_outro(ctx, ep.id, 1000, Some(800)).await;
+
+        let psid = "ep-outro-1";
+        report(
+            &server,
+            &auth,
+            "/sessions/playing",
+            json!({
+                "ItemId": ep.id,
+                "MediaSourceId": stream.id.to_string(),
+                "PlaySessionId": psid,
+                "PositionTicks": 0,
+            }),
+        )
+        .await;
+
+        // Progress in outro does NOT mark played before stop.
+        report(
+            &server,
+            &auth,
+            "/sessions/playing/progress",
+            json!({
+                "ItemId": ep.id,
+                "MediaSourceId": stream.id.to_string(),
+                "PlaySessionId": psid,
+                "PositionTicks": 820_i64 * 10_000_000,
+            }),
+        )
+        .await;
+        let mid_state = db::UserMediaState::get_or_new(&ctx.db, &user, &ep)
+            .await
+            .unwrap();
+        assert!(
+            mid_state
+                .played_at
+                .is_none()
+        );
+        assert_eq!(mid_state.playback_position, 820);
+
+        // Stopping in outro marks played and removes from Continue Watching.
+        report(
+            &server,
+            &auth,
+            "/sessions/playing/stopped",
+            json!({
+                "ItemId": ep.id,
+                "MediaSourceId": stream.id.to_string(),
+                "PlaySessionId": psid,
+                "PositionTicks": 820_i64 * 10_000_000,
+            }),
+        )
+        .await;
+        let final_state = db::UserMediaState::get_or_new(&ctx.db, &user, &ep)
+            .await
+            .unwrap();
+        assert!(
+            final_state
+                .played_at
+                .is_some()
+        );
+        assert_eq!(final_state.playback_position, 0);
+        assert!(
+            !resume_ids(&server, &auth, user.id)
+                .await
+                .contains(
+                    &ep.id
+                        .to_string()
+                )
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_before_outro_keeps_episode_resumable() {
+        let (server, guard, token) = authenticated_server().await;
+        let ctx = &guard.0;
+        let auth = auth_header_with_token(&token);
+        let user = db::User::get_by_username(&ctx.db, "test")
+            .await
+            .unwrap()
+            .unwrap();
+
+        let mut series = db::Media {
+            kind: db::MediaKind::Series,
+            title: "Test Series".into(),
+            external_ids: db::ExternalIds {
+                tmdb: Some(9_001_001),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        series
+            .save(&ctx.db)
+            .await
+            .unwrap();
+        let mut ep = crate::integration_test::seed_movie(ctx).await;
+        ep.kind = db::MediaKind::Episode;
+        ep.grandparent_id = Some(series.id);
+        ep.parent_id = Some(series.id);
+        ep.parent_idx = Some(1);
+        ep.idx = Some(1);
+        ep.runtime = Some(1000);
+        ep.save(&ctx.db)
+            .await
+            .unwrap();
+        let stream = seed_stream_with_outro(ctx, ep.id, 1000, Some(800)).await;
+
+        report(
+            &server,
+            &auth,
+            "/sessions/playing",
+            json!({
+                "ItemId": ep.id,
+                "MediaSourceId": stream.id.to_string(),
+                "PlaySessionId": "ep-before-outro",
+                "PositionTicks": 0,
+            }),
+        )
+        .await;
+        report(
+            &server,
+            &auth,
+            "/sessions/playing/stopped",
+            json!({
+                "ItemId": ep.id,
+                "MediaSourceId": stream.id.to_string(),
+                "PlaySessionId": "ep-before-outro",
+                "PositionTicks": 750_i64 * 10_000_000,
+            }),
+        )
+        .await;
+
+        let state = db::UserMediaState::get_or_new(&ctx.db, &user, &ep)
+            .await
+            .unwrap();
+        assert!(
+            state
+                .played_at
+                .is_none()
+        );
+        assert_eq!(state.playback_position, 750);
+        assert!(
+            resume_ids(&server, &auth, user.id)
+                .await
+                .contains(
+                    &ep.id
+                        .to_string()
+                )
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_uses_only_the_played_releases_outro_for_multi_cut_movies() {
+        let (server, guard, token) = authenticated_server().await;
+        let ctx = &guard.0;
+        let auth = auth_header_with_token(&token);
+        let user = db::User::get_by_username(&ctx.db, "test")
+            .await
+            .unwrap()
+            .unwrap();
+
+        let mut movie = crate::integration_test::seed_movie(ctx).await;
+        movie.runtime = Some(10800);
+        movie
+            .save(&ctx.db)
+            .await
+            .unwrap();
+        // Short theatrical cut: 7200s, outro at 6600s (110m).
+        let _short_cut = seed_stream_with_outro(ctx, movie.id, 7200, Some(6600)).await;
+        // Long extended cut: 10800s, outro at 9000s (150m).
+        let long_cut = seed_stream_with_outro(ctx, movie.id, 10800, Some(9000)).await;
+        // Unprobed third release: 10800s, no outro.
+        let unprobed = seed_stream_with_outro(ctx, movie.id, 10800, None).await;
+
+        // Stopping with no MediaSourceId (unknown release) at 115m (6900s) must NOT borrow theatrical's 110m outro.
+        report(
+            &server,
+            &auth,
+            "/sessions/playing/stopped",
+            json!({
+                "ItemId": movie.id,
+                "PositionTicks": 6900_i64 * 10_000_000,
+            }),
+        )
+        .await;
+        assert!(
+            db::UserMediaState::get_or_new(&ctx.db, &user, &movie)
+                .await
+                .unwrap()
+                .played_at
+                .is_none()
+        );
+
+        // Playing unprobed release and stopping at 115m (6900s) must NOT borrow theatrical's 110m outro.
+        report(
+            &server,
+            &auth,
+            "/sessions/playing/stopped",
+            json!({
+                "ItemId": movie.id,
+                "MediaSourceId": unprobed.id.to_string(),
+                "PositionTicks": 6900_i64 * 10_000_000,
+            }),
+        )
+        .await;
+        assert!(
+            db::UserMediaState::get_or_new(&ctx.db, &user, &movie)
+                .await
+                .unwrap()
+                .played_at
+                .is_none()
+        );
+
+        // Playing extended cut and stopping at 115m (6900s) stays unplayed.
+        report(
+            &server,
+            &auth,
+            "/sessions/playing/stopped",
+            json!({
+                "ItemId": movie.id,
+                "MediaSourceId": long_cut.id.to_string(),
+                "PositionTicks": 6900_i64 * 10_000_000,
+            }),
+        )
+        .await;
+        assert!(
+            db::UserMediaState::get_or_new(&ctx.db, &user, &movie)
+                .await
+                .unwrap()
+                .played_at
+                .is_none()
+        );
+
+        // Playing extended cut and stopping at 151m (9060s < 90% of 10800s) marks played.
+        report(
+            &server,
+            &auth,
+            "/sessions/playing/stopped",
+            json!({
+                "ItemId": movie.id,
+                "MediaSourceId": long_cut.id.to_string(),
+                "PositionTicks": 9060_i64 * 10_000_000,
+            }),
+        )
+        .await;
+        let state = db::UserMediaState::get_or_new(&ctx.db, &user, &movie)
+            .await
+            .unwrap();
+        assert!(
+            state
+                .played_at
+                .is_some()
+        );
+        assert_eq!(state.playback_position, 0);
+    }
+
+    #[tokio::test]
+    async fn stop_without_outro_keeps_max_resume_pct_and_device_stream_fallback() {
+        let (server, guard, token) = authenticated_server().await;
+        let ctx = &guard.0;
+        let auth = auth_header_with_token(&token);
+        let user = db::User::get_by_username(&ctx.db, "test")
+            .await
+            .unwrap()
+            .unwrap();
+
+        // No outro: 80% stays resumable, 91% marks played.
+        let mut series = db::Media {
+            kind: db::MediaKind::Series,
+            title: "Test Series No Outro".into(),
+            external_ids: db::ExternalIds {
+                tmdb: Some(9_001_002),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        series
+            .save(&ctx.db)
+            .await
+            .unwrap();
+        let mut ep_no_outro = crate::integration_test::seed_movie(ctx).await;
+        ep_no_outro.kind = db::MediaKind::Episode;
+        ep_no_outro.grandparent_id = Some(series.id);
+        ep_no_outro.parent_id = Some(series.id);
+        ep_no_outro.parent_idx = Some(1);
+        ep_no_outro.idx = Some(1);
+        ep_no_outro.runtime = Some(1000);
+        ep_no_outro
+            .save(&ctx.db)
+            .await
+            .unwrap();
+        let stream_no_outro =
+            seed_stream_with_outro(ctx, ep_no_outro.id, 1000, None).await;
+
+        report(
+            &server,
+            &auth,
+            "/sessions/playing/stopped",
+            json!({
+                "ItemId": ep_no_outro.id,
+                "MediaSourceId": stream_no_outro.id.to_string(),
+                "PositionTicks": 800_i64 * 10_000_000,
+            }),
+        )
+        .await;
+        assert!(
+            db::UserMediaState::get_or_new(&ctx.db, &user, &ep_no_outro)
+                .await
+                .unwrap()
+                .played_at
+                .is_none()
+        );
+
+        report(
+            &server,
+            &auth,
+            "/sessions/playing/stopped",
+            json!({
+                "ItemId": ep_no_outro.id,
+                "MediaSourceId": stream_no_outro.id.to_string(),
+                "PositionTicks": 910_i64 * 10_000_000,
+            }),
+        )
+        .await;
+        assert!(
+            db::UserMediaState::get_or_new(&ctx.db, &user, &ep_no_outro)
+                .await
+                .unwrap()
+                .played_at
+                .is_some()
+        );
+
+        // Auto-play via device_stream fallback (MediaSourceId == item_id).
+        let mut ep_auto = db::Media {
+            id: Uuid::new_v4(),
+            title: "Auto-play Ep".into(),
+            kind: db::MediaKind::Episode,
+            grandparent_id: Some(series.id),
+            parent_id: Some(series.id),
+            parent_idx: Some(1),
+            idx: Some(2),
+            runtime: Some(1000),
+            ..Default::default()
+        };
+        assert_ne!(ep_no_outro.id, ep_auto.id);
+        assert!(
+            db::UserMediaState::get_or_new(&ctx.db, &user, &ep_auto)
+                .await
+                .unwrap()
+                .played_at
+                .is_none()
+        );
+        ep_auto
+            .save(&ctx.db)
+            .await
+            .unwrap();
+        let stream_auto =
+            seed_stream_with_outro(ctx, ep_auto.id, 1000, Some(800)).await;
+        ctx.store
+            .save(
+                crate::store_keys::device_stream(ep_auto.id, "test-device"),
+                stream_auto.id,
+                std::time::Duration::from_secs(3600),
+            );
+        report(
+            &server,
+            &auth,
+            "/sessions/playing/stopped",
+            json!({
+                "ItemId": ep_auto.id,
+                "MediaSourceId": ep_auto.id.to_string(),
+                "PositionTicks": 820_i64 * 10_000_000,
+            }),
+        )
+        .await;
+        assert!(
+            db::UserMediaState::get_or_new(&ctx.db, &user, &ep_auto)
+                .await
+                .unwrap()
+                .played_at
+                .is_some()
         );
     }
 }

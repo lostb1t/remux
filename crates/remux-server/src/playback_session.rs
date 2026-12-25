@@ -5,6 +5,7 @@ use tokio::task::JoinHandle;
 use tracing::{info, warn};
 use uuid::Uuid;
 
+pub use crate::playback::engine::ProgressiveProgress;
 use crate::{
     common, db,
     db::auth,
@@ -53,6 +54,41 @@ pub struct PlaybackSession {
 }
 
 impl PlaybackSession {
+    /// A session on its own device playing `media_source_id` of `item_id`.
+    #[cfg(test)]
+    pub(crate) fn playing_for_test(
+        play_session_id: &str,
+        item_id: Uuid,
+        media_source_id: Option<String>,
+    ) -> Self {
+        Self {
+            play_session_id: play_session_id.to_string(),
+            user_id: Uuid::nil(),
+            item_id,
+            media_source_id,
+            device_id: play_session_id.to_string(),
+            client_name: String::new(),
+            position_ticks: 0,
+            can_seek: true,
+            is_paused: false,
+            last_paused_at: None,
+            is_muted: false,
+            volume_level: None,
+            audio_stream_index: None,
+            subtitle_stream_index: None,
+            play_method: None,
+            served: None,
+            now_playing_queue: None,
+            playlist_item_id: None,
+            started_at: Utc::now(),
+            last_activity: Utc::now(),
+            transcode: None,
+            group_id: None,
+            item_kind: None,
+            torrents: Vec::new(),
+        }
+    }
+
     /// What a stream endpoint served for this session, if one has recorded it.
     pub fn served(&self) -> Option<&ServedPlayback> {
         self.served
@@ -83,8 +119,73 @@ impl PlaybackSession {
     }
 }
 
+/// How a playback reaches the client, as the playback metrics count it:
+/// unlike Jellyfin's `PlayMethod`, a remux (FFmpeg copying the video) is told
+/// apart from a transcode that re-encodes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum_macros::IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
+pub enum MetricPlayMethod {
+    DirectPlay,
+    Remux,
+    Transcode,
+    /// No stream served yet and the client did not say.
+    Unknown,
+}
+
+impl MetricPlayMethod {
+    const ALL: [Self; 4] = [
+        Self::DirectPlay,
+        Self::Remux,
+        Self::Transcode,
+        Self::Unknown,
+    ];
+
+    /// What a stream endpoint served wins; otherwise the client's report.
+    fn of(session: &PlaybackSession) -> Self {
+        match session.served() {
+            Some(ServedPlayback::Direct) => Self::DirectPlay,
+            Some(ServedPlayback::Ffmpeg { video, .. }) if video.copied => Self::Remux,
+            Some(ServedPlayback::Ffmpeg { .. }) => Self::Transcode,
+            None => match session
+                .play_method
+                .as_deref()
+                .and_then(|m| {
+                    m.parse::<PlayMethod>()
+                        .ok()
+                }) {
+                Some(PlayMethod::DirectPlay) => Self::DirectPlay,
+                Some(PlayMethod::DirectStream) => Self::Remux,
+                Some(PlayMethod::Transcode) => Self::Transcode,
+                None => Self::Unknown,
+            },
+        }
+    }
+}
+
+/// Registers `remux.playback.sessions`: reported playbacks per play method,
+/// read from `sessions` only when the metrics are exported.
+pub fn register_metrics(
+    meter: &opentelemetry::metrics::Meter,
+    sessions: PlaybackSessionManager,
+) {
+    meter
+        .u64_observable_gauge("remux.playback.sessions")
+        .with_description("Active playbacks by how they reach the client")
+        .with_unit("{session}")
+        .with_callback(move |observer| {
+            for (method, count) in sessions.play_method_counts() {
+                let method: &'static str = method.into();
+                observer.observe(
+                    count,
+                    &[opentelemetry::KeyValue::new("play_method", method)],
+                );
+            }
+        })
+        .build();
+}
+
 /// What a stream endpoint actually served for a playback session.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum ServedPlayback {
     /// The source bytes, unchanged.
     Direct,
@@ -92,8 +193,32 @@ pub enum ServedPlayback {
     Ffmpeg {
         video: FfmpegTrack,
         audio: FfmpegTrack,
+        progress: Option<Arc<ProgressiveProgress>>,
     },
 }
+
+impl PartialEq for ServedPlayback {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Direct, Self::Direct) => true,
+            (
+                Self::Ffmpeg {
+                    video: v1,
+                    audio: a1,
+                    ..
+                },
+                Self::Ffmpeg {
+                    video: v2,
+                    audio: a2,
+                    ..
+                },
+            ) => v1 == v2 && a1 == a2,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for ServedPlayback {}
 
 impl ServedPlayback {
     /// Any FFmpeg output — remux included — is `Transcode` in Jellyfin's
@@ -574,7 +699,8 @@ impl PlaybackSessionManager {
             }
         }
 
-        // Persist position to DB (no watched-threshold check on progress).
+        // Persist the position. Like Jellyfin, a progress report past the
+        // played threshold marks the item played.
         let position_ticks = data
             .position_ticks
             .unwrap_or(ps.position_ticks);
@@ -609,7 +735,8 @@ impl PlaybackSessionManager {
                 audio_idx,
                 subtitle_idx,
                 release,
-                media.runtime,
+                Self::played_length_seconds(db, &media, release).await,
+                None,
             )
             .await?;
         }
@@ -617,19 +744,50 @@ impl PlaybackSessionManager {
         Ok(())
     }
 
+    /// The length a position is judged against: the probed length of the
+    /// release that played, when Remux has probed it, else the item's
+    /// metadata runtime. A release can be a different cut than the one the
+    /// metadata describes.
+    pub async fn played_length_seconds(
+        db: &sqlx::SqlitePool,
+        media: &db::Media,
+        release: Option<uuid::Uuid>,
+    ) -> Option<i64> {
+        let probed = |m: &db::Media| {
+            m.probe_data
+                .as_ref()
+                .filter(|p| !p.is_filename_guess())
+                .and_then(|p| p.run_time_ticks)
+                .map(|ticks| ticks / 10_000_000)
+                .filter(|secs| *secs > 0)
+        };
+        let release_length = match release.filter(|id| *id != media.id) {
+            Some(id) => db::Media::get_by_id(db, &id)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|r| probed(&r)),
+            None => None,
+        };
+        release_length
+            .or_else(|| probed(media))
+            .or(media.runtime)
+    }
+
     /// Handle a `POST /sessions/playing/stopped` report.
     ///
     /// Removes the playback session (stopping any active transcode), persists
-    /// the final position to the DB (with the 90 % watched-mark check), and
-    /// emits an info log line.
+    /// the final position to the DB (with the 90 % / outro watched-mark check),
+    /// and emits an info log line.
     ///
     /// Returns whether this stop crossed the watched threshold.
     pub async fn stopped(
         &self,
-        db: &sqlx::SqlitePool,
+        ctx: &crate::AppContext,
         user: &db::User,
         psid: &str,
         data: &PlaybackInfo,
+        release: Option<uuid::Uuid>,
     ) -> anyhow::Result<bool> {
         // Wait out a transcode being created for this session, so the stop
         // finds it.
@@ -654,7 +812,8 @@ impl PlaybackSessionManager {
                     .map(|s| s.position_ticks)
             });
 
-        let played = Self::persist_stop(db, user, item_id, final_ticks).await?;
+        let played =
+            Self::persist_stop(ctx, user, item_id, final_ticks, release).await?;
 
         let position_source = if data
             .position_ticks
@@ -676,10 +835,10 @@ impl PlaybackSessionManager {
         Ok(played)
     }
 
-    /// Persist the final position of a stop report (with the 90 % watched-mark
-    /// check) for `item_id`, if it names a known media row. A stop without an
-    /// authoritative position is a no-op so it cannot overwrite a saved
-    /// position with zero.
+    /// Persist the final position of a stop report (with the 90 % / outro
+    /// watched-mark check) for `item_id`, if it names a known media row. A stop
+    /// without an authoritative position is a no-op so it cannot overwrite a
+    /// saved position with zero.
     ///
     /// Shared by session-backed stops and stop reports that arrive without any
     /// play session: some clients never call
@@ -690,10 +849,11 @@ impl PlaybackSessionManager {
     ///
     /// Returns whether this stop crossed the watched threshold.
     pub async fn persist_stop(
-        db: &sqlx::SqlitePool,
+        ctx: &crate::AppContext,
         user: &db::User,
         item_id: Option<uuid::Uuid>,
         final_ticks: Option<i64>,
+        release: Option<uuid::Uuid>,
     ) -> anyhow::Result<bool> {
         let Some(item_id) = item_id else {
             return Ok(false);
@@ -701,20 +861,69 @@ impl PlaybackSessionManager {
         let Some(final_ticks) = final_ticks else {
             return Ok(false);
         };
-        let Ok(Some(media)) = db::Media::get_by_id(db, &item_id).await else {
+        let Ok(Some(mut media)) = db::Media::get_by_id(&ctx.db, &item_id).await else {
             return Ok(false);
         };
+        let runtime = Self::played_length_seconds(&ctx.db, &media, release).await;
+        let outro_start_ticks =
+            Self::played_outro_start_ticks(ctx, &mut media, release).await;
         db::UserMediaState::update_playback(
-            db,
+            &ctx.db,
             user,
             &media,
             final_ticks,
             None, // don't overwrite stream selections on stop
             None,
             None,
-            media.runtime, // Some(runtime) triggers watched-threshold check
+            runtime,
+            outro_start_ticks,
         )
         .await
+    }
+
+    /// Start ticks of the played release's outro segment, if known.
+    ///
+    /// Uses `AddonService::fetch_segments_for` (matching `/MediaSegments`) with
+    /// a short timeout so a slow external segment addon cannot stall playback
+    /// stop. Requires a known played release so another cut's chapters are
+    /// never merged in.
+    async fn played_outro_start_ticks(
+        ctx: &crate::AppContext,
+        media: &mut db::Media,
+        release: Option<Uuid>,
+    ) -> Option<i64> {
+        if !matches!(media.kind, db::MediaKind::Episode | db::MediaKind::Movie) {
+            return None;
+        }
+        let release = release.filter(|id| *id != media.id)?;
+        if media.kind == db::MediaKind::Episode {
+            let _ = media
+                .grandparent(&ctx.db)
+                .await;
+        }
+        let server_config = db::Settings::get_config_or_default(&ctx.db).await;
+        let timeout = server_config
+            .addon_fetch_timeout()
+            .min(Duration::from_secs(2));
+        match tokio::time::timeout(
+            timeout,
+            ctx.addons
+                .fetch_segments_for(media, Some(release), ctx, true),
+        )
+        .await
+        {
+            Ok(segs) => segs
+                .outro
+                .map(|o| o.start_ticks)
+                .filter(|t| *t > 0),
+            Err(_) => {
+                warn!(
+                    item_id = %media.id,
+                    "timed out fetching segments on playback stop; falling back to percentage threshold"
+                );
+                None
+            }
+        }
     }
 
     /// Read the last persisted playback position for an item. This is used
@@ -1250,6 +1459,26 @@ impl PlaybackSessionManager {
         &self.base_dir
     }
 
+    /// Reported playbacks per [`MetricPlayMethod`], every method included
+    /// (zero when none), for the `remux.playback.sessions` gauge.
+    pub fn play_method_counts(&self) -> [(MetricPlayMethod, u64); 4] {
+        let mut counts = MetricPlayMethod::ALL.map(|m| (m, 0));
+        for session in self
+            .sessions
+            .iter()
+            .filter(|e| e.is_reported())
+        {
+            let method = MetricPlayMethod::of(&session);
+            if let Some((_, n)) = counts
+                .iter_mut()
+                .find(|(m, _)| *m == method)
+            {
+                *n += 1;
+            }
+        }
+        counts
+    }
+
     pub fn active_session_ids(&self) -> Vec<String> {
         self.sessions
             .iter()
@@ -1437,15 +1666,105 @@ mod tests {
         let remux = ServedPlayback::Ffmpeg {
             video: FfmpegTrack::new(&"copy".into(), Some("hevc")),
             audio: FfmpegTrack::new(&"copy".into(), Some("eac3")),
+            progress: None,
         };
         assert_eq!(remux.play_method(), PlayMethod::Transcode);
         assert!(remux.video_copied());
+    }
+
+    #[tokio::test]
+    async fn sessions_are_counted_by_how_they_reach_the_client() {
+        let temp = tempfile::tempdir().unwrap();
+        let sessions = PlaybackSessionManager::new(temp.path());
+        let remuxed = ServedPlayback::Ffmpeg {
+            video: FfmpegTrack::new(&"copy".into(), Some("hevc")),
+            audio: FfmpegTrack::new(&"aac".into(), Some("dts")),
+            progress: None,
+        };
+        for (id, reported, served) in [
+            (
+                "direct",
+                PlayMethod::DirectPlay,
+                Some(ServedPlayback::Direct),
+            ),
+            ("remux", PlayMethod::Transcode, Some(remuxed)),
+            ("transcode", PlayMethod::DirectPlay, Some(transcoded())),
+            // Nothing served yet: the client's report counts.
+            ("reported", PlayMethod::DirectStream, None),
+        ] {
+            if let Some(served) = served {
+                sessions.record_server_play_method(id, served);
+            }
+            sessions
+                .insert(playback_session(id, reported))
+                .await;
+        }
+        let mut unreported = playback_session("stub", PlayMethod::Transcode);
+        unreported.item_id = Uuid::nil();
+        sessions
+            .insert(unreported)
+            .await;
+
+        let counts: Vec<(&str, u64)> = sessions
+            .play_method_counts()
+            .into_iter()
+            .map(|(m, n)| (m.into(), n))
+            .collect();
+        assert_eq!(
+            counts,
+            vec![
+                ("direct_play", 1),
+                ("remux", 2),
+                ("transcode", 1),
+                ("unknown", 0)
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_sessions_gauge_is_exported_per_play_method() {
+        use opentelemetry::metrics::MeterProvider as _;
+        let temp = tempfile::tempdir().unwrap();
+        let sessions = PlaybackSessionManager::new(temp.path());
+        sessions
+            .insert(playback_session("a", PlayMethod::DirectPlay))
+            .await;
+        let exporter = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
+        let provider = opentelemetry_sdk::metrics::SdkMeterProvider::builder()
+            .with_reader(
+                opentelemetry_sdk::metrics::PeriodicReader::builder(exporter.clone())
+                    .build(),
+            )
+            .build();
+        register_metrics(&provider.meter("test"), sessions);
+        provider
+            .force_flush()
+            .unwrap();
+        let names: Vec<String> = exporter
+            .get_finished_metrics()
+            .unwrap()
+            .iter()
+            .flat_map(|rm| rm.scope_metrics())
+            .flat_map(|sm| sm.metrics())
+            .map(|m| {
+                m.name()
+                    .to_string()
+            })
+            .collect();
+        assert!(
+            names.contains(&"remux.playback.sessions".to_string()),
+            "{names:?}"
+        );
+        provider
+            .shutdown()
+            .unwrap();
     }
 
     fn transcoded() -> ServedPlayback {
         ServedPlayback::Ffmpeg {
             video: FfmpegTrack::new(&"h264".into(), Some("hevc")),
             audio: FfmpegTrack::new(&"aac".into(), Some("dts")),
+            progress: None,
         }
     }
 

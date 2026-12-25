@@ -11,7 +11,27 @@ use tokio_util::io::{StreamReader, SyncIoBridge};
 use uuid::Uuid;
 
 use super::M3uChannel;
-use crate::{db, db::ProgramKind};
+use crate::{common::HttpUrl, db, db::ProgramKind};
+
+/// A picture from an Xtream panel (`stream_icon`, `cover`), kept only when it
+/// is an http(s) address. Some panels send `"["` or `[""]` instead, or wrap
+/// the address in a JSON array (`["https://…"]`); stored as is, those become a
+/// Primary image whose every request fails.
+fn panel_picture(raw: &str) -> Option<HttpUrl> {
+    let raw = raw.trim();
+    let address = if raw.starts_with('[') {
+        serde_json::from_str::<Vec<String>>(raw)
+            .ok()?
+            .into_iter()
+            .find(|s| {
+                !s.trim()
+                    .is_empty()
+            })?
+    } else {
+        raw.to_string()
+    };
+    HttpUrl::try_new(address).ok()
+}
 
 /// A single live stream entry from the Xtream Codes player API.
 #[derive(Debug, Deserialize)]
@@ -72,6 +92,40 @@ pub async fn fetch_xtream_categories(
     categories_by_id(cats)
 }
 
+/// The account's `user_info.max_connections` from `player_api.php`, the
+/// number of streams the provider lets it play at once. `None` when the
+/// provider does not say (or says 0) or the request fails.
+pub async fn fetch_max_connections(
+    client: &reqwest::Client,
+    server: &str,
+    username: &str,
+    password: &str,
+) -> Option<usize> {
+    let base = server.trim_end_matches('/');
+    let url = format!(
+        "{base}/player_api.php?username={}&password={}",
+        urlencoding::encode(username),
+        urlencoding::encode(password)
+    );
+    let info: serde_json::Value = client
+        .get(&url)
+        .send()
+        .await
+        .ok()?
+        .json()
+        .await
+        .ok()?;
+    max_connections(&info)
+}
+
+fn max_connections(info: &serde_json::Value) -> Option<usize> {
+    json_value_to_string(&info["user_info"]["max_connections"])?
+        .trim()
+        .parse()
+        .ok()
+        .filter(|max| *max > 0)
+}
+
 fn categories_by_id(cats: Vec<XtreamCategory>) -> HashMap<String, Category> {
     cats.into_iter()
         .enumerate()
@@ -120,7 +174,8 @@ pub async fn fetch_xtream_channels(
     let resp = client
         .get(&url)
         .send()
-        .await?;
+        .await?
+        .error_for_status()?;
     let byte_stream = resp
         .bytes_stream()
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e));
@@ -249,7 +304,8 @@ fn stream_to_channel(
         name,
         logo: s
             .stream_icon
-            .filter(|s| !s.is_empty()),
+            .as_deref()
+            .and_then(panel_picture),
         group,
         channel_number: s.num,
         url: stream_url,
@@ -473,9 +529,10 @@ fn vod_to_media(
     };
     if let Some(url) = v
         .stream_icon
-        .filter(|s| !s.is_empty())
+        .as_deref()
+        .and_then(panel_picture)
     {
-        media.set_image(db::ImageKind::Primary, url);
+        media.set_image(db::ImageKind::Primary, url.into_inner());
     }
     Some(media)
 }
@@ -710,7 +767,8 @@ pub async fn fetch_series_list(
     let resp = client
         .get(&url)
         .send()
-        .await?;
+        .await?
+        .error_for_status()?;
     let byte_stream = resp
         .bytes_stream()
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e));
@@ -807,9 +865,10 @@ fn series_to_media(
     };
     if let Some(url) = s
         .cover
-        .filter(|s| !s.is_empty())
+        .as_deref()
+        .and_then(panel_picture)
     {
-        media.set_image(db::ImageKind::Primary, url);
+        media.set_image(db::ImageKind::Primary, url.into_inner());
     }
     Some(media)
 }
@@ -1075,6 +1134,17 @@ fn parse_rating(v: &serde_json::Value) -> Option<f64> {
 mod tests {
     use super::*;
 
+    // Providers send the limit as a string or a number; 0 or none is no limit.
+    #[test]
+    fn max_connections_reads_the_account_limit() {
+        let read = |body: &str| max_connections(&serde_json::from_str(body).unwrap());
+        assert_eq!(read(r#"{"user_info": {"max_connections": "3"}}"#), Some(3));
+        assert_eq!(read(r#"{"user_info": {"max_connections": 5}}"#), Some(5));
+        assert_eq!(read(r#"{"user_info": {"max_connections": "0"}}"#), None);
+        assert_eq!(read(r#"{"user_info": {}}"#), None);
+        assert_eq!(read(r#"{"user_info": {"auth": 0}}"#), None);
+    }
+
     fn categories() -> HashMap<String, Category> {
         categories_by_id(
             serde_json::from_str(
@@ -1098,6 +1168,52 @@ mod tests {
             &categories(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn a_channel_keeps_only_a_web_address_as_its_logo() {
+        let logo = |icon: &str| {
+            stream(&format!(
+                r#"{{"name": "Ch 1", "stream_id": 1, "stream_icon": {}}}"#,
+                serde_json::to_string(icon).unwrap()
+            ))
+            .logo
+        };
+        assert_eq!(logo("["), None);
+        assert_eq!(logo(r#"[""]"#), None);
+        assert_eq!(logo("http://"), None);
+        assert_eq!(
+            logo(r#"["https://logos.example/1.png"]"#).map(|u| u.into_inner()),
+            Some("https://logos.example/1.png".to_string())
+        );
+        assert_eq!(
+            logo("https://logos.example/2.png").map(|u| u.into_inner()),
+            Some("https://logos.example/2.png".to_string())
+        );
+    }
+
+    #[test]
+    fn a_panel_picture_is_unwrapped_from_its_brackets() {
+        let picture = |raw: &str| panel_picture(raw).map(|u| u.into_inner());
+        assert_eq!(
+            picture(" https://logos.example/1.png "),
+            Some("https://logos.example/1.png".into())
+        );
+        assert_eq!(
+            picture(r#"["", " https://logos.example/2.png "]"#),
+            Some("https://logos.example/2.png".into())
+        );
+        for junk in [
+            "[",
+            r#"[""]"#,
+            "[]",
+            "",
+            "null",
+            r#"["http://"]"#,
+            "logo.png",
+        ] {
+            assert_eq!(picture(junk), None, "{junk:?}");
+        }
     }
 
     #[test]

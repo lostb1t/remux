@@ -14,8 +14,13 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 // - `background_thread:true` (Linux only, where jemalloc supports it): purges
 //   idle arenas on a timer.
 //
-// The symbol is the compile-time default. `_RJEM_MALLOC_CONF` in the
-// environment is read afterwards and wins, so it can still override any of it.
+// On glibc Linux jemalloc is built unprefixed, so it also serves C code's
+// `malloc` (the bundled SQLite) instead of leaving that to glibc, whose freed
+// memory stays in RSS. There the symbol and env var are `malloc_conf` and
+// `MALLOC_CONF`; elsewhere jemalloc stays prefixed (`_rjem_`).
+//
+// The symbol is the compile-time default. The env var is read afterwards and
+// wins, so it can still override any of it.
 #[cfg(all(feature = "jemalloc", target_os = "linux"))]
 const MALLOC_CONF: &[u8] =
     b"background_thread:true,narenas:4,dirty_decay_ms:5000,muzzy_decay_ms:0\0";
@@ -24,37 +29,21 @@ const MALLOC_CONF: &[u8] = b"narenas:4,dirty_decay_ms:5000,muzzy_decay_ms:0\0";
 
 // jemalloc reads this symbol as a C string: a pointer to the first byte of the
 // NUL terminated `MALLOC_CONF`.
-#[cfg(feature = "jemalloc")]
+#[cfg(all(feature = "jemalloc", target_os = "linux", target_env = "gnu"))]
+#[allow(non_upper_case_globals)]
+#[unsafe(export_name = "malloc_conf")]
+static malloc_conf: &u8 = &MALLOC_CONF[0];
+#[cfg(all(
+    feature = "jemalloc",
+    not(all(target_os = "linux", target_env = "gnu"))
+))]
 #[allow(non_upper_case_globals)]
 #[unsafe(export_name = "_rjem_malloc_conf")]
 static malloc_conf: &u8 = &MALLOC_CONF[0];
 
 use anyhow::Result;
 use clap::Parser;
-use remux_server::{load_config_from_env, serve, setup_logging};
-use std::path::PathBuf;
-
-#[derive(Parser)]
-#[command(about = "Remux media server")]
-struct Cli {
-    #[arg(long, help = "Data directory")]
-    datadir: Option<PathBuf>,
-    #[arg(long, help = "Bind address")]
-    host: Option<std::net::IpAddr>,
-    #[arg(long, help = "HTTP port")]
-    port: Option<u16>,
-    #[arg(long, help = "SQLite database URL")]
-    database_url: Option<String>,
-    #[arg(long, help = "Path to ffmpeg binary")]
-    ffmpeg: Option<PathBuf>,
-    #[arg(long, help = "Path to ffprobe binary")]
-    ffprobe: Option<PathBuf>,
-    #[arg(
-        long,
-        help = "OTLP gRPC endpoint for tracing spans (e.g. http://jaeger:4317)"
-    )]
-    otlp_endpoint: Option<String>,
-}
+use remux_server::{cli::Cli, load_config_from_env, serve, setup_logging};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -63,39 +52,10 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
 
     // Bootstrap ffmpeg paths before Config loads (they're read as bare env vars).
-    remux_server::tools::set_paths(
-        cli.ffmpeg
-            .as_ref()
-            .map(|p| {
-                p.to_string_lossy()
-                    .into_owned()
-            }),
-        cli.ffprobe
-            .as_ref()
-            .map(|p| {
-                p.to_string_lossy()
-                    .into_owned()
-            }),
-    );
+    cli.set_tool_paths();
 
     let mut config = load_config_from_env()?;
-
-    // CLI args win over env.
-    if let Some(v) = cli.datadir {
-        config.data_dir = v;
-    }
-    if let Some(v) = cli.host {
-        config.host = v;
-    }
-    if let Some(v) = cli.port {
-        config.port = v;
-    }
-    if let Some(v) = cli.database_url {
-        config.database_url = Some(v);
-    }
-    if let Some(v) = cli.otlp_endpoint {
-        config.otlp_endpoint = Some(v);
-    }
+    cli.apply(&mut config);
 
     // Needs config loaded first — the OTLP endpoint (if any) lives there.
     let config = config.resolve();
@@ -111,6 +71,8 @@ async fn main() -> Result<()> {
         config
             .otlp_endpoint
             .as_deref(),
+        config.otlp_traces,
+        config.otlp_protocol,
     );
 
     if let Some(log_dir) = log_dir {
@@ -268,12 +230,21 @@ mod tests {
         );
     }
 
+    /// The env var jemalloc reads its options from (see `malloc_conf`).
+    #[cfg(feature = "jemalloc")]
+    const MALLOC_CONF_ENV: &str = if cfg!(all(target_os = "linux", target_env = "gnu"))
+    {
+        "MALLOC_CONF"
+    } else {
+        "_RJEM_MALLOC_CONF"
+    };
+
     #[cfg(feature = "jemalloc")]
     #[test]
     fn jemalloc_uses_the_built_in_malloc_conf() {
         // Skip when the environment overrides it, which is the supported way
         // to change these values.
-        if std::env::var_os("_RJEM_MALLOC_CONF").is_some() {
+        if std::env::var_os(MALLOC_CONF_ENV).is_some() {
             return;
         }
         assert_eq!(tikv_jemalloc_ctl::opt::narenas::read().unwrap(), 4);
@@ -296,7 +267,7 @@ mod tests {
     #[test]
     fn jemalloc_reports_narenas_from_the_environment() {
         // Only meaningful in the child process spawned below.
-        if std::env::var("_RJEM_MALLOC_CONF").as_deref() != Ok("narenas:2") {
+        if std::env::var(MALLOC_CONF_ENV).as_deref() != Ok("narenas:2") {
             return;
         }
         assert_eq!(tikv_jemalloc_ctl::opt::narenas::read().unwrap(), 2);
@@ -311,7 +282,7 @@ mod tests {
                 "--exact",
                 "--nocapture",
             ])
-            .env("_RJEM_MALLOC_CONF", "narenas:2")
+            .env(MALLOC_CONF_ENV, "narenas:2")
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout);

@@ -6,9 +6,9 @@ pub mod xtream;
 pub use m3u::{M3uChannel, parse_m3u_stream};
 pub use xmltv::{EpgChannel, XmltvItem, parse_xmltv};
 pub use xtream::{
-    EpisodeEntry, SeriesEntry, VodEntry, fetch_series_entries, fetch_series_episodes,
-    fetch_series_list, fetch_vod_entries, fetch_vod_streams, fetch_vod_tmdb,
-    fetch_xtream_categories, fetch_xtream_channels,
+    EpisodeEntry, SeriesEntry, VodEntry, fetch_max_connections, fetch_series_entries,
+    fetch_series_episodes, fetch_series_list, fetch_vod_entries, fetch_vod_streams,
+    fetch_vod_tmdb, fetch_xtream_categories, fetch_xtream_channels,
 };
 
 use std::collections::{HashMap, HashSet};
@@ -341,6 +341,7 @@ pub async fn stream_import_epg(
 
         if batch.len() >= 500 {
             db::Media::upsert(&ctx.db, &batch).await?;
+            save_marks(&ctx.db, &batch).await?;
             batch.clear();
         }
     }
@@ -354,6 +355,7 @@ pub async fn stream_import_epg(
     batch.extend(held);
     for chunk in batch.chunks(500) {
         db::Media::upsert(&ctx.db, chunk).await?;
+        save_marks(&ctx.db, chunk).await?;
     }
     drop(batch);
 
@@ -406,8 +408,79 @@ pub async fn stream_import_epg(
     Ok(total)
 }
 
+/// The tags a guide programme's flags become (`EpgProgram::marks`).
+const MARKS: [&str; 3] = ["Live", "Repeat", "Premiere"];
+
+/// A guide programme's `<category>` is kept as a tag with this in front, and
+/// sent back as one of its `Genres` (`api::models`), as Jellyfin does.
+pub const GENRE_TAG: &str = "xmltv-genre:";
+
+/// Whether `tag` is one the guide sets on its programmes: a mark or a genre.
+fn guide_tag(tag: &str) -> bool {
+    MARKS.contains(&tag) || tag.starts_with(GENRE_TAG)
+}
+
+/// Write the guide's live, repeat and premiere marks of `rows` as their tags,
+/// as Jellyfin keeps them, so the API can send them (`IsLive`, `IsRepeat`,
+/// `IsPremiere`); a mark a programme no longer carries goes. The bulk upsert
+/// writes no tags.
+async fn save_marks(db: &sqlx::SqlitePool, rows: &[db::Media]) -> Result<()> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let mut tx = db
+        .begin()
+        .await?;
+    let mut qb = sqlx::QueryBuilder::new("DELETE FROM media_tags WHERE (tag IN (");
+    let mut sep = qb.separated(", ");
+    for mark in MARKS {
+        sep.push_bind(mark);
+    }
+    qb.push(") OR tag LIKE ");
+    qb.push_bind(format!("{GENRE_TAG}%"));
+    qb.push(") AND media_id IN (");
+    let mut sep = qb.separated(", ");
+    for row in rows {
+        sep.push_bind(row.id);
+    }
+    qb.push(")");
+    qb.build()
+        .execute(&mut *tx)
+        .await?;
+    let marked: Vec<(Uuid, &String)> = rows
+        .iter()
+        .flat_map(|row| {
+            row.tags
+                .iter()
+                .filter(|tag| guide_tag(tag))
+                .map(move |tag| (row.id, tag))
+        })
+        .collect();
+    if !marked.is_empty() {
+        let mut qb = sqlx::QueryBuilder::new(
+            "INSERT OR IGNORE INTO media_tags (media_id, tag) ",
+        );
+        qb.push_values(marked, |mut b, (id, tag)| {
+            b.push_bind(id)
+                .push_bind(tag.clone());
+        });
+        qb.build()
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit()
+        .await?;
+    Ok(())
+}
+
 /// Build the `tv_program` row for one guide programme on one channel.
 fn programme_media(channel_id: Uuid, prog: xmltv::EpgProgram) -> db::Media {
+    let mut marks = prog.marks();
+    marks.extend(
+        prog.categories
+            .iter()
+            .map(|c| format!("{GENRE_TAG}{c}")),
+    );
     let prog_id = Uuid::new_v5(
         &channel_id,
         format!(
@@ -430,6 +503,9 @@ fn programme_media(channel_id: Uuid, prog: xmltv::EpgProgram) -> db::Media {
         live_start: prog.start,
         live_end: prog.end,
         program_kind: prog.program_kind,
+        parent_idx: prog.season,
+        idx: prog.episode,
+        tags: marks,
         ..Default::default()
     };
     if let Some(poster_url) = prog.poster {
@@ -513,6 +589,50 @@ pub fn parse_program_kind(category: &str) -> Option<ProgramKind> {
 }
 
 #[cfg(test)]
+mod junk_picture_tests {
+    #[tokio::test]
+    async fn the_migration_drops_pictures_stored_as_brackets() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        let mut channel = crate::db::Media {
+            title: "Ch 1".into(),
+            kind: crate::db::MediaKind::TvChannel,
+            ..Default::default()
+        };
+        channel.set_image(crate::db::ImageKind::Primary, "[".into());
+        let mut other = crate::db::Media {
+            title: "Ch 2".into(),
+            kind: crate::db::MediaKind::TvChannel,
+            ..Default::default()
+        };
+        other.set_image(
+            crate::db::ImageKind::Primary,
+            "https://logos.example/2.png".into(),
+        );
+        crate::db::Media::upsert(db, &[channel, other])
+            .await
+            .unwrap();
+
+        sqlx::raw_sql(include_str!(
+            "../../migrations/202612110002_drop_bracket_pictures.sql"
+        ))
+        .execute(db)
+        .await
+        .unwrap();
+
+        let paths: Vec<String> = sqlx::query_scalar("SELECT path FROM media_images")
+            .fetch_all(db)
+            .await
+            .unwrap();
+        assert_eq!(paths, ["https://logos.example/2.png"]);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -520,6 +640,17 @@ mod tests {
         format!(
             r#"<?xml version="1.0"?><tv><programme start="20990101120000 +0000" stop="20990101130000 +0000" channel="ch1"><title>{title}</title></programme></tv>"#
         )
+    }
+
+    /// Each programme's guide marks as (title, tag), by title.
+    async fn marks(ctx: &AppContext) -> Vec<(String, String)> {
+        sqlx::query_as(
+            "SELECT m.title, t.tag FROM media_tags t JOIN media m ON m.id = t.media_id \
+             WHERE m.kind = 'tv_program' ORDER BY m.title",
+        )
+        .fetch_all(&ctx.db)
+        .await
+        .unwrap()
     }
 
     async fn programmes(ctx: &AppContext, channel: Uuid) -> Vec<String> {
@@ -815,6 +946,123 @@ mod tests {
 
         assert_eq!(count, 1);
         assert_eq!(programmes(ctx, named).await, vec!["Noticias"]);
+    }
+
+    #[tokio::test]
+    async fn the_guides_live_and_repeat_marks_are_kept_as_tags() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let channel = Uuid::new_v4();
+        db::Media::upsert(
+            &ctx.db,
+            &[db::Media {
+                id: channel,
+                title: "Sport 1".into(),
+                kind: db::MediaKind::TvChannel,
+                tvg_id: Some("sport1.example".into()),
+                ..Default::default()
+            }],
+        )
+        .await
+        .unwrap();
+        let guide = |second: &str| {
+            format!(
+                r#"<?xml version="1.0"?><tv>
+<channel id="sport1.example"><display-name>Sport 1</display-name></channel>
+<programme start="20990101120000 +0000" stop="20990101140000 +0000" channel="sport1.example"><title>Home - Away</title><previously-shown/></programme>
+<programme start="20990101200000 +0000" stop="20990101220000 +0000" channel="sport1.example"><title>North - South</title>{second}</programme>
+</tv>"#
+            )
+        };
+        let channels = vec![(
+            channel,
+            Some("sport1.example".to_string()),
+            "Sport 1".to_string(),
+        )];
+        for (second, want) in [
+            (
+                "<live/>",
+                vec![("Home - Away", "Repeat"), ("North - South", "Live")],
+            ),
+            // The next refresh: a mark the guide dropped goes.
+            ("", vec![("Home - Away", "Repeat")]),
+        ] {
+            let provider = httpmock::MockServer::start();
+            let body = guide(second);
+            provider.mock(|when, then| {
+                when.path("/guide.xml");
+                then.status(200)
+                    .body(body);
+            });
+            stream_import_epg(
+                &reqwest::Client::new(),
+                &provider.url("/guide.xml"),
+                &channels,
+                ctx,
+            )
+            .await
+            .unwrap();
+            let got = marks(ctx).await;
+            let want: Vec<(String, String)> = want
+                .into_iter()
+                .map(|(a, b)| (a.to_string(), b.to_string()))
+                .collect();
+            assert_eq!(got, want);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_guide_episode_number_is_kept_on_the_programme() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let channel = Uuid::new_v4();
+        db::Media::upsert(
+            &ctx.db,
+            &[db::Media {
+                id: channel,
+                title: "Drama 1".into(),
+                kind: db::MediaKind::TvChannel,
+                tvg_id: Some("drama1.example".into()),
+                ..Default::default()
+            }],
+        )
+        .await
+        .unwrap();
+        let provider = httpmock::MockServer::start();
+        provider.mock(|when, then| {
+            when.path("/guide.xml");
+            then.status(200)
+                .body(
+                    r#"<?xml version="1.0"?><tv>
+<channel id="drama1.example"><display-name>Drama 1</display-name></channel>
+<programme start="20990101200000 +0000" stop="20990101210000 +0000" channel="drama1.example"><title>A Drama</title><episode-num system="xmltv_ns">1.4.</episode-num></programme>
+</tv>"#,
+                );
+        });
+        stream_import_epg(
+            &reqwest::Client::new(),
+            &provider.url("/guide.xml"),
+            &[(
+                channel,
+                Some("drama1.example".to_string()),
+                "Drama 1".to_string(),
+            )],
+            ctx,
+        )
+        .await
+        .unwrap();
+
+        let numbers: Vec<(Option<i64>, Option<i64>)> = sqlx::query_as(
+            "SELECT parent_idx, idx FROM media WHERE kind = 'tv_program'",
+        )
+        .fetch_all(&ctx.db)
+        .await
+        .unwrap();
+        assert_eq!(numbers, [(Some(2), Some(5))]);
     }
 
     #[tokio::test]

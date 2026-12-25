@@ -1,6 +1,6 @@
 //! A user's connected tracking services (#207): list them with their health,
-//! connect one through its device-code flow, choose what it is sent, and
-//! disconnect it.
+//! connect one through its device-code flow or with a pasted token, choose
+//! what it is sent, and disconnect it.
 
 use std::sync::Arc;
 
@@ -9,7 +9,6 @@ use axum::{
     extract::{Path, State},
     http::StatusCode,
 };
-use chrono::NaiveDateTime;
 use remux_macros::{delete, get, post, put};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
@@ -18,37 +17,16 @@ use uuid::Uuid;
 use crate::{
     AppContext, AppState, IntoApiError, OptionExt,
     addons::media_tracker::{
-        AuthFlow, DeviceAuthPoll, MediaTrackerAddon, MediaTrackerCtx,
-        MediaTrackerError, MediaTrackerEventKind,
+        AuthFlow, DeviceAuthPoll, MediaTrackerAddon, MediaTrackerCredentials,
+        MediaTrackerCtx, MediaTrackerError, MediaTrackerEventKind,
     },
-    db::{self, MediaTrackerErrorKind, MediaTrackerStatus, UserMediaTracker, auth},
+    db::{self, MediaTrackerStatus, UserMediaTracker, auth},
     services::media_tracker::import_history,
 };
 use axum_anyhow::ApiResult as Result;
-
-/// One tracker addon as seen by one user. Addons the user has not connected
-/// are listed too, as `disconnected`, so a client knows what it can offer.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct MediaTrackerConnectionDto {
-    pub addon_id: Uuid,
-    pub name: String,
-    /// `token`, `oauth_device_code` or `oauth_redirect`: which connect UI to show.
-    pub auth_flow: String,
-    pub status: MediaTrackerStatus,
-    pub last_success_at: Option<NaiveDateTime>,
-    pub last_error_at: Option<NaiveDateTime>,
-    pub last_error: Option<String>,
-    pub last_error_kind: Option<MediaTrackerErrorKind>,
-    /// What the tracker can be sent.
-    pub supported_events: Vec<MediaTrackerEventKind>,
-    /// What this connection is sent. Empty turns pushing off. Before a
-    /// connection exists, what a new one would be sent.
-    pub event_filters: Vec<MediaTrackerEventKind>,
-    /// Whether an item no longer watched on the tracker is un-played here,
-    /// when an earlier import found it watched there. Off by default.
-    pub mirror_unwatched: bool,
-}
+use remux_sdks::remux::{
+    TrackerConnection, TrackerDeviceCode, TrackerDevicePoll, TrackerDevicePollStatus,
+};
 
 /// Fields left out are left as they are.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -60,49 +38,10 @@ pub struct UpdateTrackerRequest {
     pub mirror_unwatched: Option<bool>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct DeviceAuthStartDto {
-    pub verification_url: String,
-    pub user_code: String,
-    /// Send back to the poll endpoint.
-    pub poll_token: String,
-    /// Seconds. Poll no faster than this.
-    pub interval: u64,
-    /// Seconds until the code expires.
-    pub expires_in: u64,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeviceAuthPollRequest {
     pub poll_token: String,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum DeviceAuthPollStatus {
-    /// Not approved yet. Poll again after `interval`.
-    Pending,
-    /// Declined or expired. Start over.
-    Denied,
-    Connected,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct DeviceAuthPollDto {
-    pub status: DeviceAuthPollStatus,
-    /// Set once `connected`.
-    pub connection: Option<MediaTrackerConnectionDto>,
-}
-
-fn auth_flow_name(flow: &AuthFlow) -> &'static str {
-    match flow {
-        AuthFlow::Token => "token",
-        AuthFlow::OAuthDeviceCode => "oauth_device_code",
-        AuthFlow::OAuthRedirect => "oauth_redirect",
-    }
 }
 
 fn connection_dto(
@@ -110,12 +49,15 @@ fn connection_dto(
     name: &str,
     addon: &dyn MediaTrackerAddon,
     tracker: Option<&UserMediaTracker>,
-) -> MediaTrackerConnectionDto {
+) -> TrackerConnection {
     let caps = addon.capabilities();
-    MediaTrackerConnectionDto {
+    TrackerConnection {
         addon_id,
         name: name.to_string(),
-        auth_flow: auth_flow_name(&caps.auth_flow).to_string(),
+        auth_flow: caps.auth_flow,
+        connect_fields: caps
+            .connect_fields
+            .clone(),
         status: tracker.map_or(MediaTrackerStatus::Disconnected, |t| t.status),
         last_success_at: tracker.and_then(|t| t.last_success_at),
         last_error_at: tracker.and_then(|t| t.last_error_at),
@@ -181,7 +123,7 @@ fn provider_error(e: MediaTrackerError) -> axum_anyhow::ApiError {
 pub async fn list_trackers(
     State(state): State<AppState>,
     auth::TargetUser(user): auth::TargetUser,
-) -> Result<Json<Vec<MediaTrackerConnectionDto>>> {
+) -> Result<Json<Vec<TrackerConnection>>> {
     let connections = UserMediaTracker::list_for_user(
         &state
             .ctx
@@ -231,7 +173,7 @@ pub async fn begin_tracker_device_auth(
     State(state): State<AppState>,
     auth::TargetUser(_user): auth::TargetUser,
     Path((_, addon_id)): Path<(Uuid, Uuid)>,
-) -> Result<Json<DeviceAuthStartDto>> {
+) -> Result<Json<TrackerDeviceCode>> {
     let (_, addon) = tracker_addon(&state, addon_id)?;
     if addon
         .capabilities()
@@ -245,7 +187,7 @@ pub async fn begin_tracker_device_auth(
         .begin_device_auth(&tracker_ctx(&state.ctx))
         .await
         .map_err(provider_error)?;
-    Ok(Json(DeviceAuthStartDto {
+    Ok(Json(TrackerDeviceCode {
         verification_url: start.verification_url,
         user_code: start.user_code,
         poll_token: start.poll_token,
@@ -267,7 +209,7 @@ pub async fn poll_tracker_device_auth(
     auth::TargetUser(user): auth::TargetUser,
     Path((_, addon_id)): Path<(Uuid, Uuid)>,
     Json(req): Json<DeviceAuthPollRequest>,
-) -> Result<Json<DeviceAuthPollDto>> {
+) -> Result<Json<TrackerDevicePoll>> {
     let (name, addon) = tracker_addon(&state, addon_id)?;
     let poll = addon
         .poll_device_auth(&req.poll_token, &tracker_ctx(&state.ctx))
@@ -275,32 +217,94 @@ pub async fn poll_tracker_device_auth(
         .map_err(provider_error)?;
     let creds = match poll {
         DeviceAuthPoll::Pending => {
-            return Ok(Json(DeviceAuthPollDto {
-                status: DeviceAuthPollStatus::Pending,
+            return Ok(Json(TrackerDevicePoll {
+                status: TrackerDevicePollStatus::Pending,
                 connection: None,
             }));
         }
         DeviceAuthPoll::Denied => {
-            return Ok(Json(DeviceAuthPollDto {
-                status: DeviceAuthPollStatus::Denied,
+            return Ok(Json(TrackerDevicePoll {
+                status: TrackerDevicePollStatus::Denied,
                 connection: None,
             }));
         }
         DeviceAuthPoll::Approved(creds) => creds,
     };
 
+    let tracker =
+        store_connection(&state, user.id, addon_id, addon.as_ref(), creds).await?;
+    Ok(Json(TrackerDevicePoll {
+        status: TrackerDevicePollStatus::Connected,
+        connection: Some(connection_dto(
+            addon_id,
+            &name,
+            addon.as_ref(),
+            Some(&tracker),
+        )),
+    }))
+}
+
+/// Connects a tracker that signs in with a pasted value. The body holds the
+/// tracker's `connectFields`; the tracker checks them before anything is
+/// stored. Like the device-code poll, this replaces an earlier connection.
+#[post("/remux/users/{user_id}/trackers/{addon_id}/token")]
+pub async fn connect_tracker_with_token(
+    State(state): State<AppState>,
+    auth::TargetUser(user): auth::TargetUser,
+    Path((_, addon_id)): Path<(Uuid, Uuid)>,
+    Json(fields): Json<serde_json::Value>,
+) -> Result<Json<TrackerConnection>> {
+    let (name, addon) = tracker_addon(&state, addon_id)?;
+    if addon
+        .capabilities()
+        .auth_flow
+        != AuthFlow::Token
+    {
+        return Err(anyhow::anyhow!("not a token tracker")
+            .context_bad_request("this tracker does not sign in with a token"));
+    }
+    // A rejected token is the user's to fix; an outage is the provider's.
+    let creds = addon
+        .connect_with_token(&fields, &tracker_ctx(&state.ctx))
+        .await
+        .map_err(|e| match e {
+            MediaTrackerError::Permanent { .. } => {
+                let detail = e.to_string();
+                anyhow::Error::from(e).context_bad_request(&detail)
+            }
+            MediaTrackerError::Retryable { .. } => provider_error(e),
+        })?;
+    let tracker =
+        store_connection(&state, user.id, addon_id, addon.as_ref(), creds).await?;
+    Ok(Json(connection_dto(
+        addon_id,
+        &name,
+        addon.as_ref(),
+        Some(&tracker),
+    )))
+}
+
+/// Stores a new connection, keeping what the user chose to send, and imports
+/// its history in the background.
+async fn store_connection(
+    state: &AppState,
+    user_id: Uuid,
+    addon_id: Uuid,
+    addon: &dyn MediaTrackerAddon,
+    creds: MediaTrackerCredentials,
+) -> Result<UserMediaTracker> {
     let caps = addon.capabilities();
     // Signing in again keeps what the user chose to send.
     let filters = UserMediaTracker::get_for_user_and_addon(
         &state
             .ctx
             .db,
-        user.id,
+        user_id,
         addon_id,
     )
     .await?
     .map_or(caps.default_event_filter, |t| t.event_filters);
-    UserMediaTracker::new(user.id, addon_id, creds, filters)
+    UserMediaTracker::new(user_id, addon_id, creds, filters)
         .upsert(
             &state
                 .ctx
@@ -312,7 +316,7 @@ pub async fn poll_tracker_device_auth(
         &state
             .ctx
             .db,
-        user.id,
+        user_id,
         addon_id,
     )
     .await?
@@ -330,15 +334,7 @@ pub async fn poll_tracker_device_auth(
         });
     }
 
-    Ok(Json(DeviceAuthPollDto {
-        status: DeviceAuthPollStatus::Connected,
-        connection: Some(connection_dto(
-            addon_id,
-            &name,
-            addon.as_ref(),
-            Some(&tracker),
-        )),
-    }))
+    Ok(tracker)
 }
 
 /// Chooses what a connection is sent, e.g. `[]` to stop pushing while still
@@ -350,7 +346,7 @@ pub async fn update_tracker(
     auth::TargetUser(user): auth::TargetUser,
     Path((_, addon_id)): Path<(Uuid, Uuid)>,
     Json(req): Json<UpdateTrackerRequest>,
-) -> Result<Json<MediaTrackerConnectionDto>> {
+) -> Result<Json<TrackerConnection>> {
     let (name, addon) = tracker_addon(&state, addon_id)?;
     let caps = addon.capabilities();
     if let Some(kind) = req
@@ -480,7 +476,8 @@ mod tests {
     async fn trakt(ctx: &AppContext, server: &MockServer) -> Uuid {
         let addon = TraktAddon::new(
             "cid".into(),
-            "secret".into(),
+            Some("secret".into()),
+            &server.base_url(),
             &server.base_url(),
             remux_sdks::SharedRateLimit::new(),
         )
@@ -488,6 +485,175 @@ mod tests {
         crate::integration_test::register_media_tracker(ctx, "Trakt", Arc::new(addon))
             .await
             .id
+    }
+
+    /// Signs in with a pasted `token`; only `good` is accepted.
+    struct TokenTracker;
+
+    impl crate::addons::AddonKind for TokenTracker {
+        fn id(&self) -> &'static str {
+            "scripted"
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl MediaTrackerAddon for TokenTracker {
+        fn capabilities(
+            &self,
+        ) -> crate::addons::media_tracker::MediaTrackerCapabilities {
+            crate::addons::media_tracker::MediaTrackerCapabilities {
+                auth_flow: AuthFlow::Token,
+                connect_fields: vec![remux_sdks::remux::AddonOption {
+                    id: "token".into(),
+                    name: "Token".into(),
+                    description: None,
+                    required: true,
+                    default: None,
+                    kind: remux_sdks::remux::AddonOptionType::Password,
+                }],
+                supported_events: vec![MediaTrackerEventKind::MarkPlayed],
+                default_event_filter: vec![MediaTrackerEventKind::MarkPlayed],
+                ..Default::default()
+            }
+        }
+
+        async fn connect_with_token(
+            &self,
+            fields: &serde_json::Value,
+            _ctx: &MediaTrackerCtx,
+        ) -> crate::addons::media_tracker::MediaTrackerResult<MediaTrackerCredentials>
+        {
+            match fields["token"].as_str() {
+                Some("good") => {
+                    Ok(MediaTrackerCredentials::new(json!({ "token": "good" })))
+                }
+                Some("down") => Err(MediaTrackerError::retryable("503")),
+                _ => Err(MediaTrackerError::reauth("invalid token")),
+            }
+        }
+
+        async fn on_event(
+            &self,
+            _event: &crate::addons::media_tracker::MediaTrackerEvent,
+            _target: &crate::addons::media_tracker::MediaTrackerTarget,
+            _creds: &MediaTrackerCredentials,
+            _ctx: &MediaTrackerCtx,
+        ) -> crate::addons::media_tracker::MediaTrackerResult<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_token_connects_and_a_reconnect_keeps_the_filters() {
+        let (server, guard, token) = authenticated_server().await;
+        let ctx = &guard.0;
+        let addon_id = crate::integration_test::register_media_tracker(
+            ctx,
+            "Tok",
+            Arc::new(TokenTracker),
+        )
+        .await
+        .id;
+        let uid = user_id(ctx).await;
+        let (h, v) = auth(&token);
+
+        let list: Vec<TrackerConnection> = server
+            .get(&format!("/remux/users/{uid}/trackers"))
+            .add_header(h.clone(), v.clone())
+            .await
+            .json();
+        assert_eq!(list[0].auth_flow, AuthFlow::Token);
+        assert_eq!(list[0].connect_fields[0].id, "token");
+
+        let resp = server
+            .post(&format!("/remux/users/{uid}/trackers/{addon_id}/token"))
+            .add_header(h.clone(), v.clone())
+            .json(&json!({ "token": "good" }))
+            .await;
+        resp.assert_status_ok();
+        let dto: TrackerConnection = resp.json();
+        assert_eq!(dto.status, MediaTrackerStatus::Connected);
+        assert_eq!(dto.event_filters, vec![MediaTrackerEventKind::MarkPlayed]);
+        assert_eq!(dto.connect_fields[0].id, "token");
+
+        server
+            .put(&format!("/remux/users/{uid}/trackers/{addon_id}"))
+            .add_header(h.clone(), v.clone())
+            .json(&json!({ "eventFilters": [] }))
+            .await
+            .assert_status_ok();
+        server
+            .post(&format!("/remux/users/{uid}/trackers/{addon_id}/token"))
+            .add_header(h, v)
+            .json(&json!({ "token": "good" }))
+            .await
+            .assert_status_ok();
+        let stored = UserMediaTracker::get_for_user_and_addon(&ctx.db, uid, addon_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            stored
+                .event_filters
+                .is_empty()
+        );
+        assert_eq!(
+            stored
+                .credentials
+                .get_str("token"),
+            Some("good")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rejected_token_stores_nothing() {
+        let (server, guard, token) = authenticated_server().await;
+        let ctx = &guard.0;
+        let addon_id = crate::integration_test::register_media_tracker(
+            ctx,
+            "Tok",
+            Arc::new(TokenTracker),
+        )
+        .await
+        .id;
+        let uid = user_id(ctx).await;
+        let (h, v) = auth(&token);
+
+        for (value, want) in [
+            ("bad", StatusCode::BAD_REQUEST),
+            ("down", StatusCode::BAD_GATEWAY),
+        ] {
+            server
+                .post(&format!("/remux/users/{uid}/trackers/{addon_id}/token"))
+                .add_header(h.clone(), v.clone())
+                .json(&json!({ "token": value }))
+                .expect_failure()
+                .await
+                .assert_status(want);
+        }
+        assert!(
+            UserMediaTracker::get_for_user_and_addon(&ctx.db, uid, addon_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_device_code_tracker_does_not_take_a_token() {
+        let (server, guard, token) = authenticated_server().await;
+        let trakt_api = MockServer::start();
+        let addon_id = trakt(&guard.0, &trakt_api).await;
+        let uid = user_id(&guard.0).await;
+        let (h, v) = auth(&token);
+
+        server
+            .post(&format!("/remux/users/{uid}/trackers/{addon_id}/token"))
+            .add_header(h, v)
+            .json(&json!({ "token": "good" }))
+            .expect_failure()
+            .await
+            .assert_status_bad_request();
     }
 
     #[tokio::test]
@@ -503,11 +669,11 @@ mod tests {
             .add_header(h, v)
             .await;
         resp.assert_status_ok();
-        let list: Vec<MediaTrackerConnectionDto> = resp.json();
+        let list: Vec<TrackerConnection> = resp.json();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].addon_id, addon_id);
         assert_eq!(list[0].name, "Trakt");
-        assert_eq!(list[0].auth_flow, "oauth_device_code");
+        assert_eq!(list[0].auth_flow, AuthFlow::OAuthDeviceCode);
         assert_eq!(list[0].status, MediaTrackerStatus::Disconnected);
     }
 
@@ -572,7 +738,7 @@ mod tests {
             .add_header(h.clone(), v.clone())
             .await;
         resp.assert_status_ok();
-        let start: DeviceAuthStartDto = resp.json();
+        let start: TrackerDeviceCode = resp.json();
         assert_eq!(start.user_code, "ABCD");
         assert_eq!(start.interval, 5);
 
@@ -584,8 +750,8 @@ mod tests {
             .json(&json!({ "pollToken": start.poll_token }))
             .await;
         resp.assert_status_ok();
-        let poll: DeviceAuthPollDto = resp.json();
-        assert_eq!(poll.status, DeviceAuthPollStatus::Connected);
+        let poll: TrackerDevicePoll = resp.json();
+        assert_eq!(poll.status, TrackerDevicePollStatus::Connected);
         assert_eq!(
             poll.connection
                 .unwrap()
@@ -635,8 +801,8 @@ mod tests {
             .await;
 
         resp.assert_status_ok();
-        let poll: DeviceAuthPollDto = resp.json();
-        assert_eq!(poll.status, DeviceAuthPollStatus::Pending);
+        let poll: TrackerDevicePoll = resp.json();
+        assert_eq!(poll.status, TrackerDevicePollStatus::Pending);
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
         slow_down.assert_hits(1);
     }
@@ -660,8 +826,8 @@ mod tests {
         let (h, v) = auth(&token);
 
         for (code, want) in [
-            ("waiting", DeviceAuthPollStatus::Pending),
-            ("declined", DeviceAuthPollStatus::Denied),
+            ("waiting", TrackerDevicePollStatus::Pending),
+            ("declined", TrackerDevicePollStatus::Denied),
         ] {
             let resp = server
                 .post(&format!(
@@ -671,7 +837,7 @@ mod tests {
                 .json(&json!({ "pollToken": code }))
                 .await;
             resp.assert_status_ok();
-            let poll: DeviceAuthPollDto = resp.json();
+            let poll: TrackerDevicePoll = resp.json();
             assert_eq!(poll.status, want);
         }
         assert!(
@@ -813,7 +979,7 @@ mod tests {
             .get(&format!("/remux/users/{uid}/trackers"))
             .add_header(h.clone(), v.clone())
             .await;
-        let list: Vec<MediaTrackerConnectionDto> = resp.json();
+        let list: Vec<TrackerConnection> = resp.json();
         assert!(
             list[0]
                 .event_filters
@@ -835,7 +1001,7 @@ mod tests {
             .json(&json!({ "eventFilters": [] }))
             .await;
         resp.assert_status_ok();
-        let dto: MediaTrackerConnectionDto = resp.json();
+        let dto: TrackerConnection = resp.json();
         assert!(
             dto.event_filters
                 .is_empty()
@@ -885,14 +1051,14 @@ mod tests {
             .await
             .unwrap();
 
-        let list: Vec<MediaTrackerConnectionDto> = server
+        let list: Vec<TrackerConnection> = server
             .get(&format!("/remux/users/{uid}/trackers"))
             .add_header(h.clone(), v.clone())
             .await
             .json();
         assert!(!list[0].mirror_unwatched);
 
-        let dto: MediaTrackerConnectionDto = server
+        let dto: TrackerConnection = server
             .put(&format!("/remux/users/{uid}/trackers/{addon_id}"))
             .add_header(h.clone(), v.clone())
             .json(&json!({ "mirrorUnwatched": true }))
