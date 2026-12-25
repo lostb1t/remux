@@ -201,6 +201,9 @@ pub(super) enum Stopped {
     Moved(u32),
     /// No new sheet for [`STALL_WAIT`]: the source stopped sending.
     Stalled,
+    /// It read past [`MAX_SHEETS`]: the file is far longer than its stored
+    /// length, or never ends.
+    Endless,
     /// The settings or the addon rules no longer let the stream be read (see
     /// [`TrickplayPasses::refusal`]); the slot ends this way, a stream
     /// not to be read as `Failed` (see [`refused_after_open`]).

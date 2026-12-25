@@ -647,6 +647,25 @@ impl TrickplayPasses {
                 self.mark_plan_failed(plan);
                 return SlotEnd::Failed;
             }
+            // A source that never ends: not read again for its failure wait
+            // either. What another version made is not the set's file.
+            if stopped == Some(Stopped::Endless) {
+                self.mark_plan_failed(plan);
+                if plan
+                    .other_version
+                    .is_some()
+                {
+                    let made = u32::try_from(result.made_sheets).unwrap_or(u32::MAX);
+                    on_trial.extend(
+                        run.start
+                            ..run
+                                .start
+                                .saturating_add(made),
+                    );
+                    drop_on_trial(plan, dir, &on_trial);
+                }
+                return SlotEnd::Failed;
+            }
             // Another version longer than its stored length: its pictures are
             // in a folder of its own, which nobody plays, and the set is made
             // from the next version.
@@ -758,7 +777,8 @@ impl TrickplayPasses {
 
     /// One run of a pass. Every `watch_check` it asks whether the stream may
     /// still be read (see [`Self::refusal`]), then whether it has made no new
-    /// sheet for [`STALL_WAIT`] (a stalled source), then whether to give way (see
+    /// sheet for [`STALL_WAIT`] (a stalled source), then whether it read past
+    /// [`MAX_SHEETS`] (one that never ends), then whether to give way (see
     /// [`Self::gives_way`]), then, with [`start_at_position`] only, whether to
     /// follow the viewer to a part with no pictures (see [`follows_to`]); any
     /// of them stops the run, which then ends as cancelled.
@@ -841,6 +861,17 @@ impl TrickplayPasses {
                             stall_after.as_secs() / 60
                         );
                         Some(Stopped::Stalled)
+                    } else if u64::from(run.start) + u64::from(made_now) > MAX_SHEETS {
+                        warn!(
+                            set_id = %plan.set_id,
+                            stream_id = %plan.stream_id,
+                            start = run.start,
+                            sheets = made_now,
+                            "trick play pass stopped: the source is still going after {} hours \
+                             of video; not retrying for a while",
+                            MAX_RUNTIME_SECS / 3600
+                        );
+                        Some(Stopped::Endless)
                     } else if let Some(heard) = self.gives_way(plan.set_id, watch) {
                         info!(
                             set_id = %plan.set_id,

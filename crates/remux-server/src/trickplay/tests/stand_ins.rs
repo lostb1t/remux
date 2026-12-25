@@ -643,6 +643,69 @@ async fn a_run_that_stalls_frees_the_slot_and_counts_as_failed() {
     );
 }
 
+/// A source that never ends is stopped a little past the longest file that
+/// gets pictures. The version played keeps its sheets; those of another
+/// version go, as its file is not the set's.
+#[tokio::test]
+async fn a_source_that_never_ends_is_stopped() {
+    for other in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let passes = TrickplayPasses::with_limits(fast());
+        let set_id = Uuid::new_v4();
+        let plan = if other {
+            plan_with(tmp.path(), set_id, &[other_source("version-b")])
+        } else {
+            plan(tmp.path(), set_id)
+        };
+        // With another version, the version played can't be read.
+        let runner = Arc::new(FakeRunner {
+            sheets: 100_000,
+            pace: Duration::from_millis(2),
+            dead: if other {
+                vec![
+                    plan.input
+                        .clone(),
+                ]
+            } else {
+                Vec::new()
+            },
+            ..Default::default()
+        });
+        let read = if other {
+            plan.others[0].stream_id
+        } else {
+            plan.stream_id
+        };
+        passes.register("play-a", Uuid::new_v4(), "device-a");
+        let begun = passes
+            .begin("play-a", plan, runner.clone(), always())
+            .await;
+        assert_eq!(begun, Begin::Queued, "another version: {other}");
+        until(|| !passes.is_queued(set_id)).await;
+        assert!(
+            runner
+                .killed
+                .load(Ordering::SeqCst)
+        );
+        assert_eq!(
+            runner
+                .runs
+                .load(Ordering::SeqCst),
+            1 + usize::from(other),
+            "no run after it"
+        );
+        assert!(passes.failed_recently(read, Instant::now()));
+        let dir = set_dir(tmp.path(), set_id);
+        assert!(!is_done(&dir));
+        let sheets = sheets_in(&dir);
+        if other {
+            assert_eq!(sheets, Vec::<u32>::new());
+        } else {
+            assert!(sheets.len() as u64 > MAX_SHEETS, "{} sheets", sheets.len());
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_play_that_joined_has_its_version_read_when_the_first_fails() {
     let tmp = tempfile::tempdir().unwrap();

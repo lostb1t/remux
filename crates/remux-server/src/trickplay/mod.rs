@@ -168,6 +168,12 @@ pub const MAX_KEEP_DAYS: i64 = 3_650;
 pub const MIN_RUNTIME_SECS: u64 = 300;
 /// Longest runtime that gets pictures. The admin page quotes this value.
 pub const MAX_RUNTIME_SECS: u64 = 4 * 60 * 60;
+/// A run that made a sheet past this many of its file is stopped, and its
+/// stream counts as failed: no file longer than [`MAX_RUNTIME_SECS`] gets
+/// pictures, and a source that never ends would be read for as long as someone
+/// watches. One more than such a file fills, so a file a little longer than
+/// its stored length is still read to its end and found out there.
+const MAX_SHEETS: u64 = MAX_RUNTIME_SECS.div_ceil(SHEET_SECS) + 1;
 /// No pass starts, and a running one stops, below this much free disk.
 pub const MIN_FREE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// The shortest wait for the first sheet of a run that starts part way into
