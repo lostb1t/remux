@@ -348,6 +348,64 @@ async fn start_without_play_session_id_is_released() {
     );
 }
 
+/// A play report may name any title: one the user's policy hides is not read.
+#[tokio::test]
+async fn a_report_on_a_title_the_policy_hides_starts_nothing() {
+    use crate::integration_test::{auth_header_with_token, authenticated_server};
+    use http::{StatusCode, header::HeaderValue};
+    use serde_json::json;
+
+    let (server, guard, token) = authenticated_server().await;
+    let ctx = &guard.0;
+    let cfg = api::ServerConfiguration {
+        trickplay_while_streaming: Some(true),
+        ..db::Settings::get_config_or_default(&ctx.db).await
+    };
+    db::Settings::set_config(&ctx.db, &cfg)
+        .await
+        .unwrap();
+    let mut film = db::Media {
+        title: "Invented Film".to_string(),
+        kind: db::MediaKind::Movie,
+        certification_age: Some(16),
+        external_ids: db::ExternalIds {
+            tmdb: Some(1),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    film.save(&ctx.db)
+        .await
+        .unwrap();
+    let mut user = db::User::get_by_username(&ctx.db, "test")
+        .await
+        .unwrap()
+        .unwrap();
+    user.policy = Some(sqlx::types::Json(api::UserPolicy {
+        max_parental_rating: Some(12),
+        ..Default::default()
+    }));
+    user.save(&ctx.db)
+        .await
+        .unwrap();
+
+    server
+        .post("/sessions/playing")
+        .add_header(
+            http::header::AUTHORIZATION,
+            HeaderValue::from_str(&auth_header_with_token(&token)).unwrap(),
+        )
+        .json(&json!({ "ItemId": film.id, "PositionTicks": 0 }))
+        .await
+        .assert_status(StatusCode::NO_CONTENT);
+    assert_eq!(
+        ctx.sessions
+            .trickplay
+            .registration_count(),
+        0
+    );
+}
+
 #[test]
 fn only_movies_episodes_and_streams_have_pictures() {
     for kind in [

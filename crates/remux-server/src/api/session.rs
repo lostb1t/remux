@@ -226,6 +226,13 @@ pub async fn report_playback_start(
             )
             .await,
         )
+        // A report may name any title: none hidden from its user is read.
+        && !crate::api::trickplay::is_hidden_from(
+            &state.ctx,
+            &session.user,
+            data.item_id,
+        )
+        .await
     {
         crate::trickplay::start_for_play(
             &state.ctx,

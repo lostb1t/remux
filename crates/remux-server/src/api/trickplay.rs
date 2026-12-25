@@ -24,7 +24,7 @@ pub struct TrickplaySheetQuery {
 /// sheet is not made yet, also when no set can be found yet for this device
 /// and a film or an episode. Answers 404 for a sheet that can never exist:
 /// past the set's picture count, missing from a finished set, of an item that
-/// is neither, and whenever the switch is off.
+/// is neither or that the user's policy hides, and whenever the switch is off.
 #[get("/videos/{id}/trickplay/{width}/{file}")]
 pub async fn trickplay_sheet(
     State(state): State<AppState>,
@@ -32,6 +32,9 @@ pub async fn trickplay_sheet(
     Path((id, width, file)): Path<(Uuid, u32, String)>,
     Query(q): Query<TrickplaySheetQuery>,
 ) -> Response {
+    if is_hidden_from(&state.ctx, &session.user, id).await {
+        return not_found();
+    }
     let root = trickplay::root_dir(
         &state
             .ctx
@@ -55,6 +58,28 @@ pub async fn trickplay_sheet(
         },
     )
     .await
+}
+
+/// Whether `user`'s policy hides the title `id` names, itself or by one of its
+/// versions, as it does for the item and its playback. An id that names no
+/// stored title can't be checked and counts as hidden.
+pub(crate) async fn is_hidden_from(
+    ctx: &AppContext,
+    user: &db::User,
+    id: Uuid,
+) -> bool {
+    if db::user_policy_filter(user).is_none() {
+        return false;
+    }
+    let (owner, _) =
+        StreamService::version_target(ctx, Some(UserId(user.id)), id, None).await;
+    let Ok(Some(title)) = db::Media::get_by_id(&ctx.db, &owner).await else {
+        return true;
+    };
+    title
+        .is_hidden_by_policy(&ctx.db, user)
+        .await
+        .unwrap_or(true)
 }
 
 /// What a sheet request names, with the caller's user and device.
@@ -558,6 +583,54 @@ mod tests {
                 .await;
             never.assert_status_not_found();
             assert_eq!(never.header("cache-control"), "no-store");
+        }
+    }
+
+    /// What the user's policy hides has no pictures for them either, asked for
+    /// by the title or by one of its versions.
+    #[tokio::test]
+    async fn a_title_the_policy_hides_is_404() {
+        let dir = tempfile::tempdir().unwrap();
+        let (server, guard, token) = server_in(dir.path()).await;
+        let ctx = &guard.0;
+        set_switch(ctx, true).await;
+        let mut film = invented_film(ctx).await;
+        film.certification_age = Some(16);
+        film.save(&ctx.db)
+            .await
+            .unwrap();
+        let v = version(ctx, &film, 0, 9_391.756).await;
+        let set_id = trickplay::set_id(&v);
+        record_selection(ctx, film.id, set_id);
+        write_sheet(ctx, set_id, 0);
+
+        for (max_rating, status) in [
+            (None, http::StatusCode::OK),
+            (Some(12), http::StatusCode::NOT_FOUND),
+            (Some(16), http::StatusCode::OK),
+        ] {
+            let mut user = db::User::get_by_username(&ctx.db, "test")
+                .await
+                .unwrap()
+                .unwrap();
+            user.policy = Some(sqlx::types::Json(api::UserPolicy {
+                max_parental_rating: max_rating,
+                ..Default::default()
+            }));
+            user.save(&ctx.db)
+                .await
+                .unwrap();
+            for id in [film.id, v.id] {
+                let id = id.simple();
+                let mut request = server
+                    .get(&format!("/Videos/{id}/Trickplay/320/0.jpg?ApiKey={token}"));
+                if status != http::StatusCode::OK {
+                    request = request.expect_failure();
+                }
+                request
+                    .await
+                    .assert_status(status);
+            }
         }
     }
 
