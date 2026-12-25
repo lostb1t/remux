@@ -3928,9 +3928,9 @@ dependencies = [
 
 [[package]]
 name = "hunch"
-version = "2.12.0"
+version = "2.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c9f13f2988e7286ab9c1f503380a8942707e7fe1455d6477744fddb0836488da"
+checksum = "5d7c736738ba5a8b3224dc091c3e1ff31d036cdd564872ebd03f6aa53d432fb2"
 dependencies = [
  "clap",
  "env_logger",
