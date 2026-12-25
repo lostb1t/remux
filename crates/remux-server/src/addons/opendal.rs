@@ -1224,6 +1224,22 @@ fn is_other_kind(media_kind: OpendalKind, folders: &str, stem: &str) -> bool {
     }
 }
 
+/// Whether hunch calls a video a trailer, clip or sample, like `Night Ferry Official
+/// Trailer`. It has the movie's title, so it would be listed as the movie.
+///
+/// Not every extra: hunch also calls a show's specials so.
+fn is_trailer_or_sample(media_kind: OpendalKind, folders: &str, stem: &str) -> bool {
+    if !matches!(media_kind, OpendalKind::Movie | OpendalKind::Episode) {
+        return false;
+    }
+    let parsed = parse_path(media_kind, folders, stem);
+    parsed.is_extra()
+        && parsed
+            .other()
+            .iter()
+            .any(|what| matches!(*what, "Trailer" | "Clip" | "Sample"))
+}
+
 /// Read a video's or subtitle's name together with its folders if they say what
 /// it is: `Show/Season 1/03`, `Movie (2017)/movie`.
 fn parse_path(
@@ -1688,6 +1704,11 @@ async fn scan_addon(
                     })
             {
                 debug!(path, "opendal: skipping extra file by filename");
+                continue;
+            }
+
+            if is_trailer_or_sample(media_kind, dir_part, stem) {
+                debug!(path, "opendal: skipping a trailer, clip or sample");
                 continue;
             }
 
@@ -4276,6 +4297,70 @@ mod tests {
                 }));
         });
         tmdb
+    }
+
+    #[tokio::test]
+    async fn opendal_scan_leaves_out_trailers_clips_and_samples() {
+        let movies = [
+            "[imdbid-tt0000077] Night Ferry (2017)/Night.Ferry.2017.1080p.mkv",
+            // Movies that are only called so
+            "[imdbid-tt0000078] Trailer Harbor (2006)/Trailer Harbor (2006).mkv",
+            "[imdbid-tt0000079] The Sample (2017)/The.Sample.2017.1080p.mkv",
+        ];
+        let episodes = [
+            "[imdbid-tt0000080] Dark Harbor/Season 1/Dark.Harbor.S01E05.The.Free.Sample.1080p.mkv",
+        ];
+        let left_out = [
+            "[imdbid-tt0000077] Night Ferry (2017)/Night Ferry Official Trailer.mkv",
+            "[imdbid-tt0000077] Night Ferry (2017)/Night Ferry (2017) Teaser Trailer.mkv",
+            "[imdbid-tt0000077] Night Ferry (2017)/Night Ferry - Movie Clip.mkv",
+            "[imdbid-tt0000080] Dark Harbor/Season 1/Dark Harbor S01 Official Trailer.mkv",
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        for rel in movies
+            .iter()
+            .chain(&episodes)
+            .chain(&left_out)
+        {
+            let full = dir
+                .path()
+                .join(rel);
+            std::fs::create_dir_all(
+                full.parent()
+                    .unwrap(),
+            )
+            .unwrap();
+            std::fs::write(&full, b"fake").unwrap();
+        }
+
+        let (_, guard) = new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        for (kind, expected) in [("movie", &movies[..]), ("episode", &episodes[..])] {
+            let (addon, row) = make_local_addon(ctx, dir.path(), kind).await;
+            addon
+                .refresh_index(ctx, &row, noop_progress())
+                .await
+                .unwrap();
+            let mut names: Vec<String> = sqlx::query_scalar(
+                "SELECT name FROM opendal_files WHERE addon_id = ? ORDER BY name",
+            )
+            .bind(row.id)
+            .fetch_all(&ctx.db)
+            .await
+            .unwrap();
+            let mut expected: Vec<_> = expected
+                .iter()
+                .filter_map(|path| {
+                    path.rsplit('/')
+                        .next()
+                })
+                .collect();
+            names.sort();
+            expected.sort();
+            assert_eq!(names, expected, "{kind}");
+        }
     }
 
     #[tokio::test]
