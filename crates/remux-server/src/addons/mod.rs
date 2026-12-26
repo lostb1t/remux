@@ -665,8 +665,11 @@ pub(crate) fn season_title(idx: i64) -> String {
 }
 
 pub(crate) fn apply_title_format(media: &mut db::Media) {
+    // A local-only season's name comes from its sidecars (the local addon
+    // supplies the default name when they have none).
     if media.kind == db::MediaKind::Season
         && !media.is_field_locked(&db::MetadataField::Name)
+        && !opendal::is_local_only(media)
     {
         media.title = season_title(
             media
@@ -5658,6 +5661,46 @@ mod tests {
         };
         apply_title_format(&mut media);
         assert_eq!(media.title, "Tumbleton");
+    }
+
+    #[test]
+    fn apply_title_format_names_a_provider_season_by_number() {
+        let mut media = db::Media {
+            kind: db::MediaKind::Season,
+            title: "Series 2: The Return".into(),
+            idx: Some(2),
+            grandparent: Some(std::sync::Arc::new(db::Media {
+                kind: db::MediaKind::Series,
+                external_ids: db::ExternalIds {
+                    tmdb: Some(1399),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        apply_title_format(&mut media);
+        assert_eq!(media.title, "Season 2");
+    }
+
+    #[test]
+    fn apply_title_format_keeps_a_local_season_name() {
+        let mut media = db::Media {
+            kind: db::MediaKind::Season,
+            title: "The Beginning".into(),
+            idx: Some(1),
+            grandparent: Some(std::sync::Arc::new(db::Media {
+                kind: db::MediaKind::Series,
+                external_ids: db::ExternalIds {
+                    custom_stremio_id: Some("opendal:addon:series:/Show".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        apply_title_format(&mut media);
+        assert_eq!(media.title, "The Beginning");
     }
 
     #[test]

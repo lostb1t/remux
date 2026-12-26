@@ -21,6 +21,12 @@ use crate::{
 /// A mapping that exists never changes, unlike the metadata the addon caches.
 const ID_CACHE_TTL: Duration = Duration::from_secs(86400);
 
+/// TMDB answered that the item does not exist, which is a miss and not a
+/// failed request.
+fn is_missing(e: &remux_sdks::ClientError) -> bool {
+    matches!(e, remux_sdks::ClientError::Http { status: 404, .. })
+}
+
 /// Not indexed yet is only true until TMDB indexes it, so a new release must
 /// not inherit `ID_CACHE_TTL`. Still long enough that one scan asks once.
 const ID_MISS_CACHE_TTL: Duration = Duration::from_secs(360);
@@ -128,9 +134,23 @@ impl MediaResolveService {
         is_tv: bool,
         client: &RestClient<A>,
     ) -> Option<db::NonEmptyString> {
+        Self::try_resolve_imdb_from_ids(ids, is_tv, client)
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// [`Self::resolve_imdb_from_ids`], but `Err` when no IMDb id was found
+    /// and a TMDB request failed, so a miss is not taken for a real one.
+    pub(crate) async fn try_resolve_imdb_from_ids<A: sdks::Auth + Clone>(
+        ids: &db::ExternalIds,
+        is_tv: bool,
+        client: &RestClient<A>,
+    ) -> anyhow::Result<Option<db::NonEmptyString>> {
         if let Some(ref imdb) = ids.imdb {
-            return Some(imdb.clone());
+            return Ok(Some(imdb.clone()));
         }
+        let mut failed = None;
 
         if let Some(tmdb_id) = ids.tmdb {
             if is_tv {
@@ -144,11 +164,17 @@ impl MediaResolveService {
                             .and_then(|e| e.imdb_id)
                             .and_then(|s| db::NonEmptyString::try_new(s).ok())
                         {
-                            return Some(imdb);
+                            return Ok(Some(imdb));
                         }
                         debug!(tmdb_id, "TMDB series has no imdb_id in external_ids");
                     }
-                    Err(e) => warn!(tmdb_id, error = %e, "TMDB series lookup failed"),
+                    Err(e) if is_missing(&e) => {
+                        debug!(tmdb_id, "TMDB has no such series")
+                    }
+                    Err(e) => {
+                        warn!(tmdb_id, error = %e, "TMDB series lookup failed");
+                        failed = Some(e);
+                    }
                 }
             } else {
                 match client
@@ -160,27 +186,42 @@ impl MediaResolveService {
                             .imdb_id
                             .and_then(|s| db::NonEmptyString::try_new(s).ok())
                         {
-                            return Some(imdb);
+                            return Ok(Some(imdb));
                         }
                         debug!(tmdb_id, "TMDB movie has no imdb_id");
                     }
-                    Err(e) => warn!(tmdb_id, error = %e, "TMDB movie lookup failed"),
+                    Err(e) if is_missing(&e) => {
+                        debug!(tmdb_id, "TMDB has no such movie")
+                    }
+                    Err(e) => {
+                        warn!(tmdb_id, error = %e, "TMDB movie lookup failed");
+                        failed = Some(e);
+                    }
                 }
             }
         }
 
         // imdb returned above, so this only ever resolves a tvdb id.
-        let (external_id, external_source) =
-            Self::tmdb_search_key(ids, Some(&sdks::kitsu::client())).await?;
-        let tmdb_id =
-            Self::find_tmdb_id_by(external_id, external_source, is_tv, client)
-                .await
-                .ok()
-                .flatten()?;
-
-        // FindById returns a partial object without external_ids; use the TMDB id
-        // to fetch the full record which includes external_ids (via append_to_response).
-        Self::imdb_from_tmdb_id(tmdb_id, is_tv, client).await
+        let found = match Self::tmdb_search_key(ids, Some(&sdks::kitsu::client())).await
+        {
+            Some((external_id, external_source)) => {
+                match Self::find_tmdb_id_by(external_id, external_source, is_tv, client)
+                    .await?
+                {
+                    // FindById returns a partial object without external_ids; use the TMDB id
+                    // to fetch the full record which includes external_ids (via append_to_response).
+                    Some(tmdb_id) => {
+                        Self::try_imdb_from_tmdb_id(tmdb_id, is_tv, client).await?
+                    }
+                    None => None,
+                }
+            }
+            None => None,
+        };
+        match (found, failed) {
+            (None, Some(e)) => Err(e.into()),
+            (found, _) => Ok(found),
+        }
     }
 
     /// Title+year search fallback, used only when nothing else identifies the
@@ -193,10 +234,24 @@ impl MediaResolveService {
         year: Option<i64>,
         is_tv: bool,
     ) -> Option<db::NonEmptyString> {
+        Self::try_resolve_imdb_from_search(client, title, year, is_tv)
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// [`Self::resolve_imdb_from_search`], but `Err` when a TMDB request
+    /// failed, so a miss is not taken for a real one.
+    pub(crate) async fn try_resolve_imdb_from_search(
+        client: &RestClient<BearerAuth>,
+        title: &str,
+        year: Option<i64>,
+        is_tv: bool,
+    ) -> anyhow::Result<Option<db::NonEmptyString>> {
         if title.is_empty() {
-            return None;
+            return Ok(None);
         }
-        let tmdb_id = if is_tv {
+        let first = if is_tv {
             client
                 .execute(
                     sdks::tmdb::SearchTvEndpoint {
@@ -205,12 +260,11 @@ impl MediaResolveService {
                     }
                     .with_cache(ID_CACHE_TTL),
                 )
-                .await
-                .ok()?
+                .await?
                 .results
                 .into_iter()
-                .next()?
-                .id
+                .next()
+                .map(|r| r.id)
         } else {
             client
                 .execute(
@@ -221,39 +275,43 @@ impl MediaResolveService {
                     }
                     .with_cache(ID_CACHE_TTL),
                 )
-                .await
-                .ok()?
+                .await?
                 .results
                 .into_iter()
-                .next()?
-                .id
+                .next()
+                .map(|r| r.id)
         };
-        Self::imdb_from_tmdb_id(tmdb_id, is_tv, client).await
+        match first {
+            Some(tmdb_id) => Self::try_imdb_from_tmdb_id(tmdb_id, is_tv, client).await,
+            None => Ok(None),
+        }
     }
 
     /// The minimal external-ids-only fetch for a TMDB id already in hand.
-    async fn imdb_from_tmdb_id<A: sdks::Auth + Clone>(
+    async fn try_imdb_from_tmdb_id<A: sdks::Auth + Clone>(
         tmdb_id: i64,
         is_tv: bool,
         client: &RestClient<A>,
-    ) -> Option<db::NonEmptyString> {
-        if is_tv {
-            let series = client
+    ) -> anyhow::Result<Option<db::NonEmptyString>> {
+        let found = if is_tv {
+            client
                 .execute(series_ids_endpoint(tmdb_id).with_cache(ID_CACHE_TTL))
                 .await
-                .ok()?;
-            series
-                .external_ids
-                .and_then(|e| e.imdb_id)
-                .and_then(|s| db::NonEmptyString::try_new(s).ok())
+                .map(|series| {
+                    series
+                        .external_ids
+                        .and_then(|e| e.imdb_id)
+                })
         } else {
-            let movie = client
+            client
                 .execute(movie_ids_endpoint(tmdb_id).with_cache(ID_CACHE_TTL))
                 .await
-                .ok()?;
-            movie
-                .imdb_id
-                .and_then(|s| db::NonEmptyString::try_new(s).ok())
+                .map(|movie| movie.imdb_id)
+        };
+        match found {
+            Ok(imdb) => Ok(imdb.and_then(|s| db::NonEmptyString::try_new(s).ok())),
+            Err(e) if is_missing(&e) => Ok(None),
+            Err(e) => Err(e.into()),
         }
     }
 
