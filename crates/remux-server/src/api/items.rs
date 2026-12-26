@@ -5457,18 +5457,29 @@ fn segments_to_dtos(
         .collect()
 }
 
-/// The release whose segments `/MediaSegments` answers with for `item_id`:
+/// The release whose segments `/MediaSegments` answers with for `item_id`: the
+/// one PlaybackInfo gave this device for `requested`, when that names a version
+/// rather than the item (a session can still be on the version before it); else
 /// the one this user's playback session for the item is playing (this
 /// device's first), as `StreamService::played_release` finds it, which covers
 /// auto-play and a fallback to another release; else the release PlaybackInfo
-/// last gave this device for it (`device_stream`). `None` when neither is
+/// last gave this device for it (`device_release`), as a client can ask before
+/// it reports the play. `None` when neither is
 /// known, or the session only names the item itself.
 fn segment_release(
     ctx: &crate::AppContext,
     device_id: &str,
     user_id: Uuid,
     item_id: Uuid,
+    requested: Uuid,
 ) -> Option<Uuid> {
+    if requested != item_id
+        && let Some(release) = StreamService::device_selected_stream_for(
+            ctx, device_id, item_id, requested,
+        )
+    {
+        return Some(release);
+    }
     ctx.sessions
         .get_all()
         .into_iter()
@@ -5488,7 +5499,7 @@ fn segment_release(
         .filter(|release| *release != item_id)
         .or_else(|| {
             ctx.store
-                .get::<Uuid>(crate::store_keys::device_stream(item_id, device_id))
+                .get::<Uuid>(crate::store_keys::device_release(item_id, device_id))
                 .map(|id| *id)
         })
 }
@@ -5540,6 +5551,7 @@ pub async fn media_segments(
             .user
             .id,
         media.id,
+        requested,
     );
     let segs = state
         .ctx
@@ -5562,8 +5574,8 @@ mod tests {
     use std::collections::HashMap;
 
     /// Segments follow the release being played: auto-play (the session
-    /// names the item, PlaybackInfo's pick is kept per session), a version the
-    /// device chose (`device_stream`), and nothing known.
+    /// names the item, PlaybackInfo's pick is kept per session), a release
+    /// PlaybackInfo gave the device before any session, and nothing known.
     #[tokio::test]
     async fn segments_come_from_the_release_being_played() {
         use crate::playback_session::PlaybackSession;
@@ -5577,12 +5589,15 @@ mod tests {
         let day = std::time::Duration::from_secs(24 * 3600);
 
         // Nothing known: the title's segments, as before.
-        assert_eq!(super::segment_release(ctx, "tv", user, film), None);
+        assert_eq!(super::segment_release(ctx, "tv", user, film, film), None);
 
-        // A version the device chose, with no session playing.
+        // PlaybackInfo has answered, with no play reported yet.
         ctx.store
-            .save(crate::store_keys::device_stream(film, "tv"), chosen, day);
-        assert_eq!(super::segment_release(ctx, "tv", user, film), Some(chosen));
+            .save(crate::store_keys::device_release(film, "tv"), chosen, day);
+        assert_eq!(
+            super::segment_release(ctx, "tv", user, film, film),
+            Some(chosen)
+        );
 
         // Auto-play: the session reports the item as its source, and
         // PlaybackInfo's pick for that session is the release playing.
@@ -5594,7 +5609,7 @@ mod tests {
             .insert(playing)
             .await;
         assert_eq!(
-            super::segment_release(ctx, "tv", user, film),
+            super::segment_release(ctx, "tv", user, film, film),
             Some(chosen),
             "a session that only names the item falls back to the device's release"
         );
@@ -5604,17 +5619,83 @@ mod tests {
                 picked,
                 day,
             );
-        assert_eq!(super::segment_release(ctx, "tv", user, film), Some(picked));
+        assert_eq!(
+            super::segment_release(ctx, "tv", user, film, film),
+            Some(picked)
+        );
 
         // The same user on another device, and another user, for the item.
         assert_eq!(
-            super::segment_release(ctx, "phone", user, film),
+            super::segment_release(ctx, "phone", user, film, film),
             Some(picked)
         );
         assert_eq!(
-            super::segment_release(ctx, "phone", Uuid::new_v4(), film),
+            super::segment_release(ctx, "phone", Uuid::new_v4(), film, film),
             None
         );
+
+        // Switching version mid-play: the session is still on the old one.
+        let (version, switched) = (Uuid::new_v4(), Uuid::new_v4());
+        crate::services::StreamService::save_device_selection(
+            ctx, "tv", film, version, switched,
+        );
+        assert_eq!(
+            super::segment_release(ctx, "tv", user, film, version),
+            Some(switched)
+        );
+        // A version this device wasn't given: what is playing.
+        assert_eq!(
+            super::segment_release(ctx, "tv", user, film, Uuid::new_v4()),
+            Some(picked)
+        );
+    }
+
+    /// Clients ask for segments before they report the play, so what
+    /// PlaybackInfo picked has to be enough, also when it picked by itself.
+    #[tokio::test]
+    async fn segments_know_the_release_before_the_play_is_reported() {
+        use crate::integration_test::{
+            authenticated_server, insert_test_source, seed_movie,
+        };
+        use crate::services::{StreamService, StreamServiceConfig};
+        use uuid::Uuid;
+        let (_server, guard, _token) = authenticated_server().await;
+        let ctx = &guard.0;
+        let user = Uuid::new_v4();
+        let film = seed_movie(ctx)
+            .await
+            .id;
+        let first = insert_test_source(ctx)
+            .await
+            .id;
+        let second = insert_test_source(ctx)
+            .await
+            .id;
+        let answer = |requested: Option<Uuid>, release: Uuid| {
+            StreamService::new(StreamServiceConfig {
+                ctx: ctx.clone(),
+                item_id: film,
+                requested_id: requested,
+                show_ungrouped: true,
+                stream_filter: None,
+                user_id: None,
+            })
+            .save_selected_stream(
+                "psid",
+                "tv",
+                requested.is_some(),
+                release,
+                release,
+            );
+        };
+        let release = || super::segment_release(ctx, "tv", user, film, film);
+        // Auto-play, then a version by its id, then auto-play again.
+        answer(None, first);
+        assert_eq!(release(), Some(first));
+        answer(Some(second), second);
+        assert_eq!(release(), Some(second));
+        answer(None, first);
+        assert_eq!(release(), Some(first));
     }
 
     #[test]
