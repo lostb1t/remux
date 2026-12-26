@@ -509,6 +509,7 @@ pub async fn seed_probe_fallback(
         true,
         rejected.id,
         fallback.id,
+        None,
     );
 
     ProbeFallbackFixture {
