@@ -13,7 +13,7 @@ use uuid::Uuid;
 use super::{
     AddonCapabilities, AddonKind, AddonMetadata, AddonPreset, AddonPresetRegistration,
     CatalogAddon, CatalogInfo, MediaKind, MetaAddon, ResourceType, SearchAddon,
-    TreeAddon,
+    TreeAddon, stremio::is_distinctive_title,
 };
 use crate::{
     AppContext, api, common, db, sdks,
@@ -1646,8 +1646,10 @@ async fn cinemeta_episodes(
 /// lists it. Ours are TMDB's, which can differ (PAW Patrol's S2E14 is their
 /// S2E9), and asking by them gets another episode's streams. Found by TVDB
 /// id, or for an episode TMDB has none for, by a title no other episode
-/// shares, ignoring case. Set even when the numbers agree, so a stored one
-/// can't go stale.
+/// shares, ignoring case. Only a distinctive title counts: until the real one
+/// is known TMDB and Cinemeta both name a new episode "Episode 5", and the
+/// only "Episode 5" Cinemeta lists can then be a special of season 0. Set even
+/// when the numbers agree, so a stored one can't go stale.
 fn add_stremio_ids(
     cinemeta: &sdks::cinemeta::SeriesEpisodes,
     series_imdb: &str,
@@ -1659,7 +1661,10 @@ fn add_stremio_ids(
             .tvdb
         {
             Some(id) => cinemeta.by_tvdb_id(id),
-            None => cinemeta.by_name(&episode.title),
+            None if is_distinctive_title(&episode.title) => {
+                cinemeta.by_name(&episode.title)
+            }
+            None => None,
         };
         let Some(listed) = listed else {
             continue;
@@ -3935,7 +3940,8 @@ mod tests {
         let cinemeta: sdks::cinemeta::SeriesEpisodes =
             serde_json::from_value(serde_json::json!({"meta": {"videos": [
                 {"season": 2, "episode": 9, "tvdb_id": 5050934},
-                {"season": 12, "episode": 1, "name": "Pups Save a Pop Star", "tvdb_id": 11754905}
+                {"season": 12, "episode": 1, "name": "Pups Save a Pop Star", "tvdb_id": 11754905},
+                {"season": 0, "episode": 5, "name": "Episode 5", "tvdb_id": 10915342}
             ]}}))
             .unwrap();
         let episode = |idx, tvdb, title: &str| db::Media {
@@ -3954,6 +3960,9 @@ mod tests {
             episode(15, Some(1), "Pups Save a Pop Star"),
             episode(16, None, "Pups Save a Pop Star"),
             episode(17, None, "Unknown"),
+            // A new episode TMDB has no title for yet, which is not the
+            // season 0 special Cinemeta lists under the same placeholder.
+            episode(18, None, "Episode 5"),
         ];
         add_stremio_ids(&cinemeta, "tt3121722", &mut episodes);
         let ids: Vec<_> = episodes
@@ -3966,7 +3975,13 @@ mod tests {
             .collect();
         assert_eq!(
             ids,
-            [Some("tt3121722:2:9"), None, Some("tt3121722:12:1"), None]
+            [
+                Some("tt3121722:2:9"),
+                None,
+                Some("tt3121722:12:1"),
+                None,
+                None
+            ]
         );
     }
 
