@@ -88,12 +88,79 @@ impl SegmentAddon for TheIntroDbAddon {
         lookup(media).is_some()
     }
 
+    /// Without a release its length isn't known, so a movie has none.
     async fn segment_fetch(
         &self,
         media: &db::Media,
         _ctx: &AppContext,
     ) -> Result<MediaSegments> {
-        let (imdb_id, episode) = lookup(media).ok_or_else(|| anyhow!("no imdb id"))?;
-        remux_sdks::theintrodb::fetch_segments(imdb_id, episode).await
+        fetch(media, None).await
+    }
+
+    /// The segments timed on the release's own cut.
+    async fn segment_fetch_for_release(
+        &self,
+        media: &db::Media,
+        release: Uuid,
+        ctx: &AppContext,
+    ) -> Result<MediaSegments> {
+        let stream = db::Media::get_by_id(&ctx.db, &release).await?;
+        fetch(media, probed_duration_ms(media.id, stream)).await
+    }
+}
+
+async fn fetch(media: &db::Media, duration_ms: Option<i64>) -> Result<MediaSegments> {
+    let (imdb_id, episode) = lookup(media).ok_or_else(|| anyhow!("no imdb id"))?;
+    remux_sdks::theintrodb::fetch_segments(imdb_id, episode, duration_ms).await
+}
+
+/// `stream`'s probed length, where it is a release of `item`. A filename guess
+/// carries the title's runtime, not the file's.
+fn probed_duration_ms(item: Uuid, stream: Option<db::Media>) -> Option<i64> {
+    stream
+        .filter(|s| s.kind == db::MediaKind::Stream && s.parent_id == Some(item))
+        .and_then(|s| s.probe_data)
+        .filter(|probe| !probe.is_filename_guess())
+        .and_then(|probe| probe.run_time_ticks)
+        .filter(|ticks| *ticks > 0)
+        .map(|ticks| ticks / 10_000)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use remux_sdks::remux::{MediaSourceInfo, MediaSourceRemuxInfo, ProbeOrigin};
+
+    #[test]
+    fn only_a_probed_release_of_the_item_has_a_length() {
+        let film = Uuid::new_v4();
+        let release = |parent, origin| {
+            Some(db::Media {
+                kind: db::MediaKind::Stream,
+                parent_id: Some(parent),
+                probe_data: Some(MediaSourceInfo {
+                    run_time_ticks: Some(136_800_000_000),
+                    remux: Some(MediaSourceRemuxInfo {
+                        source: Some(origin),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+        };
+        assert_eq!(
+            probed_duration_ms(film, release(film, ProbeOrigin::Ffprobe)),
+            Some(13_680_000)
+        );
+        assert_eq!(
+            probed_duration_ms(film, release(film, ProbeOrigin::FilenameGuess)),
+            None
+        );
+        assert_eq!(
+            probed_duration_ms(film, release(Uuid::new_v4(), ProbeOrigin::Ffprobe)),
+            None
+        );
+        assert_eq!(probed_duration_ms(film, None), None);
     }
 }
