@@ -74,11 +74,7 @@ pub(super) fn apply_permissions(item: &mut api::BaseItemDto, user: &db::User) {
             && !crate::api::playlists::WatchlistPlaylist::is(&item.id)
             && item.id != recording::LIBRARY_ID,
     );
-    let allow_download = user
-        .policy
-        .as_ref()
-        .map_or(true, |p| p.enable_content_downloading);
-    if !allow_download {
+    if !user.can_download() {
         item.can_download = Some(false);
     }
 }
@@ -142,6 +138,17 @@ impl ItemsQueryResultBuilder {
             fields: None,
             titles: HashMap::new(),
         }
+    }
+
+    /// Shuffles the first `first` items and keeps `limit` of them all.
+    fn shuffled(mut self, first: usize, limit: usize) -> Self {
+        use rand::seq::SliceRandom;
+        if let ItemsSource::Raw(ref mut media) = self.items {
+            let first = first.min(media.len());
+            media[..first].shuffle(&mut rand::thread_rng());
+            media.truncate(limit);
+        }
+        self
     }
 
     pub fn with_permissions(mut self) -> Self {
@@ -496,8 +503,22 @@ pub async fn get_items(
     state: AppState,
     user: &db::User,
     device: &auth::Device,
+    q: api::GetItemsQuery,
+    want_count: bool,
+) -> Result<ItemsQueryResultBuilder> {
+    // Boxed: the future is large, and callers nest it in their own.
+    Box::pin(query_items(state, user, device, q, want_count, false)).await
+}
+
+/// `latest` keeps a manual collection's recently added row sorted by date
+/// instead of by the collection's own order.
+async fn query_items(
+    state: AppState,
+    user: &db::User,
+    device: &auth::Device,
     mut q: api::GetItemsQuery,
     want_count: bool,
+    latest: bool,
 ) -> Result<ItemsQueryResultBuilder> {
     exclude_episodes_from_search(&mut q);
     // User data and user-state filters are always the listed user's.
@@ -1149,6 +1170,18 @@ pub async fn get_items(
 
             // Manual collections: use media_relations JOIN via the pre-fetched parent.
             if parent.collection_kind == Some(db::CollectionKind::Manual) {
+                // The collection's own order (a catalog's, when it mirrors
+                // one), unless the collection or the client chose another.
+                if !latest
+                    && parent
+                        .collection_default_sort
+                        .as_ref()
+                        .is_none_or(|s| s.is_empty())
+                    && client.is_default_sort(&q)
+                {
+                    q.sort_by = Some(vec![api::ItemSortBy::Default]);
+                    q.sort_order = Some(vec![api::SortOrder::Ascending]);
+                }
                 let result = db::Media::get_by_jellyfin_filter(
                     &state
                         .ctx
@@ -1726,6 +1759,7 @@ pub async fn items_flat(
         .device
         .jellyfin_client();
     let mut is_series_library = false;
+    let mut shuffle = None;
     if let Some(parent_id) = q
         .parent_id
         .clone()
@@ -1737,6 +1771,10 @@ pub async fn items_flat(
             if parent.id != parent_id {
                 q.parent_id = Some(parent.id);
             }
+            shuffle = parent
+                .collection_latest_shuffle
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|n| *n > 1);
             if explicit_played.is_none()
                 && parent.collection_latest_auto_unplayed == Some(true)
             {
@@ -1799,8 +1837,25 @@ pub async fn items_flat(
         }]);
         q.sort_order = Some(vec![api::SortOrder::Descending]);
     }
-    let items = get_items(state.clone(), &user, &session.device, q, false)
-        .await?
+    let limit = q
+        .limit
+        .unwrap_or(20);
+    if let Some(first) = shuffle {
+        q.limit = Some(limit.max(first as u32));
+    }
+    let mut items = Box::pin(query_items(
+        state.clone(),
+        &user,
+        &session.device,
+        q,
+        false,
+        true,
+    ))
+    .await?;
+    if let Some(first) = shuffle {
+        items = items.shuffled(first, limit as usize);
+    }
+    let items = items
         .with_permissions()
         .with_client_patches()
         .build(
@@ -5119,6 +5174,10 @@ pub async fn update_item_content_type(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// The most items a collection's Latest row can shuffle: all of them are loaded
+/// each time the row is.
+const MAX_LATEST_SHUFFLE: i64 = 500;
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct PatchItemRequest {
@@ -5132,6 +5191,7 @@ pub struct PatchItemRequest {
     sort_order: Option<i64>,
     latest_auto_unplayed: Option<bool>,
     latest_sort_digital: Option<bool>,
+    latest_shuffle: Option<i64>,
     collection_default_sort: Option<Vec<api::ItemSortBy>>,
     collection_default_sort_order: Option<Vec<api::SortOrder>>,
     image_config: Option<sdks::remux::CollectionImageConfig>,
@@ -5153,6 +5213,9 @@ pub async fn patch_item(
     }
     if payload.latest_auto_unplayed == Some(true)
         || payload.latest_sort_digital == Some(true)
+        || payload
+            .latest_shuffle
+            .is_some_and(|n| n > 0)
     {
         let effective_kind = if let Some(ct) = &payload.collection_type {
             parse_collection_type(ct)
@@ -5170,7 +5233,7 @@ pub async fn patch_item(
         };
         if effective_kind == Some(db::CollectionMediaKind::Collection) {
             return Err(anyhow::anyhow!(
-                "latest_auto_unplayed and latest_sort_digital are not valid for group containers"
+                "latest_auto_unplayed, latest_sort_digital and latest_shuffle are not valid for group containers"
             ))
             .context_bad_request("Latest settings cannot be applied to group containers");
         }
@@ -5256,6 +5319,10 @@ pub async fn patch_item(
     if let Some(v) = payload.latest_sort_digital {
         qb.push(", collection_latest_sort_digital = ")
             .push_bind(v);
+    }
+    if let Some(v) = payload.latest_shuffle {
+        qb.push(", collection_latest_shuffle = ")
+            .push_bind(v.clamp(0, MAX_LATEST_SHUFFLE));
     }
     if let Some(ref v) = payload.collection_default_sort {
         qb.push(", collection_default_sort = ")
@@ -8293,6 +8360,81 @@ mod tests {
         );
     }
 
+    // Jellyfin splits list parameters on commas, ignores case and skips values it
+    // doesn't know (Litefin's home banner sends `Filters=HasBackdrop,IsUnplayed`).
+    #[tokio::test]
+    async fn list_parameters_split_on_commas_and_skip_unknown_values() {
+        let (server, guard, token) = authenticated_server().await;
+        let auth = auth_header_with_token(&token);
+        let db = &guard
+            .0
+            .db;
+        let played =
+            insert_media(db, "Inception", db::MediaKind::Movie, "tt1375666").await;
+        insert_media(db, "Heat", db::MediaKind::Movie, "tt0113277").await;
+        // Movies without a digital release date are hidden by default.
+        sqlx::query("UPDATE media SET digital_released_at = released_at")
+            .execute(db)
+            .await
+            .unwrap();
+        mark_played(db, &played).await;
+
+        for (filters, expected) in [
+            ("", 2),
+            ("HasBackdrop", 2),
+            ("HasBackdrop,IsUnplayed", 1),
+            ("isunplayed", 1),
+            ("IsUnplayed,IsFavorite", 0),
+        ] {
+            let resp = server
+                .get("/items")
+                .add_header(
+                    http::header::AUTHORIZATION,
+                    HeaderValue::from_str(&auth).unwrap(),
+                )
+                .add_query_params(&[
+                    ("Recursive", "true"),
+                    ("IncludeItemTypes", "Movie"),
+                    ("Filters", filters),
+                ])
+                .await;
+            assert_eq!(resp.status_code(), 200, "Filters={filters}");
+            let body: serde_json::Value = resp.json();
+            assert_eq!(
+                body["TotalRecordCount"], expected,
+                "Filters={filters}: {body}"
+            );
+        }
+
+        for name in [
+            "Fields",
+            "IncludeItemTypes",
+            "ExcludeItemTypes",
+            "SortBy",
+            "SortOrder",
+            "ExcludeIds",
+            "Years",
+            "SeriesStatus",
+            "MediaTypes",
+            "Filters",
+            "ArtistIds",
+            "ContributingArtistIds",
+            "AlbumArtistIds",
+            "AlbumIds",
+            "Ids",
+        ] {
+            let resp = server
+                .get("/items")
+                .add_header(
+                    http::header::AUTHORIZATION,
+                    HeaderValue::from_str(&auth).unwrap(),
+                )
+                .add_query_params(&[(name, "Unknown1,Unknown2")])
+                .await;
+            assert_eq!(resp.status_code(), 200, "{name}");
+        }
+    }
+
     // Mixed IncludeItemTypes=Movie,Episode under a series-only smart collection with
     // Filters=IsPlayed must return only played episodes — movies must be excluded.
     #[tokio::test]
@@ -9745,6 +9887,129 @@ mod tests {
                 .simple()
                 .to_string()
         );
+    }
+
+    #[tokio::test]
+    async fn latest_shuffles_the_first_items_of_a_collection() {
+        let (server, guard, token) = authenticated_server().await;
+        let db = &guard
+            .0
+            .db;
+        let auth = auth_header_with_token(&token);
+
+        // Movie 0 is rated best, movie 11 worst.
+        let released = Utc::now().naive_utc() - chrono::Duration::days(30);
+        for idx in 0..12 {
+            let mut movie = db::Media {
+                title: format!("Movie {idx}"),
+                kind: db::MediaKind::Movie,
+                rating_audience: Some(9.0 - idx as f64 / 2.0),
+                digital_released_at: Some(released),
+                external_ids: db::ExternalIds {
+                    imdb: db::NonEmptyString::try_new(format!("tt7800{idx:03}")).ok(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            movie
+                .save(db)
+                .await
+                .unwrap();
+        }
+        let mut collection = db::Media {
+            title: "Best Movies".to_string(),
+            kind: db::MediaKind::Collection,
+            collection_kind: Some(db::CollectionKind::Smart),
+            collection_media_kind: Some(db::CollectionMediaKind::Movie),
+            collection_default_sort: Some(vec![
+                remux_sdks::remux::ItemSortBy::CommunityRating,
+            ]),
+            collection_default_sort_order: Some(vec![
+                remux_sdks::remux::SortOrder::Descending,
+            ]),
+            promoted: true,
+            ..Default::default()
+        };
+        collection
+            .save(db)
+            .await
+            .unwrap();
+
+        let id = collection.id;
+        let names = |path: &'static str, limit: u32| {
+            let request = server
+                .get(path)
+                .add_header(http::header::AUTHORIZATION, auth.clone())
+                .add_query_param("ParentId", id.to_string())
+                .add_query_param("Limit", limit);
+            async move {
+                let body: serde_json::Value = request
+                    .await
+                    .json();
+                body.get("Items")
+                    .unwrap_or(&body)
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|item| {
+                        item["Name"]
+                            .as_str()
+                            .unwrap()
+                            .to_string()
+                    })
+                    .collect::<Vec<_>>()
+            }
+        };
+        let set_shuffle = |first: i64| {
+            let request = server
+                .patch(&format!("/items/{id}"))
+                .add_header(http::header::AUTHORIZATION, auth.clone())
+                .json(&serde_json::json!({ "LatestShuffle": first }));
+            async move {
+                request
+                    .await
+                    .assert_status(http::StatusCode::NO_CONTENT);
+            }
+        };
+        let best = |range: std::ops::Range<usize>| {
+            range
+                .map(|idx| format!("Movie {idx}"))
+                .collect::<Vec<_>>()
+        };
+        let sorted = |mut names: Vec<String>| {
+            names.sort_by_key(|name| {
+                name["Movie ".len()..]
+                    .parse::<usize>()
+                    .unwrap()
+            });
+            names
+        };
+
+        assert_eq!(names("/items/latest", 4).await, best(0..4), "off");
+
+        set_shuffle(8).await;
+        // Four of the best eight, different ones when the row is loaded again.
+        let mut rows = std::collections::HashSet::new();
+        for _ in 0..10 {
+            let row = names("/items/latest", 4).await;
+            assert_eq!(row.len(), 4);
+            assert!(
+                row.iter()
+                    .all(|name| best(0..8).contains(name)),
+                "{row:?}"
+            );
+            rows.insert(row);
+        }
+        assert!(rows.len() > 1, "{rows:?}");
+        // A longer row goes on with the others in their own order.
+        let long = names("/items/latest", 12).await;
+        assert_eq!(sorted(long[..8].to_vec()), best(0..8));
+        assert_eq!(long[8..], best(8..12));
+        // The collection itself keeps its order.
+        assert_eq!(names("/items", 12).await, best(0..12));
+
+        set_shuffle(0).await;
+        assert_eq!(names("/items/latest", 4).await, best(0..4), "off again");
     }
 
     // Regression: resolve_item's fast path handles Uuid aliases (store has alias→canonical Uuid).
@@ -13035,6 +13300,155 @@ mod tests {
         // A sort the user picked wins.
         assert_eq!(names("DateCreated,SortName").await, ["Alpha", "Zulu"]);
         assert_eq!(names("PremiereDate,SortName").await, ["Alpha", "Zulu"]);
+    }
+
+    #[tokio::test]
+    async fn a_manual_collection_keeps_its_own_order() {
+        let (server, guard, token) = authenticated_server().await;
+        let db = &guard
+            .0
+            .db;
+
+        // In the collection: Mike, Zulu, Alpha. That is neither the order by
+        // name nor the one by date added.
+        let now = Utc::now().naive_utc();
+        let mut ids = Vec::new();
+        for (title, imdb, days_ago) in [
+            ("Mike", "tt9300001", 1),
+            ("Zulu", "tt9300002", 3),
+            ("Alpha", "tt9300003", 2),
+        ] {
+            let mut movie = insert_media(db, title, db::MediaKind::Movie, imdb).await;
+            // Movie lists leave out films without a digital release.
+            movie.released_at = Some(now - chrono::Duration::days(400));
+            movie.digital_released_at = movie.released_at;
+            movie
+                .save(db)
+                .await
+                .unwrap();
+            // Saving again keeps the date an item was first added.
+            sqlx::query("UPDATE media SET created_at = ? WHERE id = ?")
+                .bind(now - chrono::Duration::days(days_ago))
+                .bind(movie.id)
+                .execute(db)
+                .await
+                .unwrap();
+            ids.push(movie.id);
+        }
+        let mut collection = db::Media {
+            title: "Top Movies".to_string(),
+            kind: db::MediaKind::Collection,
+            collection_kind: Some(db::CollectionKind::Manual),
+            collection_media_kind: Some(db::CollectionMediaKind::Movie),
+            promoted: true,
+            created_at: now,
+            updated_at: now,
+            ..Default::default()
+        };
+        collection
+            .save(db)
+            .await
+            .unwrap();
+        db::MediaRelation::replace_collection_items(db, &collection.id, &ids)
+            .await
+            .unwrap();
+
+        let collection_id = collection.id;
+        let names =
+            |path: &'static str, sort: &'static [(&'static str, &'static str)]| {
+                let mut request = server
+                    .get(path)
+                    .add_header(
+                        http::header::AUTHORIZATION,
+                        auth_header_with_token(&token),
+                    )
+                    .add_query_param("ParentId", collection_id.to_string());
+                for (key, value) in sort {
+                    request = request.add_query_param(key, value);
+                }
+                async move {
+                    let body: serde_json::Value = request
+                        .await
+                        .json();
+                    body.get("Items")
+                        .unwrap_or(&body)
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|item| {
+                            item["Name"]
+                                .as_str()
+                                .unwrap()
+                                .to_string()
+                        })
+                        .collect::<Vec<_>>()
+                }
+            };
+
+        let own = ["Mike", "Zulu", "Alpha"];
+        assert_eq!(names("/items", &[]).await, own);
+        assert_eq!(
+            names(
+                "/items",
+                &[("SortBy", "SortName"), ("SortOrder", "Ascending")]
+            )
+            .await,
+            own
+        );
+        // A library page asks for all movies below it.
+        assert_eq!(
+            names(
+                "/items",
+                &[
+                    ("SortBy", "SortName,ProductionYear"),
+                    ("Recursive", "true"),
+                    ("IncludeItemTypes", "Movie"),
+                ]
+            )
+            .await,
+            own
+        );
+        assert_eq!(
+            names(
+                "/items",
+                &[("SortBy", "DateCreated"), ("SortOrder", "Descending")]
+            )
+            .await,
+            own
+        );
+        // A sort the user picked wins.
+        assert_eq!(
+            names(
+                "/items",
+                &[
+                    ("SortBy", "PremiereDate,SortName"),
+                    ("SortOrder", "Ascending")
+                ]
+            )
+            .await,
+            ["Alpha", "Mike", "Zulu"]
+        );
+        assert_eq!(
+            names(
+                "/items",
+                &[("SortBy", "SortName"), ("SortOrder", "Descending")]
+            )
+            .await,
+            ["Zulu", "Mike", "Alpha"]
+        );
+        // The recently added row stays newest first.
+        assert_eq!(names("/items/latest", &[]).await, ["Mike", "Alpha", "Zulu"]);
+
+        // A default sort set on the collection still comes first.
+        collection.collection_default_sort =
+            Some(vec![remux_sdks::remux::ItemSortBy::SortName]);
+        collection.collection_default_sort_order =
+            Some(vec![remux_sdks::remux::SortOrder::Descending]);
+        collection
+            .save(db)
+            .await
+            .unwrap();
+        assert_eq!(names("/items", &[]).await, ["Zulu", "Mike", "Alpha"]);
     }
 }
 

@@ -171,6 +171,7 @@ impl StremioService {
         episode: Option<i64>,
         filename: Option<String>,
         video_size: Option<i64>,
+        video_hash: Option<String>,
     ) -> Result<Vec<sdks::stremio::Subtitle>> {
         Ok(self
             .client
@@ -182,6 +183,7 @@ impl StremioService {
                     episode,
                     filename,
                     video_size,
+                    video_hash,
                 })
                 .with_cache(Duration::from_secs(86_400)),
             )

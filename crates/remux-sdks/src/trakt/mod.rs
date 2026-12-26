@@ -418,10 +418,20 @@ pub struct WatchedShow {
     pub seasons: Option<Vec<WatchedSeason>>,
 }
 
-/// `GET /sync/watched/movies`: every movie the user has played at least once.
+#[derive(Debug, Clone, Serialize)]
+struct PageParams {
+    page: u32,
+    limit: u32,
+}
+
+/// `GET /sync/watched/movies`: one page of watched movies.
+/// Trakt clamps `limit` to its own maximum (250 today).
 #[derive(Clone)]
 pub struct WatchedMoviesEndpoint {
     pub access_token: String,
+    /// 1-based.
+    pub page: u32,
+    pub limit: u32,
 }
 
 impl Endpoint for WatchedMoviesEndpoint {
@@ -431,16 +441,26 @@ impl Endpoint for WatchedMoviesEndpoint {
         "sync/watched/movies".to_string()
     }
 
+    fn query_params(&self) -> impl serde::Serialize + '_ {
+        PageParams {
+            page: self.page,
+            limit: self.limit,
+        }
+    }
+
     fn headers(&self) -> HeaderMap {
         bearer(&self.access_token)
     }
 }
 
-/// `GET /sync/watched/shows`: every show with at least one played episode,
-/// down to the episode.
+/// `GET /sync/watched/shows`: one page of watched shows, down to the episode.
+/// Trakt clamps `limit` to its own maximum (250 today).
 #[derive(Clone)]
 pub struct WatchedShowsEndpoint {
     pub access_token: String,
+    /// 1-based.
+    pub page: u32,
+    pub limit: u32,
 }
 
 impl Endpoint for WatchedShowsEndpoint {
@@ -448,6 +468,13 @@ impl Endpoint for WatchedShowsEndpoint {
 
     fn path(&self) -> String {
         "sync/watched/shows".to_string()
+    }
+
+    fn query_params(&self) -> impl serde::Serialize + '_ {
+        PageParams {
+            page: self.page,
+            limit: self.limit,
+        }
     }
 
     fn headers(&self) -> HeaderMap {
@@ -461,12 +488,6 @@ pub struct HistoryEpisode {
     pub watched_at: Option<DateTime<Utc>>,
     pub episode: TraktEpisode,
     pub show: TraktShow,
-}
-
-#[derive(Debug, Clone, Serialize)]
-struct PageParams {
-    page: u32,
-    limit: u32,
 }
 
 /// `GET /sync/history/episodes`: one page of episode plays, newest first.
@@ -1124,6 +1145,8 @@ mod tests {
         let shows = client(&server)
             .execute(WatchedShowsEndpoint {
                 access_token: "at".into(),
+                page: 1,
+                limit: 250,
             })
             .await
             .unwrap();
@@ -1173,6 +1196,8 @@ mod tests {
         let shows = client(&server)
             .execute(WatchedShowsEndpoint {
                 access_token: "at".into(),
+                page: 1,
+                limit: 250,
             })
             .await
             .unwrap();
@@ -1248,9 +1273,11 @@ mod tests {
     #[tokio::test]
     async fn watched_movies_parse_their_ids() {
         let server = MockServer::start();
-        server.mock(|when, then| {
+        let mock = server.mock(|when, then| {
             when.method(GET)
-                .path("/sync/watched/movies");
+                .path("/sync/watched/movies")
+                .query_param("page", "1")
+                .query_param("limit", "250");
             then.status(200)
                 .json_body(json!([{
                     "plays": 3,
@@ -1266,10 +1293,13 @@ mod tests {
         let movies = client(&server)
             .execute(WatchedMoviesEndpoint {
                 access_token: "at".into(),
+                page: 1,
+                limit: 250,
             })
             .await
             .unwrap();
 
+        mock.assert();
         assert_eq!(movies[0].plays, 3);
         assert_eq!(
             movies[0]

@@ -1425,6 +1425,7 @@ mod tests {
             std::fs::write(dir.join("segment_000000.ts"), "x").unwrap();
             dir
         };
+        let tomorrow = Utc::now().naive_utc() + chrono::Duration::days(1);
         let mut dirs = HashMap::new();
         for status in [
             RecordingStatus::Completed,
@@ -1433,6 +1434,9 @@ mod tests {
         ] {
             let timer = RecordingTimer {
                 status,
+                // Ahead, so the server's own scheduler leaves it alone.
+                start_at: tomorrow,
+                end_at: tomorrow + chrono::Duration::hours(1),
                 ..Default::default()
             };
             timer
