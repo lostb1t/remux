@@ -510,8 +510,8 @@ pub async fn get_items(
     Box::pin(query_items(state, user, device, q, want_count, false)).await
 }
 
-/// `latest` keeps a manual collection's recently added row sorted by date
-/// instead of by the collection's own order.
+/// `latest` leaves the sort of a manual collection's recently added row as it
+/// is, instead of putting it in the collection's own order.
 async fn query_items(
     state: AppState,
     user: &db::User,
@@ -1799,6 +1799,19 @@ pub async fn items_flat(
                             .clone();
                     }
                 }
+            }
+            // A catalog's order means something (trending, a top 100); when its
+            // titles were added here doesn't.
+            if q.sort_by
+                .is_none()
+                && parent.collection_kind == Some(db::CollectionKind::Manual)
+                && state
+                    .ctx
+                    .addons
+                    .syncs_collection(parent.id)
+            {
+                q.sort_by = Some(vec![api::ItemSortBy::Default]);
+                q.sort_order = Some(vec![api::SortOrder::Ascending]);
             }
         }
     }
@@ -13300,6 +13313,134 @@ mod tests {
         // A sort the user picked wins.
         assert_eq!(names("DateCreated,SortName").await, ["Alpha", "Zulu"]);
         assert_eq!(names("PremiereDate,SortName").await, ["Alpha", "Zulu"]);
+    }
+
+    #[tokio::test]
+    async fn latest_of_a_catalogs_collection_follows_the_catalog() {
+        let (server, guard, token) = authenticated_server().await;
+        let db = &guard
+            .0
+            .db;
+
+        let now = Utc::now().naive_utc();
+        let mut addon = crate::addons::addon::Addon {
+            id: uuid::Uuid::new_v4(),
+            name: "Lists".into(),
+            preset: crate::addons::AddonPresetRef {
+                kind: "stremio".into(),
+                config: serde_json::json!({}).into(),
+            },
+            resources: vec![],
+            types: None,
+            enabled: true,
+            priority: 0,
+            created_at: now,
+            updated_at: now,
+            system: false,
+            is_default: true,
+            http_redirect_stream: false,
+            subtitle_extraction: false,
+            probe_on_scan: false,
+            service_filter: vec![],
+        };
+        let catalog_id = uuid::Uuid::new_v5(&addon.id, b"trending");
+        // The catalog's order, which is not the one by date added.
+        let mut members = Vec::new();
+        for (weight, (title, imdb, days_ago)) in [
+            ("Mike", "tt9400001", 2),
+            ("Zulu", "tt9400002", 3),
+            ("Alpha", "tt9400003", 1),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut movie = insert_media(db, title, db::MediaKind::Movie, imdb).await;
+            movie.released_at = Some(now - chrono::Duration::days(400));
+            movie.digital_released_at = movie.released_at;
+            movie
+                .save(db)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE media SET created_at = ? WHERE id = ?")
+                .bind(now - chrono::Duration::days(days_ago))
+                .bind(movie.id)
+                .execute(db)
+                .await
+                .unwrap();
+            members.push(db::MediaRelation {
+                left_media_id: catalog_id,
+                right_media_id: movie.id,
+                weight: Some(weight as i64),
+                role: Some(db::RelationRole::Catalog),
+                ..Default::default()
+            });
+        }
+        db::MediaRelation::upsert(db, &members)
+            .await
+            .unwrap();
+        crate::tasks::catalog_import_shared::sync_catalog_collection(
+            db,
+            &crate::addons::ResolvedCatalog {
+                provider_catalog_id: "trending".into(),
+                catalog_id: "addon:test:trending".into(),
+                collection_id: catalog_id,
+                name: "Trending Movies".into(),
+                media_kind: Some(db::MediaKind::Movie),
+                collection_media_kind: Some(db::CollectionMediaKind::Movie),
+                enabled: true,
+                max_items: None,
+                tags: vec![],
+                collection: true,
+                window: None,
+            },
+        )
+        .await
+        .unwrap();
+        let id =
+            crate::tasks::catalog_import_shared::catalog_collection_id(&catalog_id);
+
+        // Installs the addon with "Collection" on or off for this catalog.
+        let mut set_synced = |collection: bool| {
+            addon.set_catalog_states(HashMap::from([(
+                "trending".to_string(),
+                crate::addons::CatalogState {
+                    enabled: true,
+                    collection,
+                    ..Default::default()
+                },
+            )]));
+            guard
+                .0
+                .addons
+                .replace_runtimes_for_test(vec![crate::addons::AddonRuntime {
+                    row: addon.clone(),
+                    caps: Default::default(),
+                }]);
+        };
+        let names = || async {
+            let body: serde_json::Value = server
+                .get("/items/latest")
+                .add_header(http::header::AUTHORIZATION, auth_header_with_token(&token))
+                .add_query_param("ParentId", id.to_string())
+                .await
+                .json();
+            body.as_array()
+                .unwrap()
+                .iter()
+                .map(|item| {
+                    item["Name"]
+                        .as_str()
+                        .unwrap()
+                        .to_string()
+                })
+                .collect::<Vec<_>>()
+        };
+
+        set_synced(true);
+        assert_eq!(names().await, ["Mike", "Zulu", "Alpha"]);
+        // No longer synced, it is a collection like any other: newest first.
+        set_synced(false);
+        assert_eq!(names().await, ["Alpha", "Mike", "Zulu"]);
     }
 
     #[tokio::test]

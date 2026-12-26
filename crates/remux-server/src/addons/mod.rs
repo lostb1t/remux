@@ -40,6 +40,7 @@ use crate::{
     common::{ItemProgress, ProgressReporter},
     db, sdks,
     services::MediaResolveService,
+    tasks::catalog_import_shared::catalog_collection_id,
 };
 pub use addon::{Addon, CatalogState, set_user_addon_override, user_addon_override};
 use remux_sdks::remuxdb;
@@ -2338,6 +2339,28 @@ impl AddonService {
                     == id
             })
             .cloned()
+    }
+
+    /// Whether `collection_id` is the manual collection an addon keeps in sync
+    /// with one of its catalogs.
+    pub fn syncs_collection(&self, collection_id: Uuid) -> bool {
+        self.inner
+            .load()
+            .iter()
+            .any(|r| {
+                r.row
+                    .catalog_states()
+                    .iter()
+                    .filter(|(_, state)| state.collection)
+                    .any(|(provider_catalog_id, _)| {
+                        let catalog = Uuid::new_v5(
+                            &r.row
+                                .id,
+                            provider_catalog_id.as_bytes(),
+                        );
+                        catalog_collection_id(&catalog) == collection_id
+                    })
+            })
     }
 
     /// The addons with catalogs that have Catalog ticked.
