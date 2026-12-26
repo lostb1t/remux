@@ -7,7 +7,7 @@ use tracing::{debug, info, warn};
 use super::{LibraryChange, ProgressReporter, Task, TaskCategory, TaskService};
 use crate::{AppContext, db};
 use remux_sdks::{
-    ExponentialBackoff, JellyfinApiKeyAuth, RestClient,
+    Auth, ExponentialBackoff, JellyfinApiKeyAuth, RestClient,
     remux::{
         GetJellyfinItemsByIds, GetJellyfinUserItems, GetJellyfinUsers, JellyfinItem,
         JellyfinUserDto,
@@ -155,32 +155,12 @@ impl Task for JellyfinImportTask {
             let mut seen = std::collections::HashSet::new();
             let mut items: Vec<JellyfinItem> = Vec::new();
             for filter in &["IsPlayed", "IsResumable", "IsFavorite"] {
-                const PAGE: i32 = 100;
-                let mut start = 0i32;
-                loop {
-                    let page = client
-                        .execute(GetJellyfinUserItems {
-                            user_id: jf_id.to_string(),
-                            filter,
-                            start_index: start,
-                            limit: PAGE,
-                        })
-                        .await?;
-                    let fetched = page
-                        .items
-                        .len() as i32;
-                    let total = page.total_record_count;
-                    for it in page.items {
-                        if seen.insert(
-                            it.id
-                                .clone(),
-                        ) {
-                            items.push(it);
-                        }
-                    }
-                    start += fetched;
-                    if (start as i64) >= total || fetched < PAGE {
-                        break;
+                for it in fetch_user_items(&client, jf_id, filter).await? {
+                    if seen.insert(
+                        it.id
+                            .clone(),
+                    ) {
+                        items.push(it);
                     }
                 }
             }
@@ -707,6 +687,51 @@ impl Task for JellyfinImportTask {
     }
 }
 
+/// All of a user's items that match `filter`, each once.
+///
+/// The reported total says when to stop. A short page doesn't: AIOMetadata
+/// leaves items out of a page after cutting it, so one can come back short, or
+/// even empty, with more behind it.
+async fn fetch_user_items<A: Auth>(
+    client: &RestClient<A>,
+    user_id: &str,
+    filter: &'static str,
+) -> Result<Vec<JellyfinItem>> {
+    const PAGE: i32 = 100;
+    let mut seen = std::collections::HashSet::new();
+    let mut items: Vec<JellyfinItem> = Vec::new();
+    let mut start = 0i32;
+    loop {
+        let page = client
+            .execute(GetJellyfinUserItems {
+                user_id: user_id.to_string(),
+                filter,
+                start_index: start,
+                limit: PAGE,
+            })
+            .await?;
+        let fetched = page
+            .items
+            .len() as i32;
+        let known = items.len();
+        for it in page.items {
+            if seen.insert(
+                it.id
+                    .clone(),
+            ) {
+                items.push(it);
+            }
+        }
+        // By what came back, as a server may cap pages below what we ask for.
+        // Past a page with nothing new in a whole step, so a server that keeps
+        // repeating itself is done with soon.
+        start += if items.len() > known { fetched } else { PAGE };
+        if (start as i64) >= page.total_record_count {
+            return Ok(items);
+        }
+    }
+}
+
 struct MediaIndex {
     by_imdb: HashMap<String, uuid::Uuid>,
     by_tmdb: HashMap<i64, uuid::Uuid>,
@@ -803,4 +828,75 @@ fn resolve_from_index(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TOTAL: usize = 500;
+
+    fn page(ids: impl Iterator<Item = usize>) -> serde_json::Value {
+        serde_json::json!({
+            "Items": ids
+                .map(|id| serde_json::json!({"Id": id.to_string(), "Type": "Movie"}))
+                .collect::<Vec<_>>(),
+            "TotalRecordCount": TOTAL,
+            "StartIndex": 0,
+        })
+    }
+
+    async fn fetch(server: &httpmock::MockServer) -> Vec<usize> {
+        let client = RestClient::new(&server.base_url()).unwrap();
+        fetch_user_items(&client, "u", "IsPlayed")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|it| {
+                it.id
+                    .unwrap()
+                    .parse()
+                    .unwrap()
+            })
+            .collect()
+    }
+
+    /// The server cuts pages first and then leaves items 100 to 203 out: one
+    /// page is empty, the next is short.
+    #[tokio::test]
+    async fn short_and_empty_pages_do_not_end_the_list() {
+        let server = httpmock::MockServer::start();
+        for start in [0, 100, 200, 296, 396, 496] {
+            server.mock(|when, then| {
+                when.path("/Users/u/Items")
+                    .query_param("StartIndex", start.to_string());
+                then.status(200)
+                    .json_body(page(
+                        (start..TOTAL.min(start + 100))
+                            .filter(|id| !(100..204).contains(id)),
+                    ));
+            });
+        }
+        let expected: Vec<usize> = (0..100)
+            .chain(204..TOTAL)
+            .collect();
+        assert_eq!(fetch(&server).await, expected);
+    }
+
+    #[tokio::test]
+    async fn a_server_that_repeats_its_first_page_ends() {
+        let server = httpmock::MockServer::start();
+        let mock = server.mock(|when, then| {
+            when.path("/Users/u/Items");
+            then.status(200)
+                .json_body(page(0..100));
+        });
+        assert_eq!(
+            fetch(&server)
+                .await
+                .len(),
+            100
+        );
+        assert_eq!(mock.hits(), TOTAL / 100);
+    }
 }
