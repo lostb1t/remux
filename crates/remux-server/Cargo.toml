@@ -133,7 +133,7 @@ librqbit = { version = "9.1.0", default-features = false, features = ["rust-tls"
 librqbit-dualstack-sockets = "0.7"
 regex = "1"
 handlebars = "6"
-hunch = "2.12.0"
+hunch = "2.14.0"
 log = "0.4"
 env_logger = "0.11"
 nutype = { version = "0.6", features = ["serde"] }
