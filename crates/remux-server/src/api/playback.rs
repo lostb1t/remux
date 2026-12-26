@@ -2763,12 +2763,24 @@ async fn videos_stream_inner(
         _ => "video/mp4",
     };
 
-    Ok(Response::builder()
+    Ok(progressive_response(body, content_type))
+}
+
+/// The progressive transcode response: FFmpeg's pipe, with no range support.
+/// A pipe cannot answer a byte range, so say so (Jellyfin's
+/// `FileStreamResponseHelpers.GetTranscodedFile` does the same) instead of
+/// letting a player attempt a Range seek and restart at zero.
+fn progressive_response(
+    body: Body,
+    content_type: &'static str,
+) -> http::Response<Body> {
+    Response::builder()
         .status(StatusCode::OK)
         .header("Content-Type", content_type)
         .header("Cache-Control", "no-cache, no-store")
+        .header("Accept-Ranges", "none")
         .body(body)
-        .unwrap())
+        .unwrap()
 }
 
 /// Returns additional parts for a multi-file video item.
@@ -8562,5 +8574,17 @@ mod tests {
             body["MediaSources"][0]["Name"].as_str(),
             Some("No streams found")
         );
+    }
+
+    /// A progressive transcode is a pipe, so it must not advertise byte
+    /// ranges. A full endpoint test would need a real ffmpeg run, which CI
+    /// does not install; this pins the response the endpoint returns.
+    #[test]
+    fn progressive_stream_announces_no_range_support() {
+        let response =
+            super::progressive_response(axum::body::Body::empty(), "video/mp4");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["accept-ranges"], "none");
+        assert_eq!(response.headers()["content-type"], "video/mp4");
     }
 }
