@@ -1658,7 +1658,7 @@ fn episode_title_key(title: &str) -> String {
 /// shape. Without a number it needs four letters; with one it needs three
 /// words besides the number. That turns away a few real titles too ("24
 /// Hours", "Us"), which only costs them what depends on this.
-fn is_distinctive_title(title: &str) -> bool {
+pub(crate) fn is_distinctive_title(title: &str) -> bool {
     let (numbers, words): (Vec<&str>, Vec<&str>) = title
         .split(|c: char| !c.is_alphanumeric())
         .filter(|token| !token.is_empty())
