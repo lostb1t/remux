@@ -764,6 +764,16 @@ pub(crate) async fn set_played(
         MediaResolveService::resolve_playable_item(id, UserId(user.id), &state.ctx)
             .await?
             .context_not_found("not found")?;
+    if played {
+        // Played state on a series covers its episodes, which a catalog
+        // import may have left unfetched.
+        MediaResolveService::walk_deferred_children(
+            media.id,
+            crate::services::ChildrenWanted::All,
+            &state.ctx,
+        )
+        .await;
+    }
     let (ms, event) = if played {
         let server_config = db::Settings::get_config_or_default(
             &state
