@@ -2129,7 +2129,10 @@ mod tests {
         )
         .unwrap();
 
-        write_files(dir.path(), &[("Films/Some Film-poster.jpg", b"new poster")]);
+        write_files(
+            dir.path(),
+            &[("Films/Some Film-poster.jpg", b"a newer poster")],
+        );
         // Ages the old copy past the grace period a running scan gets.
         let past = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
         std::fs::File::options()
@@ -2147,7 +2150,7 @@ mod tests {
         )
         .unwrap();
         assert_ne!(new, old);
-        assert_eq!(std::fs::read(&new).unwrap(), b"new poster");
+        assert_eq!(std::fs::read(&new).unwrap(), b"a newer poster");
         assert!(!std::path::Path::new(&old).exists());
     }
 
