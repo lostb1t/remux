@@ -4458,13 +4458,20 @@ impl Media {
         )
     }
 
-    /// Update all `parent_id` / `grandparent_id` references from `old_id` to `new_id`
-    /// and migrate any `user_media_state` rows. Used when a root UUID is adopted from DB.
+    /// Moves everything that hangs on `old_id` to `new_id`: children, watch
+    /// state, and relations on either side (its genres and people, and the
+    /// collections and playlists it is in). Used when a root UUID is adopted
+    /// from DB, and to merge a duplicate row away. What both rows have is kept
+    /// once: a season or episode `new_id` already has under the same number
+    /// takes over the other's children and state, and the other is deleted.
     pub async fn cascade_update_parent_refs(
         db: &SqlitePool,
         old_id: Uuid,
         new_id: Uuid,
     ) -> Result<()> {
+        if old_id == new_id {
+            return Ok(());
+        }
         let _permit = DB_WRITE_SEMAPHORE
             .acquire()
             .await
@@ -4472,28 +4479,65 @@ impl Media {
         let mut tx = db
             .begin()
             .await?;
-        sqlx::query("UPDATE media SET parent_id = ? WHERE parent_id = ?")
+        let mut moves = vec![(old_id, new_id)];
+        let mut replaced: Vec<Uuid> = Vec::new();
+        while let Some((old_id, new_id)) = moves.pop() {
+            let same_number: Vec<(Uuid, Uuid)> = sqlx::query_as(
+                "SELECT old.id, new.id FROM media old \
+                 JOIN media new ON new.parent_id = ? AND new.kind = old.kind AND new.idx = old.idx \
+                 WHERE old.parent_id = ? AND old.kind IN ('season', 'episode') \
+                 GROUP BY old.id",
+            )
             .bind(new_id)
             .bind(old_id)
-            .execute(&mut *tx)
+            .fetch_all(&mut *tx)
             .await?;
-        sqlx::query("UPDATE media SET grandparent_id = ? WHERE grandparent_id = ?")
-            .bind(new_id)
-            .bind(old_id)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("UPDATE user_media_state SET media_id = ? WHERE media_id = ?")
-            .bind(new_id)
-            .bind(old_id)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query(
-            "UPDATE media_relations SET left_media_id = ? WHERE left_media_id = ?",
-        )
-        .bind(new_id)
-        .bind(old_id)
-        .execute(&mut *tx)
-        .await?;
+            replaced.extend(
+                same_number
+                    .iter()
+                    .map(|(old, _)| *old),
+            );
+            moves.extend(same_number);
+
+            for query in [
+                "UPDATE media SET parent_id = ? WHERE parent_id = ?",
+                "UPDATE media SET grandparent_id = ? WHERE grandparent_id = ?",
+            ] {
+                sqlx::query(query)
+                    .bind(new_id)
+                    .bind(old_id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            super::UserMediaState::move_to_duplicate(&mut tx, old_id, new_id).await?;
+            // A relation both rows have stays behind, and is then dropped.
+            for (update, delete) in [
+                (
+                    "UPDATE OR IGNORE media_relations SET left_media_id = ? WHERE left_media_id = ?",
+                    "DELETE FROM media_relations WHERE left_media_id = ?",
+                ),
+                (
+                    "UPDATE OR IGNORE media_relations SET right_media_id = ? WHERE right_media_id = ?",
+                    "DELETE FROM media_relations WHERE right_media_id = ?",
+                ),
+            ] {
+                sqlx::query(update)
+                    .bind(new_id)
+                    .bind(old_id)
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query(delete)
+                    .bind(old_id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+        for id in replaced {
+            sqlx::query("DELETE FROM media WHERE id = ?")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
         tx.commit()
             .await?;
         Ok(())
@@ -15791,6 +15835,181 @@ mod tests {
             Some(id_a),
             "season's grandparent_id should be reparented onto the winner"
         );
+    }
+
+    /// Two rows of one series usually have the same people, seasons, users and
+    /// collections. The merge keeps each once and loses nothing only the
+    /// removed row had.
+    #[tokio::test]
+    async fn merging_a_duplicate_keeps_what_both_rows_have_once() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        let add = async |kind: MediaKind, parent: Option<&Media>, idx: Option<i64>| {
+            let mut media = Media {
+                id: get_uuid(),
+                title: "x".to_string(),
+                parent_id: parent.map(|p| p.id),
+                grandparent_id: parent.map(|p| {
+                    p.parent_id
+                        .unwrap_or(p.id)
+                }),
+                kind,
+                idx,
+                ..Default::default()
+            };
+            media
+                .save(db)
+                .await
+                .unwrap();
+            media
+        };
+        let series = async |external_ids: ExternalIds| {
+            let mut media = Media {
+                id: get_uuid(),
+                title: "x".to_string(),
+                kind: MediaKind::Series,
+                external_ids,
+                ..Default::default()
+            };
+            media
+                .save(db)
+                .await
+                .unwrap();
+            media
+        };
+        let kept = series(ExternalIds {
+            imdb: Some(NonEmptyString::try_new("tt9990301".to_string()).unwrap()),
+            ..Default::default()
+        })
+        .await;
+        let dupe = series(ExternalIds {
+            tmdb: Some(9990301),
+            ..Default::default()
+        })
+        .await;
+        let kept_s1 = add(MediaKind::Season, Some(&kept), Some(1)).await;
+        let kept_e1 = add(MediaKind::Episode, Some(&kept_s1), Some(1)).await;
+        let dupe_s1 = add(MediaKind::Season, Some(&dupe), Some(1)).await;
+        let dupe_e1 = add(MediaKind::Episode, Some(&dupe_s1), Some(1)).await;
+        let dupe_e2 = add(MediaKind::Episode, Some(&dupe_s1), Some(2)).await;
+        let dupe_s2 = add(MediaKind::Season, Some(&dupe), Some(2)).await;
+
+        let shared = add(MediaKind::Person, None, None).await;
+        let only_dupe = add(MediaKind::Person, None, None).await;
+        let both_in = add(MediaKind::Collection, None, None).await;
+        let dupe_in = add(MediaKind::Collection, None, None).await;
+        let link = |left: &Media, right: &Media, role| MediaRelation {
+            left_media_id: left.id,
+            right_media_id: right.id,
+            role: Some(role),
+            ..Default::default()
+        };
+        MediaRelation::upsert(
+            db,
+            &[
+                link(&kept, &shared, RelationRole::Actor),
+                link(&dupe, &shared, RelationRole::Actor),
+                link(&dupe, &only_dupe, RelationRole::Actor),
+                link(&both_in, &kept, RelationRole::Collection),
+                link(&both_in, &dupe, RelationRole::Collection),
+                link(&dupe_in, &dupe, RelationRole::Collection),
+            ],
+        )
+        .await
+        .unwrap();
+
+        let user = crate::db::User::get_by_username(db, "test")
+            .await
+            .unwrap()
+            .unwrap();
+        for (media, favorite, play_count) in [
+            (&kept, true, 0),
+            (&dupe, false, 0),
+            (&kept_e1, false, 1),
+            (&dupe_e1, true, 3),
+            (&dupe_e2, false, 2),
+        ] {
+            sqlx::query(
+                "INSERT INTO user_media_state (user_id, media_id, favorite, play_count) \
+                 VALUES (?, ?, ?, ?)",
+            )
+            .bind(user.id)
+            .bind(media.id)
+            .bind(favorite)
+            .bind(play_count)
+            .execute(db)
+            .await
+            .unwrap();
+        }
+
+        let mut incoming = kept.clone();
+        incoming
+            .external_ids
+            .tmdb = Some(9990301);
+        assert!(Media::merge_conflicting_duplicate(db, &incoming).await);
+        Media::upsert(db, &[incoming])
+            .await
+            .unwrap();
+
+        for gone in [&dupe, &dupe_s1, &dupe_e1] {
+            assert!(
+                Media::get_by_id(db, &gone.id)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        for (moved, parent) in [
+            (&kept_e1, &kept_s1),
+            (&dupe_e2, &kept_s1),
+            (&dupe_s2, &kept),
+        ] {
+            let moved = Media::get_by_id(db, &moved.id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(moved.parent_id, Some(parent.id));
+            assert_eq!(moved.grandparent_id, Some(kept.id));
+        }
+
+        let mut links: Vec<(Uuid, Uuid)> = sqlx::query_as(
+            "SELECT left_media_id, right_media_id FROM media_relations \
+             WHERE ?1 IN (left_media_id, right_media_id) OR ?2 IN (left_media_id, right_media_id)",
+        )
+        .bind(kept.id)
+        .bind(dupe.id)
+        .fetch_all(db)
+        .await
+        .unwrap();
+        links.sort();
+        let mut expected = vec![
+            (kept.id, shared.id),
+            (kept.id, only_dupe.id),
+            (both_in.id, kept.id),
+            (dupe_in.id, kept.id),
+        ];
+        expected.sort();
+        assert_eq!(links, expected);
+
+        let mut states: Vec<(Uuid, bool, i64)> = sqlx::query_as(
+            "SELECT media_id, favorite, play_count FROM user_media_state WHERE user_id = ?",
+        )
+        .bind(user.id)
+        .fetch_all(db)
+        .await
+        .unwrap();
+        states.sort();
+        let mut expected = vec![
+            (kept.id, true, 0),
+            (kept_e1.id, true, 3),
+            (dupe_e2.id, false, 2),
+        ];
+        expected.sort();
+        assert_eq!(states, expected);
     }
 
     /// A missing `digital_released_at` used to make an item refreshable

@@ -738,6 +738,24 @@ impl UserMediaState {
         Ok(())
     }
 
+    /// Moves every user's state of `old_id` to `new_id`, another row of the
+    /// same title, combined with the state a user already has there.
+    pub async fn move_to_duplicate(
+        conn: &mut sqlx::SqliteConnection,
+        old_id: Uuid,
+        new_id: Uuid,
+    ) -> Result<()> {
+        let rows: Vec<Self> =
+            sqlx::query_as("SELECT * FROM user_media_state WHERE media_id = ?")
+                .bind(old_id)
+                .fetch_all(&mut *conn)
+                .await?;
+        for row in rows {
+            Self::merge_rows_in(conn, row.user_id, row, new_id).await?;
+        }
+        Ok(())
+    }
+
     /// Moves `old_row` (currently sitting under some other `media_id`) onto
     /// `new_media_id` for `user_id`. A row can already exist there too — the
     /// user interacted with the reimported item before this row got
