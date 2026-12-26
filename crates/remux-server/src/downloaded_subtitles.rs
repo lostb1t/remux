@@ -91,10 +91,14 @@ pub(crate) struct DownloadedSubtitle {
     pub other_release: bool,
 }
 
+/// Holds a folder per item, named by its id. The daily cache task removes those
+/// whose item is gone.
+pub(crate) fn root_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("downloaded-subtitles")
+}
+
 fn item_dir(data_dir: &Path, item_id: Uuid) -> PathBuf {
-    data_dir
-        .join("downloaded-subtitles")
-        .join(item_id.to_string())
+    root_dir(data_dir).join(item_id.to_string())
 }
 
 /// Serializes changes, so two downloads at once don't take the same name.
@@ -134,38 +138,63 @@ fn content_path(dir: &Path, id: Uuid, format: SubtitleFormat) -> PathBuf {
     dir.join(format!("{id}.{format}"))
 }
 
-/// The item's downloaded subtitles, oldest first, for the release named
-/// `source_filename`.
+/// An item's downloaded subtitles as read from disk once, to list them for each
+/// of its releases.
+pub(crate) struct ItemDownloads {
+    dir: PathBuf,
+    records: Vec<Record>,
+}
+
+pub(crate) async fn read(data_dir: &Path, item_id: Uuid) -> ItemDownloads {
+    let dir = item_dir(data_dir, item_id);
+    let records = records(&dir).await;
+    ItemDownloads { dir, records }
+}
+
+impl ItemDownloads {
+    /// Oldest first, for the release named `source_filename`.
+    pub fn for_release(
+        &self,
+        source_filename: Option<&str>,
+    ) -> Vec<DownloadedSubtitle> {
+        self.records
+            .iter()
+            .cloned()
+            .map(|r| DownloadedSubtitle {
+                id: r.id,
+                other_release: r
+                    .release
+                    .as_deref()
+                    != source_filename
+                    && source_filename.is_some(),
+                info: SubtitleInfo {
+                    id: r
+                        .id
+                        .to_string(),
+                    url: Some(StreamDescriptor::Local(content_path(
+                        &self.dir, r.id, r.format,
+                    ))),
+                    lang: r.lang,
+                    is_forced: r.is_forced,
+                    is_hi: r.is_hi,
+                    filename: Some(r.name),
+                    from_trusted: None,
+                    ai_translated: None,
+                },
+            })
+            .collect()
+    }
+}
+
+/// [`ItemDownloads::for_release`] for a single release.
 pub(crate) async fn list(
     data_dir: &Path,
     item_id: Uuid,
     source_filename: Option<&str>,
 ) -> Vec<DownloadedSubtitle> {
-    let dir = item_dir(data_dir, item_id);
-    records(&dir)
+    read(data_dir, item_id)
         .await
-        .into_iter()
-        .map(|r| DownloadedSubtitle {
-            id: r.id,
-            other_release: r
-                .release
-                .as_deref()
-                != source_filename
-                && source_filename.is_some(),
-            info: SubtitleInfo {
-                id: r
-                    .id
-                    .to_string(),
-                url: Some(StreamDescriptor::Local(content_path(&dir, r.id, r.format))),
-                lang: r.lang,
-                is_forced: r.is_forced,
-                is_hi: r.is_hi,
-                filename: Some(r.name),
-                from_trusted: None,
-                ai_translated: None,
-            },
-        })
-        .collect()
+        .for_release(source_filename)
 }
 
 /// Keeps `bytes` as a subtitle of the item, listed as `name`. The same

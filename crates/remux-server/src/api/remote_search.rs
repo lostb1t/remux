@@ -314,6 +314,20 @@ fn subtitle_display_name(sub: &crate::addons::SubtitleInfo) -> String {
     name
 }
 
+/// Searching and saving subtitles is a permission of its own in Jellyfin
+/// (`SubtitleManagement`): a saved one is shown to everyone.
+fn require_subtitle_management(session: &auth::AuthSession) -> Result<()> {
+    if session
+        .user
+        .can_manage_subtitles()
+    {
+        Ok(())
+    } else {
+        Err(anyhow::anyhow!("forbidden")
+            .context_forbidden("this user may not manage subtitles"))
+    }
+}
+
 /// The title, or 404 when there is none this user may see.
 async fn visible_title(
     state: &AppState,
@@ -416,6 +430,7 @@ pub async fn search_remote_subtitles(
     Path((item_id, language)): Path<(Uuid, String)>,
     Query(_q): Query<SubtitleSearchQuery>,
 ) -> Result<impl IntoResponse> {
+    require_subtitle_management(&session)?;
     let (item_id, release) = title_and_release(&state, &session, None, item_id).await;
     let mut media = visible_title(&state, &session, item_id).await?;
 
@@ -536,6 +551,7 @@ pub async fn download_remote_subtitle(
     session: auth::AuthSession,
     Path((item_id, subtitle_id)): Path<(Uuid, String)>,
 ) -> Result<impl IntoResponse> {
+    require_subtitle_management(&session)?;
     let found = state
         .ctx
         .store
@@ -1346,9 +1362,10 @@ mod tests {
         assert_eq!(left, ["Second.srt"]);
     }
 
-    /// Any user may search, a title hidden from them is as good as absent.
+    /// A saved subtitle is shown to everyone, so it takes the permission, and a
+    /// title hidden from the user is as good as absent.
     #[tokio::test]
-    async fn every_user_may_search_the_titles_they_see() {
+    async fn searching_and_saving_take_the_subtitle_permission() {
         let (server, guard, token) = authenticated_server().await;
         let ctx = &guard.0;
         let auth = HeaderValue::from_str(&auth_header_with_token(&token)).unwrap();
@@ -1358,32 +1375,64 @@ mod tests {
             .execute(&ctx.db)
             .await
             .unwrap();
-        for (max_parental_rating, expected) in
-            [(None, StatusCode::OK), (Some(12), StatusCode::NOT_FOUND)]
-        {
+        // Nothing was searched, so a save that is let through finds nothing.
+        for (is_admin, allowed, max_parental_rating, search, save) in [
+            (true, false, None, StatusCode::OK, StatusCode::NOT_FOUND),
+            (
+                false,
+                false,
+                None,
+                StatusCode::FORBIDDEN,
+                StatusCode::FORBIDDEN,
+            ),
+            (false, true, None, StatusCode::OK, StatusCode::NOT_FOUND),
+            (
+                false,
+                true,
+                Some(12),
+                StatusCode::NOT_FOUND,
+                StatusCode::NOT_FOUND,
+            ),
+        ] {
             let mut user = db::User::get_by_username(&ctx.db, "test")
                 .await
                 .unwrap()
                 .unwrap();
-            user.is_admin = false;
+            user.is_admin = is_admin;
             user.policy = Some(sqlx::types::Json(crate::api::UserPolicy {
+                enable_subtitle_management: allowed,
                 max_parental_rating,
                 ..Default::default()
             }));
             user.save(&ctx.db)
                 .await
                 .unwrap();
-            let request = server
-                .get(&format!("/items/{}/remotesearch/subtitles/en", movie.id))
-                .add_header(http::header::AUTHORIZATION, auth.clone());
-            let request = if expected == StatusCode::OK {
-                request
-            } else {
-                request.expect_failure()
-            };
-            request
+            // What apps go by to show the search at all.
+            let me: serde_json::Value = server
+                .get("/users/me")
+                .add_header(http::header::AUTHORIZATION, auth.clone())
                 .await
-                .assert_status(expected);
+                .json();
+            assert_eq!(
+                me["Policy"]["EnableSubtitleManagement"],
+                is_admin || allowed
+            );
+            let url = format!("/items/{}/remotesearch/subtitles", movie.id);
+            for (request, expected) in [
+                (server.get(&format!("{url}/en")), search),
+                (server.post(&format!("{url}/unknown")), save),
+            ] {
+                let request =
+                    request.add_header(http::header::AUTHORIZATION, auth.clone());
+                let request = if expected == StatusCode::OK {
+                    request
+                } else {
+                    request.expect_failure()
+                };
+                request
+                    .await
+                    .assert_status(expected);
+            }
         }
     }
 

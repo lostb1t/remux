@@ -759,6 +759,14 @@ async fn items_playbackinfo_inner(
         }
         None => Vec::new(),
     };
+    let downloads = crate::downloaded_subtitles::read(
+        &state
+            .ctx
+            .config
+            .data_dir,
+        id,
+    )
+    .await;
     let item_runtime_seconds = subtitle_media
         .as_ref()
         .and_then(|item| item.runtime);
@@ -886,15 +894,7 @@ async fn items_playbackinfo_inner(
             }
             None => external_subtitles,
         };
-        let downloaded = crate::downloaded_subtitles::list(
-            &state
-                .ctx
-                .config
-                .data_dir,
-            id,
-            source_filename,
-        )
-        .await;
+        let downloaded = downloads.for_release(source_filename);
         push_downloaded_subtitles(
             &mut source,
             downloaded_start,

@@ -730,7 +730,6 @@ pub fn subtitle_to_media_stream(sub: &SubtitleInfo) -> api::MediaStream {
 // Jellyfin-web fetches subtitles as either JSON TrackEvents (Stream.js)
 // or WebVTT (Stream.vtt).  We extract to SRT via ffmpeg and convert.
 
-/// Convert SRT to WebVTT. Existing VTT is retained with its timestamps normalized.
 /// The dialogue of an ASS/SSA subtitle as SRT, without its styling. `None`
 /// when `input` is something else.
 pub fn ass_to_srt(input: &str) -> Option<String> {
@@ -810,6 +809,7 @@ pub fn ass_to_srt(input: &str) -> Option<String> {
     )
 }
 
+/// Convert SRT to WebVTT. Existing VTT is retained with its timestamps normalized.
 pub fn srt_to_vtt(input: &str) -> String {
     let input = input.trim_start_matches('\u{FEFF}');
     let normalized = input

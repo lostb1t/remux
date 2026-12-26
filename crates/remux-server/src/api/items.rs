@@ -3373,6 +3373,14 @@ pub async fn item_for_user(
                 .fetch_local_subtitles(&mut item, &state.ctx, Some(user.id))
                 .await
         };
+        let downloads = crate::downloaded_subtitles::read(
+            &state
+                .ctx
+                .config
+                .data_dir,
+            media.id,
+        )
+        .await;
         if let Some(ref mut sources) = base_item.media_sources {
             for (i, source) in sources
                 .iter_mut()
@@ -3410,15 +3418,7 @@ pub async fn item_for_user(
                     );
                     downloaded_start = start + sidecars.len() as i64;
                 }
-                let downloaded = crate::downloaded_subtitles::list(
-                    &state
-                        .ctx
-                        .config
-                        .data_dir,
-                    media.id,
-                    source_filename,
-                )
-                .await;
+                let downloaded = downloads.for_release(source_filename);
                 crate::api::subtitles::push_downloaded_subtitles(
                     source,
                     downloaded_start,

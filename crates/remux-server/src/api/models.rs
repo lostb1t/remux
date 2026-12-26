@@ -263,6 +263,7 @@ pub fn db_user_to_dto(data_dir: &std::path::Path, user: db::User) -> UserDto {
     if user.is_admin {
         policy.enable_collection_management = true;
         policy.enable_live_tv_management = true;
+        policy.enable_subtitle_management = true;
     }
     // SyncPlay requires group lifecycle, playback commands, and websocket
     // coordination. Do not advertise it while those server APIs are absent.
