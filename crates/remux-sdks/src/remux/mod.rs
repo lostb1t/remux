@@ -526,6 +526,16 @@ where
     }))
 }
 
+/// A value this build doesn't know reads as `None`.
+fn deserialize_known<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let value = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(value.and_then(|v| serde_json::from_value(v).ok()))
+}
+
 fn deserialize_optional_with_default<'de, D, T>(d: D) -> Result<T, D::Error>
 where
     T: FromStr + Default,
@@ -1987,8 +1997,10 @@ pub struct GetItemsQuery {
     )]
     pub media_types: Option<Vec<MediaType>>,
     #[serde(
+        deserialize_with = "deserialize_separated_str",
         serialize_with = "serialize_comma_opt",
-        skip_serializing_if = "Option::is_none"
+        skip_serializing_if = "Option::is_none",
+        default
     )]
     pub filters: Option<Vec<ItemFilter>>,
     #[serde(
@@ -5462,6 +5474,9 @@ pub struct CollectionImageConfig {
 #[dto]
 pub struct RemuxInfo {
     pub collection_kind: Option<RemuxCollectionKind>,
+    /// `None` for a kind this build doesn't know, so one new kind of library
+    /// from a newer server doesn't fail a client's whole list.
+    #[serde(default, deserialize_with = "deserialize_known")]
     pub collection_media_kind: Option<MediaKind>,
     pub collection_max_items: Option<i64>,
     pub smart_filter: Option<CollectionFilter>,
@@ -6537,8 +6552,6 @@ pub struct TaskQueryResult {
     ::schemars::JsonSchema,
 )]
 pub enum CollectionType {
-    #[serde(rename = "unknown")]
-    Other,
     #[serde(rename = "movies")]
     Movies,
     #[serde(rename = "tvshows")]
@@ -6565,6 +6578,9 @@ pub enum CollectionType {
     Playlists,
     #[serde(rename = "folders")]
     Folders,
+    /// Also any type this build doesn't know. Serde wants it last.
+    #[serde(rename = "unknown", other)]
+    Other,
 }
 
 #[query]
@@ -12479,6 +12495,38 @@ mod tests {
         assert_eq!(
             ignore.path(),
             format!("/remux/users/{user_id}/ignored/{item_id}")
+        );
+    }
+
+    #[test]
+    fn a_library_of_an_unknown_kind_still_reads() {
+        let view = |collection_type: &str, kind: &str| {
+            serde_json::from_value::<BaseItemDto>(serde_json::json!({
+                "Id": id(1), "Name": "New", "Type": "CollectionFolder",
+                "CollectionType": collection_type,
+                "Remux": { "CollectionMediaKind": kind, "Promoted": true },
+            }))
+            .unwrap()
+        };
+        let known = view("homevideos", "recording");
+        assert_eq!(known.collection_type, Some(CollectionType::Homevideos));
+        assert_eq!(
+            known
+                .remux
+                .unwrap()
+                .collection_media_kind,
+            Some(MediaKind::Recording)
+        );
+        let unknown = view("holograms", "hologram");
+        assert_eq!(unknown.collection_type, Some(CollectionType::Other));
+        let remux = unknown
+            .remux
+            .unwrap();
+        assert_eq!(remux.collection_media_kind, None);
+        assert_eq!(remux.promoted, Some(true));
+        assert_eq!(
+            serde_json::to_value(CollectionType::Other).unwrap(),
+            "unknown"
         );
     }
 

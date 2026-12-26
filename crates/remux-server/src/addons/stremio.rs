@@ -2028,6 +2028,9 @@ async fn stremio_subtitles(
             .filename
             .clone(),
         query.video_size,
+        query
+            .video_hash
+            .clone(),
     )
     .await
 }
@@ -2333,6 +2336,18 @@ async fn stremio_streams(
                             .as_ref()
                             .and_then(|bh| bh.video_size)
                     }),
+                video_hash: s
+                    .video_hash
+                    .clone()
+                    .or_else(|| {
+                        s.behavior_hints
+                            .as_ref()
+                            .and_then(|bh| {
+                                bh.video_hash
+                                    .clone()
+                            })
+                    })
+                    .filter(|h| !h.is_empty()),
                 duration: s.duration,
                 subtitles: s
                     .subtitles

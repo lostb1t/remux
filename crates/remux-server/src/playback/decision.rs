@@ -771,13 +771,7 @@ pub(crate) fn apply_subtitle_delivery(
             .map(SubtitleCodec::is_image)
             .unwrap_or(false);
         let format = if stream.is_text_subtitle_stream {
-            if parsed_codec == Some(SubtitleCodec::Ass)
-                && profile_supports(SubtitleCodec::Ass)
-            {
-                "ass"
-            } else {
-                "vtt"
-            }
+            crate::device_profile::text_subtitle_format(codec, device_profile.as_ref())
         } else if profile_supports(SubtitleCodec::Pgs) {
             "sup"
         } else {

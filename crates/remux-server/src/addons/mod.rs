@@ -1222,6 +1222,7 @@ pub struct SubtitleInfo {
 pub struct SubtitleQuery {
     pub filename: Option<String>,
     pub video_size: Option<i64>,
+    pub video_hash: Option<String>,
 }
 
 impl SubtitleQuery {
@@ -1230,12 +1231,15 @@ impl SubtitleQuery {
             return String::new();
         }
         format!(
-            ":{}:{}",
+            ":{}:{}:{}",
             self.filename
                 .as_deref()
                 .unwrap_or(""),
             self.video_size
-                .map_or(String::new(), |size| size.to_string())
+                .map_or(String::new(), |size| size.to_string()),
+            self.video_hash
+                .as_deref()
+                .unwrap_or("")
         )
     }
 }
@@ -3342,6 +3346,13 @@ impl AddonService {
         })
         .collect();
 
+        // Their ids from before the writes below: a renumbered episode's row can
+        // be taken over by another episode, which leaves nothing to match it by.
+        let stored_episodes = db::Media::stored_episode_ids(&ctx.db, actual_root_id)
+            .await
+            .inspect_err(|e| warn!(id = %actual_root_id, error = %e, "failed to load stored episodes"))
+            .unwrap_or_default();
+
         // Seasons/albums fan out concurrently — each one's own `refresh_meta`
         // still throttles through `semaphore` (shared for the whole batch),
         // so this can't multiply past the configured budget the way an
@@ -3614,20 +3625,20 @@ impl AddonService {
         let written_episodes = written_episodes
             .into_inner()
             .expect("written episodes lock");
-        match db::Media::remove_renumbered_episodes(
+        match db::Media::move_renumbered_episodes(
             &ctx.db,
-            actual_root_id,
             &media.external_ids,
+            &stored_episodes,
             &written_episodes,
         )
         .await
         {
             Ok(0) => {}
-            Ok(removed) => {
-                info!(id = %actual_root_id, removed, "removed renumbered episodes")
+            Ok(moved) => {
+                info!(id = %actual_root_id, moved, "moved renumbered episodes")
             }
             Err(e) => {
-                warn!(id = %actual_root_id, error = %e, "failed to remove renumbered episodes")
+                warn!(id = %actual_root_id, error = %e, "failed to move renumbered episodes")
             }
         }
 
@@ -4611,8 +4622,8 @@ impl AddonService {
                 return None;
             }
             let (season, episode) = if media.kind == db::MediaKind::Episode {
-                let (Some(season), Some(episode)) = (media.parent_idx, media.idx)
-                else {
+                // By TMDB's numbers, as the probes were submitted.
+                let Some((season, episode)) = media.tmdb_numbers() else {
                     // Without both, the lookup would be series-wide.
                     return None;
                 };
@@ -6701,21 +6712,26 @@ mod tests {
 
     #[test]
     fn subtitle_query_cache_suffix_keeps_default_keys_and_separates_releases() {
-        let release = |filename: &str, size| SubtitleQuery {
+        let release = |filename: &str, size, hash: Option<&str>| SubtitleQuery {
             filename: Some(filename.into()),
             video_size: size,
+            video_hash: hash.map(String::from),
         };
         assert_eq!(SubtitleQuery::default().cache_suffix(), "");
         assert_ne!(
-            release("a.mkv", Some(1)).cache_suffix(),
-            release("b.mkv", Some(1)).cache_suffix()
+            release("a.mkv", Some(1), None).cache_suffix(),
+            release("b.mkv", Some(1), None).cache_suffix()
         );
         assert_ne!(
-            release("a.mkv", Some(1)).cache_suffix(),
-            release("a.mkv", Some(2)).cache_suffix()
+            release("a.mkv", Some(1), None).cache_suffix(),
+            release("a.mkv", Some(2), None).cache_suffix()
         );
         assert_ne!(
-            release("a.mkv", None).cache_suffix(),
+            release("a.mkv", Some(1), Some("0123456789abcdef")).cache_suffix(),
+            release("a.mkv", Some(1), None).cache_suffix()
+        );
+        assert_ne!(
+            release("a.mkv", None, None).cache_suffix(),
             SubtitleQuery::default().cache_suffix()
         );
     }

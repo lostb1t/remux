@@ -126,12 +126,20 @@ mod tests {
     fn watched_heat(server: &MockServer) -> httpmock::Mock<'_> {
         let movies = server.mock(|when, then| {
             when.method(GET)
-                .path("/sync/watched/movies");
+                .path("/sync/watched/movies")
+                .query_param("page", "1");
             then.status(200)
                 .json_body(json!([{
                     "plays": 1, "last_watched_at": "2024-01-01T10:00:00.000Z",
                     "movie": { "title": "Heat", "year": 1995, "ids": { "imdb": "tt0113277", "tmdb": 949 } }
                 }]));
+        });
+        server.mock(|when, then| {
+            when.method(GET)
+                .path("/sync/watched/movies")
+                .query_param("page", "2");
+            then.status(200)
+                .json_body(json!([]));
         });
         for path in ["/sync/watched/shows", "/sync/playback"] {
             server.mock(|when, then| {
