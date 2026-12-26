@@ -4008,6 +4008,22 @@ impl AddonService {
         background: bool,
         user_id: Option<Uuid>,
     ) -> Vec<SubtitleInfo> {
+        self.fetch_named_subtitles(media, query, ctx, background, user_id)
+            .await
+            .into_iter()
+            .map(|(_, sub)| sub)
+            .collect()
+    }
+
+    /// [`Self::fetch_subtitles`], each with the name of the addon it is from.
+    pub async fn fetch_named_subtitles(
+        &self,
+        media: &mut db::Media,
+        query: &SubtitleQuery,
+        ctx: &AppContext,
+        background: bool,
+        user_id: Option<Uuid>,
+    ) -> Vec<(String, SubtitleInfo)> {
         const SUBTITLES_TTL: Duration = Duration::from_secs(5 * 60);
         const SUBTITLE_ADDON_TIMEOUT: Duration = Duration::from_secs(5);
         static SUBTITLE_LOCKS: KeyedLock<String> = KeyedLock::new();
@@ -4029,7 +4045,7 @@ impl AddonService {
         );
         if let Some(cached) = ctx
             .store
-            .get::<Vec<SubtitleInfo>>(&cache_key)
+            .get::<Vec<(String, SubtitleInfo)>>(&cache_key)
         {
             return (*cached).clone();
         }
@@ -4041,7 +4057,7 @@ impl AddonService {
         // populated the cache while this one was waiting.
         if let Some(cached) = ctx
             .store
-            .get::<Vec<SubtitleInfo>>(&cache_key)
+            .get::<Vec<(String, SubtitleInfo)>>(&cache_key)
         {
             return (*cached).clone();
         }
@@ -4078,7 +4094,17 @@ impl AddonService {
             match result {
                 Ok(Ok(s)) => {
                     debug!(addon = %r.row.name, count = s.len(), "subtitle addon returned results");
-                    subs.extend(s);
+                    subs.extend(
+                        s.into_iter()
+                            .map(|sub| {
+                                (
+                                    r.row
+                                        .name
+                                        .clone(),
+                                    sub,
+                                )
+                            }),
+                    );
                 }
                 Ok(Err(e)) => {
                     warn!(addon = %r.row.name, error = %e, "subtitle addon failed")

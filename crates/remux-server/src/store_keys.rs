@@ -41,6 +41,24 @@ pub fn group_item(user_id: UserId, group_id: StreamGroupId) -> String {
     format!("gitem:{user_id}:{group_id}")
 }
 
+/// The downloaded subtitles a device was last shown, by index. `shown_id` is
+/// the id the app knows the item or source by.
+pub fn listed_downloads(device_id: &str, shown_id: Uuid) -> String {
+    format!("dlsubs:{device_id}:{shown_id}")
+}
+
+/// The stream a device's last PlaybackInfo for a title offered first, whether
+/// the user picked it or not.
+pub fn last_offered_stream(device_id: &str, title: Uuid) -> String {
+    format!("lastoffer:{device_id}:{title}")
+}
+
+/// The downloaded subtitles a device's last PlaybackInfo listed on a source, in
+/// order: what the indexes after them were counted with.
+pub fn advertised_downloads(device_id: &str, item_id: Uuid, source_id: Uuid) -> String {
+    format!("dladv:{device_id}:{item_id}:{source_id}")
+}
+
 /// A subtitle found through remote search, by its id.
 pub fn remote_subtitle(id: &str) -> String {
     format!("subtitle:{id}")

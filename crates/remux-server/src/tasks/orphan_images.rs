@@ -61,17 +61,18 @@ pub(super) async fn sweep_orphan_image_rows(db: &sqlx::SqlitePool) -> Result<u64
     }
 }
 
-/// Deletes the image folders under `library_dir` (`<data>/meta/library`)
-/// whose name is an item id that no longer exists. Only real directories
+/// Deletes the folders under `root` (images in `<data>/meta/library`, picked
+/// subtitles in `<data>/downloaded-subtitles`) whose name is an item id that no
+/// longer exists. Only real directories
 /// named exactly like a hyphenated UUID and untouched for `grace` are
 /// considered, and each chunk is checked against the database right before
 /// it is removed. Returns the folders removed.
-pub(super) async fn sweep_orphan_image_folders(
+pub(super) async fn sweep_orphan_folders(
     db: &sqlx::SqlitePool,
-    library_dir: &Path,
+    root: &Path,
     grace: Duration,
 ) -> Result<usize> {
-    let Ok(entries) = std::fs::read_dir(library_dir) else {
+    let Ok(entries) = std::fs::read_dir(root) else {
         return Ok(0);
     };
     let cutoff = SystemTime::now()
@@ -137,13 +138,13 @@ pub(super) async fn sweep_orphan_image_folders(
                 );
             }
         }
-        for (id, path) in chunk
+        for (_, path) in chunk
             .iter()
             .filter(|(id, _)| !live.contains(id))
         {
             match std::fs::remove_dir_all(path) {
                 Ok(()) => removed += 1,
-                Err(e) => warn!("failed to remove image folder for {id}: {e}"),
+                Err(e) => warn!("failed to remove {}: {e}", path.display()),
             }
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -299,7 +300,7 @@ mod tests {
         std::fs::write(&file, b"x").unwrap();
 
         assert_eq!(
-            sweep_orphan_image_folders(db, root.path(), GRACE)
+            sweep_orphan_folders(db, root.path(), GRACE)
                 .await
                 .unwrap(),
             1
@@ -309,7 +310,7 @@ mod tests {
             assert!(p.exists(), "{p:?}");
         }
         assert_eq!(
-            sweep_orphan_image_folders(
+            sweep_orphan_folders(
                 db,
                 &root
                     .path()
@@ -335,6 +336,18 @@ mod tests {
             .join("meta")
             .join("library");
         let gone = folder(&library, &Uuid::new_v4().to_string(), 3 * GRACE);
+        let subtitles = crate::downloaded_subtitles::root_dir(
+            &ctx.config
+                .data_dir,
+        );
+        let kept_subtitle = folder(
+            &subtitles,
+            &movie(&ctx.db)
+                .await
+                .to_string(),
+            3 * GRACE,
+        );
+        let gone_subtitle = folder(&subtitles, &Uuid::new_v4().to_string(), 3 * GRACE);
         let tasks = std::sync::Arc::new(
             TaskService::new(ctx.clone())
                 .await
@@ -349,5 +362,7 @@ mod tests {
             .await
             .unwrap();
         assert!(!gone.exists());
+        assert!(!gone_subtitle.exists());
+        assert!(kept_subtitle.exists());
     }
 }
