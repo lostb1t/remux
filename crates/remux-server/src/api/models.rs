@@ -263,6 +263,7 @@ pub fn db_user_to_dto(data_dir: &std::path::Path, user: db::User) -> UserDto {
     if user.is_admin {
         policy.enable_collection_management = true;
         policy.enable_live_tv_management = true;
+        policy.enable_subtitle_management = true;
     }
     // SyncPlay requires group lifecycle, playback commands, and websocket
     // coordination. Do not advertise it while those server APIs are absent.
@@ -1515,11 +1516,14 @@ pub struct RemoteSubtitleInfo {
     pub id: String,
     pub name: Option<String>,
     pub provider_name: Option<String>,
+    #[serde(rename = "ThreeLetterISOLanguageName")]
     pub three_letter_iso_language_name: Option<String>,
     pub format: Option<String>,
     pub is_hash_match: Option<bool>,
     pub ai_translated: Option<bool>,
     pub machine_translated: Option<bool>,
+    pub forced: Option<bool>,
+    pub hearing_impaired: Option<bool>,
 }
 
 #[cfg(test)]

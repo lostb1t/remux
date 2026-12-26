@@ -21,6 +21,7 @@ use tracing_subscriber::{
 
 mod conversions;
 pub mod device_profile;
+mod downloaded_subtitles;
 mod errors;
 mod keyed_lock;
 mod local_meta;

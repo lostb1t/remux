@@ -110,6 +110,16 @@ impl User {
                 .is_some_and(|p| p.enable_live_tv_management)
     }
 
+    /// Whether this user may search for subtitles and save one for everyone
+    /// (`Policy.EnableSubtitleManagement`). Admins always may.
+    pub fn can_manage_subtitles(&self) -> bool {
+        self.is_admin
+            || self
+                .policy
+                .as_ref()
+                .is_some_and(|p| p.enable_subtitle_management)
+    }
+
     pub async fn save(&mut self, db: &SqlitePool) -> Result<()> {
         sqlx::query(
             r#"

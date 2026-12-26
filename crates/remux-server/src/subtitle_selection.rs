@@ -181,6 +181,17 @@ fn release_fit_for(sub: &SubtitleInfo, video: Option<&ParsedVideo>) -> ReleaseFi
     ) else {
         return ReleaseFit::Unknown;
     };
+    if filename_stem(subtitle).eq_ignore_ascii_case(video.stem) {
+        return ReleaseFit::Match;
+    }
+    // In a provider's release name a slash is no folder ("S01E02.720p/1080p"),
+    // and what is before it may name the episode.
+    let provider_name =
+        matches!(sub.url, Some(crate::stream::StreamDescriptor::Http { .. }))
+            .then(|| subtitle.replace(['/', '\\'], " "));
+    let subtitle = provider_name
+        .as_deref()
+        .unwrap_or(subtitle);
     // The video's own name, with or without language and flag tags
     // (`Movie.WEB-DL.en.srt` for `Movie.WEB-DL.mkv`), also without a group.
     let stem = release_stem(subtitle);
@@ -817,5 +828,15 @@ mod tests {
         );
         assert_eq!(sub.from_trusted, Some(true));
         assert_eq!(sub.ai_translated, Some(false));
+    }
+
+    #[test]
+    fn a_slash_in_a_providers_release_name_keeps_the_episode() {
+        let mut other = sub("a", "Show.S01E02.720p/1080p.WEB-DL.H.264-GRP", "eng");
+        other.url = Some(crate::stream::StreamDescriptor::http("http://x/1"));
+        assert_eq!(
+            release_fit(&other, Some("Show.S01E01.1080p.WEB-DL.H.264-GRP.mkv")),
+            ReleaseFit::OtherEpisode
+        );
     }
 }

@@ -41,7 +41,7 @@ impl Task for CleanCacheDirectoryTask {
         "Clean Cache Directory"
     }
     fn description(&self) -> &str {
-        "Deletes cached images and extracted subtitles and fonts that haven't been rewritten in 30 days, stream lists older than a day, and activity log entries older than the retention setting. Cached files are created again on demand."
+        "Deletes cached images and extracted subtitles and fonts that haven't been rewritten in 30 days, images and downloaded subtitles of removed titles, stream lists older than a day, and activity log entries older than the retention setting. Cached files are created again on demand."
     }
     fn short_description(&self) -> &str {
         "Deletes cache files older than 30 days"
@@ -62,13 +62,23 @@ impl Task for CleanCacheDirectoryTask {
             .join("meta")
             .join("library");
         let rows = super::orphan_images::sweep_orphan_image_rows(&ctx.db).await?;
-        let folders = super::orphan_images::sweep_orphan_image_folders(
+        let folders = super::orphan_images::sweep_orphan_folders(
             &ctx.db,
             &library,
             super::orphan_images::GRACE,
         )
         .await?;
         info!(rows, folders, "swept orphaned images");
+        let subtitles = super::orphan_images::sweep_orphan_folders(
+            &ctx.db,
+            &crate::downloaded_subtitles::root_dir(
+                &ctx.config
+                    .data_dir,
+            ),
+            super::orphan_images::GRACE,
+        )
+        .await?;
+        info!(subtitles, "swept downloaded subtitles of removed titles");
         let dirs = disk_cache_dirs(
             &ctx.config
                 .data_dir,
