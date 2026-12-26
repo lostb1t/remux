@@ -5,6 +5,7 @@ use axum::{
     response::IntoResponse,
 };
 use axum_anyhow::ApiResult as Result;
+use axum_extra::extract::Query;
 use futures::future::{BoxFuture, FutureExt, Shared};
 use http::{Response, StatusCode};
 use remux_macros::get;
@@ -778,6 +779,13 @@ async fn ensure_subtitle_cached(
     }
 }
 
+#[remux_macros::query]
+#[derive(::schemars::JsonSchema, Debug, Default)]
+pub struct SubtitleStreamQuery {
+    /// Set by us in the URL of a downloaded subtitle.
+    pub downloaded_subtitle_id: Option<Uuid>,
+}
+
 /// Subtitle extraction endpoint - extracts a subtitle stream from a media source
 /// and optionally converts it to the requested format (vtt, srt, ass).
 // Jellyfin clients include a start-position-ticks segment in the path.
@@ -794,6 +802,7 @@ pub async fn subtitles_stream(
         String,
         String,
     )>,
+    Query(query): Query<SubtitleStreamQuery>,
 ) -> Result<impl IntoResponse> {
     subtitles_stream_inner(
         state,
@@ -802,6 +811,7 @@ pub async fn subtitles_stream(
         media_source_id,
         stream_index,
         format,
+        query,
     )
     .await
 }
@@ -819,6 +829,7 @@ pub async fn subtitles_stream_tickless(
         i64,
         String,
     )>,
+    Query(query): Query<SubtitleStreamQuery>,
 ) -> Result<impl IntoResponse> {
     subtitles_stream_inner(
         state,
@@ -827,6 +838,7 @@ pub async fn subtitles_stream_tickless(
         media_source_id,
         stream_index,
         format,
+        query,
     )
     .await
 }
@@ -1157,7 +1169,7 @@ fn external_subtitle_cache_path(
 /// Whether a provider's answer may be kept. Some report a failure as a valid
 /// subtitle with a single line ("error getting sub"), or as a web page; a real
 /// subtitle has more than one line.
-fn is_cacheable_subtitle(bytes: &[u8]) -> bool {
+pub(crate) fn is_cacheable_subtitle(bytes: &[u8]) -> bool {
     let text = String::from_utf8_lossy(bytes);
     text.lines()
         .filter(|line| line.contains("-->") || line.starts_with("Dialogue:"))
@@ -1168,7 +1180,7 @@ fn is_cacheable_subtitle(bytes: &[u8]) -> bool {
 /// The bytes of an external subtitle. One from a provider is kept on disk:
 /// clients ask for every listed track on each play, and providers limit how
 /// often they answer.
-async fn fetch_external_subtitle_bytes(
+pub(crate) async fn fetch_external_subtitle_bytes(
     state: &AppState,
     descriptor: &crate::stream::StreamDescriptor,
 ) -> anyhow::Result<axum::body::Bytes> {
@@ -1264,7 +1276,12 @@ fn external_subtitle_response(
     bytes: axum::body::Bytes,
     output_format: &str,
 ) -> Response<Body> {
-    let body = String::from_utf8_lossy(&bytes).into_owned();
+    let mut body = String::from_utf8_lossy(&bytes).into_owned();
+    if !matches!(output_format, "ass" | "ssa") {
+        if let Some(srt) = crate::conversions::ass_to_srt(&body) {
+            body = srt;
+        }
+    }
     let (converted, content_type) = match output_format {
         "vtt" | "webvtt" => (
             crate::conversions::srt_to_vtt(&body),
@@ -1409,6 +1426,135 @@ pub(crate) fn push_local_sidecars(
     }
 }
 
+/// Adds the subtitles picked in subtitle search to `source` from `start`,
+/// right after its sidecar block.
+pub(crate) fn push_downloaded_subtitles(
+    source: &mut api::MediaSourceInfo,
+    start: i64,
+    downloaded: &[crate::downloaded_subtitles::DownloadedSubtitle],
+    item_id: Uuid,
+    api_key: &str,
+) {
+    let infos: Vec<_> = downloaded
+        .iter()
+        .map(|d| {
+            d.info
+                .clone()
+        })
+        .collect();
+    let first = source
+        .media_streams
+        .len();
+    push_local_sidecars(source, start, &infos, item_id, api_key);
+    for (stream, d) in source.media_streams[first..]
+        .iter_mut()
+        .zip(downloaded)
+    {
+        stream.skip_default_selection = d.other_release;
+        // By id: its index changes as others are added or deleted.
+        if let Some(url) = &mut stream.delivery_url {
+            url.push_str(&format!("&downloadedSubtitleId={}", d.id));
+        }
+    }
+}
+
+/// The files of a source's sidecar block: those next to the video, then the
+/// downloaded ones. For a device (`shown_to`) those its PlaybackInfo listed, so
+/// one added or deleted since doesn't move the tracks after them.
+async fn sidecar_block(
+    state: &AppState,
+    local: &[crate::addons::SubtitleInfo],
+    source: &db::Media,
+    item_id: Uuid,
+    shown_to: Option<(&str, Uuid)>,
+) -> Vec<crate::addons::SubtitleInfo> {
+    let source_filename = source
+        .stream_info
+        .as_ref()
+        .and_then(|info| {
+            info.filename
+                .as_deref()
+        });
+    let mut files = local_sidecars(local, source_filename);
+    let mut downloaded = crate::downloaded_subtitles::list(
+        &state
+            .ctx
+            .config
+            .data_dir,
+        item_id,
+        source_filename,
+    )
+    .await;
+    let advertised = shown_to.and_then(|(device_id, source_id)| {
+        state
+            .ctx
+            .store
+            .get::<Vec<Uuid>>(crate::store_keys::advertised_downloads(
+                device_id, item_id, source_id,
+            ))
+    });
+    match advertised {
+        Some(ids) => files.extend(
+            ids.iter()
+                .map(|id| {
+                    match downloaded
+                        .iter()
+                        .position(|d| d.id == *id)
+                    {
+                        Some(i) => {
+                            downloaded
+                                .swap_remove(i)
+                                .info
+                        }
+                        // Deleted since: keeps its place, with nothing to serve.
+                        None => crate::addons::SubtitleInfo {
+                            id: id.to_string(),
+                            url: None,
+                            lang: None,
+                            is_forced: false,
+                            is_hi: false,
+                            filename: None,
+                            from_trusted: None,
+                            ai_translated: None,
+                        },
+                    }
+                }),
+        ),
+        None => files.extend(
+            downloaded
+                .into_iter()
+                .map(|d| d.info),
+        ),
+    }
+    files
+}
+
+/// Serves a downloaded subtitle by the id in its URL.
+async fn downloaded_subtitle_response(
+    state: &AppState,
+    item_id: Uuid,
+    id: Uuid,
+    stream_index: i64,
+    format: &str,
+) -> Option<Response<Body>> {
+    let found = crate::downloaded_subtitles::list(
+        &state
+            .ctx
+            .config
+            .data_dir,
+        item_id,
+        None,
+    )
+    .await
+    .into_iter()
+    .find(|d| d.id == id)?;
+    let descriptor = found
+        .info
+        .url
+        .as_ref()?;
+    Some(sidecar_file_response(state, descriptor, item_id, stream_index, format).await)
+}
+
 /// Serves `stream_index` when it falls in the source's sidecar block. Needs
 /// no session: Jellyfin serves subtitles without one, and an external player
 /// handed the URL has none.
@@ -1419,7 +1565,28 @@ async fn local_sidecar_response(
     stream_index: i64,
     format: &str,
     user_id: Option<Uuid>,
+    shown_to: Option<(&str, Uuid)>,
 ) -> Option<Response<Body>> {
+    if let Some(offset) = crate::downloaded_subtitles::unprobed_offset(stream_index) {
+        let downloaded = crate::downloaded_subtitles::list(
+            &state
+                .ctx
+                .config
+                .data_dir,
+            item_id,
+            None,
+        )
+        .await;
+        let descriptor = downloaded
+            .get(offset)?
+            .info
+            .url
+            .as_ref()?;
+        return Some(
+            sidecar_file_response(state, descriptor, item_id, stream_index, format)
+                .await,
+        );
+    }
     let source = crate::services::StreamService::lookup(
         &state.ctx,
         item_id,
@@ -1449,31 +1616,28 @@ async fn local_sidecar_response(
         .addons
         .fetch_local_subtitles(&mut item, &state.ctx, user_id)
         .await;
-    let sidecars = local_sidecars(
-        &subs,
-        source
-            .stream_info
-            .as_ref()
-            .and_then(|info| {
-                info.filename
-                    .as_deref()
-            }),
-    );
+    let sidecars = sidecar_block(state, &subs, &source, item_id, shown_to).await;
     let descriptor = sidecars
         .get(offset)?
         .url
         .as_ref()?;
-    Some(
-        match fetch_external_subtitle_bytes(state, descriptor).await {
-            Ok(bytes) => {
-                external_subtitle_response(bytes, &format.to_ascii_lowercase())
-            }
-            Err(error) => {
-                warn!(%error, %item_id, stream_index, "sidecar subtitle unavailable");
-                (StatusCode::NOT_FOUND, "subtitle unavailable").into_response()
-            }
-        },
-    )
+    Some(sidecar_file_response(state, descriptor, item_id, stream_index, format).await)
+}
+
+async fn sidecar_file_response(
+    state: &AppState,
+    descriptor: &crate::stream::StreamDescriptor,
+    item_id: Uuid,
+    stream_index: i64,
+    format: &str,
+) -> Response<Body> {
+    match fetch_external_subtitle_bytes(state, descriptor).await {
+        Ok(bytes) => external_subtitle_response(bytes, &format.to_ascii_lowercase()),
+        Err(error) => {
+            warn!(%error, %item_id, stream_index, "sidecar subtitle unavailable");
+            (StatusCode::NOT_FOUND, "subtitle unavailable").into_response()
+        }
+    }
 }
 
 pub(crate) fn inject_sidecar_subtitles(
@@ -1571,7 +1735,19 @@ async fn subtitles_stream_inner(
     media_source_id: Uuid,
     stream_index: i64,
     format: String,
+    query: SubtitleStreamQuery,
 ) -> Result<Response<Body>> {
+    if let Some(id) = query.downloaded_subtitle_id {
+        return downloaded_subtitle_response(
+            &state,
+            item_id,
+            id,
+            stream_index,
+            &format,
+        )
+        .await
+        .context_not_found("subtitle not found");
+    }
     let session = match session {
         Ok(session) => session,
         Err(e) => {
@@ -1581,6 +1757,7 @@ async fn subtitles_stream_inner(
                 media_source_id,
                 stream_index,
                 &format,
+                None,
                 None,
             )
             .await
@@ -1602,6 +1779,13 @@ async fn subtitles_stream_inner(
         media_source_id,
     )
     .unwrap_or(media_source_id);
+    let shown_to = Some((
+        session
+            .device
+            .id
+            .as_str(),
+        media_source_id,
+    ));
     let sidecar_routes = load_sidecar_subtitle_routes(
         &state.ctx,
         &session
@@ -1635,6 +1819,7 @@ async fn subtitles_stream_inner(
                 .user
                 .id,
         ),
+        shown_to,
     )
     .await
     {
@@ -1688,16 +1873,8 @@ async fn subtitles_stream_inner(
                             ),
                         )
                         .await;
-                    let sidecars = local_sidecars(
-                        &local,
-                        source
-                            .stream_info
-                            .as_ref()
-                            .and_then(|info| {
-                                info.filename
-                                    .as_deref()
-                            }),
-                    );
+                    let sidecars =
+                        sidecar_block(&state, &local, source, item_id, shown_to).await;
                     (start..start + sidecars.len() as i64)
                         .zip(sidecars)
                         .collect::<Vec<_>>()
@@ -2076,8 +2253,6 @@ async fn subtitles_stream_inner(
         .unwrap())
 }
 
-pub(crate) use remux_sdks::remux::lang_to_two_letter;
-
 pub(crate) fn subtitle_path_hint(sub: &crate::addons::SubtitleInfo) -> &str {
     match &sub.url {
         Some(crate::stream::StreamDescriptor::Http { url, .. }) => url.as_str(),
@@ -2086,13 +2261,6 @@ pub(crate) fn subtitle_path_hint(sub: &crate::addons::SubtitleInfo) -> &str {
             .unwrap_or(""),
         Some(crate::stream::StreamDescriptor::Opendal { path, .. }) => path.as_str(),
         _ => "",
-    }
-}
-
-pub(crate) fn descriptor_to_subtitle_url(sub: &crate::addons::SubtitleInfo) -> String {
-    match &sub.url {
-        Some(d) => serde_json::to_string(d).unwrap_or_default(),
-        None => String::new(),
     }
 }
 

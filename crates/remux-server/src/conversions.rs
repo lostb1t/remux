@@ -731,6 +731,85 @@ pub fn subtitle_to_media_stream(sub: &SubtitleInfo) -> api::MediaStream {
 // or WebVTT (Stream.vtt).  We extract to SRT via ffmpeg and convert.
 
 /// Convert SRT to WebVTT. Existing VTT is retained with its timestamps normalized.
+/// The dialogue of an ASS/SSA subtitle as SRT, without its styling. `None`
+/// when `input` is something else.
+pub fn ass_to_srt(input: &str) -> Option<String> {
+    let input = input
+        .trim_start_matches('\u{FEFF}')
+        .trim_start();
+    if !input.starts_with("[Script Info]") {
+        return None;
+    }
+    // `H:MM:SS.cc`
+    let timestamp = |value: &str| {
+        let (time, centis) = value
+            .trim()
+            .split_once('.')?;
+        let mut parts = time
+            .split(':')
+            .map(|part| part.parse::<u32>());
+        let (h, m, s) = (
+            parts
+                .next()?
+                .ok()?,
+            parts
+                .next()?
+                .ok()?,
+            parts
+                .next()?
+                .ok()?,
+        );
+        let centis: u32 = centis
+            .parse()
+            .ok()?;
+        Some(format!("{h:02}:{m:02}:{s:02},{:03}", centis * 10))
+    };
+    let mut cues: Vec<(String, String, String)> = input
+        .lines()
+        .filter_map(|line| {
+            // Layer, Start, End, Style, Name, 3 margins, Effect, Text
+            let mut fields = line
+                .strip_prefix("Dialogue:")?
+                .splitn(10, ',');
+            let start = timestamp(fields.nth(1)?)?;
+            let end = timestamp(fields.next()?)?;
+            let mut text = String::new();
+            let mut in_override = false;
+            for c in fields
+                .nth(6)?
+                .chars()
+            {
+                match c {
+                    '{' => in_override = true,
+                    '}' if in_override => in_override = false,
+                    _ if !in_override => text.push(c),
+                    _ => {}
+                }
+            }
+            let text = text
+                .replace("\\N", "\n")
+                .replace("\\n", "\n")
+                .replace("\\h", " ");
+            let text = text
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n");
+            (!text.is_empty()).then_some((start, end, text))
+        })
+        .collect();
+    cues.sort();
+    Some(
+        cues.iter()
+            .enumerate()
+            .map(|(i, (start, end, text))| {
+                format!("{}\n{start} --> {end}\n{text}\n\n", i + 1)
+            })
+            .collect(),
+    )
+}
+
 pub fn srt_to_vtt(input: &str) -> String {
     let input = input.trim_start_matches('\u{FEFF}');
     let normalized = input
@@ -1469,6 +1548,16 @@ mod tests {
         assert!(output.contains("00:00:47.791 --> 00:00:49.791"));
         assert!(output.contains("00:00:50.000 --> 00:00:52.000 line:90%,start"));
         assert!(!output.contains("00:00:47,791"));
+    }
+
+    #[test]
+    fn ass_dialogue_becomes_srt() {
+        let ass = "\u{feff}[Script Info]\r\nTitle: x\r\n[Events]\r\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\r\nDialogue: 0,0:00:03.50,0:00:04.00,Default,,0,0,0,,Later\r\nDialogue: 0,0:00:01.00,0:00:02.05,Default,,0,0,0,,{\\i1}Hi, you{\\i0}\\Nthere\r\n";
+        assert_eq!(
+            ass_to_srt(ass).unwrap(),
+            "1\n00:00:01,000 --> 00:00:02,050\nHi, you\nthere\n\n2\n00:00:03,500 --> 00:00:04,000\nLater\n\n"
+        );
+        assert_eq!(ass_to_srt("1\n00:00:01,000 --> 00:00:02,000\nHi\n"), None);
     }
 
     #[test]

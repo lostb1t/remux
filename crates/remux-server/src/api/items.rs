@@ -3335,6 +3335,15 @@ pub async fn item_for_user(
         }]);
     }
 
+    // Per source, the downloaded subtitles listed at each index.
+    let mut listed_downloads: Vec<Vec<(i64, Uuid)>> = vec![
+        Vec::new();
+        base_item
+            .media_sources
+            .as_ref()
+            .map_or(0, Vec::len)
+    ];
+
     // Items detail never advertises embedded or add-on subtitle tracks.
     // Addon subtitle fetches are the slow part of building this response
     // (multi-second network round trips per addon), and which embedded ones
@@ -3374,27 +3383,58 @@ pub async fn item_for_user(
                     .media_streams
                     .retain(|s| s.type_ != api::MediaStreamType::Subtitle);
                 source.default_subtitle_stream_index = None;
-                let (Some(start), Some(row)) = (sidecar_start, rows.get(i)) else {
+                let Some(row) = rows.get(i) else {
                     continue;
                 };
-                let sidecars = crate::api::subtitles::local_sidecars(
-                    &local_subtitles,
-                    row.stream_info
-                        .as_ref()
-                        .and_then(|info| {
-                            info.filename
-                                .as_deref()
-                        }),
-                );
-                crate::api::subtitles::push_local_sidecars(
+                let source_filename = row
+                    .stream_info
+                    .as_ref()
+                    .and_then(|info| {
+                        info.filename
+                            .as_deref()
+                    });
+                let mut downloaded_start = crate::downloaded_subtitles::UNPROBED_START;
+                if let Some(start) = sidecar_start {
+                    let sidecars = crate::api::subtitles::local_sidecars(
+                        &local_subtitles,
+                        source_filename,
+                    );
+                    crate::api::subtitles::push_local_sidecars(
+                        source,
+                        start,
+                        &sidecars,
+                        media.id,
+                        device
+                            .access_token
+                            .expose(),
+                    );
+                    downloaded_start = start + sidecars.len() as i64;
+                }
+                let downloaded = crate::downloaded_subtitles::list(
+                    &state
+                        .ctx
+                        .config
+                        .data_dir,
+                    media.id,
+                    source_filename,
+                )
+                .await;
+                crate::api::subtitles::push_downloaded_subtitles(
                     source,
-                    start,
-                    &sidecars,
+                    downloaded_start,
+                    &downloaded,
                     media.id,
                     device
                         .access_token
                         .expose(),
                 );
+                listed_downloads[i] = (downloaded_start..)
+                    .zip(
+                        downloaded
+                            .iter()
+                            .map(|d| d.id),
+                    )
+                    .collect();
             }
         }
     }
@@ -3564,6 +3604,36 @@ pub async fn item_for_user(
     };
     if let Some(version) = version {
         base_item.id = version;
+    }
+
+    // An app deletes a subtitle by an index of the item or source it was
+    // shown. Those differ per source, so each is kept under its own final id,
+    // the item's (its first source's) last. Empty lists replace stale ones.
+    if want_streams {
+        let source_ids: Vec<_> = base_item
+            .media_sources
+            .iter()
+            .flatten()
+            .map(|s| s.id)
+            .collect();
+        let first = listed_downloads
+            .first()
+            .cloned()
+            .unwrap_or_default();
+        for (id, listed) in source_ids
+            .into_iter()
+            .zip(listed_downloads)
+            .chain([(base_item.id, first)])
+        {
+            state
+                .ctx
+                .store
+                .save(
+                    crate::store_keys::listed_downloads(&device.id, id),
+                    listed,
+                    std::time::Duration::from_secs(6 * 3600),
+                );
+        }
     }
 
     // For tracks, wrap the Source row(s) as HLS-transcoded MediaSources.

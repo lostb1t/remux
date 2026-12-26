@@ -6,7 +6,7 @@ use super::subtitles::{
     SidecarSubtitleRoute, SubtitleDedupSettings, append_external_subtitles,
     drop_unsupported_embedded_subtitles_with_external_match,
     filter_external_subtitles_for_source, first_free_index, inject_sidecar_subtitles,
-    local_sidecars, provider_filename, push_local_sidecars,
+    local_sidecars, provider_filename, push_downloaded_subtitles, push_local_sidecars,
     save_sidecar_subtitle_routes, sidecar_block_start, without_sidecars,
 };
 use axum::{
@@ -57,6 +57,8 @@ struct SourceExtras {
     /// Addon subtitles fetched for this source's release, before language
     /// capping and dedup.
     external_subtitles: Vec<crate::addons::SubtitleInfo>,
+    /// The downloaded subtitles listed on it, in order.
+    downloaded: Vec<Uuid>,
     /// The candidate stream as listed.
     stream_id: Uuid,
     /// The stream probed for the candidate; differs from `stream_id` after a
@@ -788,6 +790,8 @@ async fn items_playbackinfo_inner(
             .results
             .len(),
     );
+    // The subtitle this request asks for, by its index on each source.
+    let mut requested_subtitles = std::collections::HashMap::new();
     let mut source_extras: Vec<SourceExtras> = Vec::with_capacity(
         probed
             .results
@@ -856,18 +860,17 @@ async fn items_playbackinfo_inner(
             );
         }
 
+        let source_filename = effective_stream
+            .stream_info
+            .as_ref()
+            .and_then(|info| {
+                info.filename
+                    .as_deref()
+            });
+        let mut downloaded_start = first_free_index(&source);
         let external_subtitles = match sidecar_start {
             Some(start) => {
-                let sidecars = local_sidecars(
-                    &local_subtitles,
-                    effective_stream
-                        .stream_info
-                        .as_ref()
-                        .and_then(|info| {
-                            info.filename
-                                .as_deref()
-                        }),
-                );
+                let sidecars = local_sidecars(&local_subtitles, source_filename);
                 push_local_sidecars(
                     &mut source,
                     start,
@@ -878,10 +881,41 @@ async fn items_playbackinfo_inner(
                         .access_token
                         .expose(),
                 );
+                downloaded_start = start + sidecars.len() as i64;
                 without_sidecars(&external_subtitles, &sidecars)
             }
             None => external_subtitles,
         };
+        let downloaded = crate::downloaded_subtitles::list(
+            &state
+                .ctx
+                .config
+                .data_dir,
+            id,
+            source_filename,
+        )
+        .await;
+        push_downloaded_subtitles(
+            &mut source,
+            downloaded_start,
+            &downloaded,
+            id,
+            session
+                .device
+                .access_token
+                .expose(),
+        );
+        // Picked on the item before this source was probed.
+        let requested_subtitle = match q
+            .subtitle_stream_index
+            .and_then(crate::downloaded_subtitles::unprobed_offset)
+        {
+            Some(offset) => {
+                (offset < downloaded.len()).then_some(downloaded_start + offset as i64)
+            }
+            None => q.subtitle_stream_index,
+        };
+        requested_subtitles.insert(source.id, requested_subtitle);
 
         // Resolve default audio/subtitle stream indexes for this source. These are
         // per-request API values (never persisted); resolving before the transcode
@@ -892,14 +926,13 @@ async fn items_playbackinfo_inner(
             server_subtitle_lang,
             original_language.as_deref(),
             q.audio_stream_index,
-            q.subtitle_stream_index,
+            requested_subtitle,
             saved_audio,
             saved_subtitle,
             &saved_languages,
         );
-        let effective_sub_idx = q
-            .subtitle_stream_index
-            .or(source.default_subtitle_stream_index);
+        let effective_sub_idx =
+            requested_subtitle.or(source.default_subtitle_stream_index);
 
         // check_direct_play, the bitrate cap and the subtitle-burn check (in Burn
         // mode) all in one place — the same reasons construction ranking below
@@ -908,7 +941,7 @@ async fn items_playbackinfo_inner(
             &source,
             device_profile.as_ref(),
             subtitle_mode,
-            q.subtitle_stream_index,
+            requested_subtitle,
             max_bitrate,
             allow_subtitle_extraction,
         );
@@ -1180,6 +1213,10 @@ async fn items_playbackinfo_inner(
         source_extras.push(SourceExtras {
             subtitle_routes: (subtitle_source_id, routes),
             external_subtitles,
+            downloaded: downloaded
+                .iter()
+                .map(|d| d.id)
+                .collect(),
             stream_id: stream.id,
             effective_stream_id: effective_stream.id,
             effective_release: Release::of(&effective_stream),
@@ -1218,12 +1255,16 @@ async fn items_playbackinfo_inner(
     // matching can also pick addon subtitles (same request context as the
     // per-source resolve inside the probe loop).
     for source in &mut media_sources {
+        let requested_subtitle = requested_subtitles
+            .get(&source.id)
+            .copied()
+            .unwrap_or(q.subtitle_stream_index);
         source.resolve_default_streams_remembering(
             &user_cfg,
             server_subtitle_lang,
             original_language.as_deref(),
             q.audio_stream_index,
-            q.subtitle_stream_index,
+            requested_subtitle,
             saved_audio,
             saved_subtitle,
             &saved_languages,
@@ -1301,6 +1342,21 @@ async fn items_playbackinfo_inner(
         media_sources[0].id = id;
     }
 
+    if let Some(extras) = source_extras.first() {
+        state
+            .ctx
+            .store
+            .save(
+                crate::store_keys::last_offered_stream(
+                    &session
+                        .device
+                        .id,
+                    id,
+                ),
+                extras.effective_stream_id,
+                std::time::Duration::from_secs(24 * 3600),
+            );
+    }
     for (source, extras) in media_sources
         .iter_mut()
         .zip(source_extras)
@@ -1321,6 +1377,24 @@ async fn items_playbackinfo_inner(
             delivery_source_id,
             extras.effective_stream_id,
         );
+        for source_id in [source.id, delivery_source_id] {
+            state
+                .ctx
+                .store
+                .save(
+                    crate::store_keys::advertised_downloads(
+                        &session
+                            .device
+                            .id,
+                        id,
+                        source_id,
+                    ),
+                    extras
+                        .downloaded
+                        .clone(),
+                    std::time::Duration::from_secs(6 * 60 * 60),
+                );
+        }
         // DeliveryUrl contains the source ID from apply_subtitle_delivery, while
         // some clients construct the route from the final MediaSourceInfo ID.
         // Cache both keys when auto-play rewrites the first source ID.

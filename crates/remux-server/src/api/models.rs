@@ -1514,11 +1514,14 @@ pub struct RemoteSubtitleInfo {
     pub id: String,
     pub name: Option<String>,
     pub provider_name: Option<String>,
+    #[serde(rename = "ThreeLetterISOLanguageName")]
     pub three_letter_iso_language_name: Option<String>,
     pub format: Option<String>,
     pub is_hash_match: Option<bool>,
     pub ai_translated: Option<bool>,
     pub machine_translated: Option<bool>,
+    pub forced: Option<bool>,
+    pub hearing_impaired: Option<bool>,
 }
 
 #[cfg(test)]
