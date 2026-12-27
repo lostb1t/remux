@@ -713,6 +713,35 @@ fn select_sidecar_subtitles(
         .collect()
 }
 
+// Only explicit season/episode markers in the basename count. A parent
+// directory, release year or resolution must not select an entire pack.
+fn episode_numbers(name: &str) -> Option<(u32, Vec<u32>)> {
+    static MARKER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)^(?:s([0-9]+)e|([0-9]{1,2})x)([0-9]+(?:e[0-9]+)*)$")
+            .unwrap()
+    });
+    let name = name
+        .rsplit(['/', '\\'])
+        .next()?;
+    for token in name.split(|c: char| !c.is_alphanumeric()) {
+        if let Some(caps) = MARKER.captures(token) {
+            let season = caps
+                .get(1)
+                .or_else(|| caps.get(2))?
+                .as_str()
+                .parse()
+                .ok()?;
+            let episodes = caps[3]
+                .split(['e', 'E'])
+                .map(str::parse)
+                .collect::<Result<Vec<_>, _>>()
+                .ok()?;
+            return Some((season, episodes));
+        }
+    }
+    None
+}
+
 fn select_file_index(
     files: &[TorrentFile],
     requested_idx: Option<usize>,
@@ -760,10 +789,37 @@ fn select_file_index(
         return Ok(videos[0].0);
     }
 
+    if let Some((season, wanted)) = wanted_file
+        .filter(|name| !is_supported_sidecar_subtitle(name))
+        .and_then(episode_numbers)
+    {
+        let mut selected = None;
+        let mut labeled = false;
+        for (index, file) in &videos {
+            if let Some((s, episodes)) = episode_numbers(&file.name) {
+                labeled = true;
+                if s == season
+                    && wanted
+                        .iter()
+                        .all(|ep| episodes.contains(ep))
+                {
+                    anyhow::ensure!(
+                        selected.is_none(),
+                        "multiple videos match the requested episode"
+                    );
+                    selected = Some(*index);
+                }
+            }
+        }
+        if labeled {
+            return selected.context("no video matches the requested episode");
+        }
+    }
+
     videos.sort_by_key(|(_, file)| std::cmp::Reverse(file.length));
     if let [largest, second, ..] = videos.as_slice() {
         // Samples and extras are common, but similarly sized videos indicate
-        // a real bundle and require an exact provider hint.
+        // a real bundle and require a provider hint.
         if largest
             .1
             .length
@@ -1111,6 +1167,38 @@ mod tests {
             name: name.to_string(),
             length,
         }
+    }
+
+    #[test]
+    fn episode_hint_selects_a_unique_video_after_explicit_choices() {
+        let files = vec![
+            file("Show/Show.S01E010.mkv", 2_000),
+            file("Show/Show.s01e01.mkv", 1_900),
+            file("Show/Show.1x02.mkv", 2_100),
+            file("Show/Show.S01E03E04.mkv", 2_200),
+            file("Show/Show.S01E01.srt", 10),
+            file("S01E02/Show.2021.102.1920x1080.mkv", 2_000),
+        ];
+        for (hint, index) in [("S01E01", 1), ("Show.S01E02.mkv", 2), ("S01E04", 3)] {
+            assert_eq!(select_file_index(&files, None, Some(hint)).unwrap(), index);
+        }
+        assert_eq!(
+            select_file_index(&files, Some(0), Some("S01E01")).unwrap(),
+            0
+        );
+        assert!(select_file_index(&files, None, Some("S02E01")).is_err());
+        assert!(select_file_index(&files, None, Some("S01E05")).is_err());
+    }
+
+    #[test]
+    fn episode_hint_does_not_guess_by_size_in_a_pack() {
+        let files = vec![
+            file("Show.S01E01.mkv", 5_000),
+            file("Show.S01E02.mkv", 1_000),
+            file("Show.S01E02.mp4", 900),
+        ];
+        assert!(select_file_index(&files, None, Some("S01E02")).is_err());
+        assert!(select_file_index(&files, None, Some("S01E03")).is_err());
     }
 
     #[test]
