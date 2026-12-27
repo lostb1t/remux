@@ -14,6 +14,7 @@ pub mod media_tracker;
 pub mod opendal;
 pub mod probe;
 pub mod stremio;
+pub mod theintrodb;
 pub mod tmdb;
 pub mod torznab;
 pub mod trakt;

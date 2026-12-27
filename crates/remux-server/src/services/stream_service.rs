@@ -1651,6 +1651,15 @@ impl StreamService {
                     std::time::Duration::from_secs(24 * 3600),
                 );
         }
+        // `/MediaSegments` is often asked for before the client reports the
+        // play, so with no session to find the release by.
+        self.ctx
+            .store
+            .save(
+                crate::store_keys::device_release(self.item_id, device_id),
+                effective_stream_id,
+                std::time::Duration::from_secs(24 * 3600),
+            );
         // A version the user picked is the device's pick for the item, like a
         // group's (`save_preference`): a download or stream URL that names
         // only the item (jellyfin-web's Download and Copy Stream URL) gets it

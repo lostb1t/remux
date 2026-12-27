@@ -21,6 +21,12 @@ pub fn device_stream(item_id: Uuid, device_id: &str) -> String {
     format!("pstream:{item_id}:{device_id}")
 }
 
+/// The release PlaybackInfo last gave a device for an item, however the client
+/// asked: by the item (auto-play), a stream group or a release.
+pub fn device_release(item_id: Uuid, device_id: &str) -> String {
+    format!("prelease:{item_id}:{device_id}")
+}
+
 /// The add-on binge group a user was last given an episode of a series from.
 pub fn series_binge_group(user_id: Uuid, series_id: Uuid) -> String {
     format!("release:series:{user_id}:{series_id}")
