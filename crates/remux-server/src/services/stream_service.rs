@@ -541,8 +541,9 @@ impl StreamService {
             Some(sf) => db::StreamGroup::fallback_pools(
                 &groups,
                 &db::apply_stream_filter(sf, raw.clone()),
+                self.show_ungrouped,
             ),
-            None => db::StreamGroup::fallback_pools(&groups, &raw),
+            None => db::StreamGroup::fallback_pools(&groups, &raw, self.show_ungrouped),
         };
         let streams = db::StreamGroup::lay_out(
             &groups,

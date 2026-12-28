@@ -322,7 +322,7 @@ impl StreamGroup {
         // which stands in for its releases as a group's representative does.
         // Its id is the cut's (`cut_id`), whichever release is behind it.
         for (cut, releases) in other_cuts {
-            let shown: Vec<Media> = cut_tiers(enabled, &releases)
+            let shown: Vec<Media> = cut_tiers(enabled, &releases, show_ungrouped)
                 .into_iter()
                 .flatten()
                 .collect();
@@ -388,10 +388,12 @@ impl StreamGroup {
     /// `sources` is ranked), each stream once. Auto-play plays the first
     /// listed representative, so without this a dead one has nothing to fall
     /// back to: the list holds one stream per group. Another cut's version
-    /// falls back within its cut.
+    /// falls back within its cut, to a release no group matches only with
+    /// `show_ungrouped`.
     pub fn fallback_pools(
         enabled: &[StreamGroup],
         sources: &[Media],
+        show_ungrouped: bool,
     ) -> HashMap<Uuid, Vec<Media>> {
         let (standard, other_cuts) = split_cuts(sources);
         let per_group: Vec<(&StreamGroup, Vec<&Media>)> = enabled
@@ -416,7 +418,7 @@ impl StreamGroup {
             pools.insert(group.id, pool);
         }
         for (cut, releases) in other_cuts {
-            let pool: Vec<Media> = cut_tiers(enabled, &releases)
+            let pool: Vec<Media> = cut_tiers(enabled, &releases, show_ungrouped)
                 .into_iter()
                 .flatten()
                 .collect();
@@ -808,7 +810,15 @@ impl StreamGroup {
     ) -> Result<Vec<Vec<Media>>> {
         let mut releases = Self::sources_of(db, parent_id, scope).await?;
         releases.retain(|s| release_cut(s) == Some(cut));
-        Ok(cut_tiers(&Self::list_enabled(db).await?, &releases))
+        let show_ungrouped = Settings::get_config_or_default(db)
+            .await
+            .stream_groups_show_ungrouped
+            .unwrap_or(true);
+        Ok(cut_tiers(
+            &Self::list_enabled(db).await?,
+            &releases,
+            show_ungrouped,
+        ))
     }
 
     /// Returns streams from all enabled groups that come after `current_group_id`
@@ -896,10 +906,16 @@ fn split_cuts(sources: &[Media]) -> (Vec<Media>, Vec<(&'static str, Vec<Media>)>
 }
 
 /// One cut's releases as the groups would pick among them: the first enabled
-/// shown group's matches, then each later one's, then the releases no group
-/// matches, so the admin's order of formats holds within a cut too. A release
-/// a hidden group matches is left out.
-fn cut_tiers(enabled: &[StreamGroup], releases: &[Media]) -> Vec<Vec<Media>> {
+/// shown group's matches, then each later one's, so the admin's order of
+/// formats holds within a cut too, then the releases no group matches, which
+/// need `show_ungrouped` as they do in the list. A release a hidden group
+/// matches is left out. With groups switched off, a cut picked while they were
+/// on still has all its releases.
+fn cut_tiers(
+    enabled: &[StreamGroup],
+    releases: &[Media],
+    show_ungrouped: bool,
+) -> Vec<Vec<Media>> {
     let mut seen: HashSet<Uuid> = enabled
         .iter()
         .filter(|g| g.hidden)
@@ -917,13 +933,15 @@ fn cut_tiers(enabled: &[StreamGroup], releases: &[Media]) -> Vec<Vec<Media>> {
                 .collect()
         })
         .collect();
-    tiers.push(
-        releases
-            .iter()
-            .filter(|s| !seen.contains(&s.id))
-            .cloned()
-            .collect(),
-    );
+    if show_ungrouped || enabled.is_empty() {
+        tiers.push(
+            releases
+                .iter()
+                .filter(|s| !seen.contains(&s.id))
+                .cloned()
+                .collect(),
+        );
+    }
     tiers.retain(|tier| !tier.is_empty());
     tiers
 }
@@ -2105,7 +2123,7 @@ mod tests {
             "one representative per shown group"
         );
 
-        let pools = StreamGroup::fallback_pools(&groups, &sources);
+        let pools = StreamGroup::fallback_pools(&groups, &sources, true);
         let ids = |group: &StreamGroup| {
             pools
                 .get(&group.id)
@@ -2236,7 +2254,7 @@ mod tests {
             "the standard cut's formats, then one version per other cut, which \
              stands in for its releases as a group does"
         );
-        let pools = StreamGroup::fallback_pools(&groups, &sources);
+        let pools = StreamGroup::fallback_pools(&groups, &sources, true);
         assert_eq!(
             pools[&uhd.id]
                 .iter()
@@ -2325,6 +2343,54 @@ mod tests {
                 extended_hd.id
             ]
         );
+    }
+
+    /// "List ungrouped streams" off leaves the releases no group matches out of
+    /// a cut too: out of its version, what that falls back to and what is
+    /// listed below it. A cut with no other release isn't listed.
+    #[test]
+    fn a_cut_has_no_ungrouped_releases_when_they_are_off() {
+        let uhd = resolution_group(StreamResolution::R2160p, false);
+        let groups = [uhd.clone()];
+        let extended_sd = release("Film.2001.Extended.720p.WEB-DL.x264-A.mkv");
+        let extended_uhd = release("Film.2001.Extended.2160p.BluRay.x265-B.mkv");
+        let dc = release("Film.2001.Directors.Cut.1080p.WEB-DL.x264-C.mkv");
+        let standard = release("Film.2001.2160p.BluRay.x265-D.mkv");
+        let sources = vec![
+            extended_sd.clone(),
+            extended_uhd.clone(),
+            dc.clone(),
+            standard.clone(),
+        ];
+        let layout = |show_ungrouped, list_grouped| {
+            StreamGroup::lay_out(&groups, sources.clone(), show_ungrouped, list_grouped)
+                .iter()
+                .map(|s| s.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(layout(true, false), [standard.id, extended_uhd.id, dc.id]);
+        assert_eq!(layout(false, false), [standard.id, extended_uhd.id]);
+        assert_eq!(
+            layout(false, true),
+            [standard.id, extended_uhd.id, extended_uhd.id, standard.id],
+            "list_grouped lists the matched ones only"
+        );
+
+        let pool = |cut, show_ungrouped| {
+            StreamGroup::fallback_pools(&groups, &sources, show_ungrouped)
+                .get(&cut_id(cut))
+                .map(|pool| {
+                    pool.iter()
+                        .map(|s| s.id)
+                        .collect::<Vec<_>>()
+                })
+        };
+        assert_eq!(
+            pool("Extended Edition", true),
+            Some(vec![extended_uhd.id, extended_sd.id])
+        );
+        assert_eq!(pool("Extended Edition", false), Some(vec![extended_uhd.id]));
+        assert_eq!(pool("Director's Cut", false), None);
     }
 
     /// Within a cut the groups' order of formats holds: with the 1080p group
@@ -2438,6 +2504,43 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(titles(after), ["Film.2001.1080p.BluRay.x264-D.mkv"]);
+
+        // A cut picked by its id: its own releases, the ones no group matches
+        // only while ungrouped streams are listed.
+        let name = "Film.2001.EXTENDED.720p.WEB-DL.x264-E.mkv";
+        Media {
+            title: name.into(),
+            kind: MediaKind::Stream,
+            parent_id: Some(movie.id),
+            idx: Some(4),
+            ..release(name)
+        }
+        .save(&ctx.db)
+        .await
+        .unwrap();
+        let extended = async || {
+            let id = cut_id("Extended Edition");
+            let mut streams = StreamGroup::streams_for(&ctx.db, &id, &movie.id, None)
+                .await
+                .unwrap();
+            streams.extend(
+                StreamGroup::streams_for_groups_after(&ctx.db, &id, &movie.id, None)
+                    .await
+                    .unwrap(),
+            );
+            titles(streams)
+        };
+        let grouped = [
+            "Film.2001.EXTENDED.2160p.BluRay.x265-A.mkv",
+            "Film.2001.EXTENDED.1080p.BluRay.x264-B.mkv",
+        ];
+        assert_eq!(extended().await, [grouped[0], grouped[1], name]);
+        let mut config = Settings::get_config_or_default(&ctx.db).await;
+        config.stream_groups_show_ungrouped = Some(false);
+        Settings::set_config(&ctx.db, &config)
+            .await
+            .unwrap();
+        assert_eq!(extended().await, grouped);
     }
 
     /// A title released only as one other cut has its groups and their
@@ -2459,7 +2562,7 @@ mod tests {
             vec![(only_uhd.id, Some(uhd.id)), (only_hd.id, Some(hd.id))]
         );
         assert_eq!(
-            StreamGroup::fallback_pools(&groups, &sources)[&uhd.id]
+            StreamGroup::fallback_pools(&groups, &sources, true)[&uhd.id]
                 .iter()
                 .map(|s| s.id)
                 .collect::<Vec<_>>(),
