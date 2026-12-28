@@ -7,7 +7,6 @@ use axum::{
 };
 use remux_macros::{get, post};
 use serde::Serialize;
-use std::collections::HashSet;
 
 use crate::{
     AppState,
@@ -84,6 +83,62 @@ fn source_to_dto(s: &db::Media) -> StreamMetadataDto {
     }
 }
 
+/// A stream group's rules in short, "2160p · Blu-ray". `None` without rules.
+fn filter_description(filter: &remux_sdks::remux::StreamFilter) -> Option<String> {
+    use remux_sdks::remux::{
+        StreamRule, format_bitrate_rule, format_size_rule, language_label,
+    };
+    let parts: Vec<String> = filter
+        .rules
+        .iter()
+        .map(|r| match r {
+            StreamRule::Resolution { values, .. } => values
+                .iter()
+                .map(|v| v.label())
+                .collect::<Vec<_>>()
+                .join("/"),
+            StreamRule::Quality { values, .. } => values
+                .iter()
+                .map(|v| v.label())
+                .collect::<Vec<_>>()
+                .join("/"),
+            StreamRule::Codec { values, .. } => values
+                .iter()
+                .map(|v| v.label())
+                .collect::<Vec<_>>()
+                .join("/"),
+            StreamRule::AudioLanguage { values, .. } => values
+                .iter()
+                .map(|c| language_label(c))
+                .collect::<Vec<_>>()
+                .join("/"),
+            StreamRule::Size { op, value } => format_size_rule(*op, *value),
+            StreamRule::Addon { values, .. } => {
+                if values.len() == 1 {
+                    "1 addon".to_string()
+                } else {
+                    format!("{} addons", values.len())
+                }
+            }
+            StreamRule::SubtitleLanguage { values, .. } => values
+                .iter()
+                .map(|c| format!("{} subs", language_label(c)))
+                .collect::<Vec<_>>()
+                .join("/"),
+            StreamRule::Bitrate { op, value } => format_bitrate_rule(*op, *value),
+            StreamRule::Cached { value } => {
+                if *value { "Cached" } else { "Uncached" }.to_string()
+            }
+        })
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" · "))
+    }
+}
+
 /// Source-level metadata (binge group, name, description) for an item.
 /// Returns stream metadata from `/gelato/streams/{id}` so the
 /// client can match versions across episodes without re-issuing playback info.
@@ -157,14 +212,6 @@ async fn streams_metadata(
     .await
     .unwrap_or_default();
 
-    if enabled_groups.is_empty() {
-        let streams = sources
-            .iter()
-            .map(source_to_dto)
-            .collect();
-        return Ok(StreamsResponse { streams });
-    }
-
     let config = db::Settings::get_config_or_default(
         &state
             .ctx
@@ -178,123 +225,33 @@ async fn streams_metadata(
         .stream_groups_list_grouped
         .unwrap_or(false);
 
-    let mut result: Vec<StreamMetadataDto> = vec![];
-    let mut matched_ids: HashSet<Uuid> = HashSet::new();
-    let mut hidden_ids: HashSet<Uuid> = HashSet::new();
-
-    for group in &enabled_groups {
-        let matching: Vec<&db::Media> = sources
-            .iter()
-            .filter(|s| {
-                s.stream_info
-                    .as_ref()
-                    .map_or(false, |info| {
-                        group.match_outcome_with_runtime(
-                            info,
-                            s.probe_data
-                                .as_ref(),
-                            s.runtime,
-                        ) == db::MatchOutcome::Match
-                    })
-            })
-            .collect();
-
-        if matching.is_empty() {
-            continue;
-        }
-
-        for s in &matching {
-            matched_ids.insert(s.id);
-            if group.hidden {
-                hidden_ids.insert(s.id);
-            }
-        }
-
-        let best = matching[0];
-        let description = {
-            use remux_sdks::remux::{
-                StreamRule, format_bitrate_rule, format_size_rule, language_label,
-            };
-            let parts: Vec<String> = group
-                .filter
-                .rules
+    let streams = db::StreamGroup::lay_out(
+        &enabled_groups,
+        sources,
+        show_ungrouped,
+        list_grouped,
+    )
+    .iter()
+    .enumerate()
+    .map(|(index, source)| match source.group_id {
+        // A group's representative, or another cut's version: named by it.
+        Some(gid) => StreamMetadataDto {
+            name: Some(
+                source
+                    .title
+                    .clone(),
+            ),
+            description: enabled_groups
                 .iter()
-                .map(|r| match r {
-                    StreamRule::Resolution { values, .. } => values
-                        .iter()
-                        .map(|v| v.label())
-                        .collect::<Vec<_>>()
-                        .join("/"),
-                    StreamRule::Quality { values, .. } => values
-                        .iter()
-                        .map(|v| v.label())
-                        .collect::<Vec<_>>()
-                        .join("/"),
-                    StreamRule::Codec { values, .. } => values
-                        .iter()
-                        .map(|v| v.label())
-                        .collect::<Vec<_>>()
-                        .join("/"),
-                    StreamRule::AudioLanguage { values, .. } => values
-                        .iter()
-                        .map(|c| language_label(c))
-                        .collect::<Vec<_>>()
-                        .join("/"),
-                    StreamRule::Size { op, value } => format_size_rule(*op, *value),
-                    StreamRule::Addon { values, .. } => {
-                        if values.len() == 1 {
-                            "1 addon".to_string()
-                        } else {
-                            format!("{} addons", values.len())
-                        }
-                    }
-                    StreamRule::SubtitleLanguage { values, .. } => values
-                        .iter()
-                        .map(|c| format!("{} subs", language_label(c)))
-                        .collect::<Vec<_>>()
-                        .join("/"),
-                    StreamRule::Bitrate { op, value } => {
-                        format_bitrate_rule(*op, *value)
-                    }
-                    StreamRule::Cached { value } => {
-                        if *value { "Cached" } else { "Uncached" }.to_string()
-                    }
-                })
-                .filter(|s| !s.is_empty())
-                .collect();
-            if parts.is_empty() {
-                None
-            } else {
-                Some(parts.join(" · "))
-            }
-        };
-        result.push(StreamMetadataDto {
-            id: best.id,
-            name: Some(group.display_name()),
-            description,
-            index: result.len() as i64,
-            size: best
-                .probe_data
-                .as_ref()
-                .and_then(|p| p.size),
-        });
-    }
-
-    // As `StreamGroup::lay_out` lists them below the groups.
-    if show_ungrouped || list_grouped {
-        for s in &sources {
-            let stays = if matched_ids.contains(&s.id) {
-                list_grouped && !hidden_ids.contains(&s.id)
-            } else {
-                show_ungrouped
-            };
-            if stays {
-                result.push(source_to_dto(s));
-            }
-        }
-    }
-
-    Ok(StreamsResponse { streams: result })
+                .find(|group| group.id == gid)
+                .and_then(|group| filter_description(&group.filter)),
+            index: index as i64,
+            ..source_to_dto(source)
+        },
+        None => source_to_dto(source),
+    })
+    .collect();
+    Ok(StreamsResponse { streams })
 }
 
 #[derive(Debug, Serialize)]
@@ -497,4 +454,105 @@ pub async fn regenerate_collection_image(
     .await
     .map_err(anyhow::Error::from)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        db,
+        integration_test::{auth_header_with_token, authenticated_server, seed_movie},
+    };
+    use remux_sdks::remux::{
+        FilterMatchMode, SetOp, StreamFilter, StreamResolution, StreamRule,
+    };
+
+    /// The versions PlaybackInfo lists: the groups, another cut as one of its
+    /// own, then the ungrouped streams while they are on.
+    #[tokio::test]
+    async fn streams_are_listed_as_playback_info_lists_them() {
+        let (server, guard, token) = authenticated_server().await;
+        let ctx = &guard.0;
+        db::StreamGroup::create(
+            &ctx.db,
+            "Best",
+            StreamFilter {
+                match_mode: FilterMatchMode::All,
+                rules: vec![StreamRule::Resolution {
+                    op: SetOp::In,
+                    values: vec![StreamResolution::R2160p],
+                }],
+            },
+            0,
+        )
+        .await
+        .unwrap();
+        let movie = seed_movie(ctx).await;
+        for (idx, name) in [
+            "Film.2001.Extended.2160p.BluRay.x265-A.mkv",
+            "Film.2001.720p.WEB-DL.x264-B.mkv",
+            "Film.2001.2160p.BluRay.x265-C.mkv",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            db::Media {
+                title: name.to_string(),
+                kind: db::MediaKind::Stream,
+                parent_id: Some(movie.id),
+                idx: Some(idx as i64),
+                stream_info: Some(crate::stream::StreamInfo {
+                    filename: Some(name.to_string()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }
+            .save(&ctx.db)
+            .await
+            .unwrap();
+        }
+        let listed = async || {
+            let resp = server
+                .get(&format!("/remux/streams/{}", movie.id))
+                .add_header(http::header::AUTHORIZATION, auth_header_with_token(&token))
+                .await;
+            resp.assert_status_ok();
+            resp.json::<serde_json::Value>()["Streams"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| {
+                    (
+                        s["Name"]
+                            .as_str()
+                            .unwrap()
+                            .to_string(),
+                        s["Description"]
+                            .as_str()
+                            .map(str::to_string),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let versions = [
+            (
+                "Best".to_string(),
+                Some(
+                    StreamResolution::R2160p
+                        .label()
+                        .to_string(),
+                ),
+            ),
+            ("Extended Edition".to_string(), None),
+        ];
+        let mut all = versions.to_vec();
+        all.push(("Film.2001.720p.WEB-DL.x264-B.mkv".to_string(), None));
+        assert_eq!(listed().await, all);
+
+        let mut config = db::Settings::get_config_or_default(&ctx.db).await;
+        config.stream_groups_show_ungrouped = Some(false);
+        db::Settings::set_config(&ctx.db, &config)
+            .await
+            .unwrap();
+        assert_eq!(listed().await, versions);
+    }
 }

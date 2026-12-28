@@ -1,10 +1,10 @@
 //! The id of a stream group picked as a version of one title.
 //!
-//! A stream group ("1080p · Blu-ray") is a single row shared by every title, so
-//! its id alone doesn't say which movie or episode a client means. Clients that
-//! pick a version keep the version's id as the item id (Android TV refetches
-//! the item by it and plays it, see `item_for_user`), so that id must name the
-//! title too. A version id is the title's id XOR a mask derived from the group:
+//! A stream group ("1080p · Blu-ray"), or a cut ("Extended Edition", see
+//! `db::stream_group`), is shared by every title, so its id alone doesn't say
+//! which movie or episode a client means. Clients that pick a version keep the
+//! version's id as the item id (Android TV refetches the item by it and plays
+//! it, see `item_for_user`), so that id must name the title too. A version id is the title's id XOR a mask derived from the group:
 //! unique per title and group, a plain UUID to clients, and decodable without
 //! storing anything by trying each group's mask until one yields a title. It
 //! survives restarts and can't be repointed by browsing another title.
@@ -28,7 +28,7 @@ const NAMESPACE: Uuid = Uuid::from_u128(0x8f1f_3c6e_52a4_4d0b_9e57_6a2d_0c41_b7e
 pub(crate) struct VersionId {
     /// The movie or episode the version belongs to.
     pub owner: Uuid,
-    /// The stream group picked as the version.
+    /// The stream group, or the cut, picked as the version.
     pub group: Uuid,
 }
 
@@ -53,20 +53,18 @@ impl VersionId {
     /// The version `id` names, if it is one. Only call this for an id that is
     /// not a media row itself: it costs a query per call.
     pub(crate) async fn decode(db: &SqlitePool, id: Uuid) -> Option<Self> {
-        let groups: Vec<Uuid> =
+        let mut groups: Vec<Uuid> =
             sqlx::query_scalar("SELECT id FROM media WHERE kind = 'stream_group'")
                 .fetch_all(db)
                 .await
                 .ok()?;
+        groups.extend(crate::db::stream_group::cut_ids());
         let candidates: Vec<Self> = groups
             .into_iter()
             .map(|group| {
                 Self::new(Uuid::from_u128(id.as_u128() ^ Self::mask(group)), group)
             })
             .collect();
-        if candidates.is_empty() {
-            return None;
-        }
         let mut qb = sqlx::QueryBuilder::new(
             "SELECT id FROM media WHERE kind IN ('movie', 'episode') AND id IN (",
         );
