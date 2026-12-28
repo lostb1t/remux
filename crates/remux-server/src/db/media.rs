@@ -5915,7 +5915,7 @@ impl Media {
                 }
 
                 // played=false (unplayed).
-                // reconcile_series_played_state keeps the series' own play_count
+                // sync_series_played_state keeps the series' own play_count
                 // in sync with its episodes, so a simple NOT EXISTS on the row
                 // itself works for both movies and series — no need to traverse
                 // the episode tree.
@@ -9567,108 +9567,144 @@ async fn bulk_mark_unplayed(db: &SqlitePool, user_id: Uuid, media_ids: &[Uuid]) 
     }
 }
 
-/// After importing episodes for a series, ensure users who had the series marked played
-/// still have a consistent state. If new (released) episodes exist that aren't yet played,
-/// clear the played flag on the series (and any affected seasons) for those users.
-/// Unreleased episodes are excluded from the staleness check — they should not cause the
-/// series to be unmarked when the user has watched everything available. A new
-/// special only clears the specials' season.
-pub async fn reconcile_series_played_state(db: &SqlitePool, series_id: Uuid) {
+/// Bring the played mark of every series and season a user started in line with
+/// its episodes, both ways: set once every released episode is played, cleared
+/// when one isn't. Marking an episode played does this for its own season and
+/// series, but not a new episode that airs, nor history imported from Jellyfin,
+/// which has no play count for a series. Specials only count as in
+/// [`episode_counts`].
+///
+/// A failure is only logged: it must not fail the import or refresh it follows.
+pub async fn sync_series_played_state(db: &SqlitePool) {
+    if let Err(e) = try_sync_series_played_state(db).await {
+        warn!(error = %e, "failed to sync the played state of series");
+    }
+}
+
+async fn try_sync_series_played_state(db: &SqlitePool) -> Result<()> {
+    #[derive(Default)]
+    struct Progress {
+        total: i64,
+        played: i64,
+        played_at: Option<NaiveDateTime>,
+    }
+    impl Progress {
+        fn add(&mut self, total: i64, played: i64, at: Option<NaiveDateTime>) {
+            self.total += total;
+            self.played += played;
+            self.played_at = self
+                .played_at
+                .max(at);
+        }
+    }
+
     let threshold = super::Settings::get_config_or_default(db)
         .await
         .release_date_threshold();
 
-    // Users who have the series played but have at least one unplayed released
-    // episode, and whether one of those is not a special.
+    // Starts from the users' own state rows, so only series they started or
+    // have a mark on are looked at. CROSS JOIN pins that order.
     let mut qb = sqlx::QueryBuilder::new(
-        "SELECT ums.user_id, MAX(COALESCE(e.parent_idx, 1) <> 0) \
-         FROM user_media_state ums \
-         CROSS JOIN media e ON e.grandparent_id = ums.media_id AND e.kind = 'episode' \
-         WHERE ums.media_id = ",
+        "WITH started AS MATERIALIZED (\
+           SELECT DISTINCT ums.user_id, \
+             CASE m.kind WHEN 'episode' THEN m.grandparent_id \
+               WHEN 'season' THEN m.parent_id ELSE m.id END AS series_id \
+           FROM user_media_state ums \
+           CROSS JOIN media m ON m.id = ums.media_id \
+           WHERE ums.play_count > 0 AND m.kind IN ('episode', 'season', 'series')) \
+         SELECT started.user_id, started.series_id, e.parent_id, \
+           COALESCE(e.parent_idx, 1) = 0 AS special, COUNT(*), \
+           COUNT(seen.media_id), MAX(seen.played_at) \
+         FROM started \
+         CROSS JOIN media e ON e.grandparent_id = started.series_id AND e.kind = 'episode' \
+         LEFT JOIN user_media_state seen ON seen.user_id = started.user_id \
+           AND seen.media_id = e.id AND seen.play_count > 0 \
+         WHERE 1 = 1",
     );
-    qb.push_bind(series_id);
-    qb.push(" AND ums.play_count > 0");
     if let Some(t) = threshold {
         push_release_date_filter(&mut qb, "e", t, true);
     }
-    qb.push(
-        " AND NOT EXISTS (\
-           SELECT 1 FROM user_media_state u2 \
-           WHERE u2.media_id = e.id AND u2.user_id = ums.user_id AND u2.play_count > 0\
-         ) GROUP BY ums.user_id",
+    qb.push(" GROUP BY started.user_id, started.series_id, e.parent_id, special");
+    type Row = (
+        Uuid,
+        Uuid,
+        Option<Uuid>,
+        bool,
+        i64,
+        i64,
+        Option<NaiveDateTime>,
     );
-    let stale_users: Vec<(Uuid, bool)> = qb
+    let rows: Vec<Row> = qb
         .build_query_as()
         .fetch_all(db)
-        .await
-        .unwrap_or_default();
-    if stale_users.is_empty() {
-        return;
-    }
-    let only_specials = !has_regular_episodes(db, Some(series_id)).await;
+        .await?;
 
-    for (user_id, regular_unplayed) in stale_users {
-        // Unmark the series.
-        if regular_unplayed || only_specials {
+    // Keyed by (user, series or season); a series' specials apart.
+    let mut progress: HashMap<(Uuid, Uuid), Progress> = HashMap::new();
+    let mut specials: HashMap<(Uuid, Uuid), Progress> = HashMap::new();
+    for (user_id, series_id, season_id, special, total, played, at) in rows {
+        if let Some(season_id) = season_id {
+            progress
+                .entry((user_id, season_id))
+                .or_default()
+                .add(total, played, at);
+        }
+        let series = if special {
+            &mut specials
+        } else {
+            &mut progress
+        };
+        series
+            .entry((user_id, series_id))
+            .or_default()
+            .add(total, played, at);
+    }
+    for (key, only) in specials {
+        progress
+            .entry(key)
+            .or_insert(only);
+    }
+
+    let marked: HashSet<(Uuid, Uuid)> = sqlx::query_as(
+        "SELECT ums.user_id, ums.media_id FROM user_media_state ums \
+         CROSS JOIN media m ON m.id = ums.media_id \
+         WHERE ums.play_count > 0 AND m.kind IN ('season', 'series')",
+    )
+    .fetch_all(db)
+    .await?
+    .into_iter()
+    .collect();
+
+    for ((user_id, media_id), p) in progress {
+        let played = p.played == p.total;
+        if played == marked.contains(&(user_id, media_id)) {
+            continue;
+        }
+        let query = if played {
+            sqlx::query(
+                "INSERT INTO user_media_state (user_id, media_id, play_count, played_at) \
+                 VALUES (?1, ?2, 1, ?3) \
+                 ON CONFLICT (user_id, media_id) DO UPDATE \
+                 SET play_count = 1, played_at = excluded.played_at",
+            )
+        } else {
             sqlx::query(
                 "UPDATE user_media_state SET play_count = 0, played_at = NULL \
-                 WHERE user_id = ? AND media_id = ?",
+                 WHERE user_id = ?1 AND media_id = ?2",
             )
+        };
+        let query = query
             .bind(user_id)
-            .bind(series_id)
-            .execute(db)
-            .await
-            .ok();
+            .bind(media_id);
+        if played {
+            query.bind(p.played_at)
+        } else {
+            query
         }
-
-        // Unmark any seasons that are played but contain unplayed released episodes.
-        let mut qb = sqlx::QueryBuilder::new(
-            "SELECT s.id FROM media s \
-             WHERE s.parent_id = ",
-        );
-        qb.push_bind(series_id);
-        qb.push(
-            " AND s.kind = 'season' \
-             AND EXISTS (\
-               SELECT 1 FROM user_media_state ums \
-               WHERE ums.media_id = s.id AND ums.user_id = ",
-        );
-        qb.push_bind(user_id);
-        qb.push(
-            " AND ums.play_count > 0\
-             ) \
-             AND EXISTS (\
-               SELECT 1 FROM media e \
-               WHERE e.parent_id = s.id AND e.kind = 'episode'",
-        );
-        if let Some(t) = threshold {
-            push_release_date_filter(&mut qb, "e", t, true);
-        }
-        qb.push(
-            " AND NOT EXISTS (\
-               SELECT 1 FROM user_media_state u2 \
-               WHERE u2.media_id = e.id AND u2.user_id = ",
-        );
-        qb.push_bind(user_id);
-        qb.push(" AND u2.play_count > 0))");
-        let stale_seasons: Vec<Uuid> = qb
-            .build_query_scalar()
-            .fetch_all(db)
-            .await
-            .unwrap_or_default();
-
-        for season_id in stale_seasons {
-            sqlx::query(
-                "UPDATE user_media_state SET play_count = 0, played_at = NULL \
-                 WHERE user_id = ? AND media_id = ?",
-            )
-            .bind(user_id)
-            .bind(season_id)
-            .execute(db)
-            .await
-            .ok();
-        }
+        .execute(db)
+        .await?;
     }
+    Ok(())
 }
 
 impl From<sdks::stremio::Catalog> for Media {
@@ -24081,7 +24117,7 @@ mod in_progress_rule_tests {
             .await
             .unwrap();
         add(&show, &specials, 2).await;
-        reconcile_series_played_state(db, show.id).await;
+        sync_series_played_state(db).await;
         assert!(
             !state(&specials)
                 .await
@@ -24093,7 +24129,7 @@ mod in_progress_rule_tests {
                 .3
         );
         add(&show, &first, 3).await;
-        reconcile_series_played_state(db, show.id).await;
+        sync_series_played_state(db).await;
         assert!(
             !state(&show)
                 .await
@@ -24101,15 +24137,15 @@ mod in_progress_rule_tests {
         );
 
         let only = insert(db, MediaKind::Series, "OnlySpecials", |_| {}).await;
-        let season = season(&only, 0).await;
-        let s1 = add(&only, &season, 1).await;
+        let extras = season(&only, 0).await;
+        let s1 = add(&only, &extras, 1).await;
         assert_eq!(state(&only).await, (1, 0.0, 1, false));
         s1.mark_played(db, user, true, None)
             .await
             .unwrap();
         assert_eq!(state(&only).await, (0, 100.0, 1, true));
-        add(&only, &season, 2).await;
-        reconcile_series_played_state(db, only.id).await;
+        add(&only, &extras, 2).await;
+        sync_series_played_state(db).await;
         assert!(
             !state(&only)
                 .await
@@ -24119,6 +24155,66 @@ mod in_progress_rule_tests {
             .await
             .unwrap();
         assert_eq!(state(&only).await, (2, 0.0, 2, false));
+
+        // Imported history has the episodes only: the sync marks the season
+        // and the series, when the last episode was played.
+        let imported = insert(db, MediaKind::Series, "Imported", |_| {}).await;
+        let season_1 = season(&imported, 1).await;
+        let season_2 = season(&imported, 2).await;
+        let watched = [
+            add(&imported, &season_1, 1).await,
+            add(&imported, &season_1, 2).await,
+        ];
+        let last = add(&imported, &season_2, 1).await;
+        let at = Utc::now().naive_utc() - Duration::days(400);
+        for (n, ep) in watched
+            .iter()
+            .enumerate()
+        {
+            ep.mark_played_at(db, user, false, None, at + Duration::days(n as i64))
+                .await
+                .unwrap();
+        }
+        sync_series_played_state(db).await;
+        assert!(
+            state(&season_1)
+                .await
+                .3
+        );
+        assert!(
+            !state(&season_2)
+                .await
+                .3
+        );
+        assert!(
+            !state(&imported)
+                .await
+                .3
+        );
+        let last_at = at + Duration::days(30);
+        last.mark_played_at(db, user, false, None, last_at)
+            .await
+            .unwrap();
+        sync_series_played_state(db).await;
+        assert!(
+            state(&season_2)
+                .await
+                .3
+        );
+        assert!(
+            state(&imported)
+                .await
+                .3
+        );
+        let played_at: Option<NaiveDateTime> = sqlx::query_scalar(
+            "SELECT played_at FROM user_media_state WHERE user_id = ? AND media_id = ?",
+        )
+        .bind(user.id)
+        .bind(imported.id)
+        .fetch_one(db)
+        .await
+        .unwrap();
+        assert_eq!(played_at, Some(last_at));
     }
 
     #[tokio::test]

@@ -678,6 +678,9 @@ impl Task for JellyfinImportTask {
             progress.report(i + 1, user_count);
         }
 
+        // Jellyfin has no play count for a series or season.
+        db::sync_series_played_state(&ctx.db).await;
+
         progress.set(100.0);
         info!(
             users_created,
