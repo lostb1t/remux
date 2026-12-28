@@ -7561,7 +7561,8 @@ impl Media {
                 }
 
                 // Episode counts for series (by grandparent) and seasons (by
-                // parent): total and unplayed by this user, released only.
+                // parent): total and unplayed by this user, released only, a
+                // series without its specials.
                 let series_ids: Vec<Uuid> = records
                     .iter()
                     .filter(|m| m.kind == MediaKind::Series)
@@ -7603,7 +7604,7 @@ impl Media {
                     media.unplayed_item_count = Some(c.unplayed);
                     media.played_percentage = c.played_percentage();
                     if filter.include_recursive_item_count {
-                        media.recursive_item_count = Some(c.total);
+                        media.recursive_item_count = Some(c.items);
                     }
                 }
             }
@@ -8788,13 +8789,17 @@ impl Media {
         match self.kind {
             MediaKind::Episode => {
                 unplay_parent_if_played(db, user, self.parent_id).await?;
-                unplay_parent_if_played(db, user, self.grandparent_id).await?;
+                if counts_for_series(db, self.grandparent_id, self.parent_idx).await {
+                    unplay_parent_if_played(db, user, self.grandparent_id).await?;
+                }
             }
 
             MediaKind::Season => {
                 let episode_ids = child_episode_ids(db, self.id, None).await;
                 bulk_mark_unplayed(db, user.id, &episode_ids).await;
-                unplay_parent_if_played(db, user, self.parent_id).await?;
+                if counts_for_series(db, self.parent_id, self.idx).await {
+                    unplay_parent_if_played(db, user, self.parent_id).await?;
+                }
             }
 
             MediaKind::Series => {
@@ -9338,7 +9343,7 @@ async fn cascade_played_to_series(
 /// Count seasons under `series_id` that are unplayed.
 /// When `threshold` is Some, only seasons with at least one released episode are
 /// counted — seasons where all episodes are unreleased (upcoming seasons) are excluded
-/// so they don't block cascading to the series.
+/// so they don't block cascading to the series. Neither do the specials (season 0).
 async fn count_unplayed_released_seasons(
     db: &SqlitePool,
     series_id: Uuid,
@@ -9348,7 +9353,7 @@ async fn count_unplayed_released_seasons(
     let mut qb =
         sqlx::QueryBuilder::new("SELECT COUNT(*) FROM media s WHERE s.parent_id = ");
     qb.push_bind(series_id);
-    qb.push(" AND s.kind = 'season'");
+    qb.push(" AND s.kind = 'season' AND COALESCE(s.idx, 1) <> 0");
     qb.push(
         " AND NOT EXISTS (\
            SELECT 1 FROM user_media_state ums \
@@ -9368,6 +9373,27 @@ async fn count_unplayed_released_seasons(
         .fetch_one(db)
         .await
         .unwrap_or(1)
+}
+
+/// Whether season `season_idx` decides if its series is played: the specials
+/// only do when the series has nothing else, as in [`episode_counts`].
+async fn counts_for_series(
+    db: &SqlitePool,
+    series_id: Option<Uuid>,
+    season_idx: Option<i64>,
+) -> bool {
+    season_idx != Some(0) || !has_regular_episodes(db, series_id).await
+}
+
+async fn has_regular_episodes(db: &SqlitePool, series_id: Option<Uuid>) -> bool {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM media e WHERE e.kind = 'episode' \
+           AND e.grandparent_id = ? AND COALESCE(e.parent_idx, 1) <> 0)",
+    )
+    .bind(series_id)
+    .fetch_one(db)
+    .await
+    .unwrap_or(true)
 }
 
 async fn unplay_parent_if_played(
@@ -9545,27 +9571,23 @@ async fn bulk_mark_unplayed(db: &SqlitePool, user_id: Uuid, media_ids: &[Uuid]) 
 /// still have a consistent state. If new (released) episodes exist that aren't yet played,
 /// clear the played flag on the series (and any affected seasons) for those users.
 /// Unreleased episodes are excluded from the staleness check — they should not cause the
-/// series to be unmarked when the user has watched everything available.
+/// series to be unmarked when the user has watched everything available. A new
+/// special only clears the specials' season.
 pub async fn reconcile_series_played_state(db: &SqlitePool, series_id: Uuid) {
     let threshold = super::Settings::get_config_or_default(db)
         .await
         .release_date_threshold();
 
-    // Users who have the series played but have at least one unplayed released episode.
+    // Users who have the series played but have at least one unplayed released
+    // episode, and whether one of those is not a special.
     let mut qb = sqlx::QueryBuilder::new(
-        "SELECT ums.user_id \
+        "SELECT ums.user_id, MAX(COALESCE(e.parent_idx, 1) <> 0) \
          FROM user_media_state ums \
+         CROSS JOIN media e ON e.grandparent_id = ums.media_id AND e.kind = 'episode' \
          WHERE ums.media_id = ",
     );
     qb.push_bind(series_id);
-    qb.push(
-        " AND ums.play_count > 0 \
-         AND EXISTS (\
-           SELECT 1 FROM media e \
-           WHERE e.grandparent_id = ",
-    );
-    qb.push_bind(series_id);
-    qb.push(" AND e.kind = 'episode'");
+    qb.push(" AND ums.play_count > 0");
     if let Some(t) = threshold {
         push_release_date_filter(&mut qb, "e", t, true);
     }
@@ -9573,25 +9595,31 @@ pub async fn reconcile_series_played_state(db: &SqlitePool, series_id: Uuid) {
         " AND NOT EXISTS (\
            SELECT 1 FROM user_media_state u2 \
            WHERE u2.media_id = e.id AND u2.user_id = ums.user_id AND u2.play_count > 0\
-         ))",
+         ) GROUP BY ums.user_id",
     );
-    let stale_users: Vec<Uuid> = qb
-        .build_query_scalar()
+    let stale_users: Vec<(Uuid, bool)> = qb
+        .build_query_as()
         .fetch_all(db)
         .await
         .unwrap_or_default();
+    if stale_users.is_empty() {
+        return;
+    }
+    let only_specials = !has_regular_episodes(db, Some(series_id)).await;
 
-    for user_id in stale_users {
+    for (user_id, regular_unplayed) in stale_users {
         // Unmark the series.
-        sqlx::query(
-            "UPDATE user_media_state SET play_count = 0, played_at = NULL \
-             WHERE user_id = ? AND media_id = ?",
-        )
-        .bind(user_id)
-        .bind(series_id)
-        .execute(db)
-        .await
-        .ok();
+        if regular_unplayed || only_specials {
+            sqlx::query(
+                "UPDATE user_media_state SET play_count = 0, played_at = NULL \
+                 WHERE user_id = ? AND media_id = ?",
+            )
+            .bind(user_id)
+            .bind(series_id)
+            .execute(db)
+            .await
+            .ok();
+        }
 
         // Unmark any seasons that are played but contain unplayed released episodes.
         let mut qb = sqlx::QueryBuilder::new(
@@ -10889,12 +10917,15 @@ fn push_genre_count_scope<'a>(
     }
 }
 
-/// Episodes under a series or season: all released ones and those the user
-/// has not played.
+/// Episodes under a series or season that decide whether it is played: all
+/// released ones and those the user has not played. A series' specials aren't
+/// among them, see [`episode_counts`].
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 struct EpisodeCounts {
     total: i64,
     unplayed: i64,
+    /// Every released episode, specials included (`RecursiveItemCount`).
+    items: i64,
 }
 
 impl EpisodeCounts {
@@ -10909,6 +10940,10 @@ impl EpisodeCounts {
 
 /// [`EpisodeCounts`] keyed by `column` (`grandparent_id` for series,
 /// `parent_id` for seasons).
+///
+/// A series is played without its specials (season 0), unless it has nothing
+/// else. Jellyfin counts them, but only has the ones there are files for; here
+/// every special ever listed would keep a finished series unplayed.
 async fn episode_counts(
     db: &SqlitePool,
     column: &'static str,
@@ -10920,7 +10955,8 @@ async fn episode_counts(
         let mut qb = sqlx::QueryBuilder::new("SELECT e.");
         qb.push(column)
             .push(
-                ", COUNT(*), SUM(NOT EXISTS (SELECT 1 FROM user_media_state ums \
+                ", COALESCE(e.parent_idx, 1) = 0 AS special, COUNT(*), \
+                 SUM(NOT EXISTS (SELECT 1 FROM user_media_state ums \
                  WHERE ums.media_id = e.id AND ums.user_id = ",
             )
             .push_bind(user_id)
@@ -10936,20 +10972,38 @@ async fn episode_counts(
             push_release_date_filter(&mut qb, "e", t, true);
         }
         qb.push(" GROUP BY e.")
-            .push(column);
+            .push(column)
+            .push(", special");
         qb
     })
     .await?;
-    Ok(rows
+    // (regular, specials) per id
+    let mut split: HashMap<Uuid, [EpisodeCounts; 2]> = HashMap::new();
+    for row in rows {
+        let total = row.get(2);
+        split
+            .entry(row.get(0))
+            .or_default()[row.get::<bool, _>(1) as usize] = EpisodeCounts {
+            total,
+            unplayed: row.get(3),
+            items: total,
+        };
+    }
+    let of_series = column == "grandparent_id";
+    Ok(split
         .into_iter()
-        .map(|row| {
-            (
-                row.get(0),
+        .map(|(id, [regular, specials])| {
+            let items = regular.items + specials.items;
+            let counts = if of_series && regular.total > 0 {
+                EpisodeCounts { items, ..regular }
+            } else {
                 EpisodeCounts {
-                    total: row.get(1),
-                    unplayed: row.get(2),
-                },
-            )
+                    total: items,
+                    unplayed: regular.unplayed + specials.unplayed,
+                    items,
+                }
+            };
+            (id, counts)
         })
         .collect())
 }
@@ -14329,7 +14383,12 @@ mod tests {
     #[test]
     fn episode_counts_played_percentage_matches_jellyfin_folders() {
         let pct = |total, unplayed| {
-            super::EpisodeCounts { total, unplayed }.played_percentage()
+            super::EpisodeCounts {
+                total,
+                unplayed,
+                items: total,
+            }
+            .played_percentage()
         };
         assert_eq!(pct(0, 0), None);
         assert_eq!(pct(4, 4), Some(0.0));
@@ -23894,6 +23953,172 @@ mod in_progress_rule_tests {
                 .is_empty(),
             "another user's progress must not show"
         );
+    }
+
+    /// Specials don't keep a series unplayed (#1038): not in its counts, not
+    /// in its own played row, and not when one is added or unmarked later. A
+    /// series that only has specials is played by those.
+    #[tokio::test]
+    async fn a_series_is_played_without_its_specials() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        let mut user = crate::db::User::new_with_password(
+            String::new(),
+            "viewer".into(),
+            "pw",
+            None,
+        )
+        .unwrap();
+        user.save(db)
+            .await
+            .unwrap();
+        let user = &user;
+
+        let season = async |series: &Media, idx: i64| {
+            insert(db, MediaKind::Season, &format!("Season {idx}"), |m| {
+                m.parent_id = Some(series.id);
+                m.grandparent_id = Some(series.id);
+                m.idx = Some(idx);
+            })
+            .await
+        };
+        let add = async |series: &Media, season: &Media, idx: i64| {
+            insert(db, MediaKind::Episode, "Episode", |m| {
+                m.parent_id = Some(season.id);
+                m.grandparent_id = Some(series.id);
+                m.parent_idx = season.idx;
+                m.idx = Some(idx);
+                m.released_at = Some(Utc::now().naive_utc() - Duration::days(30));
+            })
+            .await
+        };
+        // (unplayed, percentage, episodes, own row played)
+        let state = async |item: &Media| {
+            let m = Media::get_by_filter(
+                db,
+                &MediaFilter {
+                    id: Some(vec![item.id]),
+                    include_user_state: true,
+                    include_recursive_item_count: true,
+                    user_id: Some(user.id),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .records
+            .remove(0);
+            (
+                m.unplayed_item_count
+                    .unwrap(),
+                m.played_percentage
+                    .unwrap(),
+                m.recursive_item_count
+                    .unwrap(),
+                m.user_state
+                    .is_some_and(|s| s.play_count > 0),
+            )
+        };
+
+        let show = insert(db, MediaKind::Series, "Show", |_| {}).await;
+        let specials = season(&show, 0).await;
+        let first = season(&show, 1).await;
+        let special = add(&show, &specials, 1).await;
+        let e1 = add(&show, &first, 1).await;
+        let e2 = add(&show, &first, 2).await;
+
+        e1.mark_played(db, user, true, None)
+            .await
+            .unwrap();
+        assert_eq!(state(&show).await, (1, 50.0, 3, false));
+        e2.mark_played(db, user, true, None)
+            .await
+            .unwrap();
+        assert_eq!(state(&show).await, (0, 100.0, 3, true));
+        assert_eq!(state(&specials).await, (1, 0.0, 1, false));
+
+        special
+            .mark_played(db, user, true, None)
+            .await
+            .unwrap();
+        assert_eq!(state(&specials).await, (0, 100.0, 1, true));
+        special
+            .mark_unplayed(db, user, true)
+            .await
+            .unwrap();
+        assert!(
+            !state(&specials)
+                .await
+                .3
+        );
+        assert!(
+            state(&show)
+                .await
+                .3,
+            "a special doesn't unmark the series"
+        );
+        specials
+            .mark_played(db, user, true, None)
+            .await
+            .unwrap();
+        specials
+            .mark_unplayed(db, user, true)
+            .await
+            .unwrap();
+        assert!(
+            state(&show)
+                .await
+                .3
+        );
+
+        // An added special clears its season, an added episode the series.
+        specials
+            .mark_played(db, user, true, None)
+            .await
+            .unwrap();
+        add(&show, &specials, 2).await;
+        reconcile_series_played_state(db, show.id).await;
+        assert!(
+            !state(&specials)
+                .await
+                .3
+        );
+        assert!(
+            state(&show)
+                .await
+                .3
+        );
+        add(&show, &first, 3).await;
+        reconcile_series_played_state(db, show.id).await;
+        assert!(
+            !state(&show)
+                .await
+                .3
+        );
+
+        let only = insert(db, MediaKind::Series, "OnlySpecials", |_| {}).await;
+        let season = season(&only, 0).await;
+        let s1 = add(&only, &season, 1).await;
+        assert_eq!(state(&only).await, (1, 0.0, 1, false));
+        s1.mark_played(db, user, true, None)
+            .await
+            .unwrap();
+        assert_eq!(state(&only).await, (0, 100.0, 1, true));
+        add(&only, &season, 2).await;
+        reconcile_series_played_state(db, only.id).await;
+        assert!(
+            !state(&only)
+                .await
+                .3
+        );
+        s1.mark_unplayed(db, user, true)
+            .await
+            .unwrap();
+        assert_eq!(state(&only).await, (2, 0.0, 2, false));
     }
 
     #[tokio::test]

@@ -892,4 +892,66 @@ mod tests {
             .unwrap();
         assert_eq!(images, ["kept-poster"]);
     }
+
+    /// Series of which only specials were left get the played mark they never
+    /// got; one with a regular episode left does not.
+    #[tokio::test]
+    async fn upgrade_marks_series_played_without_their_specials() {
+        let db = super::connect("sqlite::memory:", 10_000)
+            .await
+            .unwrap();
+        let mut before = sqlx::migrate!("./migrations");
+        before.migrations = before
+            .migrations
+            .iter()
+            .filter(|m| m.version < 202612280001)
+            .cloned()
+            .collect();
+        before
+            .run(&db)
+            .await
+            .unwrap();
+        sqlx::raw_sql(
+            r#"
+            INSERT INTO media (id, title, kind, grandparent_id, parent_idx, idx, created_at, updated_at) VALUES
+                ('done', 'Done', 'series', NULL, NULL, NULL, '2026-01-01', '2026-01-01'),
+                ('done-s', 'S0E1', 'episode', 'done', 0, 1, '2026-01-01', '2026-01-01'),
+                ('done-1', 'S1E1', 'episode', 'done', 1, 1, '2026-01-01', '2026-01-01'),
+                ('fav', 'Favourite', 'series', NULL, NULL, NULL, '2026-01-01', '2026-01-01'),
+                ('fav-s', 'S0E1', 'episode', 'fav', 0, 1, '2026-01-01', '2026-01-01'),
+                ('fav-1', 'S1E1', 'episode', 'fav', 1, 1, '2026-01-01', '2026-01-01'),
+                ('busy', 'Busy', 'series', NULL, NULL, NULL, '2026-01-01', '2026-01-01'),
+                ('busy-s', 'S0E1', 'episode', 'busy', 0, 1, '2026-01-01', '2026-01-01'),
+                ('busy-1', 'S1E1', 'episode', 'busy', 1, 1, '2026-01-01', '2026-01-01'),
+                ('busy-2', 'S1E2', 'episode', 'busy', 1, 2, '2026-01-01', '2026-01-01');
+            INSERT INTO user_media_state (user_id, media_id, favorite, play_count, played_at) VALUES
+                ('me', 'done-1', 0, 1, '2026-02-01'),
+                ('me', 'fav', 1, 0, NULL),
+                ('me', 'fav-1', 0, 2, '2026-03-01'),
+                ('me', 'busy-1', 0, 1, '2026-02-01');
+            "#,
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+
+        super::migrate(&db)
+            .await
+            .unwrap();
+
+        let series: Vec<(String, i64, i64, Option<String>)> = sqlx::query_as(
+            "SELECT media_id, favorite, play_count, played_at FROM user_media_state \
+             WHERE media_id IN ('done', 'fav', 'busy') ORDER BY media_id",
+        )
+        .fetch_all(&db)
+        .await
+        .unwrap();
+        assert_eq!(
+            series,
+            [
+                ("done".into(), 0, 1, Some("2026-02-01".into())),
+                ("fav".into(), 1, 1, Some("2026-03-01".into())),
+            ]
+        );
+    }
 }
