@@ -217,18 +217,12 @@ pub async fn import_catalog_items(
             "processing chunk"
         );
 
-        let new_series_ids: Vec<Uuid> = new_items
-            .iter()
-            .filter(|m| m.kind == db::MediaKind::Series)
-            .map(|m| m.id)
-            .collect();
-
         // process_meta_batch can adopt an existing row's UUID for any of these
         // items (dedup by external ID) instead of writing under the id we
         // computed above — the row lands in `media` under the *adopted* id.
         // `item_weights`/`imported_ids` were snapshotted from the pre-call id,
         // so anything keyed on them (catalog membership rows below, the
-        // stale-member diff, series reconciliation) must be remapped through
+        // stale-member diff) must be remapped through
         // this or it silently targets a row that was never written.
         // Rows that point at a parent in the same chunk (a scheduled Stremio
         // listing's program under its channel, local music's albums under their
@@ -309,10 +303,6 @@ pub async fn import_catalog_items(
             .into_iter()
             .map(remap)
             .collect();
-
-        for id in new_series_ids {
-            db::reconcile_series_played_state(&ctx.db, remap(id)).await;
-        }
 
         // Re-upsert already-known live-TV rows too (skipping the metadata-fetch step
         // `process_meta_batch` does for new items — a no-op for this kind anyway).

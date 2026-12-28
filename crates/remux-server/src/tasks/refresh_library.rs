@@ -255,6 +255,8 @@ async fn import_catalogs(
         }
     }
 
+    db::sync_series_played_state(&ctx.db).await;
+
     Ok((cumulative, change))
 }
 
@@ -636,6 +638,8 @@ async fn refresh_metadata(
     if let Some(mp) = &meta_progress {
         mp.set(100.0);
     }
+    // New episodes may have aired or come in.
+    db::sync_series_played_state(&ctx.db).await;
     info!(elapsed = ?meta_start.elapsed(), processed, "metadata refresh pass complete");
     Ok((processed > 0).into())
 }
