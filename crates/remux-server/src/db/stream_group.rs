@@ -289,9 +289,13 @@ impl StreamGroup {
         let mut result: Vec<Media> = vec![];
         let mut matched_ids: HashSet<Uuid> = HashSet::new();
         let mut hidden_ids: HashSet<Uuid> = HashSet::new();
+        // Groups are formats of the standard cut; each other cut is a version
+        // of its own (`cut_versions`), so Play never starts an Extended
+        // Edition under "4K".
+        let (standard, other_cuts) = split_cuts(&sources);
 
         for group in enabled {
-            let matching = group.matching(&sources);
+            let matching = group.matching(&standard);
 
             if matching.is_empty() {
                 continue;
@@ -313,6 +317,14 @@ impl StreamGroup {
                 best.group_id = Some(group.id);
                 result.push(best);
             }
+        }
+
+        // A cut's releases are stood in for by its version, as a group's are
+        // by its representative: listed one by one only with `list_grouped`.
+        for cut in cut_versions(enabled, other_cuts) {
+            matched_ids.extend(cut.members);
+            hidden_ids.extend(cut.hidden);
+            result.extend(cut.version);
         }
 
         if show_ungrouped || list_grouped {
@@ -361,9 +373,10 @@ impl StreamGroup {
         enabled: &[StreamGroup],
         sources: &[Media],
     ) -> HashMap<Uuid, Vec<Media>> {
+        let (standard, _) = split_cuts(sources);
         let per_group: Vec<(&StreamGroup, Vec<&Media>)> = enabled
             .iter()
-            .map(|group| (group, group.matching(sources)))
+            .map(|group| (group, group.matching(&standard)))
             .collect();
         let mut pools = HashMap::new();
         for (i, (group, matching)) in per_group
@@ -691,8 +704,9 @@ impl StreamGroup {
         }
     }
 
-    fn candidates_for_group(group: &StreamGroup, raw_sources: &[Media]) -> Vec<Media> {
-        let mut v: Vec<Media> = raw_sources
+    /// `grouped`: the releases the groups are formats of (`split_cuts`).
+    fn candidates_for_group(group: &StreamGroup, grouped: &[Media]) -> Vec<Media> {
+        let mut v: Vec<Media> = grouped
             .iter()
             .filter(|s| {
                 s.stream_info
@@ -734,7 +748,8 @@ impl StreamGroup {
             .streams(db)
             .await?;
         let raw = if raw.is_empty() { vec![parent] } else { raw };
-        Ok(Self::candidates_for_group(&group, &raw))
+        let (standard, _) = split_cuts(&raw);
+        Ok(Self::candidates_for_group(&group, &standard))
     }
 
     /// Returns streams from all enabled groups that come after `current_group_id`
@@ -773,6 +788,7 @@ impl StreamGroup {
             .streams(db)
             .await?;
         let raw = if raw.is_empty() { vec![parent] } else { raw };
+        let (standard, _) = split_cuts(&raw);
 
         let mut result = vec![];
         let mut found = false;
@@ -783,10 +799,197 @@ impl StreamGroup {
                 }
                 continue;
             }
-            result.push(Self::candidates_for_group(group, &raw));
+            result.push(Self::candidates_for_group(group, &standard));
         }
         Ok(result)
     }
+}
+
+/// A title's releases by cut: those the groups are formats of, then each
+/// other cut's, in the order the cuts first appear. The groups take the
+/// film's standard cut, the releases whose name gives no other cut
+/// (`release_cut`; a Theatrical, IMAX or Remastered release is the standard
+/// cut). A title released only as one other cut has nothing to keep apart, so
+/// the groups take that one.
+fn split_cuts(sources: &[Media]) -> (Vec<Media>, Vec<(&'static str, Vec<Media>)>) {
+    let mut standard = Vec::new();
+    let mut others: Vec<(&'static str, Vec<Media>)> = Vec::new();
+    for s in sources {
+        let Some(cut) = release_cut(s) else {
+            standard.push(s.clone());
+            continue;
+        };
+        match others
+            .iter_mut()
+            .find(|(c, _)| *c == cut)
+        {
+            Some((_, releases)) => releases.push(s.clone()),
+            None => others.push((cut, vec![s.clone()])),
+        }
+    }
+    if standard.is_empty() && others.len() == 1 {
+        standard = others
+            .remove(0)
+            .1;
+    }
+    (standard, others)
+}
+
+/// One other cut of the film among a title's releases: its version, named by
+/// the cut, and the releases it stands in for.
+struct CutVersion {
+    /// `None` when a hidden group matches every release of the cut.
+    version: Option<Media>,
+    members: Vec<Uuid>,
+    hidden: Vec<Uuid>,
+}
+
+/// One version per other cut (`split_cuts`): the release the groups would
+/// pick for it (the first enabled shown group that matches one of the cut's
+/// releases, its first match, so the admin's order of formats holds within a
+/// cut too), else the cut's first release; named by the cut ("Extended
+/// Edition"), so a client shows it apart from the standard cut's formats. A
+/// release a hidden group matches stays out.
+fn cut_versions(
+    enabled: &[StreamGroup],
+    cuts: Vec<(&'static str, Vec<Media>)>,
+) -> Vec<CutVersion> {
+    cuts.into_iter()
+        .map(|(cut, releases)| {
+            let hidden: HashSet<Uuid> = enabled
+                .iter()
+                .filter(|g| g.hidden)
+                .flat_map(|g| g.matching(&releases))
+                .map(|s| s.id)
+                .collect();
+            let shown: Vec<Media> = releases
+                .iter()
+                .filter(|s| !hidden.contains(&s.id))
+                .cloned()
+                .collect();
+            let pick = enabled
+                .iter()
+                .filter(|g| !g.hidden)
+                .find_map(|g| {
+                    g.matching(&shown)
+                        .first()
+                        .map(|s| (*s).clone())
+                })
+                .or_else(|| {
+                    shown
+                        .first()
+                        .cloned()
+                });
+            let version = pick.map(|mut version| {
+                version.title = cut.to_string();
+                version.group_id = None;
+                version
+            });
+            CutVersion {
+                version,
+                members: releases
+                    .iter()
+                    .map(|s| s.id)
+                    .collect(),
+                hidden: hidden
+                    .into_iter()
+                    .collect(),
+            }
+        })
+        .collect()
+}
+
+/// The cut a release is, by its file name (else its name), when it isn't
+/// the standard one: what hunch reads as an edition, plus the two names it
+/// doesn't know (Final Cut, Redux) where they aren't part of the title.
+/// Editions that change the picture or the disc but not the film
+/// (Theatrical, IMAX, Remastered, Restored, Criterion, Collector's, Deluxe,
+/// Limited, Anniversary) are the standard cut.
+pub(crate) fn release_cut(media: &Media) -> Option<&'static str> {
+    let info = media
+        .stream_info
+        .as_ref()?;
+    let raw = info
+        .filename
+        .as_deref()
+        .or(info
+            .name
+            .as_deref())?;
+    raw.lines()
+        .find(|l| {
+            !l.trim()
+                .is_empty()
+        })
+        .and_then(cut_in_name)
+}
+
+fn cut_in_name(name: &str) -> Option<&'static str> {
+    let parsed = hunch::hunch(name);
+    for edition in parsed.all(hunch::Property::Edition) {
+        let cut = match edition {
+            "Director's Cut" => "Director's Cut",
+            "Director's Definitive Cut" => "Director's Definitive Cut",
+            "Extended" => "Extended Edition",
+            "Alternative Cut" => "Alternative Cut",
+            "Uncut" => "Uncut",
+            "Unrated" => "Unrated",
+            "Uncensored" => "Uncensored",
+            "Ultimate" => "Ultimate Edition",
+            "Special" => "Special Edition",
+            "Festival" => "Festival Cut",
+            "Fan" => "Fan Edit",
+            _ => continue,
+        };
+        return Some(cut);
+    }
+    let words = |text: &str| -> Vec<String> {
+        text.split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(str::to_lowercase)
+            .collect()
+    };
+    let name_words = words(name);
+    let title_words = parsed
+        .title()
+        .map(words)
+        .unwrap_or_default();
+    let has = |seq: &[&str], within: &[String]| {
+        within
+            .windows(seq.len())
+            .any(|w| {
+                w.iter()
+                    .zip(seq)
+                    .all(|(a, b)| a == b)
+            })
+    };
+    // A film called "Final Cut" (or "The Final Cut") names it first; in
+    // "Long.Film.Redux.2001" hunch keeps the cut in the title.
+    let names_the_film = |seq: &[&str]| {
+        let start = match title_words
+            .first()
+            .map(String::as_str)
+        {
+            Some("the" | "a" | "an") => 1,
+            _ => 0,
+        };
+        title_words
+            .get(start..)
+            .is_some_and(|rest| {
+                has(
+                    seq,
+                    &rest[..seq
+                        .len()
+                        .min(rest.len())],
+                )
+            })
+    };
+    [
+        (&["final", "cut"][..], "Final Cut"),
+        (&["redux"][..], "Redux"),
+    ]
+    .into_iter()
+    .find(|(seq, _)| has(seq, &name_words) && !names_the_film(seq))
+    .map(|(_, cut)| cut)
 }
 
 /// Audio languages hunch reads from the release name (the filename, else the
@@ -1916,6 +2119,254 @@ mod tests {
             hd.display_name(),
             "auto-play: the first group's representative"
         );
+    }
+
+    /// A film's cuts stay apart (a "4K" group could be the Extended Edition):
+    /// the groups take the standard cut's releases, a Theatrical one included,
+    /// and each other cut is one version named by the cut, after the groups.
+    #[test]
+    fn a_films_cuts_are_versions_of_their_own() {
+        let hd = resolution_group(StreamResolution::R1080p, false);
+        let uhd = resolution_group(StreamResolution::R2160p, false);
+        let extended_uhd = release("Film.2001.EXTENDED.2160p.UHD.BluRay.x265-A.mkv");
+        let theatrical_uhd = release("Film.2001.Theatrical.2160p.BluRay.x265-B.mkv");
+        let extended_hd = release("Film.2001.Extended.Edition.1080p.BluRay.x264-C.mkv");
+        let plain_hd = release("Film.2001.1080p.BluRay.x264-D.mkv");
+        let dc = release("Film.2001.Directors.Cut.1080p.WEB-DL.x264-E.mkv");
+        let sources = vec![
+            extended_uhd.clone(),
+            theatrical_uhd.clone(),
+            extended_hd.clone(),
+            plain_hd.clone(),
+            dc.clone(),
+        ];
+        let groups = vec![uhd.clone(), hd.clone()];
+        let listed = StreamGroup::lay_out(&groups, sources.clone(), true, false);
+        assert_eq!(
+            listed
+                .iter()
+                .map(|s| (
+                    s.id,
+                    s.title
+                        .as_str()
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                (
+                    theatrical_uhd.id,
+                    uhd.display_name()
+                        .as_str()
+                ),
+                (
+                    plain_hd.id,
+                    hd.display_name()
+                        .as_str()
+                ),
+                (extended_uhd.id, "Extended Edition"),
+                (dc.id, "Director's Cut"),
+            ],
+            "the standard cut's formats, then one version per other cut, which \
+             stands in for its releases as a group does"
+        );
+        assert!(
+            listed[2]
+                .group_id
+                .is_none()
+        );
+
+        let pools = StreamGroup::fallback_pools(&groups, &sources);
+        assert_eq!(
+            pools[&uhd.id]
+                .iter()
+                .map(|s| s.id)
+                .collect::<Vec<_>>(),
+            vec![theatrical_uhd.id, plain_hd.id],
+            "a group falls back within the standard cut"
+        );
+    }
+
+    /// Within a cut the groups' order of formats holds: with the 1080p group
+    /// first, a cut's 1080p release stands for it though a 4K one is listed
+    /// first. A release a hidden group matches is never its version.
+    #[test]
+    fn a_cut_is_picked_by_the_groups_order() {
+        let hd = resolution_group(StreamResolution::R1080p, false);
+        let uhd = resolution_group(StreamResolution::R2160p, false);
+        let sd = resolution_group(StreamResolution::R720p, true);
+        let extended_uhd = release("Film.2001.Extended.2160p.BluRay.x265-A.mkv");
+        let extended_hd = release("Film.2001.Extended.1080p.BluRay.x264-B.mkv");
+        let extended_sd = release("Film.2001.Extended.720p.WEB-DL.x264-C.mkv");
+        let standard = release("Film.2001.2160p.BluRay.x265-D.mkv");
+        let sources = vec![
+            standard.clone(),
+            extended_sd.clone(),
+            extended_uhd.clone(),
+            extended_hd.clone(),
+        ];
+        let groups = [hd, uhd.clone(), sd];
+        let listed = StreamGroup::lay_out(&groups, sources.clone(), true, true);
+        assert_eq!(
+            listed
+                .iter()
+                .map(|s| (
+                    s.id,
+                    s.title
+                        .as_str()
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                (
+                    standard.id,
+                    uhd.display_name()
+                        .as_str()
+                ),
+                (extended_hd.id, "Extended Edition"),
+                (standard.id, ""),
+                (extended_uhd.id, ""),
+                (extended_hd.id, ""),
+            ],
+            "the 1080p release for the cut; with list_grouped its releases \
+             follow, the hidden group's left out"
+        );
+    }
+
+    /// A client picks a group by its id (PlaybackInfo, HLS): it gets a release
+    /// of the cut the group listed, and falls back within it.
+    #[tokio::test]
+    async fn a_picked_group_plays_the_cut_it_listed() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let movie = crate::integration_test::seed_movie(ctx).await;
+        for (idx, name) in [
+            "Film.2001.EXTENDED.2160p.BluRay.x265-A.mkv",
+            "Film.2001.EXTENDED.1080p.BluRay.x264-B.mkv",
+            "Film.2001.2160p.BluRay.x265-C.mkv",
+            "Film.2001.1080p.BluRay.x264-D.mkv",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            Media {
+                title: name.into(),
+                kind: crate::db::MediaKind::Stream,
+                parent_id: Some(movie.id),
+                idx: Some(idx as i64),
+                ..release(name)
+            }
+            .save(&ctx.db)
+            .await
+            .unwrap();
+        }
+        let mut groups = Vec::new();
+        for (priority, resolution) in
+            [StreamResolution::R2160p, StreamResolution::R1080p]
+                .into_iter()
+                .enumerate()
+        {
+            let group = resolution_group(resolution, false);
+            groups.push(
+                StreamGroup::create(
+                    &ctx.db,
+                    &group.name,
+                    group.filter,
+                    priority as i64,
+                )
+                .await
+                .unwrap(),
+            );
+        }
+        let titles = |streams: Vec<Media>| {
+            streams
+                .into_iter()
+                .map(|s| s.title)
+                .collect::<Vec<_>>()
+        };
+        let picked = StreamGroup::streams_for(&ctx.db, &groups[0].id, &movie.id, None)
+            .await
+            .unwrap();
+        assert_eq!(titles(picked), ["Film.2001.2160p.BluRay.x265-C.mkv"]);
+        let after = StreamGroup::streams_for_groups_after(
+            &ctx.db,
+            &groups[0].id,
+            &movie.id,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(titles(after), ["Film.2001.1080p.BluRay.x264-D.mkv"]);
+    }
+
+    /// A title released only as one other cut has its groups and their
+    /// fallback like any title.
+    #[test]
+    fn the_only_cut_there_is_is_laid_out_in_groups() {
+        let hd = resolution_group(StreamResolution::R1080p, false);
+        let uhd = resolution_group(StreamResolution::R2160p, false);
+        let only_uhd = release("Film.2001.UNRATED.2160p.BluRay.x265-A.mkv");
+        let only_hd = release("Film.2001.UNRATED.1080p.BluRay.x264-B.mkv");
+        let sources = vec![only_uhd.clone(), only_hd.clone()];
+        let groups = vec![uhd.clone(), hd.clone()];
+        let listed = StreamGroup::lay_out(&groups, sources.clone(), true, false);
+        assert_eq!(
+            listed
+                .iter()
+                .map(|s| (s.id, s.group_id))
+                .collect::<Vec<_>>(),
+            vec![(only_uhd.id, Some(uhd.id)), (only_hd.id, Some(hd.id))]
+        );
+        assert_eq!(
+            StreamGroup::fallback_pools(&groups, &sources)[&uhd.id]
+                .iter()
+                .map(|s| s.id)
+                .collect::<Vec<_>>(),
+            vec![only_uhd.id, only_hd.id]
+        );
+    }
+
+    #[test]
+    fn a_cut_is_read_from_the_name_but_not_from_the_title() {
+        assert_eq!(
+            cut_in_name(
+                "Film.1979.Final.Cut.UHD.BluRay.2160p.TrueHD.Atmos.7.1.DV.HEVC.HYBRID.REMUX-GROUP.mkv"
+            ),
+            Some("Final Cut")
+        );
+        assert_eq!(
+            cut_in_name("Long Film Redux 2001 1080p BluRay x264.mkv"),
+            Some("Redux")
+        );
+        assert_eq!(
+            cut_in_name("Film.1982.Directors.Cut.1080p.BluRay.x264.mkv"),
+            Some("Director's Cut")
+        );
+        assert_eq!(
+            cut_in_name("Movie.2026.UNRATED.1080p.WEB-DL.mkv"),
+            Some("Unrated")
+        );
+        assert_eq!(
+            cut_in_name("Uncut.Stones.2019.Extended.1080p.WEB-DL.x264.mkv"),
+            Some("Extended Edition")
+        );
+        assert_eq!(cut_in_name("Final.Cut.2022.1080p.BluRay.x264.mkv"), None);
+        assert_eq!(cut_in_name("The.Final.Cut.2004.1080p.WEB-DL.mkv"), None);
+        for standard in [
+            "Movie.2026.Theatrical.Cut.1080p.BluRay.mkv",
+            "Movie.2026.IMAX.2160p.WEB-DL.mkv",
+            "Movie.1999.REMASTERED.1080p.BluRay.mkv",
+            "Movie.2026.1080p.WEB-DL.mkv",
+            // An edition's word in the title.
+            "Uncut.Stones.2019.2160p.WEB-DL.x265.mkv",
+            "Ultimate.Heroes.2006.1080p.BluRay.x264.mkv",
+            "The.Ultimate.Contest.S30E01.1080p.WEB.h264.mkv",
+            "Small.Town.Bigger.Louder.and.Uncut.1999.1080p.BluRay.x264.mkv",
+            "Small Town Bigger, Louder & Uncut (1999) 2160p WEB-DL.mkv",
+            "Festival.2005.1080p.WEB-DL.x264.mkv",
+            "Unrated.2009.1080p.BluRay.x264.mkv",
+        ] {
+            assert_eq!(cut_in_name(standard), None, "{standard}");
+        }
     }
 
     fn group_with(rules: Vec<StreamRule>, match_mode: FilterMatchMode) -> StreamGroup {
