@@ -1073,10 +1073,10 @@ impl HttpSource {
             });
         // A player that seeks a remote file the origin won't range for (iOS
         // AVPlayer against a plain file server) needs the proxy to serve the
-        // range itself (#655). Skipping from the start only stays cheap for a
-        // small offset, so it is bounded: past the cap the origin's answer is
-        // mirrored instead, and the client is told ranges are unavailable
-        // rather than waiting on a multi-gigabyte pre-read.
+        // range itself (#655) by skipping into the upstream body. For a large
+        // file the origin's answer is mirrored instead, and the client is told
+        // ranges are unavailable rather than waiting on a multi-gigabyte
+        // pre-read.
         let client_range = headers
             .get(http::header::RANGE)
             .and_then(|value| {
@@ -1096,18 +1096,19 @@ impl HttpSource {
                     .parse::<u64>()
                     .ok()
             });
-        let self_served = (requested_range.is_none()
-            && upstream_status == http::StatusCode::OK)
-            .then(|| {
-                client_range
-                    .zip(upstream_length)
-                    .and_then(|(range, total)| self_served_range(range, total))
-            })
-            .flatten();
+        // The length of a whole body, which a range can be served from.
+        let whole_length = upstream_length.filter(|_| {
+            requested_range.is_none() && upstream_status == http::StatusCode::OK
+        });
+        let self_served = client_range
+            .zip(whole_length)
+            .and_then(|(range, total)| self_served_range(range, total));
         // Jellyfin's rule: advertise only the range support the origin really
-        // has, and none when it says nothing. The self-served response below
-        // sets `bytes` itself.
-        let accept_ranges = if upstream_status == http::StatusCode::PARTIAL_CONTENT
+        // has, and none when it says nothing. A file small enough to serve its
+        // ranges here has them, also in the answer to a request without one.
+        let accept_ranges = if whole_length
+            .is_some_and(|total| total <= SELF_SERVED_RANGE_MAX_SIZE)
+            || upstream_status == http::StatusCode::PARTIAL_CONTENT
             || upstream_status == http::StatusCode::RANGE_NOT_SATISFIABLE
             || upstream_headers
                 .get(http::header::ACCEPT_RANGES)
@@ -1410,13 +1411,10 @@ pub fn resolve_range(range: Option<&str>, total: u64) -> RangeRequest {
     RangeRequest::Partial(start, end.min(total - 1))
 }
 
-/// Largest offset the stream proxy skips over to serve a range the origin
-/// ignored. Covers a seek in the first 8 MiB (a faststart MP4's `moov`) and a
-/// tail seek into a small file; a deep seek - or the tail of a file larger
-/// than this - mirrors the origin instead (#655). It bounds bytes, not
-/// latency: the skip happens before the response headers, so a slow origin
-/// still delays the 206 by up to 8 MiB of download.
-const SELF_SERVED_RANGE_MAX_SKIP: u64 = 8 * 1024 * 1024;
+/// Largest file the stream proxy serves ranges of when the origin ignores them:
+/// music and short videos (#655). It goes by the file and not by the offset, so
+/// a player that got one range of a file gets the others too.
+const SELF_SERVED_RANGE_MAX_SIZE: u64 = 256 * 1024 * 1024;
 
 /// What the proxy does with a client range the origin ignored.
 #[derive(Debug, PartialEq, Eq)]
@@ -1429,11 +1427,11 @@ enum SelfServedRange {
 
 fn self_served_range(range: &str, total: u64) -> Option<SelfServedRange> {
     match resolve_range(Some(range), total) {
-        RangeRequest::Partial(start, end) if start <= SELF_SERVED_RANGE_MAX_SKIP => {
+        RangeRequest::Partial(start, end) if total <= SELF_SERVED_RANGE_MAX_SIZE => {
             Some(SelfServedRange::Serve { start, end, total })
         }
         RangeRequest::Unsatisfiable => Some(SelfServedRange::Unsatisfiable { total }),
-        // Malformed, multi-range or past the skip cap: mirror the origin.
+        // Malformed, multi-range or a large file: mirror the origin.
         _ => None,
     }
 }
@@ -1468,7 +1466,7 @@ pub fn mime_from_path(path: &std::path::Path) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::{
-        HttpSource, RangeRequest, SELF_SERVED_RANGE_MAX_SKIP, STREAM_PROXY_CLIENT,
+        HttpSource, RangeRequest, SELF_SERVED_RANGE_MAX_SIZE, STREAM_PROXY_CLIENT,
         SelfServedRange, StreamDescriptor, StreamInfo, TrackerUrl, is_tracker_url,
         mime_from_path, resolve_range, self_served_range,
     };
@@ -2063,9 +2061,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn http_source_serves_a_small_range_itself_when_upstream_ignores_them() {
+    async fn http_source_serves_ranges_itself_when_upstream_ignores_them() {
         // #655: iOS seeks a remote file whose origin ignores Range, so the
-        // proxy skips into the body for a small offset and answers a real 206.
+        // proxy skips into the body and answers a real 206.
         let response =
             serve_from_upstream_without_range_support(Some("bytes=100-199")).await;
         assert_eq!(response.status(), http::StatusCode::PARTIAL_CONTENT);
@@ -2083,7 +2081,7 @@ mod tests {
         assert_eq!(body[99], 199);
 
         // A suffix range on a small file is the tail iOS reads (moov, music
-        // tags), still within the skip cap.
+        // tags).
         let response =
             serve_from_upstream_without_range_support(Some("bytes=-10")).await;
         assert_eq!(response.status(), http::StatusCode::PARTIAL_CONTENT);
@@ -2101,7 +2099,7 @@ mod tests {
     }
 
     #[test]
-    fn self_served_ranges_stop_at_the_skip_cap() {
+    fn self_served_ranges_stop_at_the_file_size() {
         assert_eq!(
             self_served_range("bytes=0-99", 1000),
             Some(SelfServedRange::Serve {
@@ -2122,25 +2120,21 @@ mod tests {
             self_served_range("bytes=5000-", 1000),
             Some(SelfServedRange::Unsatisfiable { total: 1000 })
         );
-        // A deep seek is mirrored, not skipped into.
+        // The size decides, not the offset: the last byte of the largest file
+        // is served, the first of a larger one is not.
+        let max = SELF_SERVED_RANGE_MAX_SIZE;
         assert_eq!(
-            self_served_range(
-                &format!("bytes={}-", SELF_SERVED_RANGE_MAX_SKIP + 1),
-                200_000_000
-            ),
-            None
-        );
-        // Exactly at the cap is still served (the boundary is inclusive).
-        assert_eq!(
-            self_served_range(
-                &format!("bytes={SELF_SERVED_RANGE_MAX_SKIP}-"),
-                200_000_000
-            ),
+            self_served_range(&format!("bytes={}-", max - 1), max),
             Some(SelfServedRange::Serve {
-                start: SELF_SERVED_RANGE_MAX_SKIP,
-                end: 199_999_999,
-                total: 200_000_000
+                start: max - 1,
+                end: max - 1,
+                total: max
             })
+        );
+        assert_eq!(self_served_range("bytes=0-99", max + 1), None);
+        assert_eq!(
+            self_served_range(&format!("bytes={}-", max + 1), max + 1),
+            Some(SelfServedRange::Unsatisfiable { total: max + 1 })
         );
         assert_eq!(self_served_range("bytes=abc", 1000), None);
         assert_eq!(self_served_range("bytes=0-1,5-6", 1000), None);
@@ -2212,10 +2206,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn http_source_advertises_no_ranges_when_upstream_has_none() {
+    async fn http_source_advertises_the_ranges_it_can_serve_itself() {
         let response = serve_from_upstream_without_range_support(None).await;
         assert_eq!(response.status(), http::StatusCode::OK);
-        assert_eq!(response.headers()[http::header::ACCEPT_RANGES], "none");
+        assert_eq!(response.headers()[http::header::ACCEPT_RANGES], "bytes");
     }
 
     #[tokio::test]
@@ -2304,44 +2298,109 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn http_source_mirrors_a_range_past_the_skip_cap() {
-        // Past the cap the proxy stops skipping into the body: the origin's
-        // 200 is mirrored and ranges are advertised as unavailable.
+    async fn http_source_serves_a_deep_seek_into_a_small_file() {
+        // A seek halfway into a FLAC, from an origin that ignores Range.
+        const START: usize = 9 * 1024 * 1024;
+        let payload: Vec<u8> = (0..START + 1000)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let expected = payload[START..].to_vec();
         let server = httpmock::MockServer::start();
-        let payload = vec![3u8; 9 * 1024 * 1024];
         server.mock(|when, then| {
             when.method(httpmock::Method::GET)
-                .path("/big.mkv");
+                .path("/song.flac");
             then.status(200)
-                .header("Content-Type", "video/x-matroska")
+                .header("Content-Type", "audio/flac")
                 .body(payload);
         });
+
+        let response = serve_range(
+            format!("{}/song.flac", server.base_url()),
+            Some(&format!("bytes={START}-")),
+        )
+        .await;
+        assert_eq!(response.status(), http::StatusCode::PARTIAL_CONTENT);
+        assert_eq!(response.headers()[http::header::ACCEPT_RANGES], "bytes");
+        assert_eq!(
+            response.headers()[http::header::CONTENT_RANGE],
+            format!("bytes {START}-{}/{}", START + 999, START + 1000)
+        );
+        let body = axum::body::to_bytes(response.into_body(), 2048)
+            .await
+            .unwrap();
+        assert_eq!(body, expected);
+    }
+
+    #[tokio::test]
+    async fn http_source_mirrors_a_large_file_without_ranges() {
+        // An origin that announces a large file and ignores Range. Its body is
+        // never read, so none is sent.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let url = format!(
+            "http://{}/film.mkv",
+            listener
+                .local_addr()
+                .unwrap()
+        );
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut open = Vec::new();
+            while let Ok((mut socket, _)) = listener
+                .accept()
+                .await
+            {
+                let _ = socket
+                    .read(&mut [0u8; 4096])
+                    .await;
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: video/x-matroska\r\n\
+                     Content-Length: {}\r\n\r\n",
+                    SELF_SERVED_RANGE_MAX_SIZE + 1
+                );
+                let _ = socket
+                    .write_all(head.as_bytes())
+                    .await;
+                open.push(socket);
+            }
+        });
+
+        // The same answer for every request, also for the first bytes.
+        for range in [None, Some("bytes=0-1"), Some("bytes=20000000-")] {
+            let response = serve_range(url.clone(), range).await;
+            assert_eq!(response.status(), http::StatusCode::OK, "{range:?}");
+            assert_eq!(
+                response.headers()[http::header::ACCEPT_RANGES],
+                "none",
+                "{range:?}"
+            );
+            assert!(
+                !response
+                    .headers()
+                    .contains_key(http::header::CONTENT_RANGE),
+                "{range:?}"
+            );
+        }
+    }
+
+    async fn serve_range(url: String, range: Option<&str>) -> Response {
         let source = HttpSource {
-            url: format!("{}/big.mkv", server.base_url()),
+            url,
             request_headers: Default::default(),
             response_headers: Default::default(),
         };
         let mut headers = http::HeaderMap::new();
-        headers.insert(
-            http::header::RANGE,
-            http::HeaderValue::from_str(&format!(
-                "bytes={}-",
-                SELF_SERVED_RANGE_MAX_SKIP + 1
-            ))
-            .unwrap(),
-        );
-
-        let response = source
+        if let Some(range) = range {
+            headers.insert(
+                http::header::RANGE,
+                http::HeaderValue::from_str(range).unwrap(),
+            );
+        }
+        source
             .serve_inner(&headers, false)
             .await
-            .unwrap();
-        assert_eq!(response.status(), http::StatusCode::OK);
-        assert_eq!(response.headers()[http::header::ACCEPT_RANGES], "none");
-        assert!(
-            !response
-                .headers()
-                .contains_key(http::header::CONTENT_RANGE)
-        );
+            .unwrap()
     }
 
     #[test]
