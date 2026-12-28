@@ -4926,7 +4926,8 @@ impl Media {
                 .await
                 .unwrap_or_default();
         }
-        Ok(row)
+        // A film's cut is a stream group without a row of its own.
+        Ok(row.or_else(|| super::stream_group::cut_group(id)))
     }
 
     pub async fn get_ancestors(db: &SqlitePool, id: &Uuid) -> Result<Vec<Self>> {

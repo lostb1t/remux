@@ -7932,6 +7932,155 @@ mod tests {
         );
     }
 
+    /// A film's other cut is a version with an id of its own. A client that
+    /// kept the id gets that cut again when the release behind it is gone,
+    /// never the standard cut, and can open the item by it.
+    #[tokio::test]
+    async fn a_picked_cut_keeps_its_id_when_its_release_is_gone() {
+        use crate::{api, db};
+        use remux_sdks::remux::{
+            FilterMatchMode, SetOp, StreamFilter, StreamResolution, StreamRule,
+        };
+
+        let (server, guard, token) = authenticated_server().await;
+        let auth = auth_header_with_token(&token);
+        let ctx = &guard.0;
+        let now = chrono::Utc::now().naive_utc();
+        db::StreamGroup::create(
+            &ctx.db,
+            "4K",
+            StreamFilter {
+                match_mode: FilterMatchMode::All,
+                rules: vec![StreamRule::Resolution {
+                    op: SetOp::In,
+                    values: vec![StreamResolution::R2160p],
+                }],
+            },
+            0,
+        )
+        .await
+        .unwrap();
+        let movie = crate::integration_test::seed_movie(ctx).await;
+        sqlx::query("UPDATE media SET streams_refreshed_at = ? WHERE id = ?")
+            .bind(now)
+            .bind(movie.id)
+            .execute(&ctx.db)
+            .await
+            .unwrap();
+        let mut streams = vec![];
+        for (idx, name) in [
+            "Film.2001.Extended.2160p.BluRay.x265-A.mkv",
+            "Film.2001.2160p.BluRay.x265-B.mkv",
+            "Film.2001.Extended.1080p.BluRay.x264-C.mkv",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut stream = db::Media {
+                title: name.to_string(),
+                kind: db::MediaKind::Stream,
+                parent_id: Some(movie.id),
+                idx: Some(idx as i64),
+                stream_info: Some(crate::stream::StreamInfo {
+                    descriptor: crate::stream::StreamDescriptor::Local(name.into()),
+                    filename: Some(name.to_string()),
+                    ..Default::default()
+                }),
+                probe_data: Some(api::MediaSourceInfo {
+                    container: Some(VideoContainer::Mkv),
+                    bitrate: Some(8_000_000),
+                    media_streams: vec![api::MediaStream {
+                        codec: Some("h264".to_string()),
+                        type_: api::MediaStreamType::Video,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                created_at: now,
+                updated_at: now,
+                ..Default::default()
+            };
+            stream
+                .save(&ctx.db)
+                .await
+                .unwrap();
+            streams.push(stream.id);
+        }
+        let sources = async |requested: Option<&str>| -> Vec<serde_json::Value> {
+            let resp = server
+                .post(&format!("/items/{}/playbackinfo", movie.id))
+                .add_header(
+                    http::header::AUTHORIZATION,
+                    HeaderValue::from_str(&auth).unwrap(),
+                )
+                .json(&json!({ "MediaSourceId": requested }))
+                .await;
+            resp.assert_status_ok();
+            resp.json::<serde_json::Value>()["MediaSources"]
+                .as_array()
+                .unwrap()
+                .clone()
+        };
+        let plays = |source: &serde_json::Value, stream: uuid::Uuid| {
+            source["Path"]
+                .as_str()
+                .unwrap()
+                .contains(&stream.to_string())
+        };
+
+        let listed = sources(None).await;
+        assert_eq!(listed.len(), 2, "the 4K group, then the other cut");
+        assert!(plays(&listed[0], streams[1]), "Play is the standard cut");
+        assert_eq!(listed[1]["Name"], "Extended Edition");
+        let cut = listed[1]["Id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let picked = sources(Some(&cut)).await;
+        assert_eq!(picked.len(), 1);
+        assert_eq!(picked[0]["Id"], cut.as_str());
+        assert!(plays(&picked[0], streams[0]));
+
+        sqlx::query("DELETE FROM media WHERE id = ?")
+            .bind(streams[0])
+            .execute(&ctx.db)
+            .await
+            .unwrap();
+        let picked = sources(Some(&cut)).await;
+        assert_eq!(picked[0]["Id"], cut.as_str());
+        assert!(
+            plays(&picked[0], streams[2]),
+            "the cut's other release, not the standard cut's 4K"
+        );
+
+        // Android TV opens the picked version as an item, then plays the item
+        // by the id it got back.
+        let version = crate::services::VersionId::new(
+            movie.id,
+            uuid::Uuid::parse_str(&cut).unwrap(),
+        )
+        .id();
+        for id in [cut.clone(), version.to_string()] {
+            let resp = server
+                .get(&format!("/items/{id}"))
+                .add_header(
+                    http::header::AUTHORIZATION,
+                    HeaderValue::from_str(&auth).unwrap(),
+                )
+                .await;
+            resp.assert_status_ok();
+            let item: serde_json::Value = resp.json();
+            assert_eq!(
+                item["Id"],
+                version
+                    .simple()
+                    .to_string()
+            );
+            assert_eq!(item["MediaSources"][0]["Name"], "Extended Edition");
+        }
+    }
+
     /// When the client POSTs an explicit `AudioStreamIndex`, language preference
     /// must not override `DefaultAudioStreamIndex` in the response.
     #[tokio::test]

@@ -398,22 +398,9 @@ impl StreamService {
         // The group entries stay above the streams listed below them
         // (`stream_groups_list_grouped`), each part ranked on its own, so a
         // group entry never lands between the streams.
-        sources.sort_by_key(|source| {
-            source
-                .group_id
-                .is_none()
-        });
-        let split = sources
-            .iter()
-            .position(|source| {
-                source
-                    .group_id
-                    .is_none()
-            })
-            .unwrap_or(sources.len());
-        let (groups, streams) = sources.split_at_mut(split);
-        Self::rank_sources(groups, ranking, &same_release, &describe);
-        Self::rank_sources(streams, ranking, &same_release, &describe);
+        for part in db::stream_group::list_parts(sources) {
+            Self::rank_sources(part, ranking, &same_release, &describe);
+        }
         extraction
     }
 

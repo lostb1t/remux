@@ -12,7 +12,7 @@ use uuid::Uuid;
 use crate::{
     api::MediaStreamType,
     common,
-    db::{Media, Settings, StreamGroupData},
+    db::{Media, MediaKind, Settings, StreamGroupData},
     stream::StreamInfo,
 };
 
@@ -290,8 +290,7 @@ impl StreamGroup {
         let mut matched_ids: HashSet<Uuid> = HashSet::new();
         let mut hidden_ids: HashSet<Uuid> = HashSet::new();
         // Groups are formats of the standard cut; each other cut is a version
-        // of its own (`cut_versions`), so Play never starts an Extended
-        // Edition under "4K".
+        // of its own, so Play never starts an Extended Edition under "4K".
         let (standard, other_cuts) = split_cuts(&sources);
 
         for group in enabled {
@@ -319,12 +318,31 @@ impl StreamGroup {
             }
         }
 
-        // A cut's releases are stood in for by its version, as a group's are
-        // by its representative: listed one by one only with `list_grouped`.
-        for cut in cut_versions(enabled, other_cuts) {
-            matched_ids.extend(cut.members);
-            hidden_ids.extend(cut.hidden);
-            result.extend(cut.version);
+        // Each other cut is one version named by the cut ("Extended Edition"),
+        // which stands in for its releases as a group's representative does.
+        // Its id is the cut's (`cut_id`), whichever release is behind it.
+        for (cut, releases) in other_cuts {
+            let shown: Vec<Media> = cut_tiers(enabled, &releases)
+                .into_iter()
+                .flatten()
+                .collect();
+            for s in &releases {
+                matched_ids.insert(s.id);
+                if !shown
+                    .iter()
+                    .any(|v| v.id == s.id)
+                {
+                    hidden_ids.insert(s.id);
+                }
+            }
+            if let Some(mut version) = shown
+                .into_iter()
+                .next()
+            {
+                version.title = cut.to_string();
+                version.group_id = Some(cut_id(cut));
+                result.push(version);
+            }
         }
 
         if show_ungrouped || list_grouped {
@@ -340,6 +358,7 @@ impl StreamGroup {
             }
         }
 
+        list_parts(&mut result);
         result
     }
 
@@ -368,12 +387,13 @@ impl StreamGroup {
     /// those of each later enabled group, in `sources` order (best first when
     /// `sources` is ranked), each stream once. Auto-play plays the first
     /// listed representative, so without this a dead one has nothing to fall
-    /// back to: the list holds one stream per group.
+    /// back to: the list holds one stream per group. Another cut's version
+    /// falls back within its cut.
     pub fn fallback_pools(
         enabled: &[StreamGroup],
         sources: &[Media],
     ) -> HashMap<Uuid, Vec<Media>> {
-        let (standard, _) = split_cuts(sources);
+        let (standard, other_cuts) = split_cuts(sources);
         let per_group: Vec<(&StreamGroup, Vec<&Media>)> = enabled
             .iter()
             .map(|group| (group, group.matching(&standard)))
@@ -394,6 +414,15 @@ impl StreamGroup {
                 .map(|s| (*s).clone())
                 .collect();
             pools.insert(group.id, pool);
+        }
+        for (cut, releases) in other_cuts {
+            let pool: Vec<Media> = cut_tiers(enabled, &releases)
+                .into_iter()
+                .flatten()
+                .collect();
+            if !pool.is_empty() {
+                pools.insert(cut_id(cut), pool);
+            }
         }
         pools
     }
@@ -729,17 +758,12 @@ impl StreamGroup {
         v
     }
 
-    /// Returns all raw sources matching this group for the given parent item,
-    /// sorted by idx. Used by PlaybackInfo for group-scoped probe fallback.
-    pub async fn streams_for(
+    /// A title's own streams, or the title itself when it is the stream.
+    async fn sources_of(
         db: &SqlitePool,
-        group_id: &Uuid,
         parent_id: &Uuid,
         scope: Option<std::sync::Arc<[Uuid]>>,
     ) -> Result<Vec<Media>> {
-        let group = Self::get_by_id(db, group_id)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("stream group not found"))?;
         let mut parent = Media::get_by_id(db, parent_id)
             .await?
             .ok_or_else(|| anyhow::anyhow!("parent item not found"))?;
@@ -747,9 +771,44 @@ impl StreamGroup {
         let raw = parent
             .streams(db)
             .await?;
-        let raw = if raw.is_empty() { vec![parent] } else { raw };
+        Ok(if raw.is_empty() { vec![parent] } else { raw })
+    }
+
+    /// Returns all raw sources matching this group for the given parent item,
+    /// sorted by idx. Used by PlaybackInfo for group-scoped probe fallback.
+    /// For a cut's id (`cut_id`): its releases in the first group that matches
+    /// any of them.
+    pub async fn streams_for(
+        db: &SqlitePool,
+        group_id: &Uuid,
+        parent_id: &Uuid,
+        scope: Option<std::sync::Arc<[Uuid]>>,
+    ) -> Result<Vec<Media>> {
+        if let Some(cut) = cut_by_id(group_id) {
+            return Ok(Self::cut_streams(db, cut, parent_id, scope)
+                .await?
+                .into_iter()
+                .next()
+                .unwrap_or_default());
+        }
+        let group = Self::get_by_id(db, group_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("stream group not found"))?;
+        let raw = Self::sources_of(db, parent_id, scope).await?;
         let (standard, _) = split_cuts(&raw);
         Ok(Self::candidates_for_group(&group, &standard))
+    }
+
+    /// The title's releases of `cut`, in the order its version tries them.
+    async fn cut_streams(
+        db: &SqlitePool,
+        cut: &str,
+        parent_id: &Uuid,
+        scope: Option<std::sync::Arc<[Uuid]>>,
+    ) -> Result<Vec<Vec<Media>>> {
+        let mut releases = Self::sources_of(db, parent_id, scope).await?;
+        releases.retain(|s| release_cut(s) == Some(cut));
+        Ok(cut_tiers(&Self::list_enabled(db).await?, &releases))
     }
 
     /// Returns streams from all enabled groups that come after `current_group_id`
@@ -772,22 +831,23 @@ impl StreamGroup {
 
     /// [`Self::streams_for_groups_after`] kept per group, in priority order,
     /// so a caller can order the streams within each group without mixing
-    /// the groups.
+    /// the groups. For a cut's id: the rest of its own releases, never another
+    /// cut's.
     pub async fn streams_per_group_after(
         db: &SqlitePool,
         current_group_id: &Uuid,
         parent_id: &Uuid,
         scope: Option<std::sync::Arc<[Uuid]>>,
     ) -> Result<Vec<Vec<Media>>> {
+        if let Some(cut) = cut_by_id(current_group_id) {
+            return Ok(Self::cut_streams(db, cut, parent_id, scope)
+                .await?
+                .into_iter()
+                .skip(1)
+                .collect());
+        }
         let groups = Self::list_enabled(db).await?;
-        let mut parent = Media::get_by_id(db, parent_id)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("parent item not found"))?;
-        parent.stream_scope = scope;
-        let raw = parent
-            .streams(db)
-            .await?;
-        let raw = if raw.is_empty() { vec![parent] } else { raw };
+        let raw = Self::sources_of(db, parent_id, scope).await?;
         let (standard, _) = split_cuts(&raw);
 
         let mut result = vec![];
@@ -835,77 +895,143 @@ fn split_cuts(sources: &[Media]) -> (Vec<Media>, Vec<(&'static str, Vec<Media>)>
     (standard, others)
 }
 
-/// One other cut of the film among a title's releases: its version, named by
-/// the cut, and the releases it stands in for.
-struct CutVersion {
-    /// `None` when a hidden group matches every release of the cut.
-    version: Option<Media>,
-    members: Vec<Uuid>,
-    hidden: Vec<Uuid>,
+/// One cut's releases as the groups would pick among them: the first enabled
+/// shown group's matches, then each later one's, then the releases no group
+/// matches, so the admin's order of formats holds within a cut too. A release
+/// a hidden group matches is left out.
+fn cut_tiers(enabled: &[StreamGroup], releases: &[Media]) -> Vec<Vec<Media>> {
+    let mut seen: HashSet<Uuid> = enabled
+        .iter()
+        .filter(|g| g.hidden)
+        .flat_map(|g| g.matching(releases))
+        .map(|s| s.id)
+        .collect();
+    let mut tiers: Vec<Vec<Media>> = enabled
+        .iter()
+        .filter(|g| !g.hidden)
+        .map(|g| {
+            g.matching(releases)
+                .into_iter()
+                .filter(|s| seen.insert(s.id))
+                .cloned()
+                .collect()
+        })
+        .collect();
+    tiers.push(
+        releases
+            .iter()
+            .filter(|s| !seen.contains(&s.id))
+            .cloned()
+            .collect(),
+    );
+    tiers.retain(|tier| !tier.is_empty());
+    tiers
 }
 
-/// One version per other cut (`split_cuts`): the release the groups would
-/// pick for it (the first enabled shown group that matches one of the cut's
-/// releases, its first match, so the admin's order of formats holds within a
-/// cut too), else the cut's first release; named by the cut ("Extended
-/// Edition"), so a client shows it apart from the standard cut's formats. A
-/// release a hidden group matches stays out.
-fn cut_versions(
-    enabled: &[StreamGroup],
-    cuts: Vec<(&'static str, Vec<Media>)>,
-) -> Vec<CutVersion> {
-    cuts.into_iter()
-        .map(|(cut, releases)| {
-            let hidden: HashSet<Uuid> = enabled
-                .iter()
-                .filter(|g| g.hidden)
-                .flat_map(|g| g.matching(&releases))
-                .map(|s| s.id)
-                .collect();
-            let shown: Vec<Media> = releases
-                .iter()
-                .filter(|s| !hidden.contains(&s.id))
-                .cloned()
-                .collect();
-            let pick = enabled
-                .iter()
-                .filter(|g| !g.hidden)
-                .find_map(|g| {
-                    g.matching(&shown)
-                        .first()
-                        .map(|s| (*s).clone())
-                })
-                .or_else(|| {
-                    shown
-                        .first()
-                        .cloned()
-                });
-            let version = pick.map(|mut version| {
-                version.title = cut.to_string();
-                version.group_id = None;
-                version
+/// Puts a title's listed sources in order and returns the parts, each of which
+/// may be ranked on its own: the groups, then one version per other cut, then
+/// the streams listed below them. When cuts are listed but no group is, the
+/// standard cut's streams lead: Play takes the first source, so another cut
+/// never comes before a standard one.
+pub(crate) fn list_parts(sources: &mut [Media]) -> Vec<&mut [Media]> {
+    let is_cut = |s: &Media| {
+        s.group_id
+            .is_some_and(|id| cut_by_id(&id).is_some())
+    };
+    let standard_leads = sources
+        .iter()
+        .any(is_cut)
+        && !sources
+            .iter()
+            .any(|s| {
+                s.group_id
+                    .is_some()
+                    && !is_cut(s)
             });
-            CutVersion {
-                version,
-                members: releases
-                    .iter()
-                    .map(|s| s.id)
-                    .collect(),
-                hidden: hidden
-                    .into_iter()
-                    .collect(),
-            }
-        })
+    let part = |s: &Media| {
+        if is_cut(s) {
+            1
+        } else if s
+            .group_id
+            .is_some()
+            || (standard_leads && release_cut(s).is_none())
+        {
+            0
+        } else {
+            2
+        }
+    };
+    sources.sort_by_cached_key(part);
+    sources
+        .chunk_by_mut(|a, b| part(a) == part(b))
         .collect()
 }
 
-/// The cut a release is, by its file name (else its name), when it isn't
-/// the standard one: any edition hunch reads in it that changes the film.
-/// Editions that change the picture or the disc but not the film
-/// (Theatrical, IMAX, Remastered, Restored, Criterion, Collector's, Deluxe,
-/// Limited, Anniversary) are the standard cut, so "IMAX Extended" is the
-/// Extended Edition.
-pub(crate) fn release_cut(media: &Media) -> Option<&'static str> {
+/// The cuts that get a version of their own: what hunch calls each, and the
+/// name its version gets. Editions that change the picture or the disc but not
+/// the film (Theatrical, IMAX, Remastered, Restored, Criterion, Collector's,
+/// Deluxe, Limited, Anniversary) are the standard cut and aren't listed.
+const CUTS: [(&str, &str); 15] = [
+    ("Director's Cut", "Director's Cut"),
+    ("Director's Definitive Cut", "Director's Definitive Cut"),
+    ("Extended", "Extended Edition"),
+    ("Final Cut", "Final Cut"),
+    ("Redux", "Redux"),
+    ("Rogue Cut", "Rogue Cut"),
+    ("Assembly Cut", "Assembly Cut"),
+    ("Alternative Cut", "Alternative Cut"),
+    ("Uncut", "Uncut"),
+    ("Unrated", "Unrated"),
+    ("Uncensored", "Uncensored"),
+    ("Ultimate", "Ultimate Edition"),
+    ("Special", "Special Edition"),
+    ("Festival", "Festival Cut"),
+    ("Fan", "Fan Edit"),
+];
+
+const CUT_NAMESPACE: Uuid = Uuid::from_u128(0x2b7d_91c4_0e5a_4f36_a8d2_74c1_5be9_03f6);
+
+/// A cut's id, used wherever a stream group's is: the same for every title and
+/// after every refresh, so a client that picked the Extended Edition gets it
+/// again though another release is behind it by then. Don't rename a cut: its
+/// id is made from the name.
+fn cut_id(cut: &str) -> Uuid {
+    Uuid::new_v5(&CUT_NAMESPACE, cut.as_bytes())
+}
+
+/// Every cut's id.
+pub(crate) fn cut_ids() -> &'static [Uuid] {
+    static IDS: std::sync::LazyLock<Vec<Uuid>> = std::sync::LazyLock::new(|| {
+        CUTS.iter()
+            .map(|(_, cut)| cut_id(cut))
+            .collect()
+    });
+    &IDS
+}
+
+fn cut_by_id(id: &Uuid) -> Option<&'static str> {
+    cut_ids()
+        .iter()
+        .position(|cut| cut == id)
+        .map(|i| CUTS[i].1)
+}
+
+/// The stream group a cut's id stands for. Cuts have no row in the database:
+/// there is nothing to configure, and a stored one would turn up in searches.
+pub(crate) fn cut_group(id: &Uuid) -> Option<Media> {
+    cut_by_id(id).map(|cut| Media {
+        id: *id,
+        kind: MediaKind::StreamGroup,
+        title: cut.to_string(),
+        enabled: true,
+        ..Default::default()
+    })
+}
+
+/// The cut a release is, by its file name (else its name), when it isn't the
+/// standard one. Every edition hunch reads in the name counts, so "IMAX
+/// Extended" is the Extended Edition.
+fn release_cut(media: &Media) -> Option<&'static str> {
     let info = media
         .stream_info
         .as_ref()?;
@@ -928,24 +1054,9 @@ fn cut_in_name(name: &str) -> Option<&'static str> {
         .all(hunch::Property::Edition)
         .into_iter()
         .find_map(|edition| {
-            Some(match edition {
-                "Director's Cut" => "Director's Cut",
-                "Director's Definitive Cut" => "Director's Definitive Cut",
-                "Extended" => "Extended Edition",
-                "Final Cut" => "Final Cut",
-                "Redux" => "Redux",
-                "Rogue Cut" => "Rogue Cut",
-                "Assembly Cut" => "Assembly Cut",
-                "Alternative Cut" => "Alternative Cut",
-                "Uncut" => "Uncut",
-                "Unrated" => "Unrated",
-                "Uncensored" => "Uncensored",
-                "Ultimate" => "Ultimate Edition",
-                "Special" => "Special Edition",
-                "Festival" => "Festival Cut",
-                "Fan" => "Fan Edit",
-                _ => return None,
-            })
+            CUTS.iter()
+                .find(|(read, _)| *read == edition)
+                .map(|(_, cut)| *cut)
         })
 }
 
@@ -2125,12 +2236,6 @@ mod tests {
             "the standard cut's formats, then one version per other cut, which \
              stands in for its releases as a group does"
         );
-        assert!(
-            listed[2]
-                .group_id
-                .is_none()
-        );
-
         let pools = StreamGroup::fallback_pools(&groups, &sources);
         assert_eq!(
             pools[&uhd.id]
@@ -2139,6 +2244,86 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![theatrical_uhd.id, plain_hd.id],
             "a group falls back within the standard cut"
+        );
+        let extended = listed[2]
+            .group_id
+            .expect("a cut's version has the cut's id");
+        assert_eq!(
+            pools[&extended]
+                .iter()
+                .map(|s| s.id)
+                .collect::<Vec<_>>(),
+            vec![extended_uhd.id, extended_hd.id],
+            "and a cut within itself"
+        );
+    }
+
+    /// Clients keep a version's id, so a cut's never changes: not with the
+    /// release behind it, and not with a new version of the server.
+    #[test]
+    fn a_cut_keeps_its_id() {
+        let uhd = resolution_group(StreamResolution::R2160p, false);
+        let standard = release("Film.2001.2160p.BluRay.x265-A.mkv");
+        let extended_id = |releases: &[&str]| {
+            let mut sources = vec![standard.clone()];
+            sources.extend(
+                releases
+                    .iter()
+                    .map(|name| release(name)),
+            );
+            StreamGroup::lay_out(std::slice::from_ref(&uhd), sources, true, false)[1]
+                .group_id
+        };
+        let id = uuid::uuid!("92e633e8-0d1b-563f-bdd1-d4ab03543fe3");
+        assert_eq!(
+            extended_id(&[
+                "Film.2001.Extended.2160p.BluRay.x265-B.mkv",
+                "Film.2001.Extended.1080p.BluRay.x264-C.mkv",
+            ]),
+            Some(id)
+        );
+        assert_eq!(
+            extended_id(&["Film.2001.Extended.720p.WEB-DL.x264-D.mkv"]),
+            Some(id)
+        );
+        let group = cut_group(&id).unwrap();
+        assert_eq!(group.title, "Extended Edition");
+        assert!(cut_group(&uhd.id).is_none());
+        let ids: HashSet<&Uuid> = cut_ids()
+            .iter()
+            .collect();
+        assert_eq!(ids.len(), CUTS.len(), "each cut has its own");
+    }
+
+    /// Play takes the first source: with no group for the standard cut, its
+    /// own streams come before another cut's version.
+    #[test]
+    fn another_cut_never_leads_a_standard_release() {
+        let uhd = resolution_group(StreamResolution::R2160p, false);
+        let extended_uhd = release("Film.2001.Extended.2160p.BluRay.x265-A.mkv");
+        let extended_hd = release("Film.2001.Extended.1080p.BluRay.x264-B.mkv");
+        let standard = release("Film.2001.720p.WEB-DL.x264-C.mkv");
+        let sources = vec![extended_uhd.clone(), extended_hd.clone(), standard.clone()];
+        let layout = |list_grouped| {
+            StreamGroup::lay_out(
+                std::slice::from_ref(&uhd),
+                sources.clone(),
+                true,
+                list_grouped,
+            )
+            .iter()
+            .map(|s| s.id)
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(layout(false), vec![standard.id, extended_uhd.id]);
+        assert_eq!(
+            layout(true),
+            vec![
+                standard.id,
+                extended_uhd.id,
+                extended_uhd.id,
+                extended_hd.id
+            ]
         );
     }
 
