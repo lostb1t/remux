@@ -1393,6 +1393,98 @@ fn music_album_key(addon_id: Uuid, artist: Option<&str>, album: &str) -> String 
     format!("{addon_id}:album:{}:{artist}:{album}", artist.len())
 }
 
+/// `rel_path` without the configured directory it was listed from. A path that is itself
+/// configured keeps its file name.
+fn path_in_scan_dir<'a>(rel_path: &'a str, scan_dir: &str) -> &'a str {
+    let rel = rel_path.trim_matches('/');
+    let base = scan_dir.trim_matches('/');
+    if rel == base {
+        return rel
+            .rsplit('/')
+            .next()
+            .unwrap_or(rel);
+    }
+    rel.strip_prefix(base)
+        .map(|r| r.trim_start_matches('/'))
+        .unwrap_or(rel)
+}
+
+/// What the path of a music file says about the song.
+#[derive(Debug, PartialEq)]
+struct Song {
+    title: String,
+    track: Option<i64>,
+    disc: Option<i64>,
+    artist: Option<String>,
+    album: Option<String>,
+}
+
+/// Read a song's name with its folders, like `Artist/Album/1-04 Song (Live).flac`. Without
+/// embedded tags the folder names are the source of truth for artist and album, see
+/// [`music_layout`]. hunch reads the rest, and needs the folders to know that it is a song.
+fn parse_song(rel_path: &str, scan_dir: &str) -> Song {
+    static LEADING_NUMBER: std::sync::LazyLock<Regex> =
+        std::sync::LazyLock::new(|| {
+            Regex::new(r"^(\d{1,3})[.\s\-_\[\]]+(.+)$").expect("valid regex")
+        });
+    let (artist, album, folder_disc) = music_layout(rel_path, scan_dir);
+    let path = path_in_scan_dir(rel_path, scan_dir);
+    let stem = std::path::Path::new(path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(path);
+    let parsed = common::hunch().run_as(path, hunch::MediaType::Music);
+
+    let shown = artist
+        .as_deref()
+        .or(album.as_deref())
+        .unwrap_or_default();
+    let mut title = match (parsed.artist(), parsed.title()) {
+        // An artist that only the file names, as on a compilation, would be lost.
+        (Some(by), Some(title)) if has_words(stem, by) && !has_words(shown, by) => {
+            format!("{by} - {title}")
+        }
+        (_, title) => title
+            .unwrap_or(stem)
+            .to_string(),
+    };
+    let mut track = parsed
+        .track()
+        .map(i64::from);
+    // hunch leaves the 7 in `7 Night Ferry`, because a title can start with a number, too.
+    // Mostly it is the track.
+    if track.is_none()
+        && let Some(c) = LEADING_NUMBER.captures(&title)
+    {
+        track = c[1]
+            .parse()
+            .ok();
+        title = c[2].to_string();
+    }
+    Song {
+        title,
+        track,
+        disc: folder_disc.or(parsed
+            .disc()
+            .map(i64::from)),
+        artist,
+        album,
+    }
+}
+
+/// Whether `text` has all of `words` in a row, whatever stands between them.
+fn has_words(text: &str, words: &str) -> bool {
+    let plain = |s: &str| {
+        let words: Vec<String> = s
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(str::to_lowercase)
+            .collect();
+        format!(" {} ", words.join(" "))
+    };
+    plain(text).contains(&plain(words))
+}
+
 /// Artist, album and disc number of a music file from the Jellyfin folder
 /// layout: `{Artist}/{Album}/{NN - Title}`, album-only folders (`{Album}/{Track}`)
 /// and loose tracks. A `Disc N` / `CD N` folder inside the album carries the
@@ -1403,16 +1495,7 @@ fn music_layout(
     rel_path: &str,
     scan_dir: &str,
 ) -> (Option<String>, Option<String>, Option<i64>) {
-    let rel = rel_path.trim_matches('/');
-    let base = scan_dir.trim_matches('/');
-    let rel = if base.is_empty() {
-        rel
-    } else {
-        rel.strip_prefix(base)
-            .map(|r| r.trim_start_matches('/'))
-            .unwrap_or(rel)
-    };
-    let mut dirs: Vec<&str> = rel
+    let mut dirs: Vec<&str> = path_in_scan_dir(rel_path, scan_dir)
         .split('/')
         .filter(|c| !c.is_empty())
         .collect();
@@ -1500,8 +1583,6 @@ async fn scan_addon(
                 || remux_sdks::remux::VideoContainer::parse_known(ext).is_some()
         }
     };
-
-    let track_num_re = Regex::new(r"^(\d{1,3})[.\s\-_\[\]]+").unwrap();
 
     // Build (operator, list_from, path_prefix) for each configured path.
     // Local: one Fs operator per root, list from "/", prefix gives absolute stored path.
@@ -1787,34 +1868,13 @@ async fn scan_addon(
             let no_tmdb = None;
             let tmdb = if off_provider { &no_tmdb } else { tmdb };
 
+            let (mut artist, mut album, mut disc_number) = (None, None, None);
             let (title, season, episode, track_number, year, imdb_id) = match media_kind
             {
                 OpendalKind::Track => {
-                    let track_number = track_num_re
-                        .captures(&stem)
-                        .and_then(|c| c.get(1))
-                        .and_then(|m| {
-                            m.as_str()
-                                .parse::<i64>()
-                                .ok()
-                        });
-                    let clean_stem = if track_number.is_some() {
-                        track_num_re
-                            .replace(&stem, "")
-                            .into_owned()
-                    } else {
-                        stem.clone()
-                    };
-                    // Without its ending, hunch reads the name like a movie's. It has to be
-                    // told so: the 66 in `Route 66` would be an episode, and a name with
-                    // `(MP3_160K)` an album, which has no title.
-                    let parsed =
-                        common::hunch().run_as(&clean_stem, hunch::MediaType::Movie);
-                    let title = parsed
-                        .title()
-                        .unwrap_or(clean_stem.as_str())
-                        .to_string();
-                    (Some(title), None, None, track_number, None, None)
+                    let song = parse_song(entry_rel, &list_from);
+                    (artist, album, disc_number) = (song.artist, song.album, song.disc);
+                    (Some(song.title), None, None, song.track, None, None)
                 }
                 OpendalKind::Episode => {
                     let parsed = parse_as_kind(media_kind, dir_part, &stem);
@@ -2010,14 +2070,6 @@ async fn scan_addon(
                     },
                 );
             }
-
-            // Jellyfin music layout, see `music_layout`. Without embedded tags the
-            // folder names are the source of truth for artist/album.
-            let (artist, album, disc_number) = if media_kind == OpendalKind::Track {
-                music_layout(&entry_rel, &list_from)
-            } else {
-                (None, None, None)
-            };
 
             // The local lister reports neither length nor mtime, so probing falls
             // back to a stat to detect changed files.
@@ -3098,7 +3150,6 @@ mod tests {
 
     use chrono::Utc;
     use futures::StreamExt;
-    use regex::Regex;
     use remux_sdks::stremio::ResourceType;
     use uuid::Uuid;
 
@@ -4857,71 +4908,142 @@ mod tests {
     }
 
     // ---------------------------------------------------------------------------
-    // Track leading-number stripping (track_num_re)
+    // Song names (title, track and disc number)
     // ---------------------------------------------------------------------------
 
-    struct TrackCase {
-        stem: &'static str,
-        track_number: Option<i64>,
-        remainder: &'static str,
+    #[test]
+    fn song_names_are_read_with_their_folders() {
+        for (path, title, track, disc) in [
+            // The whole title, not only what stands before a bracket or comma
+            (
+                "Paper Lanterns/Harbor Lights/04 - Night Ferry (Live).flac",
+                "Night Ferry (Live)",
+                Some(4),
+                None,
+            ),
+            (
+                "Paper Lanterns/Harbor Lights/05 - Night Ferry, Pt. 2.flac",
+                "Night Ferry, Pt. 2",
+                Some(5),
+                None,
+            ),
+            (
+                "Paper Lanterns/Harbor Lights/10 - Summer 2016.flac",
+                "Summer 2016",
+                Some(10),
+                None,
+            ),
+            // The disc in the name or in a folder
+            (
+                "Paper Lanterns/Harbor Lights/1-04 Night Ferry.flac",
+                "Night Ferry",
+                Some(4),
+                Some(1),
+            ),
+            (
+                "Paper Lanterns/Harbor Lights/203 - Night Ferry.flac",
+                "Night Ferry",
+                Some(3),
+                Some(2),
+            ),
+            (
+                "Paper Lanterns/Harbor Lights/CD 2/04 Night Ferry.flac",
+                "Night Ferry",
+                Some(4),
+                Some(2),
+            ),
+            // The folder's artist is shown already, any other stays in the title
+            (
+                "Paper Lanterns/Harbor Lights/03 - Paper Lanterns - Night Ferry.flac",
+                "Night Ferry",
+                Some(3),
+                None,
+            ),
+            (
+                "Paper Lanterns - Harbor Lights (2017) [FLAC]/03. Paper Lanterns - Night Ferry.flac",
+                "Night Ferry",
+                Some(3),
+                None,
+            ),
+            (
+                "Various Artists/Harbor Hits/07 - Paper Lanterns - Night Ferry.mp3",
+                "Paper Lanterns - Night Ferry",
+                Some(7),
+                None,
+            ),
+            (
+                "Various Artists/Quill Songs/08 - Quill - Night Ferry.mp3",
+                "Quill - Night Ferry",
+                Some(8),
+                None,
+            ),
+            (
+                "VA - Harbor Hits (2017)/1-19 Night Ferry.mp3",
+                "Night Ferry",
+                Some(19),
+                Some(1),
+            ),
+            (
+                "Paper Lanterns - Night Ferry.mp3",
+                "Paper Lanterns - Night Ferry",
+                None,
+                None,
+            ),
+            // A number in front is the track, also where hunch isn't sure
+            (
+                "Paper Lanterns/Harbor Lights/7 Night Ferry.mp3",
+                "Night Ferry",
+                Some(7),
+                None,
+            ),
+            (
+                "Harbor Hits/16 Paper Lanterns - Night Ferry.mp3",
+                "Paper Lanterns - Night Ferry",
+                Some(16),
+                None,
+            ),
+            // No title, or nothing else
+            ("Paper Lanterns/Harbor Lights/01.flac", "01", Some(1), None),
+            ("Night Ferry.mp3", "Night Ferry", None, None),
+            // The ending doesn't say that it is a song
+            (
+                "Paper Lanterns/Harbor Lights/01 - Night Ferry.strm",
+                "Night Ferry",
+                Some(1),
+                None,
+            ),
+        ] {
+            let song = parse_song(path, "/");
+            assert_eq!(
+                (
+                    song.title
+                        .as_str(),
+                    song.track,
+                    song.disc
+                ),
+                (title, track, disc),
+                "{path}"
+            );
+        }
     }
 
     #[test]
-    fn track_number_stripping() {
-        let re = Regex::new(r"^(\d{1,3})[.\s\-_\[\]]+").unwrap();
-
-        let cases = [
-            TrackCase {
-                stem: "01. Artist - Song",
-                track_number: Some(1),
-                remainder: "Artist - Song",
-            },
-            TrackCase {
-                stem: "03 - Another Song",
-                track_number: Some(3),
-                remainder: "Another Song",
-            },
-            TrackCase {
-                stem: "123_Track Name",
-                track_number: Some(123),
-                remainder: "Track Name",
-            },
-            TrackCase {
-                stem: "Song Without Number",
-                track_number: None,
-                remainder: "Song Without Number",
-            },
-        ];
-
-        for c in &cases {
-            let track_number = re
-                .captures(c.stem)
-                .and_then(|cap| cap.get(1))
-                .and_then(|m| {
-                    m.as_str()
-                        .parse::<i64>()
-                        .ok()
-                });
-
-            let remainder = if track_number.is_some() {
-                re.replace(c.stem, "")
-                    .into_owned()
-            } else {
-                c.stem
-                    .to_string()
-            };
-
-            assert_eq!(
-                track_number, c.track_number,
-                "track_number mismatch for {:?}",
-                c.stem
-            );
-            assert_eq!(
-                remainder.trim(),
-                c.remainder,
-                "remainder mismatch for {:?}",
-                c.stem
-            );
+    fn scan_dir_is_no_part_of_a_songs_path() {
+        for (path, scan_dir, expected) in [
+            ("Artist/Album/01.flac", "/", "Artist/Album/01.flac"),
+            (
+                "Music/Artist/Album/01.flac",
+                "/Music/",
+                "Artist/Album/01.flac",
+            ),
+            // One file can be configured, too
+            (
+                "Music/Artist/01 Song.flac",
+                "/Music/Artist/01 Song.flac",
+                "01 Song.flac",
+            ),
+        ] {
+            assert_eq!(path_in_scan_dir(path, scan_dir), expected);
         }
     }
 
@@ -6751,7 +6873,7 @@ mod tests {
         );
     }
 
-    /// A `Disc N` folder is not an album: both discs share the album, and each
+    /// A `Disc N` folder is not an album: all discs share the album, and each
     /// track carries its disc number so clients can tell `01` on disc 1 from
     /// `01` on disc 2.
     #[tokio::test]
@@ -6760,6 +6882,7 @@ mod tests {
         let fixtures = [
             "Artist/Album/Disc 1/01 Song.flac",
             "Artist/Album/Disc 2/01 Song.flac",
+            "Artist/Album/3-01 Song.flac",
         ];
         let (_, guard) = new_test_server()
             .await
@@ -6778,14 +6901,17 @@ mod tests {
             .iter()
             .filter(|m| m.kind == db::MediaKind::Album)
             .count();
-        assert_eq!(albums, 1, "both discs belong to one album");
+        assert_eq!(albums, 1, "all discs belong to one album");
         let mut discs: Vec<(Option<i64>, Option<i64>)> = catalog
             .iter()
             .filter(|m| m.kind == db::MediaKind::Track)
             .map(|m| (m.parent_idx, m.idx))
             .collect();
         discs.sort();
-        assert_eq!(discs, vec![(Some(1), Some(1)), (Some(2), Some(1))]);
+        assert_eq!(
+            discs,
+            vec![(Some(1), Some(1)), (Some(2), Some(1)), (Some(3), Some(1)),]
+        );
     }
 
     /// Every music addon supports every track, so a track's stored stream must
