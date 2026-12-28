@@ -5724,10 +5724,10 @@ mod tests {
     /// PlaybackInfo picked has to be enough, also when it picked by itself.
     #[tokio::test]
     async fn segments_know_the_release_before_the_play_is_reported() {
-        use crate::integration_test::{
-            authenticated_server, insert_test_source, seed_movie,
+        use crate::{
+            integration_test::{authenticated_server, insert_test_source, seed_movie},
+            services::{StreamService, StreamServiceConfig},
         };
-        use crate::services::{StreamService, StreamServiceConfig};
         use uuid::Uuid;
         let (_server, guard, _token) = authenticated_server().await;
         let ctx = &guard.0;
