@@ -900,11 +900,11 @@ fn cut_versions(
 }
 
 /// The cut a release is, by its file name (else its name), when it isn't
-/// the standard one: what hunch reads as an edition, plus the two names it
-/// doesn't know (Final Cut, Redux) where they aren't part of the title.
+/// the standard one: any edition hunch reads in it that changes the film.
 /// Editions that change the picture or the disc but not the film
 /// (Theatrical, IMAX, Remastered, Restored, Criterion, Collector's, Deluxe,
-/// Limited, Anniversary) are the standard cut.
+/// Limited, Anniversary) are the standard cut, so "IMAX Extended" is the
+/// Extended Edition.
 pub(crate) fn release_cut(media: &Media) -> Option<&'static str> {
     let info = media
         .stream_info
@@ -924,72 +924,29 @@ pub(crate) fn release_cut(media: &Media) -> Option<&'static str> {
 }
 
 fn cut_in_name(name: &str) -> Option<&'static str> {
-    let parsed = hunch::hunch(name);
-    for edition in parsed.all(hunch::Property::Edition) {
-        let cut = match edition {
-            "Director's Cut" => "Director's Cut",
-            "Director's Definitive Cut" => "Director's Definitive Cut",
-            "Extended" => "Extended Edition",
-            "Alternative Cut" => "Alternative Cut",
-            "Uncut" => "Uncut",
-            "Unrated" => "Unrated",
-            "Uncensored" => "Uncensored",
-            "Ultimate" => "Ultimate Edition",
-            "Special" => "Special Edition",
-            "Festival" => "Festival Cut",
-            "Fan" => "Fan Edit",
-            _ => continue,
-        };
-        return Some(cut);
-    }
-    let words = |text: &str| -> Vec<String> {
-        text.split(|c: char| !c.is_alphanumeric())
-            .filter(|w| !w.is_empty())
-            .map(str::to_lowercase)
-            .collect()
-    };
-    let name_words = words(name);
-    let title_words = parsed
-        .title()
-        .map(words)
-        .unwrap_or_default();
-    let has = |seq: &[&str], within: &[String]| {
-        within
-            .windows(seq.len())
-            .any(|w| {
-                w.iter()
-                    .zip(seq)
-                    .all(|(a, b)| a == b)
+    hunch::hunch(name)
+        .all(hunch::Property::Edition)
+        .into_iter()
+        .find_map(|edition| {
+            Some(match edition {
+                "Director's Cut" => "Director's Cut",
+                "Director's Definitive Cut" => "Director's Definitive Cut",
+                "Extended" => "Extended Edition",
+                "Final Cut" => "Final Cut",
+                "Redux" => "Redux",
+                "Rogue Cut" => "Rogue Cut",
+                "Assembly Cut" => "Assembly Cut",
+                "Alternative Cut" => "Alternative Cut",
+                "Uncut" => "Uncut",
+                "Unrated" => "Unrated",
+                "Uncensored" => "Uncensored",
+                "Ultimate" => "Ultimate Edition",
+                "Special" => "Special Edition",
+                "Festival" => "Festival Cut",
+                "Fan" => "Fan Edit",
+                _ => return None,
             })
-    };
-    // A film called "Final Cut" (or "The Final Cut") names it first; in
-    // "Long.Film.Redux.2001" hunch keeps the cut in the title.
-    let names_the_film = |seq: &[&str]| {
-        let start = match title_words
-            .first()
-            .map(String::as_str)
-        {
-            Some("the" | "a" | "an") => 1,
-            _ => 0,
-        };
-        title_words
-            .get(start..)
-            .is_some_and(|rest| {
-                has(
-                    seq,
-                    &rest[..seq
-                        .len()
-                        .min(rest.len())],
-                )
-            })
-    };
-    [
-        (&["final", "cut"][..], "Final Cut"),
-        (&["redux"][..], "Redux"),
-    ]
-    .into_iter()
-    .find(|(seq, _)| has(seq, &name_words) && !names_the_film(seq))
-    .map(|(_, cut)| cut)
+        })
 }
 
 /// Audio languages hunch reads from the release name (the filename, else the
@@ -2348,6 +2305,18 @@ mod tests {
         assert_eq!(
             cut_in_name("Uncut.Stones.2019.Extended.1080p.WEB-DL.x264.mkv"),
             Some("Extended Edition")
+        );
+        assert_eq!(
+            cut_in_name("Film.2026.IMAX.Extended.2160p.WEB-DL.mkv"),
+            Some("Extended Edition")
+        );
+        assert_eq!(
+            cut_in_name("Film.2014.Rogue.Cut.1080p.BluRay.x264.mkv"),
+            Some("Rogue Cut")
+        );
+        assert_eq!(
+            cut_in_name("Film.2017.Assembly.Cut.1080p.WEB-DL.mkv"),
+            Some("Assembly Cut")
         );
         assert_eq!(cut_in_name("Final.Cut.2022.1080p.BluRay.x264.mkv"), None);
         assert_eq!(cut_in_name("The.Final.Cut.2004.1080p.WEB-DL.mkv"), None);
