@@ -1311,6 +1311,21 @@ fn parse_path_with(
     if use_folders { path } else { parse(stem) }
 }
 
+/// Read the name of a series folder. hunch takes `Show (2017) [FLAC]` for an album, which
+/// has no title, so it is told then that this is a show. Only then, because it would also
+/// take the 1 in `Formula 1` for an episode.
+fn parse_series_folder(folder: &str) -> hunch::HunchResult {
+    let parsed = common::hunch().run(folder);
+    if parsed
+        .title()
+        .is_some()
+    {
+        parsed
+    } else {
+        common::hunch().run_as(folder, hunch::MediaType::Episode)
+    }
+}
+
 /// Split a subtitle stem (filename without its subtitle extension) into its base and subtitle metadata.
 ///
 /// For `Breaking.Bad.S01E01.en.forced` returns `("Breaking.Bad.S01E01", Some("en"), true, false)`.
@@ -1833,7 +1848,7 @@ async fn scan_addon(
                                 .split('/')
                                 .next()
                                 .unwrap_or(entry_rel);
-                            let dir_parsed = common::hunch().run(series_dir);
+                            let dir_parsed = parse_series_folder(series_dir);
                             let title = dir_parsed
                                 .title()
                                 .filter(|t| !t.is_empty())
@@ -4557,6 +4572,20 @@ mod tests {
         });
         expected.sort();
         assert_eq!(found, expected);
+    }
+
+    #[test]
+    fn series_folders_have_a_title() {
+        for (folder, title, year) in [
+            ("Show (2017) [FLAC]", "Show", Some(2017)),
+            ("Show (2017)", "Show", Some(2017)),
+            ("Formula 1", "Formula 1", None),
+            ("Formula 1 (2017)", "Formula 1", Some(2017)),
+        ] {
+            let parsed = parse_series_folder(folder);
+            assert_eq!(parsed.title(), Some(title), "{folder}");
+            assert_eq!(parsed.year(), year, "{folder}");
+        }
     }
 
     #[tokio::test]
