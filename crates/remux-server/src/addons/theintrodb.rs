@@ -116,7 +116,7 @@ async fn fetch(media: &db::Media, duration_ms: Option<i64>) -> Result<MediaSegme
 
 /// `stream`'s probed length, where it is a release of `item`. A filename guess
 /// carries the title's runtime, not the file's.
-fn probed_duration_ms(item: Uuid, stream: Option<db::Media>) -> Option<i64> {
+pub(super) fn probed_duration_ms(item: Uuid, stream: Option<db::Media>) -> Option<i64> {
     stream
         .filter(|s| s.kind == db::MediaKind::Stream && s.parent_id == Some(item))
         .and_then(|s| s.probe_data)
