@@ -84,6 +84,8 @@ jobs:
       version: ${{ needs.version.outputs.version }}
       cargo_version: ${{ needs.version.outputs.version }}
       docker_tags: -t ghcr.io/lostb1t/remux:nightly
+      # Off while GitHub has too few macOS runners; releases still build it.
+      macos: false
     secrets: inherit
 
   publish-nightly:
@@ -155,8 +157,6 @@ jobs:
           cp artifacts/arm64/remux-server "remux-${VERSION}-linux-arm64"
           chmod +x "remux-${VERSION}-linux-amd64" "remux-${VERSION}-linux-arm64"
           mv remux-desktop-linux-x86_64.deb   "remux-desktop-${VERSION}-linux-x86_64.deb"
-          mv remux-desktop-macos-aarch64.dmg  "remux-desktop-${VERSION}-macos-aarch64.dmg"
-          mv remux-desktop-macos-x86_64.dmg   "remux-desktop-${VERSION}-macos-x86_64.dmg"
           mv remux-desktop-windows-x86_64.zip "remux-desktop-${VERSION}-windows-x86_64.zip"
           (cd dashboard-dist   && zip -r "../remux-dashboard-${VERSION}.zip" .)
           (cd jellyfin-web-dist && zip -r "../jellyfin-web-${VERSION}.zip" .)
@@ -176,8 +176,6 @@ jobs:
             "remux-${VERSION}-linux-amd64" \
             "remux-${VERSION}-linux-arm64" \
             "remux-desktop-${VERSION}-linux-x86_64.deb" \
-            "remux-desktop-${VERSION}-macos-aarch64.dmg" \
-            "remux-desktop-${VERSION}-macos-x86_64.dmg" \
             "remux-desktop-${VERSION}-windows-x86_64.zip" \
             "remux-dashboard-${VERSION}.zip" \
             "jellyfin-web-${VERSION}.zip" \

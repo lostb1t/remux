@@ -33,6 +33,13 @@ on:
         type: boolean
         required: false
         default: true
+      macos:
+        description: >-
+          Include the macOS desktop bundles and servers. GitHub often has no
+          macOS runner free, and one cancelled job fails the whole build.
+        type: boolean
+        required: false
+        default: true
 
 env:
   REGISTRY_IMAGE: ghcr.io/lostb1t/remux
@@ -151,17 +158,20 @@ jobs:
           path: target/dx/remux-dashboard/release/web/public/
           retention-days: 2
 
-  server-targets:
-    # Computes build-server's matrix: the Linux servers. The macOS servers
+  build-targets:
+    # Computes the matrices of build-server and build-desktop. The macOS servers
     # are built in the macOS desktop jobs (build-desktop), so they only exist
     # when desktop builds run, as before.
-    name: Compute server build matrix
+    name: Compute build matrices
     runs-on: ubuntu-latest
     outputs:
       include: ${{ steps.set.outputs.include }}
+      desktop: ${{ steps.set.outputs.desktop }}
     steps:
       - name: Set matrix
         id: set
+        env:
+          MACOS: ${{ inputs.macos }}
         run: |
           # The macOS server binaries are built in the macOS desktop jobs
           # (build-desktop), which compile the same crates anyway: macOS
@@ -172,11 +182,23 @@ jobs:
           ]'
           echo "include=$(echo "$include" | jq -c .)" >> "$GITHUB_OUTPUT"
 
+          # macos-15 is pinned rather than macos-latest: a new macos-latest
+          # image starts with a small runner pool, and jobs then wait until
+          # they are cancelled. Bump by hand.
+          desktop='[
+            {"os":"ubuntu-24.04","target":"x86_64-unknown-linux-gnu","artifact":"remux-desktop-linux-x86_64"},
+            {"os":"macos-15","target":"aarch64-apple-darwin","artifact":"remux-desktop-macos-aarch64","server_artifact":"server-macos-arm64"},
+            {"os":"macos-15","target":"x86_64-apple-darwin","artifact":"remux-desktop-macos-x86_64","server_artifact":"server-macos-amd64"},
+            {"os":"windows-latest","target":"x86_64-pc-windows-msvc","artifact":"remux-desktop-windows-x86_64"}
+          ]'
+          echo "desktop=$(echo "$desktop" | jq -c --argjson macos "$MACOS" \
+            'map(select($macos or (.os | startswith("macos") | not)))')" >> "$GITHUB_OUTPUT"
+
   build-server:
     # The Linux servers, for build-docker (server-linux-*). The standalone
     # macOS servers that release.yml attaches (server-macos-*) come from the
     # macOS build-desktop jobs.
-    needs: server-targets
+    needs: build-targets
     name: Build server (${{ matrix.os_name }}-${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
     env:
@@ -186,7 +208,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(needs.server-targets.outputs.include) }}
+        include: ${{ fromJSON(needs.build-targets.outputs.include) }}
     steps:
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
@@ -233,7 +255,7 @@ jobs:
   build-desktop:
     if: inputs.desktop
     name: Build desktop (${{ matrix.target }})
-    needs: [build-dashboard, build-jellyfin-web, fetch-remux-web]
+    needs: [build-targets, build-dashboard, build-jellyfin-web, fetch-remux-web]
     runs-on: ${{ matrix.os }}
     env:
       # Keep bundled C code (jemalloc, sqlite, ...) on baseline x86-64 so the
@@ -242,24 +264,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-            artifact: remux-desktop-linux-x86_64
-          # Pinned rather than macos-latest: a new macos-latest image starts
-          # with a small runner pool, and jobs then wait until they are
-          # cancelled. Bump by hand.
-          - os: macos-15
-            target: aarch64-apple-darwin
-            artifact: remux-desktop-macos-aarch64
-            server_artifact: server-macos-arm64
-          - os: macos-15
-            target: x86_64-apple-darwin
-            artifact: remux-desktop-macos-x86_64
-            server_artifact: server-macos-amd64
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            artifact: remux-desktop-windows-x86_64
+        include: ${{ fromJSON(needs.build-targets.outputs.desktop) }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -353,7 +358,7 @@ jobs:
           REMUX_WEB_PATH: ${{ github.workspace }}/remux-web
         run: cargo bundle --release --target ${{ matrix.target }} -p remux-desktop
 
-      # The standalone macOS server for the release (see server-targets),
+      # The standalone macOS server for the release (see build-targets),
       # built like build-server does: without the desktop's embedded web
       # asset paths.
       - name: Build remux-server (macOS)
