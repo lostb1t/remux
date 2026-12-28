@@ -300,11 +300,29 @@ pub async fn shows_nextup(
         };
     }
 
-    let Some(ep) = next_ep else {
-        return Ok(Json(api::BaseItemDtoQueryResult::default()).into_response());
-    };
+    // Always finished later than what `next_ep` follows, so it goes first.
+    let rewatch_ep = q
+        .enable_rewatching
+        .unwrap_or(false)
+        .then(|| next_rewatch_episode(&episodes, &states))
+        .flatten()
+        .map(|(e, _)| e);
 
-    let mut enriched = vec![ep.clone()];
+    let mut enriched: Vec<db::Media> = rewatch_ep
+        .into_iter()
+        .chain(next_ep)
+        .cloned()
+        .collect();
+    if enriched.is_empty() {
+        return Ok(Json(api::BaseItemDtoQueryResult::default()).into_response());
+    }
+    let total = enriched.len() as i64;
+    if let Some(limit) = q
+        .limit
+        .filter(|l| *l > 0)
+    {
+        enriched.truncate(limit as usize);
+    }
     db::Media::preload_parents(
         &state
             .ctx
@@ -312,39 +330,86 @@ pub async fn shows_nextup(
         &mut enriched,
     )
     .await;
-    let mut ep = enriched.remove(0);
-    ep.images = db::MediaImage::get_for_media(
-        &state
-            .ctx
-            .db,
-        &ep.id,
-    )
-    .await
-    .unwrap_or_default();
+    for ep in &mut enriched {
+        ep.images = db::MediaImage::get_for_media(
+            &state
+                .ctx
+                .db,
+            &ep.id,
+        )
+        .await
+        .unwrap_or_default();
+    }
 
     let translations = user
         .translations(
             &state
                 .ctx
                 .db,
-            [&ep],
+            &enriched,
         )
         .await;
-    let mut item = api::db_media_to_item(ep.clone(), false, &translations);
-    if let Some(s) = state_for(&ep) {
-        item.user_data = Some(api::db_state_to_dto(s.clone(), &ep));
-    }
+    let items = enriched
+        .into_iter()
+        .map(|ep| {
+            let user_data =
+                state_for(&ep).map(|s| api::db_state_to_dto(s.clone(), &ep));
+            let mut item = api::db_media_to_item(ep, false, &translations);
+            if user_data.is_some() {
+                item.user_data = user_data;
+            }
+            item
+        })
+        .collect();
 
     Ok(Json(api::BaseItemDtoQueryResult {
-        items: vec![item],
-        total_record_count: 1,
+        items,
+        total_record_count: total,
         start_index: 0,
         ..Default::default()
     })
     .into_response())
 }
 
+/// The episode to suggest to a user who watches a series again: the watched one
+/// after the last they finished, with when they finished that. `episodes` are in
+/// watch order. Goes by `played_at`, as `last_played_at` is already set when an
+/// episode is only started.
+fn next_rewatch_episode<'a>(
+    episodes: &'a [db::Media],
+    states: &HashMap<Uuid, db::UserMediaState>,
+) -> Option<(&'a db::Media, chrono::NaiveDateTime)> {
+    let mut watched = episodes
+        .iter()
+        .filter(|e| {
+            e.parent_idx
+                .is_none_or(|s| s > 0)
+        })
+        .filter_map(|e| {
+            states
+                .get(&e.id)
+                .filter(|s| s.play_count > 0)
+                .map(|s| (e, s))
+        });
+    // Of episodes marked at the same time this takes the furthest, so a series that
+    // was marked watched as a whole suggests nothing.
+    let (last, finished_at) = watched
+        .clone()
+        .filter_map(|(e, s)| {
+            s.played_at
+                .map(|at| (e, at))
+        })
+        .max_by_key(|(_, at)| *at)?;
+    watched.find(|(e, _)| e.id == last.id)?;
+    watched
+        .next()
+        // Continue Watching has it already.
+        .filter(|(_, s)| s.playback_position == 0)
+        .map(|(e, _)| (e, finished_at))
+}
+
 /// Select the next episode per started series, with its release-aware sort key.
+/// A series that is being rewatched can have two, see [`next_rewatch_episode`].
 pub(crate) async fn next_up_candidates(
     state: &AppState,
     user_id: Uuid,
@@ -475,7 +540,11 @@ pub(crate) async fn next_up_candidates(
     }
 
     // Find the next episode per series in memory — same logic as the single-series path.
+    let enable_rewatching = q
+        .enable_rewatching
+        .unwrap_or(false);
     let mut next_eps: Vec<db::Media> = Vec::new();
+    let mut rewatch_eps: Vec<(db::Media, chrono::NaiveDateTime)> = Vec::new();
     for series_id in &series_ids {
         let Some(episodes) = episodes_by_series.get(series_id) else {
             continue;
@@ -525,9 +594,17 @@ pub(crate) async fn next_up_candidates(
         if let Some(ep) = next_ep {
             next_eps.push(ep.clone());
         }
+        if enable_rewatching
+            && let Some((ep, finished_at)) = next_rewatch_episode(episodes, &states_map)
+        {
+            let activity = series_last_activity
+                .get(series_id)
+                .map_or(finished_at, |at| finished_at.max(*at));
+            rewatch_eps.push((ep.clone(), activity));
+        }
     }
 
-    if next_eps.is_empty() {
+    if next_eps.is_empty() && rewatch_eps.is_empty() {
         return Ok(Vec::new());
     }
 
@@ -541,7 +618,7 @@ pub(crate) async fn next_up_candidates(
         "%Y-%m-%d %H:%M:%S",
     )
     .unwrap();
-    let mut next_eps: Vec<(db::Media, chrono::NaiveDateTime)> = next_eps
+    let next_eps = next_eps
         .into_iter()
         .map(|ep| {
             let release = ep
@@ -558,7 +635,11 @@ pub(crate) async fn next_up_candidates(
                 .unwrap_or(epoch);
             let effective = release.max(activity);
             (ep, effective)
-        })
+        });
+    // At the same date the sort keeps this order: the rewatch goes first.
+    let mut next_eps: Vec<(db::Media, chrono::NaiveDateTime)> = rewatch_eps
+        .into_iter()
+        .chain(next_eps)
         .collect();
     next_eps.sort_by(|(_, a), (_, b)| b.cmp(a));
 
@@ -1589,6 +1670,121 @@ pub(crate) mod test {
                 "{path}: stale S4E1/S4E9 must not beat S4E19"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn nextup_suggests_the_next_episode_of_a_rewatch() {
+        use crate::integration_test::{auth_header_with_token, authenticated_server};
+        use chrono::{Duration, Utc};
+
+        let (server, guard, token) = authenticated_server().await;
+        let auth = auth_header_with_token(&token);
+        let db = &guard
+            .0
+            .db;
+        let user: db::User = sqlx::query_as("SELECT * FROM users LIMIT 1")
+            .fetch_one(db)
+            .await
+            .unwrap();
+        let next_up = async |params: String| -> Vec<String> {
+            let body: serde_json::Value = server
+                .get(&format!("/shows/nextup?EnableResumable=false{params}"))
+                .add_header(http::header::AUTHORIZATION, auth.as_str())
+                .await
+                .json();
+            body["Items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|i| {
+                    i["Name"]
+                        .as_str()
+                        .unwrap()
+                        .to_string()
+                })
+                .collect()
+        };
+        let set = async |ep: &db::Media, finished_at, started_at, position: i64| {
+            sqlx::query(
+                "UPDATE user_media_state \
+                 SET played_at = ?, last_played_at = ?, playback_position = ? \
+                 WHERE media_id = ?",
+            )
+            .bind::<NaiveDateTime>(finished_at)
+            .bind::<NaiveDateTime>(started_at)
+            .bind(position)
+            .bind(ep.id)
+            .execute(db)
+            .await
+            .unwrap();
+        };
+
+        let now = Utc::now().naive_utc();
+        let old = now - Duration::days(300);
+        let (series, eps) =
+            insert_series_with_episodes(db, "Rewatched", &["Ep1", "Ep2", "Ep3", "Ep4"])
+                .await;
+        // Marked watched as a whole.
+        for ep in &eps[..3] {
+            insert_state(db, user.id, ep.id, 1, 0, Some(old), Some(old)).await;
+        }
+        let one = format!("&SeriesId={}", series.id);
+        let on = "&EnableRewatching=true";
+        assert_eq!(next_up(on.into()).await, ["Ep4"]);
+        assert_eq!(next_up(format!("{on}{one}")).await, ["Ep4"]);
+
+        // Ep1 is watched again.
+        set(&eps[0], now, now, 0).await;
+        assert_eq!(next_up(String::new()).await, ["Ep4"]);
+        assert_eq!(next_up(one.clone()).await, ["Ep4"]);
+        assert_eq!(next_up(on.into()).await, ["Ep2", "Ep4"]);
+        assert_eq!(next_up(format!("{on}{one}")).await, ["Ep2", "Ep4"]);
+        assert_eq!(next_up(format!("{on}{one}&Limit=1")).await, ["Ep2"]);
+
+        // Ep2 was only opened: still the one to watch.
+        set(&eps[1], old, now + Duration::minutes(1), 0).await;
+        assert_eq!(next_up(on.into()).await, ["Ep2", "Ep4"]);
+
+        // Halfway through it, Continue Watching has it.
+        set(&eps[1], old, now + Duration::minutes(1), 10_000).await;
+        assert_eq!(next_up(on.into()).await, ["Ep4"]);
+
+        // Finished.
+        let later = now + Duration::minutes(30);
+        set(&eps[1], later, later, 0).await;
+        assert_eq!(next_up(on.into()).await, ["Ep3", "Ep4"]);
+    }
+
+    #[tokio::test]
+    async fn nextup_suggests_a_rewatch_of_a_finished_series() {
+        let db = test_db().await;
+        let user = insert_user(&db, "viewer").await;
+        let (_, eps) =
+            insert_series_with_episodes(&db, "Finished", &["Ep1", "Ep2"]).await;
+        let day = |d| {
+            NaiveDate::from_ymd_opt(2026, 1, d)
+                .unwrap()
+                .and_hms_opt(0, 0, 0)
+        };
+        insert_state(&db, user.id, eps[0].id, 1, 0, day(9), day(9)).await;
+        insert_state(&db, user.id, eps[1].id, 1, 0, day(2), day(2)).await;
+        let states: HashMap<_, _> =
+            sqlx::query_as::<_, db::UserMediaState>("SELECT * FROM user_media_state")
+                .fetch_all(&db)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|s| (s.media_id, s))
+                .collect();
+
+        let (next, finished_at) = next_rewatch_episode(&eps, &states).unwrap();
+        assert_eq!(next.id, eps[1].id);
+        assert_eq!(Some(finished_at), day(9));
+
+        // A special is never suggested.
+        let mut eps = eps;
+        eps[1].parent_idx = Some(0);
+        assert!(next_rewatch_episode(&eps, &states).is_none());
     }
 
     #[tokio::test]
