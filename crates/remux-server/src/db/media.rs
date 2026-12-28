@@ -23991,17 +23991,7 @@ mod in_progress_rule_tests {
         );
     }
 
-    /// Specials don't keep a series unplayed (#1038): not in its counts, not
-    /// in its own played row, and not when one is added or unmarked later. A
-    /// series that only has specials is played by those.
-    #[tokio::test]
-    async fn a_series_is_played_without_its_specials() {
-        let (_server, guard) = crate::integration_test::new_test_server()
-            .await
-            .unwrap();
-        let db = &guard
-            .0
-            .db;
+    async fn viewer(db: &sqlx::SqlitePool) -> crate::db::User {
         let mut user = crate::db::User::new_with_password(
             String::new(),
             "viewer".into(),
@@ -24012,160 +24002,199 @@ mod in_progress_rule_tests {
         user.save(db)
             .await
             .unwrap();
-        let user = &user;
+        user
+    }
 
-        let season = async |series: &Media, idx: i64| {
-            insert(db, MediaKind::Season, &format!("Season {idx}"), |m| {
-                m.parent_id = Some(series.id);
-                m.grandparent_id = Some(series.id);
-                m.idx = Some(idx);
-            })
-            .await
+    async fn season(db: &sqlx::SqlitePool, series: &Media, idx: i64) -> Media {
+        insert(db, MediaKind::Season, &format!("Season {idx}"), |m| {
+            m.parent_id = Some(series.id);
+            m.grandparent_id = Some(series.id);
+            m.idx = Some(idx);
+        })
+        .await
+    }
+
+    /// An aired episode in `season`.
+    async fn add(
+        db: &sqlx::SqlitePool,
+        series: &Media,
+        season: &Media,
+        idx: i64,
+    ) -> Media {
+        insert(db, MediaKind::Episode, "Episode", |m| {
+            m.parent_id = Some(season.id);
+            m.grandparent_id = Some(series.id);
+            m.parent_idx = season.idx;
+            m.idx = Some(idx);
+            m.released_at = Some(Utc::now().naive_utc() - Duration::days(30));
+        })
+        .await
+    }
+
+    /// Marks `item` as a client does, boxed for the same reason as [`state`].
+    async fn mark(
+        db: &sqlx::SqlitePool,
+        user: &crate::db::User,
+        item: &Media,
+        played: bool,
+    ) {
+        if played {
+            Box::pin(item.mark_played(db, user, true, None)).await
+        } else {
+            Box::pin(item.mark_unplayed(db, user, true)).await
+        }
+        .unwrap();
+    }
+
+    /// (unplayed, percentage, episodes, own row played)
+    async fn state(
+        db: &sqlx::SqlitePool,
+        user: &crate::db::User,
+        item: &Media,
+    ) -> (i64, f64, i64, bool) {
+        let filter = MediaFilter {
+            id: Some(vec![item.id]),
+            include_user_state: true,
+            include_recursive_item_count: true,
+            user_id: Some(user.id),
+            ..Default::default()
         };
-        let add = async |series: &Media, season: &Media, idx: i64| {
-            insert(db, MediaKind::Episode, "Episode", |m| {
-                m.parent_id = Some(season.id);
-                m.grandparent_id = Some(series.id);
-                m.parent_idx = season.idx;
-                m.idx = Some(idx);
-                m.released_at = Some(Utc::now().naive_utc() - Duration::days(30));
-            })
-            .await
-        };
-        // (unplayed, percentage, episodes, own row played)
-        let state = async |item: &Media| {
-            let m = Media::get_by_filter(
-                db,
-                &MediaFilter {
-                    id: Some(vec![item.id]),
-                    include_user_state: true,
-                    include_recursive_item_count: true,
-                    user_id: Some(user.id),
-                    ..Default::default()
-                },
-            )
+        // Boxed: a test awaits this many times, which adds up on its stack.
+        let m = Box::pin(Media::get_by_filter(db, &filter))
             .await
             .unwrap()
             .records
             .remove(0);
-            (
-                m.unplayed_item_count
-                    .unwrap(),
-                m.played_percentage
-                    .unwrap(),
-                m.recursive_item_count
-                    .unwrap(),
-                m.user_state
-                    .is_some_and(|s| s.play_count > 0),
-            )
-        };
+        (
+            m.unplayed_item_count
+                .unwrap(),
+            m.played_percentage
+                .unwrap(),
+            m.recursive_item_count
+                .unwrap(),
+            m.user_state
+                .is_some_and(|s| s.play_count > 0),
+        )
+    }
+
+    /// Specials don't keep a series unplayed (#1038): not in its counts, not
+    /// in its own played row, and not when one is added or unmarked later.
+    #[tokio::test]
+    async fn a_series_is_played_without_its_specials() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        let user = &viewer(db).await;
 
         let show = insert(db, MediaKind::Series, "Show", |_| {}).await;
-        let specials = season(&show, 0).await;
-        let first = season(&show, 1).await;
-        let special = add(&show, &specials, 1).await;
-        let e1 = add(&show, &first, 1).await;
-        let e2 = add(&show, &first, 2).await;
+        let specials = season(db, &show, 0).await;
+        let first = season(db, &show, 1).await;
+        let special = add(db, &show, &specials, 1).await;
+        let e1 = add(db, &show, &first, 1).await;
+        let e2 = add(db, &show, &first, 2).await;
 
-        e1.mark_played(db, user, true, None)
-            .await
-            .unwrap();
-        assert_eq!(state(&show).await, (1, 50.0, 3, false));
-        e2.mark_played(db, user, true, None)
-            .await
-            .unwrap();
-        assert_eq!(state(&show).await, (0, 100.0, 3, true));
-        assert_eq!(state(&specials).await, (1, 0.0, 1, false));
+        mark(db, user, &e1, true).await;
+        assert_eq!(state(db, user, &show).await, (1, 50.0, 3, false));
+        mark(db, user, &e2, true).await;
+        assert_eq!(state(db, user, &show).await, (0, 100.0, 3, true));
+        assert_eq!(state(db, user, &specials).await, (1, 0.0, 1, false));
 
-        special
-            .mark_played(db, user, true, None)
-            .await
-            .unwrap();
-        assert_eq!(state(&specials).await, (0, 100.0, 1, true));
-        special
-            .mark_unplayed(db, user, true)
-            .await
-            .unwrap();
+        mark(db, user, &special, true).await;
+        assert_eq!(state(db, user, &specials).await, (0, 100.0, 1, true));
+        mark(db, user, &special, false).await;
         assert!(
-            !state(&specials)
+            !state(db, user, &specials)
                 .await
                 .3
         );
         assert!(
-            state(&show)
+            state(db, user, &show)
                 .await
                 .3,
             "a special doesn't unmark the series"
         );
-        specials
-            .mark_played(db, user, true, None)
-            .await
-            .unwrap();
-        specials
-            .mark_unplayed(db, user, true)
-            .await
-            .unwrap();
+        mark(db, user, &specials, true).await;
+        mark(db, user, &specials, false).await;
         assert!(
-            state(&show)
+            state(db, user, &show)
                 .await
                 .3
         );
 
         // An added special clears its season, an added episode the series.
-        specials
-            .mark_played(db, user, true, None)
+        mark(db, user, &specials, true).await;
+        add(db, &show, &specials, 2).await;
+        sync_series_played_state(db).await;
+        assert!(
+            !state(db, user, &specials)
+                .await
+                .3
+        );
+        assert!(
+            state(db, user, &show)
+                .await
+                .3
+        );
+        add(db, &show, &first, 3).await;
+        sync_series_played_state(db).await;
+        assert!(
+            !state(db, user, &show)
+                .await
+                .3
+        );
+    }
+
+    /// A series that only has specials is played by those.
+    #[tokio::test]
+    async fn a_series_of_only_specials_is_played_by_them() {
+        let (_server, guard) = crate::integration_test::new_test_server()
             .await
             .unwrap();
-        add(&show, &specials, 2).await;
-        sync_series_played_state(db).await;
-        assert!(
-            !state(&specials)
-                .await
-                .3
-        );
-        assert!(
-            state(&show)
-                .await
-                .3
-        );
-        add(&show, &first, 3).await;
-        sync_series_played_state(db).await;
-        assert!(
-            !state(&show)
-                .await
-                .3
-        );
+        let db = &guard
+            .0
+            .db;
+        let user = &viewer(db).await;
 
         let only = insert(db, MediaKind::Series, "OnlySpecials", |_| {}).await;
-        let extras = season(&only, 0).await;
-        let s1 = add(&only, &extras, 1).await;
-        assert_eq!(state(&only).await, (1, 0.0, 1, false));
-        s1.mark_played(db, user, true, None)
-            .await
-            .unwrap();
-        assert_eq!(state(&only).await, (0, 100.0, 1, true));
-        add(&only, &extras, 2).await;
+        let extras = season(db, &only, 0).await;
+        let s1 = add(db, &only, &extras, 1).await;
+        assert_eq!(state(db, user, &only).await, (1, 0.0, 1, false));
+        mark(db, user, &s1, true).await;
+        assert_eq!(state(db, user, &only).await, (0, 100.0, 1, true));
+        add(db, &only, &extras, 2).await;
         sync_series_played_state(db).await;
         assert!(
-            !state(&only)
+            !state(db, user, &only)
                 .await
                 .3
         );
-        s1.mark_unplayed(db, user, true)
+        mark(db, user, &s1, false).await;
+        assert_eq!(state(db, user, &only).await, (2, 0.0, 2, false));
+    }
+
+    #[tokio::test]
+    async fn the_sync_marks_a_series_of_which_only_episodes_were_imported() {
+        let (_server, guard) = crate::integration_test::new_test_server()
             .await
             .unwrap();
-        assert_eq!(state(&only).await, (2, 0.0, 2, false));
+        let db = &guard
+            .0
+            .db;
+        let user = &viewer(db).await;
 
         // Imported history has the episodes only: the sync marks the season
         // and the series, when the last episode was played.
         let imported = insert(db, MediaKind::Series, "Imported", |_| {}).await;
-        let season_1 = season(&imported, 1).await;
-        let season_2 = season(&imported, 2).await;
+        let season_1 = season(db, &imported, 1).await;
+        let season_2 = season(db, &imported, 2).await;
         let watched = [
-            add(&imported, &season_1, 1).await,
-            add(&imported, &season_1, 2).await,
+            add(db, &imported, &season_1, 1).await,
+            add(db, &imported, &season_1, 2).await,
         ];
-        let last = add(&imported, &season_2, 1).await;
+        let last = add(db, &imported, &season_2, 1).await;
         let at = Utc::now().naive_utc() - Duration::days(400);
         for (n, ep) in watched
             .iter()
@@ -24177,17 +24206,17 @@ mod in_progress_rule_tests {
         }
         sync_series_played_state(db).await;
         assert!(
-            state(&season_1)
+            state(db, user, &season_1)
                 .await
                 .3
         );
         assert!(
-            !state(&season_2)
+            !state(db, user, &season_2)
                 .await
                 .3
         );
         assert!(
-            !state(&imported)
+            !state(db, user, &imported)
                 .await
                 .3
         );
@@ -24197,12 +24226,12 @@ mod in_progress_rule_tests {
             .unwrap();
         sync_series_played_state(db).await;
         assert!(
-            state(&season_2)
+            state(db, user, &season_2)
                 .await
                 .3
         );
         assert!(
-            state(&imported)
+            state(db, user, &imported)
                 .await
                 .3
         );
