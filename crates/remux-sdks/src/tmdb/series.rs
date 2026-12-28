@@ -67,6 +67,7 @@ pub struct Series {
     pub content_ratings: Option<SeriesContentRatings>,
     pub videos: Option<super::Videos>,
     pub translations: Option<super::Translations>,
+    pub episode_groups: Option<EpisodeGroups>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -132,6 +133,13 @@ impl SeriesEndpoint {
     pub fn with_aggregate_credits(mut self) -> Self {
         self.append_to_response
             .push("aggregate_credits".to_string());
+        self
+    }
+
+    /// Also lists the series' episode groups, without their episodes.
+    pub fn with_episode_groups(mut self) -> Self {
+        self.append_to_response
+            .push("episode_groups".to_string());
         self
     }
 }
@@ -439,9 +447,119 @@ impl From<std::collections::HashMap<String, serde_json::Value>>
     }
 }
 
+/// `append_to_response=episode_groups` on a series: the other orders TMDB
+/// keeps of its episodes besides its seasons, such as the seasons a long
+/// anime run aired in.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct EpisodeGroups {
+    #[serde(default)]
+    pub results: Vec<EpisodeGroupSummary>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct EpisodeGroupSummary {
+    pub id: String,
+    pub name: String,
+}
+
+/// One episode group with its parts, each listing its episodes by their place
+/// in TMDB's seasons.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct EpisodeGroup {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub groups: Vec<EpisodeGroupPart>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct EpisodeGroupPart {
+    pub name: String,
+    #[serde(default)]
+    pub order: i64,
+    #[serde(default)]
+    pub episodes: Vec<EpisodeGroupEpisode>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct EpisodeGroupEpisode {
+    pub season_number: i64,
+    pub episode_number: i64,
+    #[serde(default)]
+    pub order: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct EpisodeGroupEndpoint {
+    pub id: String,
+}
+
+impl Endpoint for EpisodeGroupEndpoint {
+    type Output = EpisodeGroup;
+
+    fn path(&self) -> String {
+        format!("tv/episode_group/{}", self.id)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Trimmed from TMDB's answer for Frieren: the group lists each part's
+    /// episodes by their place in TMDB's seasons.
+    #[test]
+    fn an_episode_group_lists_its_parts_by_tmdb_place() {
+        let series: Series = serde_json::from_value(serde_json::json!({
+            "id": 209867,
+            "name": "Frieren: Beyond Journey's End",
+            "seasons": [],
+            "episode_groups": {"results": [
+                {"id": "65b1", "name": "Seasons", "type": 6, "group_count": 2}
+            ]}
+        }))
+        .unwrap();
+        let group: EpisodeGroup = serde_json::from_value(serde_json::json!({
+            "id": "65b1",
+            "name": "Seasons",
+            "groups": [{
+                "name": "Season 2",
+                "order": 2,
+                "episodes": [
+                    {"season_number": 1, "episode_number": 29, "order": 0},
+                    {"season_number": 1, "episode_number": 30, "order": 1}
+                ]
+            }]
+        }))
+        .unwrap();
+
+        assert_eq!(
+            series
+                .episode_groups
+                .unwrap()
+                .results[0]
+                .name,
+            "Seasons"
+        );
+        assert_eq!(
+            EpisodeGroupEndpoint {
+                id: group
+                    .id
+                    .clone()
+            }
+            .path(),
+            "tv/episode_group/65b1"
+        );
+        let part = &group.groups[0];
+        assert_eq!(
+            (
+                part.order,
+                part.episodes[1].season_number,
+                part.episodes[1].episode_number
+            ),
+            (2, 1, 30)
+        );
+    }
 
     #[test]
     fn season_endpoint_sends_its_language() {

@@ -103,6 +103,8 @@ fn hunch_video_range_type(
             api::VideoRangeType::DoviWithHdr10Plus
         } else if has("HDR10") {
             api::VideoRangeType::DoviWithHdr10
+        } else if has("HLG") {
+            api::VideoRangeType::DoviWithHlg
         } else {
             api::VideoRangeType::Dovi
         });
@@ -111,6 +113,8 @@ fn hunch_video_range_type(
         Some(api::VideoRangeType::Hdr10Plus)
     } else if has("HDR10") {
         Some(api::VideoRangeType::Hdr10)
+    } else if has("HLG") {
+        Some(api::VideoRangeType::Hlg)
     } else {
         None
     }
@@ -726,6 +730,85 @@ pub fn subtitle_to_media_stream(sub: &SubtitleInfo) -> api::MediaStream {
 // Jellyfin-web fetches subtitles as either JSON TrackEvents (Stream.js)
 // or WebVTT (Stream.vtt).  We extract to SRT via ffmpeg and convert.
 
+/// The dialogue of an ASS/SSA subtitle as SRT, without its styling. `None`
+/// when `input` is something else.
+pub fn ass_to_srt(input: &str) -> Option<String> {
+    let input = input
+        .trim_start_matches('\u{FEFF}')
+        .trim_start();
+    if !input.starts_with("[Script Info]") {
+        return None;
+    }
+    // `H:MM:SS.cc`
+    let timestamp = |value: &str| {
+        let (time, centis) = value
+            .trim()
+            .split_once('.')?;
+        let mut parts = time
+            .split(':')
+            .map(|part| part.parse::<u32>());
+        let (h, m, s) = (
+            parts
+                .next()?
+                .ok()?,
+            parts
+                .next()?
+                .ok()?,
+            parts
+                .next()?
+                .ok()?,
+        );
+        let centis: u32 = centis
+            .parse()
+            .ok()?;
+        Some(format!("{h:02}:{m:02}:{s:02},{:03}", centis * 10))
+    };
+    let mut cues: Vec<(String, String, String)> = input
+        .lines()
+        .filter_map(|line| {
+            // Layer, Start, End, Style, Name, 3 margins, Effect, Text
+            let mut fields = line
+                .strip_prefix("Dialogue:")?
+                .splitn(10, ',');
+            let start = timestamp(fields.nth(1)?)?;
+            let end = timestamp(fields.next()?)?;
+            let mut text = String::new();
+            let mut in_override = false;
+            for c in fields
+                .nth(6)?
+                .chars()
+            {
+                match c {
+                    '{' => in_override = true,
+                    '}' if in_override => in_override = false,
+                    _ if !in_override => text.push(c),
+                    _ => {}
+                }
+            }
+            let text = text
+                .replace("\\N", "\n")
+                .replace("\\n", "\n")
+                .replace("\\h", " ");
+            let text = text
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n");
+            (!text.is_empty()).then_some((start, end, text))
+        })
+        .collect();
+    cues.sort();
+    Some(
+        cues.iter()
+            .enumerate()
+            .map(|(i, (start, end, text))| {
+                format!("{}\n{start} --> {end}\n{text}\n\n", i + 1)
+            })
+            .collect(),
+    )
+}
+
 /// Convert SRT to WebVTT. Existing VTT is retained with its timestamps normalized.
 pub fn srt_to_vtt(input: &str) -> String {
     let input = input.trim_start_matches('\u{FEFF}');
@@ -780,6 +863,63 @@ pub fn srt_to_vtt(input: &str) -> String {
         out.push_str(&timecode);
         out.push('\n');
         for line in &rest[1..] {
+            out.push_str(line);
+            out.push('\n');
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// The text as SRT. A subtitle that turns out to be WebVTT, like the
+/// replacement for one that failed to download, is converted; the rest is kept.
+pub fn to_srt(input: String) -> String {
+    if !input
+        .trim_start_matches('\u{FEFF}')
+        .trim_start()
+        .starts_with("WEBVTT")
+    {
+        return input;
+    }
+    let timestamp = |value: &str| {
+        let value = value.replace('.', ",");
+        if value
+            .matches(':')
+            .count()
+            == 1
+        {
+            format!("00:{value}")
+        } else {
+            value
+        }
+    };
+    let vtt = srt_to_vtt(&input);
+    let mut out = String::new();
+    let mut number = 0;
+    for block in vtt.split("\n\n") {
+        let mut lines = block
+            .lines()
+            .skip_while(|line| !line.contains("-->"));
+        let Some((start, end)) = lines
+            .next()
+            .and_then(|line| line.split_once("-->"))
+        else {
+            continue;
+        };
+        // Cue settings follow the end time; SRT has none.
+        let Some(end) = end
+            .split_whitespace()
+            .next()
+        else {
+            continue;
+        };
+        number += 1;
+        out.push_str(&format!(
+            "{number}\n{} --> {}\n",
+            timestamp(start.trim()),
+            timestamp(end)
+        ));
+        for line in lines {
             out.push_str(line);
             out.push('\n');
         }
@@ -1151,6 +1291,11 @@ mod tests {
                 R::DoviWithHdr10,
             ),
             ("Movie.2023.2160p.WEB-DL.HDR10.H.265-GRP.mkv", R::Hdr10),
+            ("Movie.2023.2160p.WEB-DL.HDR.HLG.H.265-GRP.mkv", R::Hlg),
+            (
+                "Movie.2023.2160p.WEB-DL.DV.HLG.H.265-GRP.mkv",
+                R::DoviWithHlg,
+            ),
         ] {
             assert_eq!(range(name), Some(expected), "{name}");
         }
@@ -1403,6 +1548,16 @@ mod tests {
         assert!(output.contains("00:00:47.791 --> 00:00:49.791"));
         assert!(output.contains("00:00:50.000 --> 00:00:52.000 line:90%,start"));
         assert!(!output.contains("00:00:47,791"));
+    }
+
+    #[test]
+    fn ass_dialogue_becomes_srt() {
+        let ass = "\u{feff}[Script Info]\r\nTitle: x\r\n[Events]\r\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\r\nDialogue: 0,0:00:03.50,0:00:04.00,Default,,0,0,0,,Later\r\nDialogue: 0,0:00:01.00,0:00:02.05,Default,,0,0,0,,{\\i1}Hi, you{\\i0}\\Nthere\r\n";
+        assert_eq!(
+            ass_to_srt(ass).unwrap(),
+            "1\n00:00:01,000 --> 00:00:02,050\nHi, you\nthere\n\n2\n00:00:03,500 --> 00:00:04,000\nLater\n\n"
+        );
+        assert_eq!(ass_to_srt("1\n00:00:01,000 --> 00:00:02,000\nHi\n"), None);
     }
 
     #[test]

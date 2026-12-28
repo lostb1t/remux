@@ -42,9 +42,9 @@ const PUSHED_EVENTS: [MediaTrackerEventKind; 5] = [
 ];
 /// Trakt records a stop at or above this percentage as a play.
 const SCROBBLE_WATCHED_PERCENT: f64 = 80.0;
-/// Trakt clamps a larger `limit` on `/sync/history` to this.
+/// Trakt clamps a larger `limit` on `/sync/history` and `/sync/watched` to this.
 const HISTORY_PAGE_LIMIT: u32 = 250;
-/// 25,000 plays. Trakt allows a user 500 reads per 5 minutes, so even this
+/// 25,000 items. Trakt allows a user 500 reads per 5 minutes, so even this
 /// many pages stays well inside one window.
 const MAX_HISTORY_PAGES: u32 = 100;
 
@@ -322,6 +322,32 @@ fn history_items(target: &MediaTrackerTarget) -> MediaTrackerResult<serde_json::
         }
         db::MediaKind::Series if has_trakt_ids(&target.ids) => {
             Ok(serde_json::json!({ "shows": [{ "ids": ids() }] }))
+        }
+        // A season cut out of a longer TMDB season is its released run of
+        // episodes in that season on Trakt.
+        db::MediaKind::Season if target.part_of_tmdb_season => {
+            let (Some(series), Some(season)) = (
+                target
+                    .series
+                    .as_deref()
+                    .filter(|s| has_trakt_ids(&s.ids)),
+                target.season,
+            ) else {
+                return Err(unmatchable());
+            };
+            let episodes: Vec<serde_json::Value> = target
+                .episodes
+                .iter()
+                .filter(|&&(s, _)| s == season)
+                .map(|&(_, number)| serde_json::json!({ "number": number }))
+                .collect();
+            if episodes.is_empty() {
+                return Err(unmatchable());
+            }
+            Ok(serde_json::json!({ "shows": [{
+                "ids": trakt_ids(&series.ids),
+                "seasons": [{ "number": season, "episodes": episodes }],
+            }] }))
         }
         db::MediaKind::Season if has_trakt_ids(&target.ids) => {
             Ok(serde_json::json!({ "seasons": [{ "ids": ids() }] }))
@@ -718,11 +744,13 @@ impl MediaTrackerAddon for TraktAddon {
                 self.scrobble(access_token, Stop, item, progress)
                     .await
             }
-            // Trakt names a season only by its own ids. One without them
-            // reaches trackers through its series for providers that key on
-            // the show, and stays a no-op here, as before.
+            // Trakt names a season by its own ids, or a cut one by its
+            // episodes. One without either reaches trackers through its
+            // series for providers that key on the show, and stays a no-op
+            // here, as before.
             MediaTrackerEvent::MarkPlayed | MediaTrackerEvent::MarkUnplayed
                 if target.kind == db::MediaKind::Season
+                    && !target.part_of_tmdb_season
                     && !has_trakt_ids(&target.ids) =>
             {
                 Ok(())
@@ -794,20 +822,24 @@ impl MediaTrackerAddon for TraktAddon {
         _ctx: &MediaTrackerCtx,
     ) -> MediaTrackerResult<RemoteHistory> {
         let access_token = TraktCredentials::parse(creds)?.access_token;
-        let movies = self
-            .client
-            .execute(trakt::WatchedMoviesEndpoint {
-                access_token: access_token.clone(),
-            })
-            .await
-            .map_err(map_err)?;
-        let shows = self
-            .client
-            .execute(trakt::WatchedShowsEndpoint {
-                access_token: access_token.clone(),
-            })
-            .await
-            .map_err(map_err)?;
+        let (movies, movies_complete) = paged("Trakt watched movies", |page| {
+            self.client
+                .execute(trakt::WatchedMoviesEndpoint {
+                    access_token: access_token.clone(),
+                    page,
+                    limit: HISTORY_PAGE_LIMIT,
+                })
+        })
+        .await?;
+        let (shows, shows_complete) = paged("Trakt watched shows", |page| {
+            self.client
+                .execute(trakt::WatchedShowsEndpoint {
+                    access_token: access_token.clone(),
+                    page,
+                    limit: HISTORY_PAGE_LIMIT,
+                })
+        })
+        .await?;
         // Trakt documents `seasons` on every show, but for some accounts it
         // leaves the key out. Those shows' episodes come from the history.
         let seasonless: HashSet<i64> = shows
@@ -822,11 +854,18 @@ impl MediaTrackerAddon for TraktAddon {
                     .trakt
             })
             .collect();
-        let (history, complete) = if seasonless.is_empty() {
+        let (history, history_complete) = if seasonless.is_empty() {
             (Vec::new(), true)
         } else {
-            self.episode_history(&access_token)
-                .await?
+            paged("Trakt episode history", |page| {
+                self.client
+                    .execute(trakt::EpisodeHistoryEndpoint {
+                        access_token: access_token.clone(),
+                        page,
+                        limit: HISTORY_PAGE_LIMIT,
+                    })
+            })
+            .await?
         };
         let playback = self
             .client
@@ -911,43 +950,48 @@ impl MediaTrackerAddon for TraktAddon {
         );
         Ok(RemoteHistory {
             watches: out,
-            complete,
+            complete: movies_complete && shows_complete && history_complete,
         })
     }
 }
 
-impl TraktAddon {
-    /// Every episode play, page by page, and whether that was all of them. A
-    /// page shorter than the first one is the last; the first one shows how
-    /// many Trakt really puts on a page.
-    async fn episode_history(
-        &self,
-        access_token: &str,
-    ) -> MediaTrackerResult<(Vec<trakt::HistoryEpisode>, bool)> {
-        let mut out = Vec::new();
-        let mut page_size = None;
-        for page in 1..=MAX_HISTORY_PAGES {
-            let items = self
-                .client
-                .execute(trakt::EpisodeHistoryEndpoint {
-                    access_token: access_token.to_string(),
-                    page,
-                    limit: HISTORY_PAGE_LIMIT,
-                })
-                .await
-                .map_err(map_err)?;
-            let len = items.len();
+/// One Trakt list, page by page. A page shorter than the first one is the
+/// last; the first one shows how many Trakt really puts on a page. A page
+/// that repeats the previous one is also treated as the end: some Trakt
+/// watched responses keep returning the last page instead of `[]`.
+async fn paged<T, F, Fut>(
+    what: &'static str,
+    mut fetch: F,
+) -> MediaTrackerResult<(Vec<T>, bool)>
+where
+    T: serde::Serialize,
+    F: FnMut(u32) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<T>, ClientError>>,
+{
+    let mut out = Vec::new();
+    let mut page_size = None;
+    let mut prev: Option<Vec<u8>> = None;
+    for page in 1..=MAX_HISTORY_PAGES {
+        let items = fetch(page)
+            .await
+            .map_err(map_err)?;
+        let len = items.len();
+        if len == 0 || len < *page_size.get_or_insert(len) {
             out.extend(items);
-            if len == 0 || len < *page_size.get_or_insert(len) {
-                return Ok((out, true));
-            }
+            return Ok((out, true));
         }
-        tracing::warn!(
-            pages = MAX_HISTORY_PAGES,
-            "Trakt episode history is longer than the import reads; older plays were skipped"
-        );
-        Ok((out, false))
+        let finger = serde_json::to_vec(&items).unwrap_or_default();
+        if prev.as_ref() == Some(&finger) {
+            return Ok((out, true));
+        }
+        prev = Some(finger);
+        out.extend(items);
     }
+    tracing::warn!(
+        pages = MAX_HISTORY_PAGES,
+        "{what} is longer than the import reads; older items were skipped"
+    );
+    Ok((out, false))
 }
 
 #[cfg(test)]
@@ -1338,6 +1382,8 @@ mod tests {
         server.mock(|when, then| {
             when.method(GET)
                 .path("/sync/watched/movies")
+                .query_param("page", "1")
+                .query_param("limit", "250")
                 .header("authorization", "Bearer at");
             then.status(200)
                 .json_body(json!([{
@@ -1347,7 +1393,16 @@ mod tests {
         });
         server.mock(|when, then| {
             when.method(GET)
-                .path("/sync/watched/shows");
+                .path("/sync/watched/movies")
+                .query_param("page", "2");
+            then.status(200)
+                .json_body(json!([]));
+        });
+        server.mock(|when, then| {
+            when.method(GET)
+                .path("/sync/watched/shows")
+                .query_param("page", "1")
+                .query_param("limit", "250");
             then.status(200)
                 .json_body(json!([{
                     "plays": 2, "last_watched_at": "2024-02-02T00:00:00.000Z",
@@ -1357,6 +1412,13 @@ mod tests {
                         { "number": 2, "plays": 1, "last_watched_at": "2024-02-02T00:00:00.000Z" }
                     ]}]
                 }]));
+        });
+        server.mock(|when, then| {
+            when.method(GET)
+                .path("/sync/watched/shows")
+                .query_param("page", "2");
+            then.status(200)
+                .json_body(json!([]));
         });
         server.mock(|when, then| {
             when.method(GET)
@@ -1438,7 +1500,9 @@ mod tests {
                 .json_body(json!([]));
         });
         server.mock(|when, then| {
-            when.path("/sync/watched/shows");
+            when.path("/sync/watched/shows")
+                .query_param("page", "1")
+                .query_param("limit", "250");
             then.status(200)
                 .json_body(json!([
                     {
@@ -1454,6 +1518,12 @@ mod tests {
                         ]}]
                     }
                 ]));
+        });
+        server.mock(|when, then| {
+            when.path("/sync/watched/shows")
+                .query_param("page", "2");
+            then.status(200)
+                .json_body(json!([]));
         });
         let play = |id: i64, at: &str, show: (i64, i64), season: i64, number: i64| {
             json!({
@@ -1570,22 +1640,92 @@ mod tests {
                 .json_body(json!([]));
         });
         server.mock(|when, then| {
-            when.path("/sync/watched/shows");
+            when.path("/sync/watched/shows")
+                .query_param("page", "1")
+                .query_param("limit", "250");
             then.status(200)
                 .json_body(json!([{
                     "plays": 1, "last_watched_at": "2024-02-03T00:00:00.000Z",
                     "show": { "title": "Breaking Bad", "year": 2008, "ids": { "trakt": 1388, "tvdb": 81189 } }
                 }]));
         });
-        // Every page is full, so the history never ends within the cap.
-        let pages = server.mock(|when, then| {
-            when.path("/sync/history/episodes");
+        server.mock(|when, then| {
+            when.path("/sync/watched/shows")
+                .query_param("page", "2");
             then.status(200)
-                .json_body(json!([{
-                    "id": 1, "watched_at": "2024-02-03T00:00:00.000Z", "action": "scrobble", "type": "episode",
-                    "episode": { "season": 1, "number": 1, "title": null, "ids": {} },
-                    "show": { "title": null, "year": null, "ids": { "trakt": 1388, "tvdb": 81189 } }
-                }]));
+                .json_body(json!([]));
+        });
+        // Every page is full and different, so the history never ends within
+        // the cap.
+        let pages: Vec<_> = (1..=MAX_HISTORY_PAGES)
+            .map(|page| {
+                server.mock(|when, then| {
+                    when.path("/sync/history/episodes")
+                        .query_param("page", page.to_string());
+                    then.status(200)
+                        .json_body(json!([{
+                            "id": page, "watched_at": "2024-02-03T00:00:00.000Z", "action": "scrobble", "type": "episode",
+                            "episode": { "season": 1, "number": page, "title": null, "ids": {} },
+                            "show": { "title": null, "year": null, "ids": { "trakt": 1388, "tvdb": 81189 } }
+                        }]));
+                })
+            })
+            .collect();
+        server.mock(|when, then| {
+            when.path("/sync/playback");
+            then.status(200)
+                .json_body(json!([]));
+        });
+
+        let history = addon(&server)
+            .import_history(&creds(far_future()), &ctx())
+            .await
+            .unwrap();
+
+        for page in &pages {
+            page.assert();
+        }
+        assert!(!history.complete);
+        assert_eq!(
+            history.watches[0]
+                .provider_id
+                .as_deref(),
+            Some("1388")
+        );
+    }
+
+    #[tokio::test]
+    async fn import_reads_every_page_of_watched_movies() {
+        let server = MockServer::start();
+        let movie = |tmdb: i64| {
+            json!({
+                "plays": 1, "last_watched_at": "2024-01-01T00:00:00.000Z",
+                "movie": { "title": "M", "year": 2000, "ids": { "tmdb": tmdb } }
+            })
+        };
+        let page1 = server.mock(|when, then| {
+            when.path("/sync/watched/movies")
+                .query_param("page", "1")
+                .query_param("limit", "250");
+            then.status(200)
+                .json_body(json!([movie(1), movie(2)]));
+        });
+        let page2 = server.mock(|when, then| {
+            when.path("/sync/watched/movies")
+                .query_param("page", "2");
+            then.status(200)
+                .json_body(json!([movie(3)]));
+        });
+        let page3 = server.mock(|when, then| {
+            when.path("/sync/watched/movies")
+                .query_param("page", "3");
+            then.status(200)
+                .json_body(json!([]));
+        });
+        server.mock(|when, then| {
+            when.path("/sync/watched/shows");
+            then.status(200)
+                .json_body(json!([]));
         });
         server.mock(|when, then| {
             when.path("/sync/playback");
@@ -1598,13 +1738,61 @@ mod tests {
             .await
             .unwrap();
 
-        pages.assert_hits(MAX_HISTORY_PAGES as usize);
-        assert!(!history.complete);
+        page1.assert();
+        page2.assert();
+        page3.assert_hits(0);
+        assert!(history.complete);
+        let got: Vec<_> = history
+            .watches
+            .iter()
+            .map(|w| {
+                w.ids
+                    .tmdb
+            })
+            .collect();
+        assert_eq!(got, vec![Some(1), Some(2), Some(3)]);
+    }
+
+    #[tokio::test]
+    async fn import_stops_when_a_watched_page_repeats() {
+        let server = MockServer::start();
+        let movie = |tmdb: i64| {
+            json!({
+                "plays": 1, "last_watched_at": "2024-01-01T00:00:00.000Z",
+                "movie": { "title": "M", "year": 2000, "ids": { "tmdb": tmdb } }
+            })
+        };
+        // Full pages that never shrink: without a repeat check this would
+        // run to MAX_HISTORY_PAGES.
+        let pages = server.mock(|when, then| {
+            when.path("/sync/watched/movies");
+            then.status(200)
+                .json_body(json!([movie(1), movie(2)]));
+        });
+        server.mock(|when, then| {
+            when.path("/sync/watched/shows");
+            then.status(200)
+                .json_body(json!([]));
+        });
+        server.mock(|when, then| {
+            when.path("/sync/playback");
+            then.status(200)
+                .json_body(json!([]));
+        });
+
+        let history = addon(&server)
+            .import_history(&creds(far_future()), &ctx())
+            .await
+            .unwrap();
+
+        // Page 1 stored, page 2 matches page 1, stop. No further pages.
+        pages.assert_hits(2);
+        assert!(history.complete);
         assert_eq!(
-            history.watches[0]
-                .provider_id
-                .as_deref(),
-            Some("1388")
+            history
+                .watches
+                .len(),
+            2
         );
     }
 
@@ -1621,6 +1809,7 @@ mod tests {
             season: None,
             episode: None,
             episodes: Vec::new(),
+            part_of_tmdb_season: false,
             runtime_secs,
         }
     }
@@ -1643,6 +1832,7 @@ mod tests {
             season: Some(1),
             episode: Some(3),
             episodes: Vec::new(),
+            part_of_tmdb_season: false,
             runtime_secs: Some(3000),
         }
     }
@@ -1843,6 +2033,40 @@ mod tests {
             .unwrap();
 
         any.assert_hits(0);
+    }
+
+    /// A season cut out of a longer TMDB season (Jujutsu Kaisen's third,
+    /// TMDB's S1E48-59) has no ids of its own: it is marked as its released
+    /// run of episodes in TMDB's season, here 5 of its 12.
+    #[test]
+    fn a_cut_season_is_sent_as_its_released_episodes() {
+        let season = MediaTrackerTarget {
+            kind: db::MediaKind::Season,
+            ids: db::ExternalIds::default(),
+            season: Some(1),
+            episode: Some(52),
+            episodes: (48..=52)
+                .map(|e| (1, e))
+                .collect(),
+            part_of_tmdb_season: true,
+            ..episode()
+        };
+
+        let body = history_items(&season).unwrap();
+
+        let episodes = &body["shows"][0]["seasons"][0]["episodes"];
+        assert_eq!(body["shows"][0]["ids"]["tvdb"], 81189);
+        assert_eq!(body["shows"][0]["seasons"][0]["number"], 1);
+        assert_eq!(
+            episodes
+                .as_array()
+                .map(Vec::len),
+            Some(5)
+        );
+        assert_eq!(
+            (&episodes[0]["number"], &episodes[4]["number"]),
+            (&json!(48), &json!(52))
+        );
     }
 
     #[tokio::test]

@@ -21,6 +21,12 @@ pub fn device_stream(item_id: Uuid, device_id: &str) -> String {
     format!("pstream:{item_id}:{device_id}")
 }
 
+/// The release PlaybackInfo last gave a device for an item, however the client
+/// asked: by the item (auto-play), a stream group or a release.
+pub fn device_release(item_id: Uuid, device_id: &str) -> String {
+    format!("prelease:{item_id}:{device_id}")
+}
+
 /// The add-on binge group a user was last given an episode of a series from.
 pub fn series_binge_group(user_id: Uuid, series_id: Uuid) -> String {
     format!("release:series:{user_id}:{series_id}")
@@ -39,6 +45,24 @@ pub fn play_session_tracks(play_session_id: &str) -> String {
 /// The item a user last saw a stream group under.
 pub fn group_item(user_id: UserId, group_id: StreamGroupId) -> String {
     format!("gitem:{user_id}:{group_id}")
+}
+
+/// The downloaded subtitles a device was last shown, by index. `shown_id` is
+/// the id the app knows the item or source by.
+pub fn listed_downloads(device_id: &str, shown_id: Uuid) -> String {
+    format!("dlsubs:{device_id}:{shown_id}")
+}
+
+/// The stream a device's last PlaybackInfo for a title offered first, whether
+/// the user picked it or not.
+pub fn last_offered_stream(device_id: &str, title: Uuid) -> String {
+    format!("lastoffer:{device_id}:{title}")
+}
+
+/// The downloaded subtitles a device's last PlaybackInfo listed on a source, in
+/// order: what the indexes after them were counted with.
+pub fn advertised_downloads(device_id: &str, item_id: Uuid, source_id: Uuid) -> String {
+    format!("dladv:{device_id}:{item_id}:{source_id}")
 }
 
 /// A subtitle found through remote search, by its id.

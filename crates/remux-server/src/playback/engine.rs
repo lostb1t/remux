@@ -1039,7 +1039,7 @@ fn ffmpeg_http_input_args_for(
     }
 }
 
-fn add_hls_extension_compat_args(
+pub(crate) fn add_hls_extension_compat_args(
     args: &mut Vec<String>,
     input_url: &str,
     input_is_hls: bool,

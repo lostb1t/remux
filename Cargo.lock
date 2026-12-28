@@ -3928,11 +3928,10 @@ dependencies = [
 
 [[package]]
 name = "hunch"
-version = "2.1.1"
+version = "2.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7cd3e140955e44f522e9d49a578da5642bf530d7a0b8e414c4e5dd7fb183272e"
+checksum = "c9f13f2988e7286ab9c1f503380a8942707e7fe1455d6477744fddb0836488da"
 dependencies = [
- "aho-corasick",
  "clap",
  "env_logger",
  "log",

@@ -813,15 +813,7 @@ fn release_name_audio_languages(info: &StreamInfo) -> Vec<String> {
         })
     {
         let parsed = common::hunch().run(line);
-        let names = parsed.languages();
-        // hunch can miss a "MULTi" that sits right after the year
-        // ("Film.2020.MULTi.FRENCH..." → only "French"); without the marker
-        // a French + English release would be judged French-only.
-        let marker = has_multi_audio_marker(line).then_some("mul");
-        for name in names
-            .into_iter()
-            .chain(marker)
-        {
+        for name in parsed.languages() {
             if let Some(code) = remux_sdks::remux::language_code_from_name(name) {
                 if !codes
                     .iter()
@@ -835,36 +827,6 @@ fn release_name_audio_languages(info: &StreamInfo) -> Vec<String> {
     codes
 }
 
-/// Whether a release name carries a "more audio than listed" tag: `MULTi`,
-/// `MULTiLANG`, `MULTi-AUDiO`, `Dual Audio` (any case, any separator).
-fn has_multi_audio_marker(name: &str) -> bool {
-    let tokens: Vec<String> = name
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|t| !t.is_empty())
-        .map(|t| t.to_ascii_lowercase())
-        .collect();
-    tokens
-        .iter()
-        .enumerate()
-        .any(|(i, t)| match t.as_str() {
-            "multi" | "multilang" | "multilanguage" | "multiaudio" | "dualaudio" => {
-                true
-            }
-            "dual" => tokens
-                .get(i + 1)
-                .is_some_and(|n| n == "audio"),
-            _ => false,
-        })
-}
-
-/// Picks the lowest of hunch's screen-size candidates.
-///
-/// Filenames like "UHD BluRay 1080p ... x265" parse to multiple screen_size
-/// hits (hunch maps the bare word "UHD" to 2160p in addition to the literal
-/// 1080p token) because "UHD BluRay" credits the source disc, not the encode
-/// resolution. Encoders only ever downscale from source, never label a
-/// downscaled encode with a higher resolution, so the smaller candidate is
-/// always the real encode resolution when they disagree.
 /// Parse a stream's filename/name into (resolution, quality source, codec)
 /// hints, the same way group filter matching does. Returns `None` when there
 /// is nothing to parse (no filename/name at all, or hunch found nothing
@@ -945,15 +907,15 @@ pub(crate) fn detect_source_quality_weight(info: Option<&StreamInfo>) -> u8 {
 
 /// The release's resolution as a standard tag (`1080p`), tolerant of cropped
 /// encodes. A wide film is stored with its black bars cut off, so a 1080p
-/// release is routinely 1920x800 or 1918x798 and hunch reports a tag like
-/// `804p` (it only ever derives one from a `WxH` in the name). The width is
-/// what names the class, so that `WxH` is read instead. Standard tags are
-/// returned as hunch gave them.
+/// release is routinely 1920x800 or 1918x798. hunch names the class of those,
+/// but reads no size from `1920 x 800` or `1920×800`, and gives unusual sizes
+/// by their height (`1200p`). The width is what names the class, so it is read
+/// from the name then. Standard tags are returned as hunch gave them.
 pub(crate) fn normalized_screen_size(
     parsed: &hunch::HunchResult,
     raw: &str,
 ) -> Option<String> {
-    let tag = min_screen_size(parsed);
+    let tag = parsed.screen_size();
     if let Some(tag) = tag.filter(|t| StreamResolution::from_hunch(t).is_some()) {
         return Some(tag.to_owned());
     }
@@ -997,17 +959,6 @@ pub(crate) fn resolution_class_for_width(width: u32) -> Option<&'static str> {
         480.. => Some("360p"),
         _ => None,
     }
-}
-
-pub(crate) fn min_screen_size<'a>(parsed: &'a hunch::HunchResult) -> Option<&'a str> {
-    parsed
-        .all(hunch::Property::ScreenSize)
-        .into_iter()
-        .min_by_key(|s| {
-            s.trim_end_matches(['p', 'i'])
-                .parse::<u32>()
-                .unwrap_or(u32::MAX)
-        })
 }
 
 fn auto_name(filter: &StreamFilter) -> String {
@@ -1249,7 +1200,7 @@ mod tests {
 
     // "UHD BluRay" credits the source disc; the explicit "1080p" token is the
     // real encode resolution. These are real filenames that were falling
-    // through to Ungrouped before min_screen_size() was introduced.
+    // through to Ungrouped.
     #[test]
     fn uhd_bluray_source_with_explicit_1080p_matches_1080p_group() {
         let group = group_1080p_bluray();
@@ -1496,21 +1447,27 @@ mod tests {
     }
 
     #[test]
-    fn multi_audio_marker_in_release_names() {
+    fn multi_audio_tags_in_release_names() {
+        let more_than_listed = |name: &str| {
+            release_name_audio_languages(&info(name))
+                .iter()
+                .any(|code| code == "mul" || code == "und")
+        };
         for name in [
             "Film.2020.MULTi.FRENCH.1080p.WEB-DL.x264-GRP.mkv",
             "Film 2020 MULTi-AUDiO 1080p",
             "[Grp] Show - 01 [1080p][Dual Audio].mkv",
             "Show.S01E01.Dual-Audio.1080p.mkv",
         ] {
-            assert!(has_multi_audio_marker(name), "{name}");
+            assert!(more_than_listed(name), "{name}");
         }
         for name in [
             "Film.2020.1080p.WEB-DL.x264-GRP.mkv",
+            "Film.2020.MULTiSUBS.1080p.WEB-DL.x264-GRP.mkv",
             "Multiverse.2020.1080p.mkv",
             "Dual.2022.1080p.mkv",
         ] {
-            assert!(!has_multi_audio_marker(name), "{name}");
+            assert!(!more_than_listed(name), "{name}");
         }
     }
 

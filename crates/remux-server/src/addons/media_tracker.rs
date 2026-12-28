@@ -171,16 +171,23 @@ pub struct MediaTrackerTarget {
     pub ids: db::ExternalIds,
     /// Set for episodes and seasons: the parent series' title, year and ids.
     pub series: Option<Box<MediaTrackerTarget>>,
-    /// For an episode its season's number, for a season its own.
+    /// For an episode its season's number, for a season its own. An episode
+    /// is named as TMDB numbers it (`ExternalIds::tmdb_season`), which is
+    /// how trackers and id mappings name it, whatever season Remux shows it
+    /// in.
     pub season: Option<i64>,
-    /// For an episode its number. For a season the number of its last
-    /// released episode in the library, so a provider that numbers seasons
-    /// differently can tell which of its episodes the season holds.
+    /// For an episode its number, as TMDB has it. For a season the number of
+    /// its last released episode in the library, so a provider that numbers
+    /// seasons differently can tell which of its episodes the season holds.
     pub episode: Option<i64>,
-    /// For a season or series, the season and number of each episode in it
-    /// that marking it played marks: those released by the release-date
-    /// threshold. Empty for other kinds.
+    /// For a season or series, each episode in it that marking it played
+    /// marks (those released by the release-date threshold), as TMDB numbers
+    /// it. Empty for other kinds.
     pub episodes: Vec<(i64, i64)>,
+    /// For a season Remux shows cut out of a longer TMDB season: it has no
+    /// TMDB season of its own, so `ids` is empty, and `season` and
+    /// `episodes` name its run in that TMDB season.
+    pub part_of_tmdb_season: bool,
     /// Seconds, when known. Providers that track progress as a percentage
     /// need it to turn a position into one.
     pub runtime_secs: Option<i64>,
@@ -631,6 +638,7 @@ mod tests {
             season: None,
             episode: None,
             episodes: Vec::new(),
+            part_of_tmdb_season: false,
             runtime_secs: None,
         }
     }

@@ -2,10 +2,11 @@ use anyhow::Result;
 use sqlx::SqlitePool;
 use uuid::Uuid;
 
-use crate::api::{EncodingOptions, ServerConfiguration};
+use crate::api::{EncodingOptions, LiveTvOptions, ServerConfiguration};
 use remux_sdks::remux::IntroOptions;
 
 const SERVER_CONFIG_KEY: &str = "server_configuration";
+const LIVE_TV_CONFIG_KEY: &str = "live_tv_configuration";
 const ENCODING_CONFIG_KEY: &str = "encoding_configuration";
 const INTRO_CONFIG_KEY: &str = "intro_configuration";
 
@@ -50,6 +51,21 @@ impl Settings {
     ) -> Result<()> {
         let json = serde_json::to_string(opts)?;
         Self::set(db, ENCODING_CONFIG_KEY, &json).await
+    }
+
+    pub async fn get_live_tv_config(db: &SqlitePool) -> Result<LiveTvOptions> {
+        Ok(match Self::get(db, LIVE_TV_CONFIG_KEY).await? {
+            Some(json) => serde_json::from_str(&json).unwrap_or_default(),
+            None => LiveTvOptions::default(),
+        })
+    }
+
+    pub async fn set_live_tv_config(
+        db: &SqlitePool,
+        opts: &LiveTvOptions,
+    ) -> Result<()> {
+        let json = serde_json::to_string(opts)?;
+        Self::set(db, LIVE_TV_CONFIG_KEY, &json).await
     }
 
     pub async fn get_intro_config(db: &SqlitePool) -> Result<IntroOptions> {

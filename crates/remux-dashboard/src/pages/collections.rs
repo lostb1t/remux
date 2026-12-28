@@ -452,6 +452,7 @@ pub fn CollectionForm(
                 remux_sdks::remux::MediaKind::Track => "music".to_string(),
                 remux_sdks::remux::MediaKind::Collection => "collections".to_string(),
                 remux_sdks::remux::MediaKind::Playlist => "playlists".to_string(),
+                remux_sdks::remux::MediaKind::Recording => "recordings".to_string(),
                 _ => "movies".to_string(),
             };
         }
@@ -573,6 +574,20 @@ pub fn CollectionForm(
             })
             .and_then(|r| r.latest_sort_digital)
             .unwrap_or(false)
+    });
+    let initial_shuffle = existing
+        .as_ref()
+        .and_then(|f| {
+            f.remux
+                .as_ref()
+        })
+        .and_then(|r| r.latest_shuffle)
+        .filter(|n| *n > 0);
+    let mut latest_shuffle = use_signal(|| initial_shuffle.is_some());
+    let mut latest_shuffle_count = use_signal(|| {
+        initial_shuffle
+            .unwrap_or(50)
+            .to_string()
     });
     // Default sort for catalog / smart collections
     let mut default_sort = use_signal(|| {
@@ -877,6 +892,16 @@ pub fn CollectionForm(
         let prm = *promoted.peek();
         let auto_unplayed = *latest_auto_unplayed.peek();
         let sort_digital = *latest_sort_digital.peek();
+        // 0 is off, and so is an empty field.
+        let shuffle = if *latest_shuffle.peek() {
+            latest_shuffle_count
+                .peek()
+                .trim()
+                .parse::<i64>()
+                .unwrap_or(0)
+        } else {
+            0
+        };
         let current_tags = tags
             .peek()
             .clone();
@@ -1009,6 +1034,7 @@ pub fn CollectionForm(
                             } else {
                                 sort_digital
                             }),
+                            latest_shuffle: Some(if is_group { 0 } else { shuffle }),
                             collection_default_sort: default_sort_payload,
                             collection_default_sort_order: default_sort_order_payload,
                             image_config: image_config_payload,
@@ -1066,6 +1092,7 @@ pub fn CollectionForm(
                             } else {
                                 sort_digital
                             }),
+                            latest_shuffle: Some(if is_group { 0 } else { shuffle }),
                             collection_default_sort: default_sort_payload,
                             collection_default_sort_order: default_sort_order_payload,
                             image_config: image_config_payload,
@@ -1141,9 +1168,14 @@ pub fn CollectionForm(
                     id: "col-type",
                     class: "select-input",
                     value: "{col_type}",
+                    // The built-in recordings library stays what it is.
+                    disabled: col_type() == "recordings",
                     onchange: move |e| {
                         col_type.set(e.value());
                     },
+                    if col_type() == "recordings" {
+                        option { value: "recordings", "Recordings" }
+                    }
                     option { value: "movies",      "Movies"      }
                     option { value: "tvshows",     "TV Shows"    }
                     option { value: "episodes",    "Episodes"    }
@@ -1160,7 +1192,7 @@ pub fn CollectionForm(
                     id: "col-kind",
                     class: "select-input",
                     value: "{col_kind}",
-                    disabled: false,
+                    disabled: col_type() == "recordings",
                     onchange: move |e| col_kind.set(e.value()),
                     option { value: "smart",  "Smart"  }
                     option { value: "manual", "Manual" }
@@ -1574,6 +1606,28 @@ pub fn CollectionForm(
                     description: "Sorts Latest by digital release date, which clients usually show as a home row.",
                     checked: *latest_sort_digital.read(),
                     on_change: move |v| latest_sort_digital.set(v),
+                }
+
+                ToggleRow {
+                    label: "Latest: Shuffle",
+                    description: "Mixes up the first items of Latest every time it loads. Clients usually show Latest as a home row. The collection itself keeps its order.",
+                    checked: *latest_shuffle.read(),
+                    on_change: move |v| latest_shuffle.set(v),
+                }
+
+                if *latest_shuffle.read() {
+                    div { class: "field",
+                        label { class: "field-label", "Items to Shuffle" }
+                        p { class: "field-hint", "For example, 50 with a popularity sort shows a mix of the 50 most popular items." }
+                        input {
+                            class: "field-input",
+                            r#type: "number",
+                            min: "2",
+                            max: "500",
+                            value: "{latest_shuffle_count}",
+                            oninput: move |e| latest_shuffle_count.set(e.value()),
+                        }
+                    }
                 }
             }
 

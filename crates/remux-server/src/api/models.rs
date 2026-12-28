@@ -213,6 +213,7 @@ impl Into<MediaType> for db::MediaKind {
             db::MediaKind::Subtitle => MediaType::Video,
             db::MediaKind::Intro => MediaType::Video,
             db::MediaKind::Trailer => MediaType::Trailer,
+            db::MediaKind::Recording => MediaType::Video,
         }
     }
 }
@@ -228,9 +229,24 @@ pub fn db_media_kind_to_collection_type(
         db::CollectionMediaKind::Episode | db::CollectionMediaKind::Mixed => {
             Some(CollectionType::Mixed)
         }
+        // Jellyfin sends no type, but its web client then asks for films and
+        // series only, and most recordings are neither.
+        db::CollectionMediaKind::Recording => Some(CollectionType::Homevideos),
         db::CollectionMediaKind::Music => Some(CollectionType::Music),
         db::CollectionMediaKind::Collection => Some(CollectionType::Boxsets),
         db::CollectionMediaKind::Playlist => Some(CollectionType::Playlists),
+    }
+}
+
+impl db::Media {
+    /// What a recording is sent as. As in Jellyfin: a recorded film is a movie,
+    /// anything else a video.
+    pub fn recording_type(&self) -> MediaType {
+        if self.program_kind == Some(db::ProgramKind::Movie) {
+            MediaType::Movie
+        } else {
+            MediaType::Video
+        }
     }
 }
 
@@ -246,6 +262,8 @@ pub fn db_user_to_dto(data_dir: &std::path::Path, user: db::User) -> UserDto {
     policy.is_administrator = user.is_admin;
     if user.is_admin {
         policy.enable_collection_management = true;
+        policy.enable_live_tv_management = true;
+        policy.enable_subtitle_management = true;
     }
     // SyncPlay requires group lifecycle, playback commands, and websocket
     // coordination. Do not advertise it while those server APIs are absent.
@@ -586,7 +604,8 @@ fn db_media_to_item_inner(
             | db::MediaKind::TvChannel
             | db::MediaKind::TvProgram
             | db::MediaKind::Intro
-            | db::MediaKind::Trailer => MediaType::Video,
+            | db::MediaKind::Trailer
+            | db::MediaKind::Recording => MediaType::Video,
             db::MediaKind::Track => MediaType::Audio,
             db::MediaKind::Playlist => match media.collection_media_kind {
                 Some(db::CollectionMediaKind::Music) => MediaType::Audio,
@@ -1093,6 +1112,7 @@ fn db_media_to_item_inner(
                 .map(|d| d.and_utc()),
             latest_auto_unplayed: media.collection_latest_auto_unplayed,
             latest_sort_digital: media.collection_latest_sort_digital,
+            latest_shuffle: media.collection_latest_shuffle,
             collection_default_sort: media
                 .collection_default_sort
                 .clone(),
@@ -1282,13 +1302,16 @@ fn db_media_to_item_inner(
     // several dlients require at least one stream. `Stream` is here because
     // Android TV refetches an item by MediaSource id when a version is picked
     // and reads `MediaSources` off that response without a PlaybackInfo call.
-    // A trailer plays its own URL, like a stream.
+    // A trailer plays its own URL, like a stream, and a recording or an intro its
+    // file. Wholphin skips an intro without a source.
     if !hide_sources
         && (media.kind == db::MediaKind::Movie
             || media.kind == db::MediaKind::Episode
             || media.kind == db::MediaKind::Track
             || media.kind == db::MediaKind::Stream
-            || media.kind == db::MediaKind::Trailer)
+            || media.kind == db::MediaKind::Trailer
+            || media.kind == db::MediaKind::Recording
+            || media.kind == db::MediaKind::Intro)
     {
         item.can_download = Some(true);
         if media.kind != db::MediaKind::Track {
@@ -1312,6 +1335,18 @@ fn db_media_to_item_inner(
                     }
                     Some(infos)
                 }
+                // A recording or an intro is its own only version, loaded or not.
+                None if matches!(
+                    media.kind,
+                    db::MediaKind::Recording | db::MediaKind::Intro
+                ) =>
+                {
+                    Some(vec![
+                        media
+                            .clone()
+                            .into(),
+                    ])
+                }
                 None => Some(stub_sources(&media)),
             };
             item.path = item
@@ -1329,6 +1364,10 @@ fn db_media_to_item_inner(
                 .and_then(|s| s.first())
                 .and_then(|s| s.bitrate);
         }
+    }
+
+    if media.kind == db::MediaKind::Recording {
+        item.type_ = media.recording_type();
     }
 
     if media.kind == db::MediaKind::TvProgram {
@@ -1477,11 +1516,14 @@ pub struct RemoteSubtitleInfo {
     pub id: String,
     pub name: Option<String>,
     pub provider_name: Option<String>,
+    #[serde(rename = "ThreeLetterISOLanguageName")]
     pub three_letter_iso_language_name: Option<String>,
     pub format: Option<String>,
     pub is_hash_match: Option<bool>,
     pub ai_translated: Option<bool>,
     pub machine_translated: Option<bool>,
+    pub forced: Option<bool>,
+    pub hearing_impaired: Option<bool>,
 }
 
 #[cfg(test)]

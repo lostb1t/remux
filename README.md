@@ -77,6 +77,10 @@ services:
       - /remux/data:/data
 ```
 
+### Low-memory servers
+
+If your server has less RAM than the size of the Remux database (`db.sqlite` in the data folder), library refreshes can cause a lot of disk reads. Setting `SQLITE_MMAP_SIZE=33554432` (32 MB) can reduce that. On other servers, leave it at the default, which is faster.
+
 ### Server logs
 
 File logging is enabled by default and writes daily rolling logs under `<data_dir>/logs`. It retains at most five log files and removes files older than five days. **There is no per-file byte-size cap:** a single high-volume daily log can grow until the configured retention policy removes it or the underlying volume runs out of space; `log_file_max_files` limits file count, not size. Configure `log_file_enabled` (`LOG_FILE_ENABLED=false` to use stdout only), `log_dir` (`LOG_DIR` to move the files), `log_file_max_files` (`LOG_FILE_MAX_FILES`; `0` disables the count cap), and `log_file_retention_days` (`LOG_FILE_RETENTION_DAYS`; `0` disables age cleanup) through the normal Remux config system. If the directory is unavailable, Remux warns and continues with stdout logging.

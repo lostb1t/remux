@@ -17,7 +17,7 @@ use super::{
     AddonCapabilities, AddonKind, AddonMetadata, AddonOption, AddonOptionType,
     AddonPreset, AddonPresetRegistration, CatalogAddon, CatalogInfo, CatalogStream,
     MediaKind, MetaAddon, ResolvedCatalog, ResourceType, SearchAddon, StreamAddon,
-    SubtitleAddon, SubtitleInfo, SubtitleQuery, TreeAddon,
+    SubtitleAddon, SubtitleInfo, SubtitleQuery, TreeAddon, opendal,
 };
 use crate::{
     AppContext, common, db, sdks,
@@ -672,7 +672,7 @@ fn guide_program(
 #[async_trait]
 impl MetaAddon for StremioAddon {
     async fn supports(&self, media: &db::Media) -> bool {
-        stremio_type_for_kind(&media.kind).is_some()
+        stremio_type_for_kind(&media.kind).is_some() && !opendal::is_local_only(media)
     }
 
     async fn meta_fetch(
@@ -720,6 +720,7 @@ impl MetaAddon for StremioAddon {
 impl TreeAddon for StremioAddon {
     fn supports(&self, root: &db::Media) -> bool {
         matches!(root.kind, db::MediaKind::Series | db::MediaKind::Season)
+            && !opendal::is_local_only(root)
     }
 
     async fn get_children(
@@ -845,6 +846,7 @@ impl SearchAddon for StremioAddon {
 impl SubtitleAddon for StremioAddon {
     fn supports(&self, media: &db::Media) -> bool {
         matches!(media.kind, db::MediaKind::Movie | db::MediaKind::Episode)
+            && !opendal::is_local_only(media)
     }
 
     async fn subtitle_fetch(
@@ -903,7 +905,7 @@ impl SubtitleAddon for StremioAddon {
 #[async_trait]
 impl StreamAddon for StremioAddon {
     fn supports(&self, media: &db::Media) -> bool {
-        stremio_type_for_kind(&media.kind).is_some()
+        stremio_type_for_kind(&media.kind).is_some() && !opendal::is_local_only(media)
     }
 
     async fn get_streams(
@@ -1656,7 +1658,7 @@ fn episode_title_key(title: &str) -> String {
 /// shape. Without a number it needs four letters; with one it needs three
 /// words besides the number. That turns away a few real titles too ("24
 /// Hours", "Us"), which only costs them what depends on this.
-fn is_distinctive_title(title: &str) -> bool {
+pub(crate) fn is_distinctive_title(title: &str) -> bool {
     let (numbers, words): (Vec<&str>, Vec<&str>) = title
         .split(|c: char| !c.is_alphanumeric())
         .filter(|token| !token.is_empty())
@@ -2028,6 +2030,9 @@ async fn stremio_subtitles(
             .filename
             .clone(),
         query.video_size,
+        query
+            .video_hash
+            .clone(),
     )
     .await
 }
@@ -2333,6 +2338,18 @@ async fn stremio_streams(
                             .as_ref()
                             .and_then(|bh| bh.video_size)
                     }),
+                video_hash: s
+                    .video_hash
+                    .clone()
+                    .or_else(|| {
+                        s.behavior_hints
+                            .as_ref()
+                            .and_then(|bh| {
+                                bh.video_hash
+                                    .clone()
+                            })
+                    })
+                    .filter(|h| !h.is_empty()),
                 duration: s.duration,
                 subtitles: s
                     .subtitles

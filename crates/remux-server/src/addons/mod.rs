@@ -14,6 +14,7 @@ pub mod media_tracker;
 pub mod opendal;
 pub mod probe;
 pub mod stremio;
+pub mod theintrodb;
 pub mod tmdb;
 pub mod torznab;
 pub mod trakt;
@@ -40,6 +41,7 @@ use crate::{
     common::{ItemProgress, ProgressReporter},
     db, sdks,
     services::MediaResolveService,
+    tasks::catalog_import_shared::catalog_collection_id,
 };
 pub use addon::{Addon, CatalogState, set_user_addon_override, user_addon_override};
 use remux_sdks::remuxdb;
@@ -665,8 +667,11 @@ pub(crate) fn season_title(idx: i64) -> String {
 }
 
 pub(crate) fn apply_title_format(media: &mut db::Media) {
+    // A local-only season's name comes from its sidecars (the local addon
+    // supplies the default name when they have none).
     if media.kind == db::MediaKind::Season
         && !media.is_field_locked(&db::MetadataField::Name)
+        && !opendal::is_local_only(media)
     {
         media.title = season_title(
             media
@@ -1222,6 +1227,7 @@ pub struct SubtitleInfo {
 pub struct SubtitleQuery {
     pub filename: Option<String>,
     pub video_size: Option<i64>,
+    pub video_hash: Option<String>,
 }
 
 impl SubtitleQuery {
@@ -1230,12 +1236,15 @@ impl SubtitleQuery {
             return String::new();
         }
         format!(
-            ":{}:{}",
+            ":{}:{}:{}",
             self.filename
                 .as_deref()
                 .unwrap_or(""),
             self.video_size
-                .map_or(String::new(), |size| size.to_string())
+                .map_or(String::new(), |size| size.to_string()),
+            self.video_hash
+                .as_deref()
+                .unwrap_or("")
         )
     }
 }
@@ -1558,12 +1567,83 @@ async fn stream_ids_with_capacity(
     if limits.is_empty() {
         return ids;
     }
+    let used = playing_sessions(&limits, Some(item_id), ctx).await;
+    ids.iter()
+        .copied()
+        .filter(|id| {
+            limits
+                .get(id)
+                .is_none_or(|max| {
+                    used.get(id)
+                        .copied()
+                        .unwrap_or(0)
+                        + ctx
+                            .recordings
+                            .connections(*id)
+                        < *max
+                })
+        })
+        .collect()
+}
+
+/// Takes a connection of the IPTV account behind live channel `channel` for
+/// recording `timer_id`. `false` if the account has none left.
+pub(crate) async fn claim_live_connection(
+    ctx: &AppContext,
+    channel: &db::Media,
+    timer_id: Uuid,
+) -> bool {
+    let Some(addon_id) = playing_addon(channel) else {
+        return true;
+    };
+    let addon = ctx
+        .addons
+        .inner
+        .load()
+        .iter()
+        .find(|r| {
+            r.row
+                .id
+                == addon_id
+        })
+        .and_then(|r| {
+            r.caps
+                .stream
+                .clone()
+        });
+    let Some(addon) = addon else {
+        return true;
+    };
+    let Some(max) = addon
+        .max_concurrent_streams(ctx)
+        .await
+        .filter(|max| *max > 0)
+    else {
+        return true;
+    };
+    let limits = HashMap::from([(addon_id, max)]);
+    let playing = playing_sessions(&limits, None, ctx)
+        .await
+        .get(&addon_id)
+        .copied()
+        .unwrap_or(0);
+    ctx.recordings
+        .claim_connection(timer_id, addon_id, max.saturating_sub(playing))
+}
+
+/// How many sessions, other than those playing `except_item`, use a connection
+/// of each addon in `limits`.
+async fn playing_sessions(
+    limits: &HashMap<Uuid, usize>,
+    except_item: Option<Uuid>,
+    ctx: &AppContext,
+) -> HashMap<Uuid, usize> {
     let mut playing: HashMap<Uuid, usize> = HashMap::new();
     for session in ctx
         .sessions
         .get_all()
         .into_iter()
-        .filter(|s| s.item_id != item_id)
+        .filter(|s| Some(s.item_id) != except_item)
     {
         // The version played, else the item itself: a live channel's
         // session has no separate version.
@@ -1596,20 +1676,7 @@ async fn stream_ids_with_capacity(
                 .or_default() += 1;
         }
     }
-    ids.iter()
-        .copied()
-        .filter(|id| {
-            limits
-                .get(id)
-                .is_none_or(|max| {
-                    playing
-                        .get(id)
-                        .copied()
-                        .unwrap_or(0)
-                        < *max
-                })
-        })
-        .collect()
+    playing
 }
 
 /// The addon whose connection playing `media` uses: a version's own addon,
@@ -2273,6 +2340,28 @@ impl AddonService {
                     == id
             })
             .cloned()
+    }
+
+    /// Whether `collection_id` is the manual collection an addon keeps in sync
+    /// with one of its catalogs.
+    pub fn syncs_collection(&self, collection_id: Uuid) -> bool {
+        self.inner
+            .load()
+            .iter()
+            .any(|r| {
+                r.row
+                    .catalog_states()
+                    .iter()
+                    .filter(|(_, state)| state.collection)
+                    .any(|(provider_catalog_id, _)| {
+                        let catalog = Uuid::new_v5(
+                            &r.row
+                                .id,
+                            provider_catalog_id.as_bytes(),
+                        );
+                        catalog_collection_id(&catalog) == collection_id
+                    })
+            })
     }
 
     /// The addons with catalogs that have Catalog ticked.
@@ -3284,6 +3373,13 @@ impl AddonService {
         })
         .collect();
 
+        // Their ids from before the writes below: a renumbered episode's row can
+        // be taken over by another episode, which leaves nothing to match it by.
+        let stored_episodes = db::Media::stored_episode_ids(&ctx.db, actual_root_id)
+            .await
+            .inspect_err(|e| warn!(id = %actual_root_id, error = %e, "failed to load stored episodes"))
+            .unwrap_or_default();
+
         // Seasons/albums fan out concurrently — each one's own `refresh_meta`
         // still throttles through `semaphore` (shared for the whole batch),
         // so this can't multiply past the configured budget the way an
@@ -3556,20 +3652,20 @@ impl AddonService {
         let written_episodes = written_episodes
             .into_inner()
             .expect("written episodes lock");
-        match db::Media::remove_renumbered_episodes(
+        match db::Media::move_renumbered_episodes(
             &ctx.db,
-            actual_root_id,
             &media.external_ids,
+            &stored_episodes,
             &written_episodes,
         )
         .await
         {
             Ok(0) => {}
-            Ok(removed) => {
-                info!(id = %actual_root_id, removed, "removed renumbered episodes")
+            Ok(moved) => {
+                info!(id = %actual_root_id, moved, "moved renumbered episodes")
             }
             Err(e) => {
-                warn!(id = %actual_root_id, error = %e, "failed to remove renumbered episodes")
+                warn!(id = %actual_root_id, error = %e, "failed to move renumbered episodes")
             }
         }
 
@@ -3936,6 +4032,22 @@ impl AddonService {
         background: bool,
         user_id: Option<Uuid>,
     ) -> Vec<SubtitleInfo> {
+        self.fetch_named_subtitles(media, query, ctx, background, user_id)
+            .await
+            .into_iter()
+            .map(|(_, sub)| sub)
+            .collect()
+    }
+
+    /// [`Self::fetch_subtitles`], each with the name of the addon it is from.
+    pub async fn fetch_named_subtitles(
+        &self,
+        media: &mut db::Media,
+        query: &SubtitleQuery,
+        ctx: &AppContext,
+        background: bool,
+        user_id: Option<Uuid>,
+    ) -> Vec<(String, SubtitleInfo)> {
         const SUBTITLES_TTL: Duration = Duration::from_secs(5 * 60);
         const SUBTITLE_ADDON_TIMEOUT: Duration = Duration::from_secs(5);
         static SUBTITLE_LOCKS: KeyedLock<String> = KeyedLock::new();
@@ -3957,7 +4069,7 @@ impl AddonService {
         );
         if let Some(cached) = ctx
             .store
-            .get::<Vec<SubtitleInfo>>(&cache_key)
+            .get::<Vec<(String, SubtitleInfo)>>(&cache_key)
         {
             return (*cached).clone();
         }
@@ -3969,7 +4081,7 @@ impl AddonService {
         // populated the cache while this one was waiting.
         if let Some(cached) = ctx
             .store
-            .get::<Vec<SubtitleInfo>>(&cache_key)
+            .get::<Vec<(String, SubtitleInfo)>>(&cache_key)
         {
             return (*cached).clone();
         }
@@ -4006,7 +4118,17 @@ impl AddonService {
             match result {
                 Ok(Ok(s)) => {
                     debug!(addon = %r.row.name, count = s.len(), "subtitle addon returned results");
-                    subs.extend(s);
+                    subs.extend(
+                        s.into_iter()
+                            .map(|sub| {
+                                (
+                                    r.row
+                                        .name
+                                        .clone(),
+                                    sub,
+                                )
+                            }),
+                    );
                 }
                 Ok(Err(e)) => {
                     warn!(addon = %r.row.name, error = %e, "subtitle addon failed")
@@ -4457,8 +4579,12 @@ impl AddonService {
         media.stream_scope =
             Some(stream_ids_with_capacity(&scoped, media.id, ctx).await);
 
-        // A trailer plays its own URL; no addon has streams for it.
-        if media.kind == db::MediaKind::Trailer {
+        // A trailer plays its own URL and a recording its own file; no addon has
+        // streams for them.
+        if matches!(
+            media.kind,
+            db::MediaKind::Trailer | db::MediaKind::Recording
+        ) {
             return Ok(());
         }
 
@@ -4549,8 +4675,8 @@ impl AddonService {
                 return None;
             }
             let (season, episode) = if media.kind == db::MediaKind::Episode {
-                let (Some(season), Some(episode)) = (media.parent_idx, media.idx)
-                else {
+                // By TMDB's numbers, as the probes were submitted.
+                let Some((season, episode)) = media.tmdb_numbers() else {
                     // Without both, the lookup would be series-wide.
                     return None;
                 };
@@ -5585,6 +5711,46 @@ mod tests {
         };
         apply_title_format(&mut media);
         assert_eq!(media.title, "Tumbleton");
+    }
+
+    #[test]
+    fn apply_title_format_names_a_provider_season_by_number() {
+        let mut media = db::Media {
+            kind: db::MediaKind::Season,
+            title: "Series 2: The Return".into(),
+            idx: Some(2),
+            grandparent: Some(std::sync::Arc::new(db::Media {
+                kind: db::MediaKind::Series,
+                external_ids: db::ExternalIds {
+                    tmdb: Some(1399),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        apply_title_format(&mut media);
+        assert_eq!(media.title, "Season 2");
+    }
+
+    #[test]
+    fn apply_title_format_keeps_a_local_season_name() {
+        let mut media = db::Media {
+            kind: db::MediaKind::Season,
+            title: "The Beginning".into(),
+            idx: Some(1),
+            grandparent: Some(std::sync::Arc::new(db::Media {
+                kind: db::MediaKind::Series,
+                external_ids: db::ExternalIds {
+                    custom_stremio_id: Some("opendal:addon:series:/Show".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        apply_title_format(&mut media);
+        assert_eq!(media.title, "The Beginning");
     }
 
     #[test]
@@ -6639,21 +6805,26 @@ mod tests {
 
     #[test]
     fn subtitle_query_cache_suffix_keeps_default_keys_and_separates_releases() {
-        let release = |filename: &str, size| SubtitleQuery {
+        let release = |filename: &str, size, hash: Option<&str>| SubtitleQuery {
             filename: Some(filename.into()),
             video_size: size,
+            video_hash: hash.map(String::from),
         };
         assert_eq!(SubtitleQuery::default().cache_suffix(), "");
         assert_ne!(
-            release("a.mkv", Some(1)).cache_suffix(),
-            release("b.mkv", Some(1)).cache_suffix()
+            release("a.mkv", Some(1), None).cache_suffix(),
+            release("b.mkv", Some(1), None).cache_suffix()
         );
         assert_ne!(
-            release("a.mkv", Some(1)).cache_suffix(),
-            release("a.mkv", Some(2)).cache_suffix()
+            release("a.mkv", Some(1), None).cache_suffix(),
+            release("a.mkv", Some(2), None).cache_suffix()
         );
         assert_ne!(
-            release("a.mkv", None).cache_suffix(),
+            release("a.mkv", Some(1), Some("0123456789abcdef")).cache_suffix(),
+            release("a.mkv", Some(1), None).cache_suffix()
+        );
+        assert_ne!(
+            release("a.mkv", None, None).cache_suffix(),
             SubtitleQuery::default().cache_suffix()
         );
     }

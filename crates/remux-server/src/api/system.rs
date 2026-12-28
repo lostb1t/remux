@@ -349,6 +349,39 @@ pub async fn update_encoding_configuration(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Get live TV configuration
+#[get("/system/configuration/livetv")]
+pub async fn get_live_tv_configuration(
+    State(state): State<AppState>,
+    _session: auth::AdminSession,
+) -> Result<impl IntoResponse> {
+    Ok(Json(
+        db::Settings::get_live_tv_config(
+            &state
+                .ctx
+                .db,
+        )
+        .await?,
+    ))
+}
+
+/// Update live TV configuration
+#[post("/system/configuration/livetv")]
+pub async fn update_live_tv_configuration(
+    State(state): State<AppState>,
+    _session: auth::AdminSession,
+    Json(opts): Json<api::LiveTvOptions>,
+) -> Result<impl IntoResponse> {
+    db::Settings::set_live_tv_config(
+        &state
+            .ctx
+            .db,
+        &opts,
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// Get intro configuration
 #[get("/system/configuration/intro")]
 pub async fn get_intro_configuration(

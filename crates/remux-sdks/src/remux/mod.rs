@@ -526,6 +526,16 @@ where
     }))
 }
 
+/// A value this build doesn't know reads as `None`.
+fn deserialize_known<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let value = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(value.and_then(|v| serde_json::from_value(v).ok()))
+}
+
 fn deserialize_optional_with_default<'de, D, T>(d: D) -> Result<T, D::Error>
 where
     T: FromStr + Default,
@@ -956,6 +966,118 @@ pub enum EncodingPreset {
     Slow,
     Slower,
     Slowest,
+}
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ::schemars::JsonSchema,
+)]
+pub enum RecordingStatus {
+    New,
+    InProgress,
+    Completed,
+    Cancelled,
+    ConflictedOk,
+    ConflictedNotOk,
+    Error,
+}
+
+/// A planned or running live TV recording.
+#[dto]
+pub struct TimerInfoDto {
+    pub id: Option<String>,
+    pub series_timer_id: Option<String>,
+    #[default("Timer".to_string())]
+    pub type_: String,
+    pub server_id: Option<String>,
+    pub channel_id: Option<Uuid>,
+    pub channel_name: Option<String>,
+    pub program_id: Option<String>,
+    pub name: Option<String>,
+    pub overview: Option<String>,
+    pub start_date: Option<String>,
+    pub end_date: Option<String>,
+    #[serde(
+        deserialize_with = "serde_aux::field_attributes::deserialize_number_from_string"
+    )]
+    pub priority: i64,
+    #[serde(
+        deserialize_with = "serde_aux::field_attributes::deserialize_number_from_string"
+    )]
+    pub pre_padding_seconds: i64,
+    #[serde(
+        deserialize_with = "serde_aux::field_attributes::deserialize_number_from_string"
+    )]
+    pub post_padding_seconds: i64,
+    pub is_pre_padding_required: bool,
+    pub is_post_padding_required: bool,
+    #[default("UntilDeleted".to_string())]
+    pub keep_until: String,
+    pub status: Option<RecordingStatus>,
+    pub run_time_ticks: Option<i64>,
+    pub program_info: Option<Box<BaseItemDto>>,
+}
+
+/// A timer that records every showing of a programme.
+#[dto]
+pub struct SeriesTimerInfoDto {
+    pub id: Option<String>,
+    #[default("SeriesTimer".to_string())]
+    pub type_: String,
+    pub server_id: Option<String>,
+    pub channel_id: Option<Uuid>,
+    pub channel_name: Option<String>,
+    pub program_id: Option<String>,
+    pub name: Option<String>,
+    pub overview: Option<String>,
+    pub start_date: Option<String>,
+    pub end_date: Option<String>,
+    #[serde(
+        deserialize_with = "serde_aux::field_attributes::deserialize_number_from_string"
+    )]
+    pub priority: i64,
+    #[serde(
+        deserialize_with = "serde_aux::field_attributes::deserialize_number_from_string"
+    )]
+    pub pre_padding_seconds: i64,
+    #[serde(
+        deserialize_with = "serde_aux::field_attributes::deserialize_number_from_string"
+    )]
+    pub post_padding_seconds: i64,
+    pub is_pre_padding_required: bool,
+    pub is_post_padding_required: bool,
+    #[default("UntilDeleted".to_string())]
+    pub keep_until: String,
+    #[default(true)]
+    pub record_any_time: bool,
+    pub skip_episodes_in_library: bool,
+    pub record_any_channel: bool,
+    /// jellyfin-web sends what a form field holds: a number as text.
+    #[serde(
+        deserialize_with = "serde_aux::field_attributes::deserialize_number_from_string"
+    )]
+    pub keep_up_to: i64,
+    #[default(true)]
+    pub record_new_only: bool,
+    pub days: Vec<String>,
+    pub day_pattern: Option<String>,
+}
+
+/// Jellyfin's `livetv` configuration, as far as Remux uses it.
+#[dto]
+pub struct LiveTvOptions {
+    /// Where recordings go. Empty: `recordings` in the data folder.
+    pub recording_path: Option<String>,
+    /// How long before a programme its recording starts, unless its timer
+    /// says otherwise.
+    #[serde(
+        deserialize_with = "serde_aux::field_attributes::deserialize_number_from_string"
+    )]
+    pub pre_padding_seconds: i64,
+    /// How long after a programme its recording stops.
+    #[serde(
+        deserialize_with = "serde_aux::field_attributes::deserialize_number_from_string"
+    )]
+    pub post_padding_seconds: i64,
 }
 
 #[dto]
@@ -1544,6 +1666,8 @@ pub struct PatchItemPayload {
     pub sort_order: Option<i64>,
     pub latest_auto_unplayed: Option<bool>,
     pub latest_sort_digital: Option<bool>,
+    /// How many of the first items of Latest are shuffled on every load; 0 is off.
+    pub latest_shuffle: Option<i64>,
     pub collection_default_sort: Option<Vec<ItemSortBy>>,
     pub collection_default_sort_order: Option<Vec<SortOrder>>,
     pub image_config: Option<CollectionImageConfig>,
@@ -1873,8 +1997,10 @@ pub struct GetItemsQuery {
     )]
     pub media_types: Option<Vec<MediaType>>,
     #[serde(
+        deserialize_with = "deserialize_separated_str",
         serialize_with = "serialize_comma_opt",
-        skip_serializing_if = "Option::is_none"
+        skip_serializing_if = "Option::is_none",
+        default
     )]
     pub filters: Option<Vec<ItemFilter>>,
     #[serde(
@@ -4063,7 +4189,9 @@ pub struct UserPolicy {
     pub enable_shared_device_control: bool,
     #[default(true)]
     pub enable_remote_access: bool,
-    #[default(true)]
+    /// Lets a user record live TV. Off by default, as in Jellyfin; admins
+    /// always can.
+    #[default(false)]
     pub enable_live_tv_management: bool,
     #[default(true)]
     pub enable_live_tv_access: bool,
@@ -4620,6 +4748,7 @@ pub enum MediaKind {
     Album,
     Artist,
     Playlist,
+    Recording,
 }
 
 impl From<stremio::MediaType> for MediaKind {
@@ -5345,6 +5474,9 @@ pub struct CollectionImageConfig {
 #[dto]
 pub struct RemuxInfo {
     pub collection_kind: Option<RemuxCollectionKind>,
+    /// `None` for a kind this build doesn't know, so one new kind of library
+    /// from a newer server doesn't fail a client's whole list.
+    #[serde(default, deserialize_with = "deserialize_known")]
     pub collection_media_kind: Option<MediaKind>,
     pub collection_max_items: Option<i64>,
     pub smart_filter: Option<CollectionFilter>,
@@ -5352,6 +5484,8 @@ pub struct RemuxInfo {
     pub digital_release_date: Option<DateTime<Utc>>,
     pub latest_auto_unplayed: Option<bool>,
     pub latest_sort_digital: Option<bool>,
+    /// How many of the first items of Latest are shuffled on every load; 0 is off.
+    pub latest_shuffle: Option<i64>,
     pub collection_default_sort: Option<Vec<ItemSortBy>>,
     pub collection_default_sort_order: Option<Vec<SortOrder>>,
     pub image_config: Option<CollectionImageConfig>,
@@ -6418,8 +6552,6 @@ pub struct TaskQueryResult {
     ::schemars::JsonSchema,
 )]
 pub enum CollectionType {
-    #[serde(rename = "unknown")]
-    Other,
     #[serde(rename = "movies")]
     Movies,
     #[serde(rename = "tvshows")]
@@ -6446,6 +6578,9 @@ pub enum CollectionType {
     Playlists,
     #[serde(rename = "folders")]
     Folders,
+    /// Also any type this build doesn't know. Serde wants it last.
+    #[serde(rename = "unknown", other)]
+    Other,
 }
 
 #[query]
@@ -12360,6 +12495,38 @@ mod tests {
         assert_eq!(
             ignore.path(),
             format!("/remux/users/{user_id}/ignored/{item_id}")
+        );
+    }
+
+    #[test]
+    fn a_library_of_an_unknown_kind_still_reads() {
+        let view = |collection_type: &str, kind: &str| {
+            serde_json::from_value::<BaseItemDto>(serde_json::json!({
+                "Id": id(1), "Name": "New", "Type": "CollectionFolder",
+                "CollectionType": collection_type,
+                "Remux": { "CollectionMediaKind": kind, "Promoted": true },
+            }))
+            .unwrap()
+        };
+        let known = view("homevideos", "recording");
+        assert_eq!(known.collection_type, Some(CollectionType::Homevideos));
+        assert_eq!(
+            known
+                .remux
+                .unwrap()
+                .collection_media_kind,
+            Some(MediaKind::Recording)
+        );
+        let unknown = view("holograms", "hologram");
+        assert_eq!(unknown.collection_type, Some(CollectionType::Other));
+        let remux = unknown
+            .remux
+            .unwrap();
+        assert_eq!(remux.collection_media_kind, None);
+        assert_eq!(remux.promoted, Some(true));
+        assert_eq!(
+            serde_json::to_value(CollectionType::Other).unwrap(),
+            "unknown"
         );
     }
 

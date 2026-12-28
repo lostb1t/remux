@@ -391,10 +391,10 @@ fn watched_episodes(
 
 /// The entries a played item reaches, each with the item's last episode in
 /// it: one episode, or each released episode of a season or series. The item
-/// is looked up by its TMDB numbers, which are the ones Remux shows; TVDB's
-/// would be a guess, since a season number can mean another run there
-/// (Bleach's season 2 is Thousand-Year Blood War on TMDB, the original series
-/// on TVDB). An episode that would be two entries sends nothing.
+/// is looked up by its TMDB numbers, which the target carries; TVDB's would
+/// be a guess, since a season number can mean another run there (Bleach's
+/// season 2 is Thousand-Year Blood War on TMDB, the original series on TVDB).
+/// An episode that would be two entries sends nothing.
 fn played_entries(mappings: &Mappings, target: &MediaTrackerTarget) -> Vec<(i64, i64)> {
     let series = match target.kind {
         db::MediaKind::Series => Some(target),
@@ -1167,6 +1167,7 @@ mod tests {
             season: None,
             episode: None,
             episodes: Vec::new(),
+            part_of_tmdb_season: false,
             runtime_secs: None,
         };
         if kind == db::MediaKind::Series {
@@ -1600,6 +1601,37 @@ mod tests {
         .unwrap();
 
         save.assert_hits(1);
+    }
+
+    /// A season cut out of a longer TMDB season reaches only the entries of
+    /// its own run: Re:ZERO's second season, TMDB's S1E26-38, is the second
+    /// entry alone, where all of TMDB's season 1 would be both.
+    #[test]
+    fn a_cut_season_reaches_only_the_entries_of_its_run() {
+        let mappings = Mappings::from_json(
+            mappings_json()
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap();
+        let mut whole = rezero(1, 38);
+        whole.kind = db::MediaKind::Season;
+        whole.episodes = (1..=38)
+            .map(|e| (1, e))
+            .collect();
+        let cut = MediaTrackerTarget {
+            episodes: (26..=38)
+                .map(|e| (1, e))
+                .collect(),
+            part_of_tmdb_season: true,
+            ..whole.clone()
+        };
+
+        assert_eq!(
+            played_entries(&mappings, &whole),
+            [(21355, 25), (108632, 13)]
+        );
+        assert_eq!(played_entries(&mappings, &cut), [(108632, 13)]);
     }
 
     /// Re:ZERO's second season, episode 5, as TMDB numbers it: season 1,

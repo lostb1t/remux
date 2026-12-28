@@ -35,6 +35,7 @@ pub mod kitsu;
 pub mod remux;
 pub mod remuxdb;
 pub mod stremio;
+pub mod theintrodb;
 pub mod tmdb;
 pub mod trakt;
 

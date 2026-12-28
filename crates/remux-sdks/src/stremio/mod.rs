@@ -398,6 +398,7 @@ pub struct SubtitlesEndpoint {
     pub episode: Option<i64>,
     pub filename: Option<String>,
     pub video_size: Option<i64>,
+    pub video_hash: Option<String>,
 }
 
 impl Endpoint for SubtitlesEndpoint {
@@ -411,6 +412,13 @@ impl Endpoint for SubtitlesEndpoint {
                 .clone(),
         };
         let mut extras = Vec::new();
+        if let Some(hash) = self
+            .video_hash
+            .as_deref()
+            .filter(|h| !h.is_empty())
+        {
+            extras.push(format!("videoHash={}", urlencoding::encode(hash)));
+        }
         if let Some(size) = self.video_size {
             extras.push(format!("videoSize={size}"));
         }
@@ -1241,6 +1249,7 @@ pub struct BehaviorHints {
     pub cached: Option<bool>,
     pub not_web_ready: Option<bool>,
     pub video_size: Option<i64>,
+    pub video_hash: Option<String>,
     pub media_info: Option<crate::remuxdb::MediaInfo>,
     /// Stremio's `proxyHeaders`: headers a proxy should send when fetching
     /// this stream's URL, and headers to forward from its response.
@@ -1590,7 +1599,11 @@ mod tests {
         }
     }
 
-    fn subtitles_path(filename: Option<&str>, video_size: Option<i64>) -> String {
+    fn subtitles_path(
+        filename: Option<&str>,
+        video_size: Option<i64>,
+        video_hash: Option<&str>,
+    ) -> String {
         SubtitlesEndpoint {
             media_type: MediaType::Movie,
             imdb_id: "tt0133093".into(),
@@ -1598,6 +1611,7 @@ mod tests {
             episode: None,
             filename: filename.map(String::from),
             video_size,
+            video_hash: video_hash.map(String::from),
         }
         .path()
     }
@@ -1605,11 +1619,11 @@ mod tests {
     #[test]
     fn subtitles_path_without_extras_has_no_extra_segment() {
         assert_eq!(
-            subtitles_path(None, None),
+            subtitles_path(None, None, None),
             "/subtitles/movie/tt0133093.json"
         );
         assert_eq!(
-            subtitles_path(Some(""), None),
+            subtitles_path(Some(""), None, Some("")),
             "/subtitles/movie/tt0133093.json"
         );
     }
@@ -1617,13 +1631,34 @@ mod tests {
     #[test]
     fn subtitles_path_sends_size_and_encoded_filename() {
         assert_eq!(
-            subtitles_path(Some("The Matrix (1999) 1080p&x=1.mkv"), Some(1234)),
+            subtitles_path(Some("The Matrix (1999) 1080p&x=1.mkv"), Some(1234), None),
             "/subtitles/movie/tt0133093/videoSize=1234&filename=The%20Matrix%20%281999%29%201080p%26x%3D1.mkv.json"
         );
         assert_eq!(
-            subtitles_path(None, Some(1234)),
+            subtitles_path(None, Some(1234), None),
             "/subtitles/movie/tt0133093/videoSize=1234.json"
         );
+        assert_eq!(
+            subtitles_path(Some("film.mkv"), Some(1234), Some("8e245d9679d31e12")),
+            "/subtitles/movie/tt0133093/videoHash=8e245d9679d31e12&videoSize=1234&filename=film.mkv.json"
+        );
+    }
+
+    #[test]
+    fn behavior_hints_deserializes_video_hash() {
+        let hints: crate::stremio::BehaviorHints =
+            serde_json::from_value(serde_json::json!({
+                "videoHash": "8e245d9679d31e12",
+                "videoSize": 1234
+            }))
+            .unwrap();
+        assert_eq!(
+            hints
+                .video_hash
+                .as_deref(),
+            Some("8e245d9679d31e12")
+        );
+        assert_eq!(hints.video_size, Some(1234));
     }
 
     #[test]
