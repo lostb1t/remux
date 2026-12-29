@@ -60,6 +60,10 @@ pub enum ResourceType {
     Meta,
     #[strum(to_string = "addon_catalog")]
     AddonCatalog,
+    /// Tells the addon what a user plays, instead of asking it for something.
+    Player,
+    /// As `Player`, for what a user marks as watched or adds to their library.
+    Library,
 
     // custom
     Search,
@@ -71,6 +75,13 @@ pub enum ResourceType {
     #[strum(to_string = "{0}")]
     #[serde(untagged)]
     Other(String),
+}
+
+impl ResourceType {
+    /// Whether this resource tells the addon what users watch.
+    pub fn shares_activity(&self) -> bool {
+        matches!(self, Self::Player | Self::Library)
+    }
 }
 
 #[derive(Debug, Clone)]

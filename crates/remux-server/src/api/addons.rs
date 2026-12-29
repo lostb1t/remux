@@ -59,6 +59,8 @@ async fn capability_snapshot(
     let resources = resources
         .into_iter()
         .map(|resource| resource.name)
+        // Telling an addon what users watch is for the admin to switch on.
+        .filter(|resource| !resource.shares_activity())
         .collect();
     let types: Vec<_> = types
         .into_iter()
@@ -112,7 +114,7 @@ fn addon_to_dto(addon: Addon, addons: &AddonService) -> AddonDto {
                     .clone()
             })
             .unwrap_or_else(|| p.metadata());
-        let resources_user = meta
+        let mut resources_user = meta
             .supported_resources_user
             .clone();
         let types_user = meta
@@ -123,6 +125,14 @@ fn addon_to_dto(addon: Addon, addons: &AddonService) -> AddonDto {
             .into_iter()
             .map(|r| r.name)
             .collect();
+        // The preset lists what a user's own addon can do, but only the manifest
+        // knows whether it wants to be told what they watch.
+        resources_user.extend(
+            resources
+                .iter()
+                .filter(|r| r.shares_activity())
+                .cloned(),
+        );
         let mut types = meta.supported_types;
         // Disabled addons have no loaded runtime, so keep whatever was already
         // enabled for them selectable instead of showing only the preset defaults.
@@ -1344,5 +1354,59 @@ mod test {
             hits_after_load,
             "listing addons must not issue manifest requests"
         );
+    }
+
+    /// `player` and `library` tell an addon what users watch.
+    #[tokio::test]
+    async fn an_addon_is_not_told_what_users_watch_until_it_is_switched_on() {
+        use remux_sdks::stremio::ResourceType::{Library, Player, Stream};
+        let (server, _ctx, token) = authenticated_server().await;
+        let (h, v) = auth(&token);
+        let manifest = httpmock::MockServer::start();
+        manifest.mock(|when, then| {
+            when.path("/shares-activity/manifest.json");
+            then.status(200)
+                .json_body(json!({
+                    "id": "org.test", "name": "Test", "version": "1.0.0",
+                    "resources": ["stream", "player", "library"],
+                    "types": ["movie"], "catalogs": [],
+                }));
+        });
+
+        let created: AddonDto = server
+            .post("/addons")
+            .add_header(h.clone(), v.clone())
+            .json(&json!({
+                "preset": {
+                    "kind": "stremio",
+                    "config": { "manifest_url": manifest.url("/shares-activity/manifest.json") }
+                },
+                "name": "Tracker",
+                "isDefault": false,
+            }))
+            .await
+            .json();
+        assert_eq!(created.resources, vec![Stream]);
+        // Offered in the dashboard, for a user's own addon too.
+        for resource in [Player, Library] {
+            assert!(
+                created
+                    .supported_resources
+                    .contains(&resource)
+            );
+            assert!(
+                created
+                    .supported_resources_user
+                    .contains(&resource)
+            );
+        }
+
+        let switched_on: AddonDto = server
+            .post(&format!("/addons/{}", created.id))
+            .add_header(h, v)
+            .json(&json!({ "resources": ["stream", "player"] }))
+            .await
+            .json();
+        assert_eq!(switched_on.resources, vec![Stream, Player]);
     }
 }

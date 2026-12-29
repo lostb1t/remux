@@ -1,3 +1,4 @@
+use crate::components::HelpButton;
 use dioxus::prelude::*;
 
 #[component]
@@ -34,6 +35,9 @@ pub fn Switch(
 pub fn ToggleRow(
     label: String,
     #[props(default = None)] description: Option<String>,
+    /// Explained behind a button instead of in the form.
+    #[props(default = None)]
+    help: Option<String>,
     checked: bool,
     on_change: EventHandler<bool>,
     #[props(default = false)] disabled: bool,
@@ -41,7 +45,12 @@ pub fn ToggleRow(
     rsx! {
         div { class: "toggle-row",
             div { class: "toggle-row-text",
-                span { class: "toggle-label", "{label}" }
+                div { class: "help-label",
+                    span { class: "toggle-label", "{label}" }
+                    if let Some(text) = help {
+                        HelpButton { title: label.clone(), text }
+                    }
+                }
                 if let Some(desc) = description {
                     span { class: "toggle-description", "{desc}" }
                 }

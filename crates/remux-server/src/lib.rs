@@ -393,6 +393,10 @@ pub async fn init_app(
     ctx.signals
         .register(services::media_tracker::MediaTrackerSubscriber { ctx: ctx.clone() });
     ctx.signals
+        .register(services::addon_events::AddonEventSubscriber::new(
+            ctx.clone(),
+        ));
+    ctx.signals
         .register(api::webhooks::WebhookSubscriber { ctx: ctx.clone() });
     ctx.signals
         .register(services::playback_activity::PlaybackActivitySubscriber {

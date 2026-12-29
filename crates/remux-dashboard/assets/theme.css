@@ -1292,6 +1292,20 @@ html, body {
   margin: 0;
   line-height: 1.5;
 }
+.help-label { display: flex; align-items: center; gap: 6px; }
+.help-button {
+  display: inline-flex;
+  padding: 2px;
+  border: none;
+  background: none;
+  color: var(--text-dim);
+  cursor: pointer;
+  transition: color var(--transition);
+}
+.help-button:hover { color: var(--primary); }
+.help-text { margin: 0; font-size: .85rem; line-height: 1.5; overflow-wrap: anywhere; }
+.help-text a { color: var(--primary); }
+
 .field-hint a {
   color: var(--primary);
   text-decoration: underline;

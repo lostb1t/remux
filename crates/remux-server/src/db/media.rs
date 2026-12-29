@@ -9432,6 +9432,21 @@ async fn child_episode_ids(
         .unwrap_or_default()
 }
 
+impl Media {
+    /// This season's episodes, in order. With a `threshold` only those released
+    /// by it.
+    pub(crate) async fn season_episodes(
+        &self,
+        db: &SqlitePool,
+        threshold: Option<chrono::NaiveDateTime>,
+    ) -> Result<Vec<Self>> {
+        let ids = child_episode_ids(db, self.id, threshold).await;
+        let mut episodes = Self::get_by_ids(db, &ids).await?;
+        episodes.sort_by_key(|e| e.idx);
+        Ok(episodes)
+    }
+}
+
 async fn child_season_ids(
     db: &SqlitePool,
     parent_id: Uuid,

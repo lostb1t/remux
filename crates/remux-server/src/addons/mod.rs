@@ -1318,6 +1318,23 @@ pub trait SegmentAddon: Send + Sync {
     }
 }
 
+/// Something to tell an addon, sent as
+/// `/{resource}/{type_}/{id}/{extra}.json`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AddonEvent {
+    pub resource: ResourceType,
+    pub type_: remux_sdks::stremio::MediaType,
+    pub id: String,
+    pub extra: Vec<(&'static str, String)>,
+}
+
+/// An addon that can be told what users watch.
+#[async_trait]
+pub trait EventAddon: Send + Sync {
+    /// Sends it once. The addon's answer isn't used.
+    async fn send_event(&self, event: &AddonEvent) -> Result<()>;
+}
+
 #[async_trait]
 pub trait LyricAddon: Send + Sync {
     fn provider_id(&self) -> String;
@@ -1352,6 +1369,7 @@ pub struct AddonCapabilities {
     pub lyric: Option<Arc<dyn LyricAddon>>,
     pub index: Option<Arc<dyn IndexAddon>>,
     pub media_tracker: Option<Arc<dyn media_tracker::MediaTrackerAddon>>,
+    pub event: Option<Arc<dyn EventAddon>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1460,6 +1478,39 @@ impl AddonRuntime {
                 r.id_prefixes
                     .as_deref()
             })
+    }
+
+    /// `kind` as the addon's manifest declares it, `None` when it doesn't or
+    /// can't be loaded.
+    async fn live_resource(
+        &self,
+        kind: &ResourceType,
+    ) -> Option<remux_sdks::stremio::ResourceRef> {
+        let find = |resources: &[remux_sdks::stremio::ResourceRef]| {
+            resources
+                .iter()
+                .find(|r| &r.name == kind)
+                .cloned()
+        };
+        if !self
+            .caps
+            .manifest_unreachable
+        {
+            return find(
+                &self
+                    .caps
+                    .metadata
+                    .supported_resources,
+            );
+        }
+        let (resources, _) = self
+            .caps
+            .kind
+            .as_ref()?
+            .available_info()
+            .await
+            .ok()??;
+        find(&resources)
     }
 
     /// The id prefixes `kind` is limited to, or `Err` when the addon's manifest
@@ -2134,6 +2185,50 @@ impl AddonService {
                 .scoped(db, user_id)
                 .await,
         )
+    }
+
+    /// The addons to tell what `user_id` does, with the types and ids each one
+    /// takes: those the user is scoped to with `resource` switched on and in
+    /// their manifest.
+    pub async fn event_addons(
+        &self,
+        db: &SqlitePool,
+        user_id: Uuid,
+        resource: &ResourceType,
+    ) -> Vec<(AddonRuntime, remux_sdks::stremio::ResourceRef)> {
+        let wants = |r: &AddonRuntime| {
+            r.row
+                .resources
+                .contains(resource)
+                && r.caps
+                    .event
+                    .is_some()
+        };
+        // Usually there is none, which needs no query.
+        if !self
+            .inner
+            .load()
+            .iter()
+            .any(wants)
+        {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for runtime in self
+            .scoped(db, Some(user_id))
+            .await
+        {
+            if !wants(&runtime) {
+                continue;
+            }
+            if let Some(declared) = runtime
+                .live_resource(resource)
+                .await
+            {
+                out.push((runtime, declared));
+            }
+        }
+        out
     }
 
     /// The media tracker capability of one enabled addon, if it has one. Returns

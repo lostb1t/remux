@@ -1,3 +1,4 @@
+pub mod addon_events;
 pub(crate) mod duotone_cover;
 pub(crate) mod four_k_capability;
 pub mod image;

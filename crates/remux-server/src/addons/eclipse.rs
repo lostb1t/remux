@@ -191,7 +191,11 @@ fn eclipse_from_cfg(cfg: &serde_json::Value) -> Result<AddonCapabilities> {
 /// `base` with `segments` appended to its path. The query (an addon token may
 /// live there) is kept and `query` is added to it; a trailing slash on the
 /// base does not produce an empty segment.
-fn endpoint(base: &str, segments: &[&str], query: &[(&str, &str)]) -> Result<url::Url> {
+pub(super) fn endpoint(
+    base: &str,
+    segments: &[&str],
+    query: &[(&str, &str)],
+) -> Result<url::Url> {
     let mut url = url::Url::parse(base)?;
     url.path_segments_mut()
         .map_err(|_| anyhow!("manifest_url cannot be a base"))?

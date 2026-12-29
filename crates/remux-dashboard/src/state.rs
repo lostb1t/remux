@@ -1,6 +1,8 @@
 use dioxus::prelude::*;
 use gloo_storage::{LocalStorage, Storage};
-use remux_sdks::{remux::JellyfinAuth, ClientError, Endpoint, RestClient};
+use remux_sdks::{
+    remux::JellyfinAuth, stremio::ResourceType, ClientError, Endpoint, RestClient,
+};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -142,6 +144,24 @@ pub fn fmt_datetime(dt: impl std::fmt::Display) -> String {
     } else {
         format!("{date} {time}")
     }
+}
+
+/// What an addon's resource is called in the dashboard. An unknown one keeps
+/// the name from its manifest.
+pub fn resource_label(resource: &ResourceType) -> String {
+    match resource {
+        ResourceType::Stream => "Streams",
+        ResourceType::Subtitles => "Subtitles",
+        ResourceType::Catalog => "Catalogs",
+        ResourceType::Meta => "Metadata",
+        ResourceType::Search => "Search",
+        ResourceType::Lyrics => "Lyrics",
+        ResourceType::Segment => "Segments",
+        ResourceType::Player => "Playback",
+        ResourceType::Library => "Watched & watchlist",
+        other => return other.to_string(),
+    }
+    .to_string()
 }
 
 pub fn get_origin() -> String {

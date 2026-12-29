@@ -2,9 +2,9 @@ use crate::{
     components::{
         discover_catalogs::{summary, window_label},
         DiscoverCatalogModal, DragAndDropList, EmptyState, ErrorAlert, FormGroup,
-        LoadingText, Switch, ToggleRow, WindowModal,
+        HelpLabel, LoadingText, Switch, ToggleRow, WindowModal,
     },
-    state::AppState,
+    state::{resource_label, AppState},
 };
 use dioxus::prelude::*;
 use dioxus_icons::lucide::Settings2;
@@ -200,7 +200,11 @@ pub fn AddonsPage(app_state: AppState) -> Element {
                                     let id_string = id.to_string();
                                     let is_user_tab = *active_tab.read() == "user";
                                     let res_list = if is_user_tab {
-                                        addon.supported_resources_user.clone()
+                                        addon.supported_resources_user
+                                            .iter()
+                                            .filter(|r| !r.shares_activity() || addon.resources.contains(r))
+                                            .cloned()
+                                            .collect()
                                     } else {
                                         addon.resources.clone()
                                     };
@@ -224,11 +228,14 @@ pub fn AddonsPage(app_state: AppState) -> Element {
                                             }
                                             div { class: "addon-kind-card-badges",
                                                 for res in res_list.iter() {
-                                                    span { class: "addon-kind-badge", "{res}" }
+                                                    span { class: "addon-kind-badge", "{resource_label(res)}" }
                                                 }
                                                 for t in display_types.iter() {
                                                     span { class: "addon-kind-type", "{t}" }
                                                 }
+                                            }
+                                            if addon.supported_resources.iter().any(|r| r.shares_activity() && !addon.resources.contains(r)) {
+                                                span { class: "field-hint", "Can receive watch activity. Off until switched on under Edit." }
                                             }
                                             div { class: "addon-card-actions",
                                                 button {
@@ -417,14 +424,14 @@ pub fn AddonsPage(app_state: AppState) -> Element {
                                                 div { class: "addon-kind-card-badges",
                                                     if is_user_tab {
                                                         for res in k.supported_resources_user.iter() {
-                                                            span { class: "addon-kind-badge", "{res}" }
+                                                            span { class: "addon-kind-badge", "{resource_label(res)}" }
                                                         }
                                                         for t in k.supported_types_user.iter() {
                                                             span { class: "addon-kind-type", "{t}" }
                                                         }
                                                     } else {
                                                         for res in k.supported_resources.iter() {
-                                                            span { class: "addon-kind-badge", "{res.name}" }
+                                                            span { class: "addon-kind-badge", "{resource_label(&res.name)}" }
                                                         }
                                                         for t in k.supported_types.iter() {
                                                             span { class: "addon-kind-type", "{t}" }
@@ -592,14 +599,13 @@ pub fn AddonsPage(app_state: AppState) -> Element {
                                     }
                                 }
                                 // Resources section — options come from the addon row.
-                                if !resource_options.is_empty() {
-                                    div { class: "form-group",
-                                        label { class: "form-label", "Resources" }
+                                for (label , help , options) in resource_groups(resource_options.clone(), is_user_addon) {
+                                    div { class: "form-group", key: "{label}",
+                                        HelpLabel { label, help }
                                         div { class: "check-row-group",
-                                            for res in resource_options.iter().cloned() {
+                                            for res in options {
                                                 {
-                                                    let res_str = format!("{res}");
-                                                    let res_str_check = res_str.clone();
+                                                    let res_str = res.to_string();
                                                     let checked = edit_resources.read().contains(&res_str);
                                                     let is_system = find_addon(edit_id).is_some_and(|a| a.system);
                                                     rsx! {
@@ -610,13 +616,13 @@ pub fn AddonsPage(app_state: AppState) -> Element {
                                                                 on_change: move |v| {
                                                                     let mut set = edit_resources.write();
                                                                     if v {
-                                                                        set.insert(res_str_check.clone());
+                                                                        set.insert(res_str.clone());
                                                                     } else {
-                                                                        set.remove(&res_str_check);
+                                                                        set.remove(&res_str);
                                                                     }
                                                                 },
                                                             }
-                                                            "{res_str}"
+                                                            "{resource_label(&res)}"
                                                         }
                                                     }
                                                 }
@@ -671,42 +677,38 @@ pub fn AddonsPage(app_state: AppState) -> Element {
                                     div { class: "form-group",
                                         ToggleRow {
                                             label: "Bypass Remux proxy",
-                                            description: "Send compatible HTTP sources directly to the client instead of proxying them through Remux, when the source is played unchanged.",
+                                            help: "Send compatible HTTP sources directly to the client instead of proxying them through Remux, when the source is played unchanged.\n\nStreams that FFmpeg processes, whether remuxed into a new container or re-encoded, always run through Remux.",
                                             checked: *edit_http_redirect_stream.read(),
                                             on_change: move |v| edit_http_redirect_stream.set(v),
                                         }
-                                        span { class: "field-hint", "Streams that FFmpeg processes, whether remuxed into a new container or re-encoded, always run through Remux." }
                                     }
                                     div { class: "form-group",
-                                        label { class: "form-label", "Bypass proxy service filter" }
+                                        HelpLabel { label: "Bypass proxy service filter", help: "Comma-separated list of service IDs (from streamData.service.id) or addon names (from streamData.addon) to bypass Remux's proxy. Leave empty to apply to all." }
                                         input {
                                             class: "form-input",
                                             placeholder: "real-debrid, alldebrid",
                                             value: "{edit_service_filter}",
                                             oninput: move |e| edit_service_filter.set(e.value()),
                                         }
-                                        span { class: "field-hint", "Comma-separated list of service IDs (from streamData.service.id) or addon names (from streamData.addon) to bypass Remux's proxy. Leave empty to apply to all." }
                                     }
                                 }
                                 if edit_kind.as_deref().is_some_and(|k| k.starts_with("opendal")) && edit_resources.read().contains("stream") {
                                     div { class: "form-group",
                                         ToggleRow {
                                             label: "Enable subtitle extraction",
-                                            description: "Extract embedded subtitles from files on this source so clients can show them as external subtitles.",
+                                            help: "Extract embedded subtitles from files on this source so clients can show them as external subtitles.\n\nExtraction reads the entire file over the network the first time a subtitle is requested, so it can be slow and use a lot of bandwidth on remote sources.",
                                             checked: *edit_subtitle_extraction.read(),
                                             on_change: move |v| edit_subtitle_extraction.set(v),
                                         }
-                                        span { class: "field-hint", "Extraction reads the entire file over the network the first time a subtitle is requested, so it can be slow and use a lot of bandwidth on remote sources." }
                                     }
                                     if edit_form_values.read().get("media_kind").and_then(|v| v.as_str()) != Some("track") {
                                     div { class: "form-group",
                                         ToggleRow {
                                             label: "Probe files during scan",
-                                            description: "Read stream details (codecs, resolution, audio and subtitle tracks) for new and changed files when the library is scanned, so playback doesn't have to probe them first.",
+                                            help: "Read stream details (codecs, resolution, audio and subtitle tracks) for new and changed files when the library is scanned, so playback doesn't have to probe them first.\n\nProbing reads the start of each new or changed file, so the first scan of a large remote library takes longer.",
                                             checked: *edit_probe_on_scan.read(),
                                             on_change: move |v| edit_probe_on_scan.set(v),
                                         }
-                                        span { class: "field-hint", "Probing reads the start of each new or changed file, so the first scan of a large remote library takes longer." }
                                     }
                                     }
                                 }
@@ -1106,6 +1108,35 @@ pub fn AddonsPage(app_state: AppState) -> Element {
 
 /// Generic form-field renderer driven by an [`AddonOption`] descriptor.
 /// Stores the current value back into a shared `values` map keyed by option id.
+/// The switches of an addon's resources: what it provides, then what it is told,
+/// each group with its label and explanation.
+fn resource_groups(
+    options: Vec<ResourceType>,
+    is_user_addon: bool,
+) -> Vec<(&'static str, Option<String>, Vec<ResourceType>)> {
+    let (shared, provided): (Vec<_>, Vec<_>) = options
+        .into_iter()
+        .partition(ResourceType::shares_activity);
+    let who = if is_user_addon {
+        "The addon only gets the activity of users who have it."
+    } else {
+        "This is a global addon, so it gets the activity of every user, without knowing whose it is. For a personal tracker like Trakt, add the addon on the User tab instead."
+    };
+    let sharing = format!(
+        "Tells the addon what users watch, for example to keep a tracking service up to date.\n\n\
+         Playback: what is played, paused and stopped, with the position.\n\n\
+         Watched & watchlist: what is marked as watched or unwatched, and what is added to or removed from the watchlist.\n\n\
+         {who}"
+    );
+    [
+        ("Resources", None, provided),
+        ("Share activity", Some(sharing), shared),
+    ]
+    .into_iter()
+    .filter(|(.., options)| !options.is_empty())
+    .collect()
+}
+
 #[component]
 pub(crate) fn AddonOptionField(
     option: AddonOption,
@@ -1149,7 +1180,7 @@ pub(crate) fn AddonOptionField(
         return rsx! {
             ToggleRow {
                 label,
-                description: desc,
+                help: desc,
                 checked: current_bool,
                 on_change: move |v| {
                     let mut map = values.write();
@@ -1161,7 +1192,7 @@ pub(crate) fn AddonOptionField(
 
     rsx! {
         div { class: "form-group",
-            label { class: "form-label", "{label}" }
+            HelpLabel { label, help: desc }
             match &option.kind {
                 AddonOptionType::Boolean => unreachable!(),
                 AddonOptionType::Url | AddonOptionType::String => rsx! {
@@ -1323,23 +1354,6 @@ pub(crate) fn AddonOptionField(
                                 },
                                 "+ Add"
                             }
-                        }
-                    }
-                }
-            }
-            if let Some(d) = &desc {
-                div { class: "field-hint",
-                    for token in d.split_whitespace() {
-                        if token.starts_with("https://") || token.starts_with("http://") {
-                            a {
-                                href: "{token}",
-                                target: "_blank",
-                                rel: "noopener noreferrer",
-                                "{token}"
-                            }
-                            " "
-                        } else {
-                            "{token} "
                         }
                     }
                 }

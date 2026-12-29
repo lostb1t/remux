@@ -14,10 +14,11 @@ use tracing::{debug, warn};
 use uuid::Uuid;
 
 use super::{
-    AddonCapabilities, AddonKind, AddonMetadata, AddonOption, AddonOptionType,
-    AddonPreset, AddonPresetRegistration, CatalogAddon, CatalogInfo, CatalogStream,
-    MediaKind, MetaAddon, ResolvedCatalog, ResourceType, SearchAddon, StreamAddon,
-    SubtitleAddon, SubtitleInfo, SubtitleQuery, TreeAddon, opendal,
+    AddonCapabilities, AddonEvent, AddonKind, AddonMetadata, AddonOption,
+    AddonOptionType, AddonPreset, AddonPresetRegistration, CatalogAddon, CatalogInfo,
+    CatalogStream, EventAddon, MediaKind, MetaAddon, ResolvedCatalog, ResourceType,
+    SearchAddon, StreamAddon, SubtitleAddon, SubtitleInfo, SubtitleQuery, TreeAddon,
+    opendal,
 };
 use crate::{
     AppContext, common, db, sdks,
@@ -106,7 +107,8 @@ impl AddonPreset for StremioPreset {
             search: Some(addon.clone()),
             subtitle: Some(addon.clone()),
             stream: Some(addon.clone()),
-            tree: Some(addon),
+            tree: Some(addon.clone()),
+            event: Some(addon),
             ..Default::default()
         })
     }
@@ -208,7 +210,8 @@ pub struct StremioManifestUrl(String);
 pub struct StremioAddon {
     addon_id: Uuid,
     manifest_url: StremioManifestUrl,
-    #[allow(dead_code)] // the service builds its own client
+    /// For events. Everything else goes through the service, which builds its
+    /// own client and tries again when a request fails.
     client: reqwest::Client,
     /// Raw Stremio `Meta` cached per series lookup-id for the duration of one tree sync.
     /// Shared between the tree-children path and `stremio_meta_fetch` so the API is
@@ -916,6 +919,40 @@ impl StreamAddon for StremioAddon {
     ) -> Result<Vec<crate::stream::StreamInfo>> {
         let svc = self.service()?;
         stremio_streams(&svc, &self.manifest_url, media, id_prefixes).await
+    }
+}
+
+#[async_trait]
+impl EventAddon for StremioAddon {
+    async fn send_event(&self, event: &AddonEvent) -> Result<()> {
+        let extra = event
+            .extra
+            .iter()
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect::<Vec<_>>()
+            .join("&");
+        let url = super::eclipse::endpoint(
+            &self.manifest_url,
+            &[
+                &event
+                    .resource
+                    .to_string(),
+                &event
+                    .type_
+                    .to_string(),
+                &event.id,
+                &format!("{extra}.json"),
+            ],
+            &[],
+        )?;
+        self.client
+            .get(url)
+            .send()
+            .await
+            .and_then(|response| response.error_for_status())
+            // The address can hold the user's token.
+            .map_err(|e| e.without_url())?;
+        Ok(())
     }
 }
 

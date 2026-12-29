@@ -1,7 +1,7 @@
 use crate::{
     components::*,
     pages::{addons::AddonOptionField, streams::StreamFilterEditor},
-    state::{fmt_datetime, AppState},
+    state::{fmt_datetime, resource_label, AppState},
 };
 use dioxus::prelude::*;
 use remux_sdks::remux::{
@@ -881,7 +881,7 @@ pub fn UserForm(
                                                         }
                                                         div { class: "addon-kind-card-badges",
                                                             for res in resources.iter() {
-                                                                span { class: "addon-kind-badge", "{res}" }
+                                                                span { class: "addon-kind-badge", "{resource_label(res)}" }
                                                             }
                                                             for t in display_types.iter() {
                                                                 span { class: "addon-kind-type", "{t}" }
