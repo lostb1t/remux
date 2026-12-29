@@ -415,9 +415,18 @@ const MARKS: [&str; 3] = ["Live", "Repeat", "Premiere"];
 /// sent back as one of its `Genres` (`api::models`), as Jellyfin does.
 pub const GENRE_TAG: &str = "xmltv-genre:";
 
-/// Whether `tag` is one the guide sets on its programmes: a mark or a genre.
+/// A guide programme's `<sub-title>` is kept as a tag with this in front, and
+/// sent back as its `EpisodeTitle` (`api::models`).
+pub const SUB_TITLE_TAG: &str = "xmltv-sub-title:";
+
+/// SQL for a `media_tags` row that isn't such a carrier, for the tag lists.
+pub const LISTED_TAG_SQL: &str =
+    "tag NOT GLOB 'xmltv-genre:*' AND tag NOT GLOB 'xmltv-sub-title:*'";
+
+/// Whether `tag` is one the guide sets on its programmes: a mark, a genre or
+/// its sub-title.
 fn guide_tag(tag: &str) -> bool {
-    MARKS.contains(&tag) || tag.starts_with(GENRE_TAG)
+    MARKS.contains(&tag) || tag.starts_with(GENRE_TAG) || tag.starts_with(SUB_TITLE_TAG)
 }
 
 /// Write the guide's live, repeat and premiere marks of `rows` as their tags,
@@ -438,6 +447,8 @@ async fn save_marks(db: &sqlx::SqlitePool, rows: &[db::Media]) -> Result<()> {
     }
     qb.push(") OR tag LIKE ");
     qb.push_bind(format!("{GENRE_TAG}%"));
+    qb.push(" OR tag LIKE ");
+    qb.push_bind(format!("{SUB_TITLE_TAG}%"));
     qb.push(") AND media_id IN (");
     let mut sep = qb.separated(", ");
     for row in rows {
@@ -480,6 +491,13 @@ fn programme_media(channel_id: Uuid, prog: xmltv::EpgProgram) -> db::Media {
         prog.categories
             .iter()
             .map(|c| format!("{GENRE_TAG}{c}")),
+    );
+    marks.extend(
+        prog.sub_title
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("{SUB_TITLE_TAG}{s}")),
     );
     let prog_id = Uuid::new_v5(
         &channel_id,
@@ -661,6 +679,34 @@ mod tests {
         .fetch_all(&ctx.db)
         .await
         .unwrap()
+    }
+
+    /// Sport guides name the teams in the sub-title. The title stays as the
+    /// guide has it, so what matches on it still does.
+    #[test]
+    fn a_sub_title_is_kept_apart_from_the_title() {
+        let xml = r#"<tv>
+<programme start="20261229201000 +0000" stop="20261229221500 +0000" channel="pl"><title>Premier League</title><sub-title>Everton - Manchester City</sub-title><sub-title>8782</sub-title></programme>
+<programme start="20261229221500 +0000" stop="20261229224500 +0000" channel="pl"><title>News</title><sub-title> </sub-title></programme>
+</tv>"#;
+        let mut rows = Vec::new();
+        parse_xmltv(xml.as_bytes(), |item| {
+            if let XmltvItem::Programme(p) = item {
+                let m = programme_media(Uuid::nil(), p);
+                rows.push((m.title, m.tags));
+            }
+        })
+        .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    "Premier League".to_string(),
+                    vec![format!("{SUB_TITLE_TAG}Everton - Manchester City")],
+                ),
+                ("News".to_string(), vec![]),
+            ]
+        );
     }
 
     #[tokio::test]

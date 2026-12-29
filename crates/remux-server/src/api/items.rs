@@ -2205,7 +2205,10 @@ pub async fn items_filters2(
         &kinds,
     )
     .await?;
-    let tag_rows = sqlx::query("SELECT DISTINCT tag FROM media_tags ORDER BY tag")
+    let listed = crate::iptv::LISTED_TAG_SQL;
+    let tag_sql =
+        format!("SELECT DISTINCT tag FROM media_tags WHERE {listed} ORDER BY tag");
+    let tag_rows = sqlx::query(&tag_sql)
         .fetch_all(
             &state
                 .ctx
@@ -2241,26 +2244,18 @@ pub async fn items_tags(
     _session: auth::AuthSession,
     Query(q): Query<api::GetItemsQuery>,
 ) -> Result<impl IntoResponse> {
+    let listed = crate::iptv::LISTED_TAG_SQL;
     let tags: Vec<String> = match q
         .search_term
         .as_deref()
     {
         Some(s) if !s.is_empty() => {
             let pattern = format!("%{}%", s.to_lowercase());
-            sqlx::query(
-                "SELECT DISTINCT tag FROM media_tags WHERE lower(tag) LIKE ? ORDER BY tag LIMIT 25",
-            )
+            sqlx::query(&format!(
+                "SELECT DISTINCT tag FROM media_tags \
+                 WHERE lower(tag) LIKE ? AND {listed} ORDER BY tag LIMIT 25"
+            ))
             .bind(&pattern)
-            .fetch_all(&state.ctx.db)
-            .await?
-            .iter()
-            .map(|r| {
-                use sqlx::Row;
-                r.get::<String, _>(0)
-            })
-            .collect()
-        }
-        _ => sqlx::query("SELECT DISTINCT tag FROM media_tags ORDER BY tag LIMIT 50")
             .fetch_all(
                 &state
                     .ctx
@@ -2272,7 +2267,24 @@ pub async fn items_tags(
                 use sqlx::Row;
                 r.get::<String, _>(0)
             })
-            .collect(),
+            .collect()
+        }
+        _ => sqlx::query(&format!(
+            "SELECT DISTINCT tag FROM media_tags WHERE {listed} \
+             ORDER BY tag LIMIT 50"
+        ))
+        .fetch_all(
+            &state
+                .ctx
+                .db,
+        )
+        .await?
+        .iter()
+        .map(|r| {
+            use sqlx::Row;
+            r.get::<String, _>(0)
+        })
+        .collect(),
     };
     Ok(Json(tags))
 }
@@ -5636,6 +5648,63 @@ pub async fn media_segments(
         "TotalRecordCount": count,
         "StartIndex": 0,
     })))
+}
+
+#[cfg(test)]
+mod tag_list_tests {
+    use crate::{
+        db,
+        integration_test::{auth_header_with_token, authenticated_server},
+    };
+    use axum::http::{HeaderValue, header::AUTHORIZATION};
+
+    /// Genres and sub-titles of guide programmes are kept as tags, but aren't
+    /// tags to pick from: a guide has thousands of them.
+    #[tokio::test]
+    async fn guide_genres_and_sub_titles_are_not_listed_as_tags() {
+        let (server, guard, token) = authenticated_server().await;
+        let db = &guard
+            .0
+            .db;
+        let mut programme = db::Media {
+            title: "Premier League".into(),
+            kind: db::MediaKind::TvProgram,
+            ..Default::default()
+        };
+        programme
+            .save(db)
+            .await
+            .unwrap();
+        for tag in [
+            "City walks".to_string(),
+            format!("{}City", crate::iptv::GENRE_TAG),
+            format!("{}Everton - Manchester City", crate::iptv::SUB_TITLE_TAG),
+        ] {
+            sqlx::query("INSERT INTO media_tags (media_id, tag) VALUES (?, ?)")
+                .bind(programme.id)
+                .bind(tag)
+                .execute(db)
+                .await
+                .unwrap();
+        }
+        let auth = auth_header_with_token(&token);
+        for (url, list) in [
+            ("/items/tags", ""),
+            ("/items/tags?searchTerm=city", ""),
+            ("/items/filters2", "/Tags"),
+        ] {
+            let body: serde_json::Value = server
+                .get(url)
+                .add_header(AUTHORIZATION, HeaderValue::from_str(&auth).unwrap())
+                .await
+                .json();
+            assert_eq!(
+                body.pointer(list),
+                Some(&serde_json::json!(["City walks"])),
+                "{url}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]

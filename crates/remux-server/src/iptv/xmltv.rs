@@ -12,6 +12,8 @@ pub struct EpgProgram {
     /// Matches `M3uChannel::tvg_id` / XMLTV channel id
     pub channel_id: String,
     pub title: String,
+    /// `<sub-title>`: the episode, or for sport often the teams.
+    pub sub_title: Option<String>,
     pub description: Option<String>,
     pub start: Option<NaiveDateTime>,
     pub end: Option<NaiveDateTime>,
@@ -94,6 +96,7 @@ pub fn parse_xmltv<R: std::io::BufRead, F: FnMut(XmltvItem)>(
     let mut channel: Option<EpgChannel> = None;
     let mut in_display_name = false;
     let mut in_title = false;
+    let mut in_sub_title = false;
     let mut in_desc = false;
     let mut in_category = false;
     let mut in_xmltv_ns = false;
@@ -152,6 +155,7 @@ pub fn parse_xmltv<R: std::io::BufRead, F: FnMut(XmltvItem)>(
                         in_title = true;
                     }
                 }
+                b"sub-title" => in_sub_title = current.is_some(),
                 b"desc" => {
                     if current.is_some() {
                         in_desc = true;
@@ -201,6 +205,10 @@ pub fn parse_xmltv<R: std::io::BufRead, F: FnMut(XmltvItem)>(
                         prog.episode = episode;
                     } else if in_title {
                         prog.title = text;
+                    } else if in_sub_title {
+                        // Others are translations, or an episode number.
+                        prog.sub_title
+                            .get_or_insert(text);
                     } else if in_desc {
                         prog.description = Some(text);
                     } else if in_category {
@@ -240,6 +248,7 @@ pub fn parse_xmltv<R: std::io::BufRead, F: FnMut(XmltvItem)>(
                     }
                 }
                 b"title" => in_title = false,
+                b"sub-title" => in_sub_title = false,
                 b"desc" => in_desc = false,
                 b"category" => in_category = false,
                 b"episode-num" => in_xmltv_ns = false,
