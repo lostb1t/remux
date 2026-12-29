@@ -6424,6 +6424,63 @@ mod tests {
         );
     }
 
+    /// Hiding the releases no group matches is for films and episodes. It must
+    /// not hide the only stream of a channel, a recording or a trailer.
+    #[tokio::test]
+    async fn only_releases_are_hidden_when_ungrouped() {
+        use crate::db::MediaKind;
+        use remux_sdks::remux::{
+            FilterMatchMode, SetOp, StreamFilter, StreamQuality, StreamRule,
+        };
+        let (server, guard, token) = authenticated_server().await;
+        let ctx = &guard.0;
+        crate::db::StreamGroup::create(
+            &ctx.db,
+            "Blu-ray",
+            StreamFilter {
+                match_mode: FilterMatchMode::All,
+                rules: vec![StreamRule::Quality {
+                    op: SetOp::In,
+                    values: vec![StreamQuality::BluRay],
+                }],
+            },
+            0,
+        )
+        .await
+        .unwrap();
+        for (kind, plays_hidden) in [
+            (MediaKind::Movie, false),
+            (MediaKind::TvChannel, true),
+            (MediaKind::Recording, true),
+            (MediaKind::Trailer, true),
+        ] {
+            for (show_ungrouped, plays) in [(true, true), (false, plays_hidden)] {
+                let mut config =
+                    crate::db::Settings::get_config_or_default(&ctx.db).await;
+                config.stream_groups_show_ungrouped = Some(show_ungrouped);
+                crate::db::Settings::set_config(&ctx.db, &config)
+                    .await
+                    .unwrap();
+                // A new item each time, so no stored stream list is reused.
+                let media = crate::integration_test::insert_test_source_with_container(
+                    ctx,
+                    kind.clone(),
+                    VideoContainer::Ts,
+                )
+                .await;
+                let body =
+                    playback_info(&server, &token, media.id, web_client_profile())
+                        .await;
+                let source = &body["MediaSources"][0];
+                assert_eq!(
+                    source["Name"] != "No streams found",
+                    plays,
+                    "{kind:?}, ungrouped shown: {show_ungrouped}: {source}"
+                );
+            }
+        }
+    }
+
     /// A Dispatcharr channel URL names no `.m3u8` but redirects to a playlist
     /// with relative segment URLs. On a host only we reach, the browser can't
     /// open it, and proxied its segments would resolve against our URL, so it

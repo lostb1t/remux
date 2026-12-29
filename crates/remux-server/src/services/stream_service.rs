@@ -518,13 +518,23 @@ impl StreamService {
                 .ctx
                 .store,
         );
-        let groups = db::StreamGroup::list_enabled(
-            &self
-                .ctx
-                .db,
-        )
-        .await
-        .unwrap_or_default();
+        // Groups and the user's filter sort the releases of films and episodes.
+        // A live channel, recording or trailer often has no release name to
+        // match, and would be left with nothing to play when ungrouped streams
+        // are hidden.
+        let has_releases =
+            matches!(root_kind, db::MediaKind::Movie | db::MediaKind::Episode);
+        let groups = if has_releases {
+            db::StreamGroup::list_enabled(
+                &self
+                    .ctx
+                    .db,
+            )
+            .await
+            .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let user_filter = self
             .stream_filter
             .as_ref()
@@ -532,9 +542,7 @@ impl StreamService {
                 !sf.rules
                     .is_empty()
             })
-            .filter(|_| {
-                matches!(root_kind, db::MediaKind::Movie | db::MediaKind::Episode)
-            });
+            .filter(|_| has_releases);
         // What a listed group falls back to, from the same streams the list is
         // made of: a stream the user's filter removes is never probed either.
         self.group_pools = match user_filter {
