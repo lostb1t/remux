@@ -17,6 +17,8 @@ use crate::{
 pub(crate) struct VodVersions {
     /// Leave out cam and telesync copies.
     hide_cam: bool,
+    /// Leave out copies with one of these tags, as [`tag_key`] writes them.
+    hide_tags: Vec<String>,
     /// Clean names, one version per audio and resolution, ranked.
     clean: bool,
     /// Preferred audio languages, best first (`es-419`, `es`, `en`).
@@ -27,6 +29,7 @@ impl Default for VodVersions {
     fn default() -> Self {
         Self {
             hide_cam: true,
+            hide_tags: Vec::new(),
             clean: false,
             audio_order: Vec::new(),
         }
@@ -47,6 +50,19 @@ impl VodVersions {
                 required: false,
                 default: Some(serde_json::Value::Bool(true)),
                 kind: AddonOptionType::Boolean,
+            },
+            AddonOption {
+                id: "vod_hide_tags".to_string(),
+                name: "Hide VOD copies tagged".to_string(),
+                description: Some(
+                    "Leave out VOD copies with one of these tags in brackets in \
+                     their name, e.g. `PL` for \"Titanic (1997) [PL]\". The \
+                     whole tag has to match: `PL` keeps \"[PL 4K]\"."
+                        .to_string(),
+                ),
+                required: false,
+                default: None,
+                kind: AddonOptionType::StringList,
             },
             AddonOption {
                 id: "vod_clean_versions".to_string(),
@@ -94,7 +110,18 @@ impl VodVersions {
                     .collect()
             })
             .unwrap_or_default();
+        let hide_tags = cfg["vod_hide_tags"]
+            .as_array()
+            .map(|tags| {
+                tags.iter()
+                    .filter_map(|t| t.as_str())
+                    .map(tag_key)
+                    .filter(|t| !t.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
         Self {
+            hide_tags,
             hide_cam: cfg["vod_hide_cam"]
                 .as_bool()
                 .unwrap_or(true),
@@ -112,6 +139,7 @@ impl VodVersions {
     ) -> Vec<crate::stream::StreamInfo> {
         let mut copies: Vec<(IptvVersion, Tags)> = versions
             .into_iter()
+            .filter(|v| !self.hides_tag_of(v))
             .map(|v| {
                 let tags = Tags::of(&v);
                 (v, tags)
@@ -151,6 +179,28 @@ impl VodVersions {
             .collect()
     }
 
+    /// Whether the copy's name, or its series' name, has a hidden tag.
+    fn hides_tag_of(&self, v: &IptvVersion) -> bool {
+        !self
+            .hide_tags
+            .is_empty()
+            && [
+                Some(
+                    v.name
+                        .as_str(),
+                ),
+                v.series_name
+                    .as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .flat_map(|name| TAG.captures_iter(name))
+            .any(|tag| {
+                self.hide_tags
+                    .contains(&tag_key(&tag[1]))
+            })
+    }
+
     /// Position of the first preferred language the copy has; copies with
     /// none of them come after all that do.
     fn audio_rank(&self, audio: &Audio) -> usize {
@@ -173,6 +223,12 @@ impl VodVersions {
                     .len(),
             )
     }
+}
+
+/// A tag without its brackets, case and outer spaces, to compare it by.
+fn tag_key(tag: &str) -> String {
+    tag.trim_matches(|c: char| c.is_whitespace() || "()[]".contains(c))
+        .to_lowercase()
 }
 
 fn stream(url: String, name: String) -> crate::stream::StreamInfo {
@@ -605,6 +661,32 @@ mod tests {
         assert_eq!(names(&on.apply(copies())), ["Dune"]);
         let off = VodVersions::from_cfg(&json!({ "vod_hide_cam": false }));
         assert_eq!(names(&off.apply(copies())), ["Dune (CAM)", "Dune"]);
+    }
+
+    #[test]
+    fn copies_with_a_hidden_tag_are_left_out() {
+        let v =
+            VodVersions::from_cfg(&json!({ "vod_hide_tags": ["pl", "[ex-YU]", ""] }));
+        let out = v.apply(vec![
+            version("Titanic (1997) [PL]", Some(1)),
+            version("Titanic (STR) [ex-YU]", Some(1)),
+            version("Titanic (1997)", Some(1)),
+            version("PL (1997) [PL 4K]", Some(1)),
+        ]);
+        assert_eq!(names(&out), ["Titanic (1997)", "PL (1997) [PL 4K]"]);
+
+        let episode = |series| {
+            IptvVersion::for_test("S01E01", "http://p/1", None, None, Some(series))
+        };
+        assert!(
+            v.apply(vec![episode("Friends [PL]")])
+                .is_empty()
+        );
+        assert_eq!(
+            v.apply(vec![episode("Friends")])
+                .len(),
+            1
+        );
     }
 
     #[test]
