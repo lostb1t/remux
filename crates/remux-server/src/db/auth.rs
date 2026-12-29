@@ -668,6 +668,38 @@ impl FromRequestParts<AppState> for AuthSession {
     }
 }
 
+/// The client's IP: what the reverse proxy says, else the address the
+/// connection comes from. Anyone can send the headers, so this is only for
+/// showing.
+fn client_ip(
+    headers: &http::HeaderMap,
+    extensions: &http::Extensions,
+) -> Option<String> {
+    let header = |name: &str| {
+        headers
+            .get(name)?
+            .to_str()
+            .ok()?
+            .split(',')
+            .next()
+            .map(str::trim)
+            .filter(|ip| !ip.is_empty())
+            .map(str::to_string)
+    };
+    header("X-Forwarded-For")
+        .or_else(|| header("X-Real-IP"))
+        .or_else(|| {
+            extensions
+                .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+                .map(|peer| {
+                    peer.0
+                        .ip()
+                        .to_canonical()
+                        .to_string()
+                })
+        })
+}
+
 impl AuthSession {
     async fn resolve(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
         let jfauth = JellyfinAuthHeader::from_request_parts(parts, state).await?;
@@ -682,32 +714,7 @@ impl AuthSession {
             .device_id
             .as_deref();
 
-        // Capture client IP from proxy headers or peer address.
-        let remote_ip = parts
-            .headers
-            .get("X-Forwarded-For")
-            .and_then(|v| {
-                v.to_str()
-                    .ok()
-            })
-            .and_then(|v| {
-                v.split(',')
-                    .next()
-            })
-            .map(|s| {
-                s.trim()
-                    .to_string()
-            })
-            .or_else(|| {
-                parts
-                    .headers
-                    .get("X-Real-IP")
-                    .and_then(|v| {
-                        v.to_str()
-                            .ok()
-                    })
-                    .map(|s| s.to_string())
-            });
+        let remote_ip = client_ip(&parts.headers, &parts.extensions);
 
         // First try the devices table (normal session token).
         if let Some(mut device) = Device::get_by_access_token(
@@ -1198,6 +1205,51 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_proxys_ip_comes_before_the_connections() {
+        let ip = |headers: &[(&'static str, &str)], peer: Option<&str>| {
+            let headers = headers
+                .iter()
+                .map(|(name, value)| {
+                    (
+                        http::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                        value
+                            .parse()
+                            .unwrap(),
+                    )
+                })
+                .collect();
+            let mut extensions = http::Extensions::new();
+            if let Some(peer) = peer {
+                extensions.insert(axum::extract::ConnectInfo(
+                    peer.parse::<std::net::SocketAddr>()
+                        .unwrap(),
+                ));
+            }
+            client_ip(&headers, &extensions)
+        };
+        let lan = Some("192.168.1.20:51000");
+        assert_eq!(ip(&[], lan).as_deref(), Some("192.168.1.20"));
+        // An IPv4 client of a server that listens on IPv6.
+        assert_eq!(
+            ip(&[], Some("[::ffff:192.168.1.20]:51000")).as_deref(),
+            Some("192.168.1.20")
+        );
+        assert_eq!(
+            ip(&[("x-forwarded-for", "203.0.113.4, 10.0.0.1")], lan).as_deref(),
+            Some("203.0.113.4")
+        );
+        assert_eq!(
+            ip(&[("x-real-ip", "203.0.113.5")], lan).as_deref(),
+            Some("203.0.113.5")
+        );
+        assert_eq!(
+            ip(&[("x-forwarded-for", "")], lan).as_deref(),
+            Some("192.168.1.20")
+        );
+        assert_eq!(ip(&[], None), None);
+    }
+
     #[tokio::test]
     async fn changed_ip_or_version_writes_at_once() {
         let db = test_db().await;
@@ -1209,7 +1261,7 @@ mod tests {
 
         assert!(request(&db, &header("1.0"), Some("10.0.0.1")).await);
         assert!(!request(&db, &header("1.0"), Some("10.0.0.1")).await);
-        // No IP (no proxy header) keeps the stored one, so nothing to write.
+        // No IP keeps the stored one, so nothing to write.
         assert!(!request(&db, &header("1.0"), None).await);
         assert!(request(&db, &header("1.0"), Some("10.0.0.2")).await);
         assert!(request(&db, &header("1.1"), Some("10.0.0.2")).await);
