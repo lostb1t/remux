@@ -14,8 +14,8 @@ use tracing::{debug, info, warn};
 use super::{
     AddonCapabilities, AddonKind, AddonMetadata, AddonOption, AddonOptionType,
     AddonPreset, AddonPresetRegistration, AddonSelectOption, CatalogAddon, CatalogInfo,
-    IndexAddon, MediaKind, ProgressReporter, ResourceType, StreamAddon, SubtitleAddon,
-    SubtitleInfo, SubtitleQuery, TreeAddon,
+    IndexAddon, MediaKind, ProgressReporter, ResourceType, SkipReason, SkippedFile,
+    StreamAddon, SubtitleAddon, SubtitleInfo, SubtitleQuery, TreeAddon,
 };
 use crate::{
     AppContext, addons::Addon, common, db, sdks, services::MediaResolveService,
@@ -23,6 +23,7 @@ use crate::{
 };
 
 mod local;
+mod skipped;
 pub(crate) use local::is_local_only;
 
 // ---------------------------------------------------------------------------
@@ -688,7 +689,15 @@ impl IndexAddon for OpendalAddon {
             .bind(addon.id)
             .execute(&ctx.db)
             .await?;
-        Ok(())
+        skipped::store(ctx, addon.id, &[], true).await
+    }
+
+    async fn skipped_files(
+        &self,
+        ctx: &AppContext,
+        addon: &Addon,
+    ) -> Result<Vec<SkippedFile>> {
+        skipped::list(ctx, addon.id).await
     }
 }
 
@@ -1526,6 +1535,7 @@ async fn scan_addon(
 
     let mut seen_ids: Vec<Uuid> = Vec::new();
     let mut upserted = 0usize;
+    let mut skipped: Vec<SkippedFile> = Vec::new();
 
     let probe_on_scan = addon.probe_on_scan && media_kind != OpendalKind::Track;
     // With probing off, existing probe data is kept, but it must still be dropped
@@ -1741,6 +1751,12 @@ async fn scan_addon(
                 .unwrap_or_else(|| is_other_kind(media_kind, dir_part, stem))
             {
                 debug!(path, kind = %media_kind, "opendal: video is not of this addon's kind, skipping");
+                let reason = if media_kind == OpendalKind::Movie {
+                    SkipReason::Episode
+                } else {
+                    SkipReason::NoEpisodeNumber
+                };
+                skipped.push(SkippedFile { path, reason });
                 continue;
             }
             let row_id = common::get_stable_uuid(format!("{}:{}", addon.id, path));
@@ -1902,13 +1918,20 @@ async fn scan_addon(
                             Ok(None)
                         }
                     };
+                    let reason = if imdb_id.is_ok() {
+                        SkipReason::NoMatch
+                    } else {
+                        SkipReason::LookupFailed
+                    };
                     let Some(imdb_id) = matched_or_skip(imdb_id, &local_file, &path)
                     else {
+                        skipped.push(SkippedFile { path, reason });
                         continue;
                     };
 
                     if imdb_id.is_none() && local_file.is_none() {
                         debug!(path, title = %clean_title, "opendal: no IMDB id, skipping");
+                        skipped.push(SkippedFile { path, reason });
                         continue;
                     }
 
@@ -1960,13 +1983,20 @@ async fn scan_addon(
                             Ok(None)
                         }
                     };
+                    let reason = if imdb_id.is_ok() {
+                        SkipReason::NoMatch
+                    } else {
+                        SkipReason::LookupFailed
+                    };
                     let Some(imdb_id) = matched_or_skip(imdb_id, &local_file, &path)
                     else {
+                        skipped.push(SkippedFile { path, reason });
                         continue;
                     };
 
                     if imdb_id.is_none() && local_file.is_none() {
                         debug!(path, title = %clean_title, "opendal: no IMDB id, skipping");
+                        skipped.push(SkippedFile { path, reason });
                         continue;
                     }
 
@@ -1984,6 +2014,10 @@ async fn scan_addon(
                             path,
                             "opendal: no IMDB id and no episode number, skipping"
                         );
+                        skipped.push(SkippedFile {
+                            path,
+                            reason: SkipReason::NoEpisodeNumber,
+                        });
                         continue;
                     };
                     (title, season, episode, Some(row))
@@ -2336,6 +2370,8 @@ async fn scan_addon(
         seen_ids.extend(rows_under(ctx, addon.id, &failed_roots).await?);
     }
     let deleted = prune_stale_paths(ctx, addon.id, &seen_ids).await?;
+    let read_everything = failed_roots.is_empty() && incremental.is_none();
+    skipped::store(ctx, addon.id, &skipped, read_everything).await?;
     run_probe_jobs(ctx, addon, probe_jobs).await;
 
     // Rows are only ever pruned or added (an upsert keeps the count), so
@@ -4411,6 +4447,141 @@ mod tests {
             })
             .collect();
         assert_eq!(imdbs, vec!["tt0903747"]);
+    }
+
+    /// The files an addon lists as left out: file name and reason.
+    async fn left_out(ctx: &AppContext, addon: &Addon) -> Vec<(String, SkipReason)> {
+        skipped::list(ctx, addon.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|file| {
+                let name = file
+                    .path
+                    .rsplit('/')
+                    .next()
+                    .unwrap()
+                    .to_string();
+                (name, file.reason)
+            })
+            .collect()
+    }
+
+    /// Each addon of a shared folder lists what neither of them took, with its
+    /// own reason. Trailers are left out on purpose, so they are not listed.
+    #[tokio::test]
+    async fn opendal_scan_lists_the_files_no_addon_took() {
+        let dir = tempfile::tempdir().unwrap();
+        write_files(
+            dir.path(),
+            &[
+                (
+                    "[imdbid-tt0000077] Night Ferry (2017)/Night.Ferry.2017.mkv",
+                    b"x",
+                ),
+                (
+                    "[imdbid-tt0000077] Night Ferry (2017)/Night Ferry-trailer.mkv",
+                    b"x",
+                ),
+                (
+                    "[imdbid-tt0000078] Lantern Bay (2009)/Lantern.Bay.2009.strm",
+                    b"http://example.test/lantern-bay",
+                ),
+                (
+                    "[imdbid-tt0000080] Dark Harbor/Dark.Harbor.S01E05.mkv",
+                    b"x",
+                ),
+                ("Nihgt Fery (2017).mkv", b"x"),
+                ("Quiet Tide (2011).mkv", b"x"),
+                ("Unknown Show S01E02.mkv", b"x"),
+            ],
+        );
+        // TMDB knows nothing by the misspelled title; other searches fail.
+        let tmdb = httpmock::MockServer::start();
+        tmdb.mock(|when, then| {
+            when.path("/search/movie")
+                .query_param("query", "Nihgt Fery");
+            then.status(200)
+                .json_body(serde_json::json!({ "results": [] }));
+        });
+        let (ctx, _guard) = test_server_with_tmdb(&tmdb).await;
+        let (movies, movies_row) = make_local_addon(&ctx, dir.path(), "movie").await;
+        let (shows, shows_row) = make_local_addon(&ctx, dir.path(), "episode").await;
+        for (addon, row) in [(&movies, &movies_row), (&shows, &shows_row)] {
+            addon
+                .refresh_index(&ctx, row, noop_progress())
+                .await
+                .unwrap();
+        }
+
+        let expect = |reasons: [SkipReason; 3]| -> Vec<(String, SkipReason)> {
+            [
+                "Nihgt Fery (2017).mkv",
+                "Quiet Tide (2011).mkv",
+                "Unknown Show S01E02.mkv",
+            ]
+            .map(str::to_string)
+            .into_iter()
+            .zip(reasons)
+            .collect()
+        };
+        assert_eq!(
+            left_out(&ctx, &movies_row).await,
+            expect([
+                SkipReason::NoMatch,
+                SkipReason::LookupFailed,
+                SkipReason::Episode
+            ])
+        );
+        assert_eq!(
+            left_out(&ctx, &shows_row).await,
+            expect([
+                SkipReason::NoEpisodeNumber,
+                SkipReason::NoEpisodeNumber,
+                SkipReason::LookupFailed
+            ])
+        );
+
+        movies
+            .purge_index(&ctx, &movies_row)
+            .await
+            .unwrap();
+        assert_eq!(left_out(&ctx, &movies_row).await, []);
+    }
+
+    /// A folder that could not be read keeps its files on the list; the next
+    /// full scan drops the ones that are gone.
+    #[tokio::test]
+    async fn webdav_files_left_out_stay_listed_until_a_full_scan() {
+        let (base, routes, _hits) = mutable_webdav().await;
+        let a = set_dav_dir(&routes, "A", OLD, &["Dark Harbor S01E05.mkv"]);
+        set_dav_root(&routes, &[a]);
+        let (_, guard) = new_test_server()
+            .await
+            .unwrap();
+        let mut addon = make_webdav_addon(&guard.0, &base).await;
+        addon
+            .preset
+            .config =
+            serde_json::json!({ "media_kind": "movie", "endpoint": base }).into();
+        let scan = async || {
+            scan_addon(&guard.0, &None, &addon)
+                .await
+                .unwrap();
+            left_out(&guard.0, &addon)
+                .await
+                .len()
+        };
+        assert_eq!(scan().await, 1);
+
+        routes
+            .lock()
+            .unwrap()
+            .insert("/A/".to_string(), NO_PROPSTAT.to_string());
+        assert_eq!(scan().await, 1);
+
+        set_dav_dir(&routes, "A", OLD, &[]);
+        assert_eq!(scan().await, 0);
     }
 
     /// A TMDB mock that finds `title`, or anything if `None`, and answers 404 to

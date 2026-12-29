@@ -496,6 +496,39 @@ pub struct AddonCatalogDto {
     pub window: Option<YearlyWindow>,
 }
 
+/// Why a scan left a video out of a file addon's library.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    strum_macros::AsRefStr,
+    strum_macros::EnumString,
+)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum SkipReason {
+    /// An episode in a movie addon.
+    Episode,
+    /// No season or episode number, in a series addon.
+    NoEpisodeNumber,
+    /// TMDB has no match with an IMDb id.
+    NoMatch,
+    /// TMDB could not be asked; the next scan tries again.
+    LookupFailed,
+}
+
+/// A video a scan left out. Returned by `GET /addons/{id}/skipped-files`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkippedFile {
+    pub path: String,
+    pub reason: SkipReason,
+}
+
 /// Per-catalog settings update — one entry in `POST /addons/{id}/catalogs`.
 #[skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -8562,6 +8595,19 @@ impl Endpoint for GetAddonCatalogs {
     type Output = Vec<AddonCatalogDto>;
     fn path(&self) -> String {
         format!("/addons/{}/catalogs", self.id)
+    }
+}
+
+/// The files an addon's last scan left out, and why.
+#[derive(Debug, Clone)]
+pub struct GetAddonSkippedFiles {
+    pub id: Uuid,
+}
+
+impl Endpoint for GetAddonSkippedFiles {
+    type Output = Vec<SkippedFile>;
+    fn path(&self) -> String {
+        format!("/addons/{}/skipped-files", self.id)
     }
 }
 

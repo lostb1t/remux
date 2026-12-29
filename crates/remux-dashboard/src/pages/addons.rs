@@ -13,9 +13,9 @@ use remux_sdks::{
         discover_catalogs_text, parse_discover_catalogs, AddonCatalogDto, AddonDto,
         AddonMetadata, AddonOption, AddonOptionType, AddonPresetRef, CreateAddon,
         CreateAddonRequest, DeleteAddon, DiscoverCatalog, GetAddonCatalogs,
-        ListAddonKinds, ListAddons, UpdateAddon, UpdateAddonCatalogRequest,
-        UpdateAddonCatalogs, UpdateAddonRequest, YearlyWindow, DISCOVER_CATALOGS_KEY,
-        DISCOVER_ID_PREFIX,
+        GetAddonSkippedFiles, ListAddonKinds, ListAddons, SkipReason, SkippedFile,
+        UpdateAddon, UpdateAddonCatalogRequest, UpdateAddonCatalogs,
+        UpdateAddonRequest, YearlyWindow, DISCOVER_CATALOGS_KEY, DISCOVER_ID_PREFIX,
     },
     stremio::ResourceType,
 };
@@ -98,6 +98,10 @@ pub fn AddonsPage(app_state: AppState) -> Element {
     let mut edit_subtitle_extraction = use_signal(|| false);
     let mut edit_probe_on_scan = use_signal(|| false);
     let mut edit_service_filter = use_signal(String::new);
+
+    // The files the last scan of the named addon left out, while shown.
+    let mut skipped_files: Signal<Option<(String, Vec<SkippedFile>)>> =
+        use_signal(|| None);
 
     // Confirm-delete state
     let mut id_to_delete: Signal<Option<Uuid>> = use_signal(|| None);
@@ -318,6 +322,32 @@ pub fn AddonsPage(app_state: AppState) -> Element {
                                                         }
                                                     },
                                                     "Edit"
+                                                }
+                                                if addon.kind.starts_with("opendal") {
+                                                    button {
+                                                        class: "btn btn-ghost",
+                                                        style: "height:28px;font-size:.68rem;padding:0 10px",
+                                                        draggable: "false",
+                                                        onpointerdown: move |e| e.stop_propagation(),
+                                                        onmousedown: move |e| e.stop_propagation(),
+                                                        onmouseup: move |e| e.stop_propagation(),
+                                                        onclick: {
+                                                            let client = app_state.clone();
+                                                            let name = addon.name.clone();
+                                                            move |e| {
+                                                                e.stop_propagation();
+                                                                let client = client.clone();
+                                                                let name = name.clone();
+                                                                spawn(async move {
+                                                                    match client.execute(GetAddonSkippedFiles { id }).await {
+                                                                        Ok(files) => skipped_files.set(Some((name, files))),
+                                                                        Err(e) => error.set(Some(format!("Failed to load the files left out: {e}"))),
+                                                                    }
+                                                                });
+                                                            }
+                                                        },
+                                                        "Left Out"
+                                                    }
                                                 }
                                                 if !addon.system {
                                                     button {
@@ -1058,6 +1088,45 @@ pub fn AddonsPage(app_state: AppState) -> Element {
             }
         }
 
+        if let Some((name, files)) = skipped_files.read().as_ref() {
+            div { class: "modal-backdrop",
+                div { class: "modal modal--wide",
+                    div { class: "modal-header",
+                        span { class: "modal-title", "Files left out of {name}" }
+                    }
+                    div { class: "modal-body",
+                        if files.is_empty() {
+                            EmptyState { message: "The last scan left no videos out." }
+                        } else {
+                            table { class: "list-table",
+                                thead {
+                                    tr {
+                                        th { "File" }
+                                        th { "Reason" }
+                                    }
+                                }
+                                tbody {
+                                    for file in files {
+                                        tr { key: "{file.path}",
+                                            td { class: "list-table-long", "{file.path}" }
+                                            td { "{skip_reason_label(file.reason)}" }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    div { class: "modal-footer",
+                        button {
+                            class: "btn btn-ghost",
+                            onclick: move |_| skipped_files.set(None),
+                            "Close"
+                        }
+                    }
+                }
+            }
+        }
+
         if let Some(del_id) = *id_to_delete.read() {
             div { class: "modal-backdrop",
                 div { class: "modal",
@@ -1103,6 +1172,15 @@ pub fn AddonsPage(app_state: AppState) -> Element {
                 }
             }
         }
+    }
+}
+
+fn skip_reason_label(reason: SkipReason) -> &'static str {
+    match reason {
+        SkipReason::Episode => "Looks like an episode",
+        SkipReason::NoEpisodeNumber => "No season or episode number",
+        SkipReason::NoMatch => "No match with an IMDb id on TMDB",
+        SkipReason::LookupFailed => "TMDB could not be reached",
     }
 }
 

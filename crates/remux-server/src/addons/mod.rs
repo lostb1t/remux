@@ -52,8 +52,8 @@ use remux_sdks::remux::{LyricDto, MediaSegments, RemoteLyricInfoDto};
 pub use remux_sdks::{
     remux::{
         AddonCatalogDto, AddonDto, AddonMetadata, AddonOption, AddonOptionType,
-        AddonSelectOption, CreateAddonRequest, MediaKind, UpdateAddonCatalogRequest,
-        UpdateAddonRequest,
+        AddonSelectOption, CreateAddonRequest, MediaKind, SkipReason, SkippedFile,
+        UpdateAddonCatalogRequest, UpdateAddonRequest,
     },
     stremio::ResourceType,
 };
@@ -1050,6 +1050,15 @@ pub trait IndexAddon: Send + Sync {
         progress: ProgressReporter,
     ) -> Result<crate::tasks::LibraryChange>;
     async fn purge_index(&self, ctx: &AppContext, addon: &Addon) -> Result<()>;
+
+    /// Files the last scan left out of the index, and why.
+    async fn skipped_files(
+        &self,
+        _ctx: &AppContext,
+        _addon: &Addon,
+    ) -> Result<Vec<SkippedFile>> {
+        Ok(Vec::new())
+    }
 
     /// Best-available estimate of how many items this addon's index holds —
     /// used to size `RefreshLibrary`'s overall progress total before this

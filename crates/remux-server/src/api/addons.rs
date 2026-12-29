@@ -14,9 +14,9 @@ use crate::{
     AppState, IntoApiError, OptionExt, ResultExt,
     addons::{
         Addon, AddonCapabilities, AddonCatalogDto, AddonDto, AddonMetadata,
-        AddonPreset, AddonService, CreateAddonRequest, UpdateAddonCatalogRequest,
-        UpdateAddonRequest, registered_presets, set_user_addon_override,
-        user_addon_override,
+        AddonPreset, AddonService, CreateAddonRequest, SkippedFile,
+        UpdateAddonCatalogRequest, UpdateAddonRequest, registered_presets,
+        set_user_addon_override, user_addon_override,
     },
     db::{MediaKind as DbMediaKind, auth},
 };
@@ -667,6 +667,29 @@ pub async fn get_addon_catalogs(
     Ok(Json(result))
 }
 
+/// List the files the addon's last scan left out, and why.
+#[get("/addons/{id}/skipped-files")]
+pub async fn get_addon_skipped_files(
+    State(state): State<AppState>,
+    _session: auth::AdminSession,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Vec<SkippedFile>>> {
+    let runtime = state
+        .ctx
+        .addons
+        .get(id)
+        .context_not_found("Addon not found")?;
+    let files = match &runtime.index {
+        Some(index) => {
+            index
+                .skipped_files(&state.ctx, &runtime.row)
+                .await?
+        }
+        None => Vec::new(),
+    };
+    Ok(Json(files))
+}
+
 /// Batch-update the settings of an addon's catalogs: enabled, cap, tags,
 /// collection and yearly window (`None` is all year).
 #[post("/addons/{id}/catalogs")]
@@ -959,6 +982,45 @@ mod test {
             .await
             .assert_status(StatusCode::NO_CONTENT);
         assert_eq!(xmas(list().await).window, Some(window));
+    }
+
+    #[tokio::test]
+    async fn skipped_files_are_listed_for_admins() {
+        let (server, guard, token) = authenticated_server().await;
+        let ctx = &guard.0;
+        let (h, v) = auth(&token);
+        let dir = tempfile::tempdir().unwrap();
+        let created: AddonDto = server
+            .post("/addons")
+            .add_header(h.clone(), v.clone())
+            .json(&json!({
+                "preset": {
+                    "kind": "opendal-local",
+                    "config": { "media_kind": "movie", "paths": [dir.path()] }
+                },
+                "name": "Movies",
+            }))
+            .await
+            .json();
+        sqlx::query(
+            "INSERT INTO opendal_skipped VALUES (?, '/m/a S01E05.mkv', 'episode')",
+        )
+        .bind(created.id)
+        .execute(&ctx.db)
+        .await
+        .unwrap();
+
+        let path = format!("/addons/{}/skipped-files", created.id);
+        server
+            .get(&path)
+            .add_header(h, v)
+            .await
+            .assert_json(&json!([{ "path": "/m/a S01E05.mkv", "reason": "episode" }]));
+        server
+            .get(&path)
+            .expect_failure()
+            .await
+            .assert_status(StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]
