@@ -737,8 +737,11 @@ struct XtreamSeriesItem {
     pub tmdb: Option<serde_json::Value>,
     pub tmdb_id: Option<serde_json::Value>,
     pub year: Option<serde_json::Value>,
-    #[serde(alias = "releaseDate")]
     pub release_date: Option<String>,
+    /// The same date. Its own field, not an alias: some panels send both, and
+    /// serde rejects the list when two names fill one field.
+    #[serde(rename = "releaseDate")]
+    pub release_date_camel: Option<String>,
     /// Unix time of the panel's last change to the series or its episodes.
     pub last_modified: Option<serde_json::Value>,
 }
@@ -901,12 +904,11 @@ fn series_to_entry(s: XtreamSeriesItem) -> Option<SeriesEntry> {
         .and_then(json_i64)
         .and_then(|y| i32::try_from(y).ok())
         .or_else(|| {
-            s.release_date
-                .as_deref()
-                .filter(|d| !d.is_empty())
-                .or(s
-                    .releasedate
-                    .as_deref())
+            [&s.release_date, &s.release_date_camel, &s.releasedate]
+                .into_iter()
+                .flatten()
+                .find(|d| !d.is_empty())
+                .map(String::as_str)
                 .and_then(parse_year_or_date)
                 .map(|d| chrono::Datelike::year(&d))
         })
@@ -1432,6 +1434,29 @@ mod tests {
             .map(|e| (e.added, e.width))
             .collect();
         assert_eq!(got, [(Some(1_700_000_001), Some(1920)), (None, None)]);
+    }
+
+    /// Panels name the release date in up to three ways, some in two at once.
+    #[test]
+    fn a_series_reads_its_release_date_under_any_name() {
+        for dates in [
+            r#""releaseDate": "2024-05-01", "release_date": "2024-05-01""#,
+            r#""releaseDate": "2024-05-01", "release_date": """#,
+            r#""releaseDate": "2024-05-01""#,
+            r#""release_date": "2024-05-01""#,
+            r#""releasedate": "2024-05-01""#,
+        ] {
+            let list: Vec<XtreamSeriesItem> = serde_json::from_str(&format!(
+                r#"[{{"name": "Show", "series_id": 7, {dates}}}]"#
+            ))
+            .unwrap();
+            let years: Vec<_> = list
+                .into_iter()
+                .filter_map(series_to_entry)
+                .map(|e| e.year)
+                .collect();
+            assert_eq!(years, [Some(2024)], "{dates}");
+        }
     }
 
     #[test]
