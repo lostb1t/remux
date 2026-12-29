@@ -107,13 +107,15 @@ impl AddonPreset for IptvM3uPreset {
                 },
                 AddonOption {
                     id: "epg_url".to_string(),
-                    name: "EPG URL".to_string(),
+                    name: "EPG URLs".to_string(),
                     description: Some(
-                        "Optional XMLTV EPG URL for programme guide data.".to_string(),
+                        "Optional XMLTV guides, tried in order. Each one fills the \
+                         channels that still have no programmes."
+                            .to_string(),
                     ),
                     required: false,
                     default: None,
-                    kind: AddonOptionType::Url,
+                    kind: AddonOptionType::StringList,
                 },
                 enable_new_channels_option(),
                 enable_new_channels_groups_option(),
@@ -134,17 +136,12 @@ impl AddonPreset for IptvM3uPreset {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| anyhow::anyhow!("iptv-m3u: url is required"))?
             .to_string();
-        let epg_url = cfg["epg_url"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
         let new_channels = NewChannels::from_cfg(cfg);
         let provider_order = provider_order(cfg);
 
         let addon = Arc::new(IptvAddon {
             addon_id,
             m3u_url: url,
-            epg_url,
             xtream_username: None,
             xtream_password: None,
             is_xtream: false,
@@ -226,14 +223,16 @@ impl AddonPreset for IptvXstreamPreset {
                 },
                 AddonOption {
                     id: "epg_url".to_string(),
-                    name: "EPG URL".to_string(),
+                    name: "EPG URLs".to_string(),
                     description: Some(
-                        "Optional XMLTV EPG URL. Leave empty to use the provider's own guide (xmltv.php)."
+                        "Optional XMLTV guides, tried in order. Each one fills the \
+                         channels that still have no programmes, and the provider's \
+                         own guide (xmltv.php) comes last."
                             .to_string(),
                     ),
                     required: false,
                     default: None,
-                    kind: AddonOptionType::Url,
+                    kind: AddonOptionType::StringList,
                 },
                 AddonOption {
                     id: "sync_vod".to_string(),
@@ -325,10 +324,6 @@ impl AddonPreset for IptvXstreamPreset {
             .ok_or_else(|| anyhow::anyhow!("iptv-xtream: password is required"))?
             .to_string();
 
-        let epg_url = cfg["epg_url"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
         let sync_vod = cfg["sync_vod"]
             .as_bool()
             .unwrap_or(false);
@@ -350,7 +345,6 @@ impl AddonPreset for IptvXstreamPreset {
         let addon = Arc::new(IptvAddon {
             addon_id,
             m3u_url: server_url,
-            epg_url,
             xtream_username: Some(username),
             xtream_password: Some(password),
             is_xtream: true,
@@ -452,6 +446,49 @@ fn provider_order(cfg: &serde_json::Value) -> bool {
     cfg["channel_order"].as_str() == Some("provider")
 }
 
+/// The XMLTV guides of an IPTV add-on, in the order they are tried: the
+/// `epg_url` option, then for Xtream the provider's own guide. The option was a
+/// single address before it was a list, and is still saved that way for add-ons
+/// not edited since.
+pub(crate) fn guide_urls(kind: &str, cfg: &serde_json::Value) -> Vec<String> {
+    let option = &cfg["epg_url"];
+    let mut urls: Vec<String> = Vec::new();
+    let mut add = |url: &str| {
+        let url = url.trim();
+        if !url.is_empty()
+            && !urls
+                .iter()
+                .any(|u| u == url)
+        {
+            urls.push(url.to_string());
+        }
+    };
+    for url in option
+        .as_array()
+        .map_or(std::slice::from_ref(option), Vec::as_slice)
+        .iter()
+        .filter_map(|v| v.as_str())
+    {
+        add(url);
+    }
+    if kind == "iptv-xtream" {
+        let field = |name: &str| {
+            cfg[name]
+                .as_str()
+                .unwrap_or("")
+        };
+        let server_url = field("server_url").trim_end_matches('/');
+        let user = field("username");
+        let pass = field("password");
+        if !server_url.is_empty() && !user.is_empty() {
+            add(&format!(
+                "{server_url}/xmltv.php?username={user}&password={pass}"
+            ));
+        }
+    }
+    urls
+}
+
 /// Which live channels are saved enabled the first time they are imported:
 /// the `enable_new_channels` switch, narrowed by optional group patterns.
 #[derive(Debug)]
@@ -529,8 +566,6 @@ pub(crate) struct IptvAddon {
     pub(crate) addon_id: Uuid,
     /// M3U URL for M3U addons; Xtream server base URL for Xtream addons.
     pub(crate) m3u_url: String,
-    #[allow(dead_code)] // configured EPG source, not read yet
-    pub(crate) epg_url: Option<String>,
     pub(crate) xtream_username: Option<String>,
     pub(crate) xtream_password: Option<String>,
     pub(crate) is_xtream: bool,
@@ -1424,6 +1459,46 @@ mod tests {
     use super::*;
     use futures::StreamExt;
     use serde_json::json;
+
+    #[test]
+    fn guide_urls_come_in_order_with_the_providers_last() {
+        let urls = |kind: &str, epg_url: serde_json::Value| {
+            guide_urls(
+                kind,
+                &json!({
+                    "server_url": "http://tv.example/",
+                    "username": "u",
+                    "password": "p",
+                    "epg_url": epg_url,
+                }),
+            )
+        };
+        let own = "http://tv.example/xmltv.php?username=u&password=p";
+
+        // One address, as saved before the option was a list. A comma can be
+        // part of it.
+        assert_eq!(
+            urls("iptv-m3u", json!("http://g.example/a,b.xml")),
+            ["http://g.example/a,b.xml"]
+        );
+        assert_eq!(
+            urls("iptv-xtream", json!("http://g.example/a.xml")),
+            ["http://g.example/a.xml", own]
+        );
+        assert_eq!(
+            urls(
+                "iptv-xtream",
+                json!(["http://b.example", " ", "http://a.example "])
+            ),
+            ["http://b.example", "http://a.example", own]
+        );
+        // The provider's own guide is read once.
+        assert_eq!(urls("iptv-xtream", json!([own])), [own]);
+        for empty in [json!(null), json!(""), json!([])] {
+            assert_eq!(urls("iptv-xtream", empty.clone()), [own]);
+            assert!(urls("iptv-m3u", empty).is_empty());
+        }
+    }
 
     #[test]
     fn both_presets_offer_the_option_off_by_default() {

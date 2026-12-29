@@ -11,11 +11,14 @@ pub use xtream::{
     fetch_vod_tmdb, fetch_xtream_categories, fetch_xtream_channels,
 };
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 
 use anyhow::Result;
 use chrono::Utc;
-use futures::TryStreamExt;
+use futures::{Stream, TryStreamExt};
 use tokio_util::io::{StreamReader, SyncIoBridge};
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 use uuid::Uuid;
@@ -251,6 +254,31 @@ fn match_guide_channels(
     matched
 }
 
+/// How long a guide download may send nothing before it is given up. A guide
+/// can be large, so there is no limit on the whole download.
+const GUIDE_IDLE_LIMIT: Duration = Duration::from_secs(60);
+
+fn guide_stalled(limit: Duration) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        format!("no guide data for {} seconds", limit.as_secs()),
+    )
+}
+
+/// `stream`, ending in an error once a read waits longer than `limit`. Only the
+/// wait for data counts, not the time the reader spends between reads.
+fn fail_when_idle<T>(
+    stream: impl Stream<Item = std::io::Result<T>>,
+    limit: Duration,
+) -> impl Stream<Item = std::io::Result<T>> {
+    futures::stream::try_unfold(Box::pin(stream), move |mut stream| async move {
+        let item = tokio::time::timeout(limit, stream.try_next())
+            .await
+            .map_err(|_| guide_stalled(limit))??;
+        Ok(item.map(|item| (item, stream)))
+    })
+}
+
 /// Stream-parse an XMLTV EPG, match each programme to channels by tvg_id or
 /// display name (see `match_guide_channels`), and upsert in batches of 500.
 pub async fn stream_import_epg(
@@ -259,14 +287,37 @@ pub async fn stream_import_epg(
     channels: &[(Uuid, Option<String>, String)],
     ctx: &AppContext,
 ) -> Result<usize> {
+    import_epg(client, url, channels, ctx, false).await
+}
+
+/// As [`stream_import_epg`], for a guide that is one of several: a channel it
+/// doesn't have keeps the programmes another guide gave it.
+pub async fn stream_import_one_epg_of_several(
+    client: &reqwest::Client,
+    url: &str,
+    channels: &[(Uuid, Option<String>, String)],
+    ctx: &AppContext,
+) -> Result<usize> {
+    import_epg(client, url, channels, ctx, true).await
+}
+
+async fn import_epg(
+    client: &reqwest::Client,
+    url: &str,
+    channels: &[(Uuid, Option<String>, String)],
+    ctx: &AppContext,
+    keep_missing: bool,
+) -> Result<usize> {
     if channels.is_empty() {
         return Ok(0);
     }
 
-    let resp = client
+    let request = client
         .get(url)
-        .send()
-        .await?
+        .send();
+    let resp = tokio::time::timeout(GUIDE_IDLE_LIMIT, request)
+        .await
+        .map_err(|_| guide_stalled(GUIDE_IDLE_LIMIT))??
         .error_for_status()?;
     let is_gzip = resp
         .headers()
@@ -283,7 +334,8 @@ pub async fn stream_import_epg(
     let byte_stream = resp
         .bytes_stream()
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e));
-    let async_reader = StreamReader::new(byte_stream);
+    let async_reader =
+        StreamReader::new(Box::pin(fail_when_idle(byte_stream, GUIDE_IDLE_LIMIT)));
     let handle = tokio::runtime::Handle::current();
 
     let (tx, mut rx) = tokio::sync::mpsc::channel::<XmltvItem>(500);
@@ -376,6 +428,19 @@ pub async fn stream_import_epg(
                 sep.push_bind(*id);
             }
             qb.push(")");
+            if keep_missing {
+                qb.push(
+                    " AND parent_id IN (SELECT parent_id FROM media \
+                     WHERE kind = 'tv_program' AND updated_at >= ",
+                );
+                qb.push_bind(import_start);
+                qb.push(" AND parent_id IN (");
+                let mut sep = qb.separated(", ");
+                for (id, ..) in chunk {
+                    sep.push_bind(*id);
+                }
+                qb.push("))");
+            }
             qb.build()
                 .execute(&ctx.db)
                 .await?;
@@ -653,6 +718,7 @@ mod junk_picture_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures::StreamExt;
 
     fn guide(title: &str) -> String {
         format!(
@@ -707,6 +773,48 @@ mod tests {
                 ("News".to_string(), vec![]),
             ]
         );
+    }
+
+    /// A guide that stops sending ends in an error; one that is only read
+    /// slowly does not.
+    #[tokio::test]
+    async fn a_guide_that_hangs_is_given_up() {
+        let limit = Duration::from_millis(50);
+        let sent = || futures::stream::iter([Ok(1), Ok(2)]);
+
+        let mut hangs = Box::pin(fail_when_idle(
+            sent().chain(futures::stream::pending()),
+            limit,
+        ));
+        assert_eq!(
+            hangs
+                .try_next()
+                .await
+                .unwrap(),
+            Some(1)
+        );
+        tokio::time::sleep(limit * 2).await;
+        assert_eq!(
+            hangs
+                .try_next()
+                .await
+                .unwrap(),
+            Some(2)
+        );
+        assert_eq!(
+            hangs
+                .try_next()
+                .await
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::TimedOut
+        );
+
+        let whole: Vec<i32> = fail_when_idle(sent(), limit)
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(whole, [1, 2]);
     }
 
     #[tokio::test]

@@ -33,7 +33,7 @@ pub struct IptvSource {
     /// For M3U sources: the playlist URL.
     /// For Xtream sources: the server base URL (e.g. `http://host:port`).
     pub m3u_url: String,
-    /// Deprecated — kept for schema compatibility; ignored in favour of EpgSource.
+    /// Deprecated — kept for schema compatibility; ignored in favour of the add-on's `epg_url`.
     pub epg_url: Option<String>,
     pub refresh_interval: String,
     pub source_type: IptvSourceType,
@@ -43,7 +43,7 @@ pub struct IptvSource {
 
 impl IptvSource {
     /// Return the XMLTV EPG URL for Xtream sources (auto-derived from credentials).
-    /// Returns `None` for M3U sources (EPG is managed via separate `EpgSource` entries).
+    /// Returns `None` for M3U sources (their guides are the add-on's `epg_url`).
     pub fn xtream_epg_url(&self) -> Option<String> {
         if self.source_type != IptvSourceType::Xtream {
             return None;
@@ -123,62 +123,6 @@ impl IptvSource {
 
     pub async fn delete(db: &SqlitePool, id: &Uuid) -> Result<bool> {
         let result = sqlx::query("DELETE FROM iptv_sources WHERE id = $1")
-            .bind(id)
-            .execute(db)
-            .await?;
-        Ok(result.rows_affected() > 0)
-    }
-}
-
-#[derive(Debug, Clone, default2::Default, Serialize, Deserialize, sqlx::FromRow)]
-pub struct EpgSource {
-    #[default(get_uuid())]
-    pub id: Uuid,
-    pub name: String,
-    pub url: String,
-    pub refresh_interval: String,
-}
-
-impl EpgSource {
-    pub async fn get_all(db: &SqlitePool) -> Result<Vec<Self>> {
-        Ok(
-            sqlx::query_as::<_, Self>("SELECT * FROM epg_sources ORDER BY name")
-                .fetch_all(db)
-                .await?,
-        )
-    }
-
-    pub async fn get_by_id(db: &SqlitePool, id: &Uuid) -> Result<Option<Self>> {
-        Ok(
-            sqlx::query_as::<_, Self>("SELECT * FROM epg_sources WHERE id = $1")
-                .bind(id)
-                .fetch_optional(db)
-                .await?,
-        )
-    }
-
-    pub async fn save(&self, db: &SqlitePool) -> Result<()> {
-        sqlx::query(
-            r#"
-            INSERT INTO epg_sources (id, name, url, refresh_interval)
-            VALUES ($1, $2, $3, $4)
-            ON CONFLICT (id) DO UPDATE SET
-                name             = excluded.name,
-                url              = excluded.url,
-                refresh_interval = excluded.refresh_interval
-            "#,
-        )
-        .bind(self.id)
-        .bind(&self.name)
-        .bind(&self.url)
-        .bind(&self.refresh_interval)
-        .execute(db)
-        .await?;
-        Ok(())
-    }
-
-    pub async fn delete(db: &SqlitePool, id: &Uuid) -> Result<bool> {
-        let result = sqlx::query("DELETE FROM epg_sources WHERE id = $1")
             .bind(id)
             .execute(db)
             .await?;

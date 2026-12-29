@@ -785,94 +785,6 @@ pub async fn livetv_tuner_host_default(
 }
 
 // --------------------------------------------------------------------------
-// GET /remux/iptv/epgsources
-// --------------------------------------------------------------------------
-
-#[get("/remux/iptv/epgsources")]
-pub async fn remux_epg_sources(
-    State(state): State<AppState>,
-    _session: AdminSession,
-) -> Result<impl IntoResponse> {
-    let sources = db::EpgSource::get_all(
-        &state
-            .ctx
-            .db,
-    )
-    .await?;
-    Ok(Json(
-        sources
-            .iter()
-            .map(epg_source_to_dto)
-            .collect::<Vec<_>>(),
-    ))
-}
-
-// --------------------------------------------------------------------------
-// POST /remux/iptv/epgsources  (create or update by Id)
-// --------------------------------------------------------------------------
-
-#[derive(Debug, Deserialize)]
-pub struct EpgSourcePayload {
-    pub id: Option<String>,
-    pub name: String,
-    pub url: String,
-}
-
-#[post("/remux/iptv/epgsources")]
-pub async fn remux_save_epg_source(
-    State(state): State<AppState>,
-    _session: AdminSession,
-    Json(body): Json<EpgSourcePayload>,
-) -> Result<impl IntoResponse> {
-    let id = body
-        .id
-        .as_deref()
-        .and_then(|s| Uuid::parse_str(s).ok())
-        .unwrap_or_else(crate::common::get_uuid);
-
-    let source = db::EpgSource {
-        id,
-        name: body.name,
-        url: body.url,
-        ..Default::default()
-    };
-    source
-        .save(
-            &state
-                .ctx
-                .db,
-        )
-        .await?;
-    Ok((StatusCode::OK, Json(epg_source_to_dto(&source))))
-}
-
-// --------------------------------------------------------------------------
-// DELETE /remux/iptv/epgsources  (?id=...)
-// --------------------------------------------------------------------------
-
-#[query]
-#[derive(Debug)]
-pub struct DeleteEpgQuery {
-    pub id: Uuid,
-}
-
-#[delete("/remux/iptv/epgsources")]
-pub async fn remux_delete_epg_source(
-    State(state): State<AppState>,
-    _session: AdminSession,
-    Query(q): Query<DeleteEpgQuery>,
-) -> Result<impl IntoResponse> {
-    db::EpgSource::delete(
-        &state
-            .ctx
-            .db,
-        &q.id,
-    )
-    .await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-// --------------------------------------------------------------------------
 // GET /remux/iptv/channels  (all channels, including disabled)
 // --------------------------------------------------------------------------
 
@@ -1075,28 +987,6 @@ pub async fn remux_patch_channel(
     .await?;
 
     Ok(StatusCode::NO_CONTENT)
-}
-
-#[derive(Debug, Serialize)]
-pub struct EpgSourceDto {
-    pub id: String,
-    pub name: String,
-    pub url: String,
-}
-
-fn epg_source_to_dto(source: &db::EpgSource) -> EpgSourceDto {
-    EpgSourceDto {
-        id: source
-            .id
-            .simple()
-            .to_string(),
-        name: source
-            .name
-            .clone(),
-        url: source
-            .url
-            .clone(),
-    }
 }
 
 #[derive(Debug, Serialize)]
