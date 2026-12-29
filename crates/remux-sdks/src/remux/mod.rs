@@ -1793,6 +1793,7 @@ pub struct ActivityLogEntryRemux {
     pub target_user_name: Option<String>,
     pub device_id: Option<String>,
     pub device_name: Option<String>,
+    pub item_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -7093,27 +7094,6 @@ impl Endpoint for GetDevices {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct DeleteDevice {
-    pub id: String,
-}
-
-impl Endpoint for DeleteDevice {
-    type Output = ();
-
-    fn path(&self) -> String {
-        "/devices".into()
-    }
-
-    fn method(&self) -> Method {
-        Method::DELETE
-    }
-
-    fn query_params(&self) -> impl serde::Serialize + '_ {
-        self
-    }
-}
-
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PatchDeviceRequest {
     pub four_k: FourKSupport,
@@ -7148,25 +7128,61 @@ impl Endpoint for PatchDevice {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct DeleteUserDevices {
-    #[serde(rename = "userId")]
+/// One user's device: a device id is only unique per user.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct DeviceRef {
+    pub id: String,
     pub user_id: Uuid,
 }
 
-impl Endpoint for DeleteUserDevices {
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RevokeDevicesRequest {
+    pub devices: Vec<DeviceRef>,
+}
+
+/// Sign out several devices at once.
+#[derive(Debug, Clone)]
+pub struct RevokeDevices(pub RevokeDevicesRequest);
+
+impl Endpoint for RevokeDevices {
     type Output = ();
 
     fn path(&self) -> String {
-        "/devices".into()
+        "/remux/devices/revoke".into()
     }
 
     fn method(&self) -> Method {
-        Method::DELETE
+        Method::POST
     }
 
-    fn query_params(&self) -> impl serde::Serialize + '_ {
-        self
+    fn body(&self) -> Body {
+        Body::Json(serde_json::to_value(&self.0).unwrap_or_default())
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PatchDevicesRequest {
+    pub devices: Vec<DeviceRef>,
+    pub four_k: FourKSupport,
+}
+
+/// Set the 4K support of several devices at once.
+#[derive(Debug, Clone)]
+pub struct PatchDevices(pub PatchDevicesRequest);
+
+impl Endpoint for PatchDevices {
+    type Output = ();
+
+    fn path(&self) -> String {
+        "/remux/devices/bulk".into()
+    }
+
+    fn method(&self) -> Method {
+        Method::PATCH
+    }
+
+    fn body(&self) -> Body {
+        Body::Json(serde_json::to_value(&self.0).unwrap_or_default())
     }
 }
 
@@ -7178,6 +7194,10 @@ pub struct GetActivityLog {
     pub limit: Option<i64>,
     #[serde(rename = "searchTerm")]
     pub search_term: Option<String>,
+    #[serde(rename = "type")]
+    pub type_: Option<String>,
+    #[serde(rename = "excludeType")]
+    pub exclude_type: Option<String>,
 }
 
 #[derive(

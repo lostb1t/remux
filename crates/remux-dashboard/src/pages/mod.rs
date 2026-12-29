@@ -1,3 +1,4 @@
+pub mod activity;
 pub mod addons;
 pub mod api_keys;
 pub mod branding;
@@ -37,6 +38,7 @@ fn stream_sorting_description(mode: SortMediaSourcesMode) -> &'static str {
     }
 }
 
+pub use activity::ActivityPage;
 pub use addons::AddonsPage;
 pub use api_keys::ApiKeysPage;
 pub use branding::BrandingPage;

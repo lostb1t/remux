@@ -263,6 +263,17 @@ impl Device {
         .map_err(Into::into)
     }
 
+    /// Every user's device with this id: a device id is only unique per user.
+    pub async fn get_all_by_id(db: &SqlitePool, device_id: &str) -> Result<Vec<Self>> {
+        sqlx::query_as::<_, Self>(&format!(
+            "{DEVICE_ROWS} SELECT * FROM device_rows WHERE lower(id) = lower(?1)"
+        ))
+        .bind(device_id)
+        .fetch_all(db)
+        .await
+        .map_err(Into::into)
+    }
+
     /// Get all devices, optionally filtering to those active since `since`.
     pub async fn get_all(
         db: &SqlitePool,
@@ -298,9 +309,11 @@ impl Device {
     pub async fn get_paged(
         db: &SqlitePool,
         offset: i64,
-        limit: i64,
+        limit: Option<i64>,
         username_filter: Option<&str>,
     ) -> Result<(Vec<Self>, i64)> {
+        // SQLite reads a negative limit as no limit.
+        let limit = limit.unwrap_or(-1);
         let (total, items) = if let Some(pattern) = username_filter {
             let total: i64 = sqlx::query_scalar(&format!(
                 "{DEVICE_ROWS} SELECT COUNT(*) FROM device_rows d JOIN users u ON d.user_id = u.id WHERE lower(u.username) LIKE ?"
@@ -350,17 +363,23 @@ impl Device {
         Ok(result.rows_affected() > 0)
     }
 
-    /// Revoke a device: delete all of its rows.
+    /// Revoke a device: delete all of its rows, except the one with
+    /// `except_token` (e.g. the caller's own). Returns whether any was deleted.
     pub async fn delete_by_id(
         db: &SqlitePool,
         device_id: &str,
         user_id: &Uuid,
+        except_token: Option<&str>,
     ) -> Result<bool> {
-        let result = sqlx::query("DELETE FROM devices WHERE id = ? AND user_id = ?")
-            .bind(device_id)
-            .bind(user_id)
-            .execute(db)
-            .await?;
+        let result = sqlx::query(
+            "DELETE FROM devices WHERE id = ?1 AND user_id = ?2 \
+             AND (?3 IS NULL OR access_token != ?3)",
+        )
+        .bind(device_id)
+        .bind(user_id)
+        .bind(except_token)
+        .execute(db)
+        .await?;
         Ok(result.rows_affected() > 0)
     }
 

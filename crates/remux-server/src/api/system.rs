@@ -748,6 +748,11 @@ pub struct ActivityLogQuery {
     limit: Option<i64>,
     #[serde(rename = "searchTerm", alias = "SearchTerm")]
     search_term: Option<String>,
+    #[serde(rename = "type", alias = "Type")]
+    type_: Option<String>,
+    /// Remux only: leaves out the entries `type` with this value would list.
+    #[serde(rename = "excludeType", alias = "ExcludeType")]
+    exclude_type: Option<String>,
 }
 
 fn action_display_name(action: &str) -> String {
@@ -807,10 +812,13 @@ pub async fn system_activity_log(
         &state
             .ctx
             .db,
+        &db::ActivityLogFilter {
+            search_term: q.search_term,
+            type_: q.type_,
+            exclude_type: q.exclude_type,
+        },
         start_index,
         limit,
-        q.search_term
-            .as_deref(),
     )
     .await?;
     let items: Vec<ActivityLogEntry> = rows
@@ -831,6 +839,7 @@ pub async fn system_activity_log(
                 target_user_name: r.target_user_name,
                 device_id: r.device_id,
                 device_name: r.device_name,
+                item_name: r.item_name,
             }),
         })
         .collect();

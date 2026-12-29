@@ -1,7 +1,7 @@
 //! Playback starts and stops in the activity log, like Jellyfin's
 //! `PlaybackStartLogger` and `PlaybackStopLogger`. The entry keeps the item it
 //! is about; its label ("alice is playing X on Y") is built when it is read.
-//! The client, play method and source go in the details.
+//! The client, IP, play method and source go in the details.
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -99,7 +99,7 @@ async fn log_playback(
     .await
 }
 
-/// One line per known fact: client, play method, the source that played
+/// One line per known fact: client, IP, play method, the source that played
 /// and, for a stop, where it stopped.
 fn playback_details(
     p: &PlaybackContext,
@@ -107,6 +107,9 @@ fn playback_details(
     stopped: bool,
 ) -> String {
     let mut lines = vec![format!("Client: {}", p.client_name)];
+    if let Some(ip) = &p.remote_endpoint {
+        lines.push(format!("IP: {ip}"));
+    }
     if let Some(method) = &p.play_method {
         lines.push(format!("Play method: {method}"));
     }
@@ -134,6 +137,13 @@ mod tests {
     };
     use remux_sdks::remux::PlayMethod;
 
+    fn search(term: &str) -> db::ActivityLogFilter {
+        db::ActivityLogFilter {
+            search_term: Some(term.to_string()),
+            ..Default::default()
+        }
+    }
+
     async fn playback(ctx: &AppContext, media_id: uuid::Uuid) -> PlaybackContext {
         PlaybackContext {
             user_id: db::User::get_by_username(&ctx.db, "test")
@@ -145,6 +155,7 @@ mod tests {
             device_id: "dev-1".into(),
             device_name: "Living Room TV".into(),
             client_name: "Jellyfin Android TV".into(),
+            remote_endpoint: Some("10.0.0.7".into()),
             play_method: Some(PlayMethod::DirectPlay),
             ..Default::default()
         }
@@ -170,7 +181,7 @@ mod tests {
         .await
         .unwrap();
 
-        let (rows, total) = db::ActivityLog::list(&ctx.db, 0, 10, Some("Heat"))
+        let (rows, total) = db::ActivityLog::list(&ctx.db, &search("Heat"), 0, 10)
             .await
             .unwrap();
         assert_eq!(total, 2);
@@ -208,7 +219,7 @@ mod tests {
             started
                 .details
                 .as_deref(),
-            Some("Client: Jellyfin Android TV\nPlay method: DirectPlay")
+            Some("Client: Jellyfin Android TV\nIP: 10.0.0.7\nPlay method: DirectPlay")
         );
         let stopped = entry("VideoPlaybackStopped");
         assert_eq!(stopped.item_id, started.item_id);
@@ -251,7 +262,7 @@ mod tests {
         .await
         .unwrap();
 
-        let (rows, _) = db::ActivityLog::list(&ctx.db, 0, 10, Some("Heat"))
+        let (rows, _) = db::ActivityLog::list(&ctx.db, &search("Heat"), 0, 10)
             .await
             .unwrap();
         assert!(
@@ -277,7 +288,7 @@ mod tests {
             .await
             .unwrap();
 
-        let (rows, _) = db::ActivityLog::list(&ctx.db, 0, 10, Some("The Target"))
+        let (rows, _) = db::ActivityLog::list(&ctx.db, &search("The Target"), 0, 10)
             .await
             .unwrap();
         assert_eq!(
@@ -349,7 +360,7 @@ mod tests {
         .await
         .unwrap();
 
-        let (_, total) = db::ActivityLog::list(&ctx.db, 0, 10, Some("Playback"))
+        let (_, total) = db::ActivityLog::list(&ctx.db, &search("Playback"), 0, 10)
             .await
             .unwrap();
         assert_eq!(total, 0);

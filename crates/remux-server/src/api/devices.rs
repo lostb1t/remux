@@ -4,7 +4,7 @@ use axum::{
     response::IntoResponse,
 };
 use http::StatusCode;
-use remux_macros::{delete, get, patch, query};
+use remux_macros::{delete, get, patch, post, query};
 use uuid::Uuid;
 
 use crate::{AppState, api, db, db::auth};
@@ -17,80 +17,28 @@ pub struct DeleteDeviceQuery {
     user_id: Option<Uuid>,
 }
 
+/// Sign a device out. `id` alone signs out every user on that device, as in
+/// Jellyfin; with `userId` only that user. `userId` alone signs that user out
+/// everywhere except on the caller's own session.
 #[delete("/devices")]
 pub async fn delete_device(
     State(state): State<AppState>,
     session: auth::AdminSession,
     Query(q): Query<DeleteDeviceQuery>,
 ) -> Result<StatusCode> {
+    let db = &state
+        .ctx
+        .db;
     match (q.id.as_deref(), q.user_id) {
-        (Some(id), _) => {
-            // Look up device first to get user_id (needed for compound PK delete) and logging.
-            if let Some(dev) = auth::Device::get_by_id(
-                &state
-                    .ctx
-                    .db,
-                id,
-            )
-            .await?
-            {
-                auth::Device::delete_by_id(
-                    &state
-                        .ctx
-                        .db,
-                    id,
-                    &dev.user_id,
-                )
-                .await?;
-                state
-                    .ctx
-                    .signals
-                    .emit(crate::signals::Event::SessionsChanged);
-                let target_user = db::User::get_by_id(
-                    &state
-                        .ctx
-                        .db,
-                    &dev.user_id,
-                )
-                .await?;
-                db::ActivityLog::insert(
-                    &state
-                        .ctx
-                        .db,
-                    &session
-                        .user
-                        .id,
-                    &session
-                        .user
-                        .username,
-                    "session_revoked",
-                    Some(&dev.user_id),
-                    target_user
-                        .as_ref()
-                        .map(|u| {
-                            u.username
-                                .as_str()
-                        }),
-                    Some(id),
-                    Some(&dev.name),
-                    None,
-                    None,
-                )
-                .await?;
-            }
+        (Some(id), user_id) => {
+            let mut devices = auth::Device::get_all_by_id(db, id).await?;
+            devices.retain(|d| user_id.is_none_or(|u| u == d.user_id));
+            revoke_devices(&state, &session, &devices, None).await?;
         }
         (None, Some(user_id)) => {
-            let target_user = db::User::get_by_id(
-                &state
-                    .ctx
-                    .db,
-                &user_id,
-            )
-            .await?;
+            let target_user = db::User::get_by_id(db, &user_id).await?;
             auth::Device::delete_all_for_user(
-                &state
-                    .ctx
-                    .db,
+                db,
                 &user_id,
                 Some(
                     session
@@ -105,9 +53,7 @@ pub async fn delete_device(
                 .signals
                 .emit(crate::signals::Event::SessionsChanged);
             db::ActivityLog::insert(
-                &state
-                    .ctx
-                    .db,
+                db,
                 &session
                     .user
                     .id,
@@ -128,11 +74,96 @@ pub async fn delete_device(
                 None,
             )
             .await?;
+            rotate_activity_log(&state).await;
         }
         (None, None) => {
             return Ok(StatusCode::BAD_REQUEST);
         }
     }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Sign out several devices at once. The caller's own session stays.
+#[post("/remux/devices/revoke")]
+pub async fn revoke_devices_bulk(
+    State(state): State<AppState>,
+    session: auth::AdminSession,
+    Json(body): Json<api::RevokeDevicesRequest>,
+) -> Result<StatusCode> {
+    let mut devices = auth::Device::get_all(
+        &state
+            .ctx
+            .db,
+        None,
+    )
+    .await?;
+    devices.retain(|d| {
+        body.devices
+            .iter()
+            .any(|r| r.user_id == d.user_id && r.id == d.id)
+    });
+    let own_token = session
+        .device
+        .access_token
+        .expose();
+    revoke_devices(&state, &session, &devices, Some(own_token)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Delete these devices and log each one that was signed out.
+async fn revoke_devices(
+    state: &AppState,
+    session: &auth::AdminSession,
+    devices: &[auth::Device],
+    except_token: Option<&str>,
+) -> Result<()> {
+    let db = &state
+        .ctx
+        .db;
+    let user_ids: Vec<Uuid> = devices
+        .iter()
+        .map(|d| d.user_id)
+        .collect();
+    let users = db::User::get_by_ids(db, &user_ids).await?;
+    for device in devices {
+        if !auth::Device::delete_by_id(db, &device.id, &device.user_id, except_token)
+            .await?
+        {
+            continue;
+        }
+        let target_user = users
+            .iter()
+            .find(|u| u.id == device.user_id);
+        db::ActivityLog::insert(
+            db,
+            &session
+                .user
+                .id,
+            &session
+                .user
+                .username,
+            "session_revoked",
+            Some(&device.user_id),
+            target_user.map(|u| {
+                u.username
+                    .as_str()
+            }),
+            Some(&device.id),
+            Some(&device.name),
+            None,
+            None,
+        )
+        .await?;
+    }
+    state
+        .ctx
+        .signals
+        .emit(crate::signals::Event::SessionsChanged);
+    rotate_activity_log(state).await;
+    Ok(())
+}
+
+async fn rotate_activity_log(state: &AppState) {
     db::ActivityLog::rotate(
         &state
             .ctx
@@ -144,7 +175,6 @@ pub async fn delete_device(
     )
     .await
     .ok();
-    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Query parameters for devices endpoint
@@ -177,10 +207,10 @@ pub async fn get_devices(
             let offset = params
                 .start_index
                 .unwrap_or(0);
+            // Without a limit every device is returned, as in Jellyfin.
             let limit = params
                 .limit
-                .unwrap_or(50)
-                .clamp(0, 200);
+                .map(|l| l.clamp(0, 200));
             let filter = params
                 .search_term
                 .as_deref()
@@ -256,6 +286,27 @@ pub async fn patch_device(
     .await?
     {
         return Ok(StatusCode::NOT_FOUND);
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Set the 4K support of several devices at once.
+#[patch("/remux/devices/bulk")]
+pub async fn patch_devices_bulk(
+    State(state): State<AppState>,
+    _session: auth::AdminSession,
+    Json(body): Json<api::PatchDevicesRequest>,
+) -> Result<StatusCode> {
+    for device in &body.devices {
+        auth::Device::set_4k_support(
+            &state
+                .ctx
+                .db,
+            device.user_id,
+            &device.id,
+            body.four_k,
+        )
+        .await?;
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -624,5 +675,252 @@ mod tests {
         {
             assert_eq!(device["Remux"]["four_k"], json!("Auto"));
         }
+    }
+
+    /// Two users signed in on one device, so they share its id.
+    /// Returns (admin auth, admin id, other user's id).
+    async fn shared_device(
+        server: &axum_test::TestServer,
+        token: &str,
+    ) -> (HeaderValue, String, String) {
+        let auth = HeaderValue::from_str(&auth_header_with_token(token)).unwrap();
+        let admin_id = user_id(server, &auth).await;
+        server
+            .post("/users/new")
+            .add_header(http::header::AUTHORIZATION, auth.clone())
+            .json(&json!({ "Name": "regular", "Password": "pw" }))
+            .await
+            .assert_status_ok();
+        let mut regular_id = String::new();
+        for (name, pw) in [("test", "test"), ("regular", "pw")] {
+            let login: serde_json::Value = server
+                .post("/users/authenticatebyname")
+                .add_header(
+                    http::header::AUTHORIZATION,
+                    HeaderValue::from_static(AUTH_HEADER_2),
+                )
+                .json(&json!({ "Username": name, "Pw": pw }))
+                .await
+                .json();
+            regular_id = login["User"]["Id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+        }
+        (auth, admin_id, regular_id)
+    }
+
+    /// (user name, device id) of every device, sorted.
+    async fn device_owners(
+        server: &axum_test::TestServer,
+        auth: &HeaderValue,
+    ) -> Vec<(String, String)> {
+        let body: serde_json::Value = server
+            .get("/devices")
+            .add_header(http::header::AUTHORIZATION, auth.clone())
+            .await
+            .json();
+        let text = |v: &serde_json::Value| {
+            v.as_str()
+                .unwrap()
+                .to_string()
+        };
+        let mut owners: Vec<_> = body["Items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| (text(&d["LastUserName"]), text(&d["Id"])))
+            .collect();
+        owners.sort();
+        owners
+    }
+
+    fn owners(expected: &[(&str, &str)]) -> Vec<(String, String)> {
+        expected
+            .iter()
+            .map(|(u, d)| (u.to_string(), d.to_string()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn revoking_a_shared_device_signs_out_only_the_named_user() {
+        let (server, _guard, token) = authenticated_server().await;
+        let (auth, admin_id, _) = shared_device(&server, &token).await;
+
+        // "regular" used the device last, but it is the admin's that goes.
+        server
+            .delete("/devices")
+            .add_query_param("id", "test-device-2")
+            .add_query_param("userId", &admin_id)
+            .add_header(http::header::AUTHORIZATION, auth.clone())
+            .await
+            .assert_status(StatusCode::NO_CONTENT);
+        assert_eq!(
+            device_owners(&server, &auth).await,
+            owners(&[("regular", "test-device-2"), ("test", "test-device")])
+        );
+    }
+
+    #[tokio::test]
+    async fn revoking_by_id_alone_signs_out_everyone_on_the_device() {
+        let (server, _guard, token) = authenticated_server().await;
+        let (auth, ..) = shared_device(&server, &token).await;
+
+        server
+            .delete("/devices")
+            .add_query_param("id", "test-device-2")
+            .add_header(http::header::AUTHORIZATION, auth.clone())
+            .await
+            .assert_status(StatusCode::NO_CONTENT);
+        assert_eq!(
+            device_owners(&server, &auth).await,
+            owners(&[("test", "test-device")])
+        );
+    }
+
+    #[tokio::test]
+    async fn bulk_revoke_keeps_the_callers_session_and_other_devices() {
+        let (server, guard, token) = authenticated_server().await;
+        let (auth, admin_id, regular_id) = shared_device(&server, &token).await;
+
+        server
+            .post("/remux/devices/revoke")
+            .add_header(http::header::AUTHORIZATION, auth.clone())
+            .json(&json!({ "devices": [
+                { "id": "test-device", "user_id": admin_id },
+                { "id": "test-device-2", "user_id": regular_id },
+            ]}))
+            .await
+            .assert_status(StatusCode::NO_CONTENT);
+        assert_eq!(
+            device_owners(&server, &auth).await,
+            owners(&[("test", "test-device"), ("test", "test-device-2")])
+        );
+
+        // Only the device that was signed out is logged.
+        let (log, _) = db::ActivityLog::list(
+            &guard
+                .0
+                .db,
+            &db::ActivityLogFilter {
+                search_term: Some("session_revoked".into()),
+                ..Default::default()
+            },
+            0,
+            10,
+        )
+        .await
+        .unwrap();
+        assert_eq!(log.len(), 1);
+        assert_eq!(
+            log[0]
+                .target_user_name
+                .as_deref(),
+            Some("regular")
+        );
+    }
+
+    #[tokio::test]
+    async fn bulk_4k_changes_only_the_named_devices() {
+        let (server, _guard, token) = authenticated_server().await;
+        let (auth, admin_id, regular_id) = shared_device(&server, &token).await;
+
+        server
+            .patch("/remux/devices/bulk")
+            .add_header(http::header::AUTHORIZATION, auth.clone())
+            .json(&json!({ "four_k": "Supported", "devices": [
+                { "id": "test-device", "user_id": admin_id },
+                { "id": "test-device-2", "user_id": regular_id },
+            ]}))
+            .await
+            .assert_status(StatusCode::NO_CONTENT);
+        let body: serde_json::Value = server
+            .get("/devices")
+            .add_header(http::header::AUTHORIZATION, auth)
+            .await
+            .json();
+        for device in body["Items"]
+            .as_array()
+            .unwrap()
+        {
+            let named =
+                !(device["LastUserName"] == "test" && device["Id"] == "test-device-2");
+            assert_eq!(
+                device["Remux"]["four_k"],
+                json!(if named { "Supported" } else { "Auto" }),
+                "{device}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn bulk_changes_are_for_admins_only() {
+        let (server, _guard, token) = authenticated_server().await;
+        let (auth, admin_id, _) = shared_device(&server, &token).await;
+        let login: serde_json::Value = server
+            .post("/users/authenticatebyname")
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_static(AUTH_HEADER_2),
+            )
+            .json(&json!({ "Username": "regular", "Pw": "pw" }))
+            .await
+            .json();
+        let regular = HeaderValue::from_str(&auth_header_with_token(
+            login["AccessToken"]
+                .as_str()
+                .unwrap(),
+        ))
+        .unwrap();
+        let devices = json!([{ "id": "test-device-2", "user_id": admin_id }]);
+        let before = device_owners(&server, &auth).await;
+
+        server
+            .post("/remux/devices/revoke")
+            .add_header(http::header::AUTHORIZATION, regular.clone())
+            .json(&json!({ "devices": devices }))
+            .expect_failure()
+            .await
+            .assert_status(StatusCode::FORBIDDEN);
+        server
+            .patch("/remux/devices/bulk")
+            .add_header(http::header::AUTHORIZATION, regular)
+            .json(&json!({ "four_k": "Supported", "devices": devices }))
+            .expect_failure()
+            .await
+            .assert_status(StatusCode::FORBIDDEN);
+        assert_eq!(device_owners(&server, &auth).await, before);
+    }
+
+    #[tokio::test]
+    async fn without_a_limit_every_device_is_listed() {
+        let (server, guard, token) = authenticated_server().await;
+        let auth = HeaderValue::from_str(&auth_header_with_token(&token)).unwrap();
+        let user_id: Uuid = user_id(&server, &auth)
+            .await
+            .parse()
+            .unwrap();
+        for n in 0..60 {
+            auth::Device {
+                id: format!("device-{n}"),
+                access_token: format!("token-{n}").into(),
+                user_id,
+                name: format!("Device {n}"),
+                ..Default::default()
+            }
+            .save(
+                &guard
+                    .0
+                    .db,
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(
+            device_owners(&server, &auth)
+                .await
+                .len(),
+            61
+        );
     }
 }

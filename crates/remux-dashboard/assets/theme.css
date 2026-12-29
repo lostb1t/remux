@@ -284,7 +284,8 @@ html, body {
   .session-col-main   { flex-basis: 100%; padding-bottom: 6px; }
   .session-col-user,
   .session-col-client,
-  .session-col-time   { padding-top: 0; }
+  .session-col-time,
+  .session-col-action { padding-top: 0; }
   .session-col-client { padding-left: 0; min-width: 0; }
   .session-col-time   { margin-left: auto; }
 }
@@ -307,91 +308,63 @@ html, body {
   letter-spacing: .04em;
 }
 
-/* ── Activity log column header ──────────────────────────────────── */
-.activity-col-header {
+/* ── Card header with a count, filters or actions ────────────────── */
+.card-actions {
   display: flex;
   align-items: center;
-  padding: 0;
-  background: var(--hover-overlay);
-  font-family: var(--font-mono);
-  font-size: .6rem;
-  font-weight: 600;
-  color: var(--text-dim);
-  letter-spacing: .07em;
-  text-transform: uppercase;
-  border-bottom: 1px solid var(--border);
-}
-
-.activity-col-date   { flex: 0 0 20%; min-width: 110px; padding: 8px 12px; }
-.activity-col-admin  { flex: 0 0 16%; min-width: 80px; padding: 8px 12px; }
-.activity-col-action { flex: 0 0 24%; min-width: 140px; padding: 8px 12px; }
-.activity-col-target { flex: 1; min-width: 0; padding: 8px 12px; }
-
-.activity-row { height: 38px; }
-
-/* ── Device search bar ───────────────────────────────────────────── */
-.device-search {
-  display: flex;
-  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
   gap: 8px;
-  padding: 6px 20px;
-  border-bottom: 1px solid var(--border);
+  margin-left: auto;
 }
-.device-search .input {
-  flex: 1 1 0;
-  min-width: 0;
-  height: 30px;
-  font-size: .78rem;
-  padding: 0 10px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  background: var(--bg);
-  color: var(--text);
-  outline: none;
-  transition: border-color var(--transition);
-}
-.device-search .input:focus { border-color: var(--primary); }
+.card-actions .btn { height: 32px; font-size: .68rem; }
+.card-actions-select { width: auto; height: 32px; padding: 0 10px; font-size: .72rem; }
+.card-count { font-size: .75rem; color: var(--text-dim); white-space: nowrap; }
 
-/* ── Device user sections ─────────────────────────────────────────── */
-.device-user-section + .device-user-section { margin-top: 2px; }
-
-.device-user-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 6px 20px;
-  background: var(--hover-overlay);
-  gap: 8px;
-}
-
-.device-user-label {
-  font-size: .68rem;
-  font-weight: 600;
-  color: var(--text-dim);
-  letter-spacing: .07em;
-  text-transform: uppercase;
+/* ── List table: one value per column. Scrolls sideways when the
+   columns don't fit. ─────────────────────────────────────────────── */
+.list-table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+.list-table { width: 100%; border-collapse: collapse; font-size: .78rem; }
+.list-table th,
+.list-table td { padding: 8px 12px; text-align: left; white-space: nowrap; }
+.list-table th:first-child,
+.list-table td:first-child { padding-left: 20px; }
+.list-table th:last-child,
+.list-table td:last-child { padding-right: 20px; }
+.list-table tr { border-bottom: 1px solid var(--border); }
+.list-table tbody tr { transition: background var(--transition); }
+.list-table tbody tr:hover,
+.list-table tbody tr.selected { background: var(--hover-overlay); }
+.list-table th,
+.sort-button {
   font-family: var(--font-mono);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  min-width: 0;
-}
-
-/* Section-level revoke — subdued at rest, full error color on hover */
-.btn-section-revoke {
-  flex-shrink: 0;
-  background: none;
-  border: none;
-  padding: 2px 0;
   font-size: .65rem;
-  font-family: var(--font-mono);
-  letter-spacing: .04em;
-  color: var(--text-dim);
-  cursor: pointer;
-  transition: color var(--transition);
+  font-weight: 600;
+  letter-spacing: .07em;
   text-transform: uppercase;
+  color: var(--text-muted);
 }
-.btn-section-revoke:hover { color: var(--error); }
+.list-table th { background: var(--hover-overlay); }
+.list-table .list-table-long { min-width: 280px; white-space: normal; overflow-wrap: anywhere; }
+.list-table-actions > * + * { margin-left: 8px; }
+.list-table .user-badge { margin-left: 6px; }
+.list-table input[type="checkbox"] {
+  display: block;
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  accent-color: var(--primary);
+  cursor: pointer;
+}
+
+.sort-button { padding: 0; border: none; background: none; cursor: pointer; }
+.sort-button:hover,
+.list-table th[aria-sort="ascending"] .sort-button,
+.list-table th[aria-sort="descending"] .sort-button { color: var(--text); }
+/* Keeps its room, so the columns don't move when the sorting changes. */
+.sort-arrow { display: inline-block; width: 1.4em; text-align: center; }
+
+.activity-revoke { color: var(--error); }
 
 .btn-device-revoke {
   display: inline-flex;
@@ -417,47 +390,9 @@ html, body {
 
 .btn.btn-device-details { height: 28px; padding: 0 8px; font-size: .65rem; }
 
-/* ── Device rows (responsive) ────────────────────────────────────── */
-.device-row {
-  display: flex;
-  align-items: center;
-  transition: background var(--transition);
-}
-.device-row:hover { background: var(--hover-overlay); }
-
-.device-col-name   { flex: 1 1 0; min-width: 0; padding: 8px 12px 8px 20px; }
-.device-col-app    { flex: 0 0 auto; padding: 8px 12px; max-width: 180px; min-width: 0; }
-.device-col-time   { flex: 0 0 auto; padding: 8px 12px; text-align: right; font-family: var(--font-mono); font-size: .7rem; color: var(--text-dim); white-space: nowrap; }
-.device-col-action { flex: 0 0 auto; padding: 8px 20px 8px 12px; display: flex; align-items: center; gap: 10px; }
-
 .field-hint.device-4k-on { color: var(--success); }
 
 .device-details .kv-value { text-align: right; overflow-wrap: anywhere; }
-
-/* Truncate long app version strings (e.g. git-hash builds) */
-.device-col-app .session-client-badge {
-  display: block;
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-@media (max-width: 640px) {
-  .device-row {
-    display: grid;
-    grid-template-columns: 1fr auto;
-    grid-template-areas:
-      "name   action"
-      "app    time";
-    align-items: center;
-  }
-  .device-col-name   { grid-area: name;   padding: 8px 12px 2px 20px; }
-  .device-col-action { grid-area: action; padding: 8px 20px 2px 12px; align-self: center; flex-wrap: wrap; justify-content: flex-end; }
-  .device-col-app    { grid-area: app;    padding: 2px 12px 8px; }
-  .device-col-app .session-client-badge { display: inline-block; }
-  .device-col-time   { grid-area: time;   padding: 2px 12px 8px; text-align: right; white-space: nowrap; }
-}
 
 /* ── Buttons ──────────────────────────────────────────────────────── */
 .btn {

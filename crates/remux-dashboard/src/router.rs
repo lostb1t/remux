@@ -1,8 +1,5 @@
 use crate::{
-    components::{ActivityCard, TasksCard},
-    layout::DashboardLayout,
-    pages::*,
-    state::AppState,
+    components::TasksCard, layout::DashboardLayout, pages::*, state::AppState,
 };
 use dioxus::prelude::*;
 
@@ -168,7 +165,7 @@ pub(crate) fn DevicesRoute() -> Element {
 #[component]
 pub(crate) fn ActivityRoute() -> Element {
     let app_state = use_context::<AppState>();
-    rsx! { ActivityCard { app_state } }
+    rsx! { ActivityPage { app_state } }
 }
 
 #[component]

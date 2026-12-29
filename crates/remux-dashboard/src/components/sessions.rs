@@ -1,15 +1,14 @@
 use crate::{
-    components::{Card, EmptyState, ErrorAlert, LoadingText, PaginationBar},
-    state::{fmt_datetime, fmt_time, AppState},
+    components::{Card, DeviceDetailsModal, EmptyState, ErrorAlert, LoadingText},
+    state::{fmt_time, AppState},
 };
 use dioxus::prelude::*;
 use remux_sdks::remux::{
-    ActivityLogEntry, BaseItemDto, GetActivityLog, GetSessions, MediaSourceInfo,
-    MediaStream, MediaStreamType, SessionInfoDto, TranscodeReason, TranscodingInfo,
+    BaseItemDto, DeviceInfo, GetDevices, GetSessions, MediaSourceInfo, MediaStream,
+    MediaStreamType, SessionInfoDto, TranscodeReason, TranscodingInfo,
 };
 use uuid::Uuid;
 
-const PAGE_SIZE: i64 = 25;
 const TICKS_PER_SECOND: i64 = 10_000_000;
 const SESSIONS_REFRESH: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -292,12 +291,49 @@ pub fn SessionsCard(app_state: AppState) -> Element {
     let mut sessions: Signal<Vec<SessionInfoDto>> = use_signal(Vec::new);
     let mut loading = use_signal(|| true);
     let mut error = use_signal(|| Option::<String>::None);
+    let mut details: Signal<Option<DeviceInfo>> = use_signal(|| None);
+    let mut details_error = use_signal(|| Option::<String>::None);
 
+    let client = app_state.clone();
+    let open_details = use_callback(move |(user_id, device_id): (String, String)| {
+        let client = client.clone();
+        spawn(async move {
+            let result = client
+                .execute(GetDevices {
+                    user_id: user_id
+                        .parse()
+                        .ok(),
+                    ..Default::default()
+                })
+                .await;
+            let found = match result {
+                Ok(result) => result
+                    .items
+                    .into_iter()
+                    .find(|d| {
+                        d.id.as_deref() == Some(device_id.as_str())
+                            && d.last_user_id
+                                .is_some_and(|u| Uuid::parse_str(&user_id) == Ok(u))
+                    })
+                    .ok_or_else(|| "This device is no longer signed in".to_string()),
+                Err(e) => Err(format!("Failed to load the device: {e}")),
+            };
+            match found {
+                Ok(device) => {
+                    details_error.set(None);
+                    details.set(Some(device));
+                }
+                Err(e) => details_error.set(Some(e)),
+            }
+        });
+    });
+
+    let client = app_state.clone();
     // Refreshed every few seconds so position, progress and pause state
     // follow playback.
     use_effect(move || {
         loading.set(true);
-        let client = app_state.clone();
+        let client = client.clone();
         spawn(async move {
             loop {
                 match client
@@ -320,6 +356,9 @@ pub fn SessionsCard(app_state: AppState) -> Element {
 
     rsx! {
         Card { title: "Active Devices", tight: true,
+            if let Some(err) = details_error.read().as_ref() {
+                ErrorAlert { message: err.clone() }
+            }
             if *loading.read() {
                 LoadingText {}
             } else if let Some(err) = error.read().as_ref() {
@@ -431,6 +470,17 @@ pub fn SessionsCard(app_state: AppState) -> Element {
                                     div { class: "session-col-time shrink-0 px-3 py-[10px] text-right font-mono text-[var(--text-dim)] text-xs",
                                         "{fmt_time(session.last_activity_date)}"
                                     }
+                                    div { class: "session-col-action shrink-0 pl-0 pr-3 py-[10px]",
+                                        button {
+                                            class: "btn btn-ghost btn-device-details",
+                                            onclick: {
+                                                let user_id = session.user_id.clone();
+                                                let device_id = session.device_id.clone().unwrap_or_default();
+                                                move |_| open_details.call((user_id.clone(), device_id.clone()))
+                                            },
+                                            "Details"
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -438,136 +488,13 @@ pub fn SessionsCard(app_state: AppState) -> Element {
                 }
             }
         }
-    }
-}
 
-#[component]
-pub fn ActivityCard(app_state: AppState) -> Element {
-    let mut activity_items: Signal<Vec<ActivityLogEntry>> = use_signal(Vec::new);
-    let mut total_count: Signal<i64> = use_signal(|| 0);
-    let mut page: Signal<i64> = use_signal(|| 0);
-    let mut loading = use_signal(|| true);
-    let mut error = use_signal(|| Option::<String>::None);
-    let mut search_input: Signal<String> = use_signal(String::new);
-
-    use_effect(move || {
-        let page_v = *page.read();
-        let offset = page_v * PAGE_SIZE;
-        let search = search_input
-            .read()
-            .clone();
-        loading.set(true);
-        let client = app_state.clone();
-        spawn(async move {
-            let search_term = if search.is_empty() {
-                None
-            } else {
-                Some(search)
-            };
-            match client
-                .execute(GetActivityLog {
-                    start_index: Some(offset),
-                    limit: Some(PAGE_SIZE),
-                    search_term,
-                })
-                .await
-            {
-                Ok(result) => {
-                    total_count.set(result.total_record_count);
-                    activity_items.set(result.items);
-                    error.set(None);
-                }
-                Err(e) => error.set(Some(format!("Failed to load activity log: {e}"))),
-            }
-            loading.set(false);
-        });
-    });
-
-    let total = *total_count.read();
-    let total_pages = (total + PAGE_SIZE - 1) / PAGE_SIZE;
-    rsx! {
-        Card { title: "Admin Activity Log", tight: true,
-            div { class: "device-search",
-                input {
-                    r#type: "text",
-                    class: "input",
-                    placeholder: "Filter by user, action, or device…",
-                    value: "{search_input.read()}",
-                    oninput: move |evt| {
-                        search_input.set(evt.value());
-                        page.set(0);
-                    },
-                }
-                if !search_input.read().is_empty() {
-                    button {
-                        class: "btn btn-ghost",
-                        style: "height:32px;padding:0 8px;font-size:.75rem",
-                        onclick: move |_| {
-                            search_input.set(String::new());
-                            page.set(0);
-                        },
-                        "×"
-                    }
-                }
-            }
-            if *loading.read() {
-                LoadingText {}
-            } else if let Some(err) = error.read().as_ref() {
-                ErrorAlert { message: err.clone() }
-            } else if activity_items.read().is_empty() {
-                EmptyState { message: if search_input.read().is_empty() { "No activity recorded yet" } else { "No results match your filter" } }
-            } else {
-                div { class: "data-table-container",
-                    div { style: "overflow-x:auto;-webkit-overflow-scrolling:touch",
-                        div { class: "row-list", style: "min-width:520px;width:100%",
-                            div { class: "activity-col-header",
-                                span { class: "activity-col-date", "Date" }
-                                span { class: "activity-col-admin", "User" }
-                                span { class: "activity-col-action", "Action" }
-                                span { class: "activity-col-target", "Target" }
-                            }
-                            for entry in activity_items.read().iter() {
-                                {
-                                    let action = entry.name.as_deref().unwrap_or("");
-                                    let action_color = if action.to_lowercase().contains("revoke") {
-                                        "color:var(--error)"
-                                    } else {
-                                        ""
-                                    };
-                                    rsx! {
-                                div {
-                                    class: "activity-row flex items-center border-b border-[var(--border)] hover:bg-[var(--hover-overlay)]",
-                                    key: "{entry.id.as_deref().unwrap_or(\"\")}",
-                                    div { class: "activity-col-date font-mono text-xs text-[var(--text-dim)]",
-                                        if let Some(ts) = entry.date {
-                                            "{fmt_datetime(ts)}"
-                                        }
-                                    }
-                                    div { class: "activity-col-admin font-mono text-xs text-[var(--text-dim)]",
-                                        "{entry.remux.as_ref().and_then(|r| r.user_name.as_deref()).unwrap_or(\"\")}"
-                                    }
-                                    div {
-                                        class: "activity-col-action text-xs font-semibold",
-                                        style: "{action_color}",
-                                        "{action}"
-                                    }
-                                    div { class: "activity-col-target flex items-center gap-2",
-                                        if let Some(target) = entry.remux.as_ref().and_then(|r| r.target_user_name.as_deref()) {
-                                            span { class: "session-user", "{target}" }
-                                        }
-                                        if let Some(dev) = entry.remux.as_ref().and_then(|r| r.device_name.as_deref()) {
-                                            span { class: "session-client-badge", "{dev}" }
-                                        }
-                                    }
-                                }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    PaginationBar { page, total_pages }
-                }
+        if let Some(device) = details.read().clone() {
+            DeviceDetailsModal {
+                app_state: app_state.clone(),
+                device,
+                on_close: move |_| details.set(None),
+                on_saved: move |_| details.set(None),
             }
         }
     }
