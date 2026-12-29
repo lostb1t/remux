@@ -1,7 +1,9 @@
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
+use regex::Regex;
 use serde::Deserialize;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
+use tracing::debug;
 use uuid::Uuid;
 
 use super::{
@@ -11,6 +13,7 @@ use super::{
 };
 use crate::{
     AppContext, db,
+    db::title_search::{normalize, strip_leading_article},
     stream::{StreamDescriptor, StreamInfo},
 };
 
@@ -57,22 +60,103 @@ impl EclipseManifest {
 
 #[derive(Deserialize)]
 struct EclipseSearchResponse {
+    #[serde(default, deserialize_with = "readable_tracks")]
     tracks: Vec<EclipseTrack>,
 }
 
-#[derive(Deserialize)]
+/// Leaves out a track that can't be read, so that it doesn't cost the others.
+fn readable_tracks<'de, D>(de: D) -> std::result::Result<Vec<EclipseTrack>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let tracks = Option::<Vec<serde_json::Value>>::deserialize(de)?.unwrap_or_default();
+    Ok(tracks
+        .into_iter()
+        .filter_map(|track| serde_json::from_value(track).ok())
+        .collect())
+}
+
+#[derive(Debug, Deserialize)]
 struct EclipseTrack {
     id: String,
     title: String,
     artist: String,
-    album: String,
-    duration: i64,
+    album: Option<String>,
+    /// In seconds.
+    duration: Option<f64>,
 }
 
 #[derive(Deserialize)]
 struct EclipseStreamResponse {
     url: String,
-    quality: String,
+    quality: Option<String>,
+}
+
+/// The track that is the wanted song: the same title by the same artist. With
+/// several, the one named exactly so, then the one closest in length.
+fn find_track<'a>(
+    tracks: &'a [EclipseTrack],
+    title: &str,
+    artist: Option<&str>,
+    seconds: Option<i64>,
+) -> Option<&'a EclipseTrack> {
+    let exact = normalize(title);
+    let wanted = song_title(title);
+    tracks
+        .iter()
+        .filter(|t| song_title(&t.title) == wanted)
+        .filter(|t| artist.is_none_or(|artist| same_artist(artist, &t.artist)))
+        .min_by_key(|t| {
+            let off = match (seconds, t.duration) {
+                (Some(seconds), Some(duration)) => {
+                    (duration - seconds as f64).abs() as u64
+                }
+                _ => u64::MAX,
+            };
+            (normalize(&t.title) != exact, off)
+        })
+}
+
+/// A song's title for comparing, without what says nothing about the recording:
+/// guests and remasters. "(Live)" or "(Demo)" stays, because that is another one.
+fn song_title(title: &str) -> String {
+    static NOISE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?xi)
+            \s* [(\[] (?: feat\b | ft\b | featuring\b | with\b ) [^)\]]* [)\]]
+            | \s* [(\[] (?: \d{4}\s+ )? remaster(?:ed)? (?: \s+\d{4} )? [)\]]
+            | \s+ -\s+ (?: \d{4}\s+ )? remaster(?:ed)? (?: \s+\d{4} )? $
+            | \s+ (?: feat\b | ft\. | featuring\b ) [^(\[]* $",
+        )
+        .expect("valid regex")
+    });
+    normalize(&NOISE.replace_all(title, ""))
+}
+
+/// Whether two artist names share an artist: "Adele" and "Adele, Sam Smith" do,
+/// "Queen" and "Queen Latifah" don't.
+fn same_artist(a: &str, b: &str) -> bool {
+    static SEPARATOR: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)\s*[,;/&]\s*|\s+(?:and|x|vs\.?|with|feat\.?|ft\.?|featuring)\s+",
+        )
+        .expect("valid regex")
+    });
+    let names = |artist: &str| -> Vec<String> {
+        SEPARATOR
+            .split(artist)
+            .chain(std::iter::once(artist))
+            .map(|name| {
+                let name = strip_leading_article(name).unwrap_or(name);
+                normalize(name)
+            })
+            .filter(|name| !name.is_empty())
+            .collect()
+    };
+    let b = names(b);
+    names(a)
+        .iter()
+        .any(|name| b.contains(name))
 }
 
 /// Per-request timeout, set on each call (the shared client has none): covers
@@ -275,26 +359,19 @@ async fn eclipse_streams(
         .json::<EclipseSearchResponse>()
         .await?;
 
-    if resp
-        .tracks
-        .is_empty()
-    {
+    // No other song in its place: nothing plays rather than the wrong one.
+    let artist = media.artist_name_from(gp_title.as_deref());
+    let Some(track) = find_track(&resp.tracks, &media.title, artist, media.runtime)
+    else {
+        debug!(
+            title = %media.title,
+            results = resp
+                .tracks
+                .len(),
+            "eclipse: none of the results is this song"
+        );
         return Ok(vec![]);
-    }
-
-    // Pick the first result whose title matches (case-insensitive), else fall back to first.
-    let title_lower = media
-        .title
-        .to_lowercase();
-    let track = resp
-        .tracks
-        .iter()
-        .find(|t| {
-            t.title
-                .to_lowercase()
-                == title_lower
-        })
-        .unwrap_or(&resp.tracks[0]);
+    };
 
     let stream_url = endpoint(base_url, &["stream", &track.id], &[])?;
     let stream_resp = client
@@ -308,9 +385,19 @@ async fn eclipse_streams(
 
     Ok(vec![StreamInfo {
         descriptor: StreamDescriptor::http(stream_resp.url),
-        name: Some(format!("Eclipse · {}", stream_resp.quality)),
-        description: Some(format!("{} · {}", track.artist, track.album)),
-        duration: Some(track.duration),
+        name: Some(match stream_resp.quality {
+            Some(quality) => format!("Eclipse · {quality}"),
+            None => "Eclipse".to_string(),
+        }),
+        description: Some(match &track.album {
+            Some(album) => format!("{} · {album}", track.artist),
+            None => track
+                .artist
+                .clone(),
+        }),
+        duration: track
+            .duration
+            .map(|seconds| seconds as i64),
         ..Default::default()
     }])
 }
@@ -381,5 +468,160 @@ mod tests {
                 .options[0]
                 .required
         );
+    }
+
+    fn tracks(value: serde_json::Value) -> Vec<EclipseTrack> {
+        serde_json::from_value::<EclipseSearchResponse>(value)
+            .unwrap()
+            .tracks
+    }
+
+    #[test]
+    fn an_incomplete_track_does_not_cost_the_others() {
+        // Only id, title and artist are required.
+        let found = tracks(json!({ "tracks": [
+            { "id": "1", "title": "Hello", "artist": "Adele" },
+            { "id": "2", "title": "No artist" },
+            { "id": "3", "title": "Hello", "artist": "Adele", "album": null, "duration": 295.4 },
+        ]}));
+        let ids: Vec<_> = found
+            .iter()
+            .map(|t| {
+                t.id.as_str()
+            })
+            .collect();
+        assert_eq!(ids, ["1", "3"]);
+
+        // An answer with only albums has no tracks at all.
+        assert!(tracks(json!({ "albums": [] })).is_empty());
+        assert!(tracks(json!({ "tracks": null })).is_empty());
+        let stream: EclipseStreamResponse =
+            serde_json::from_value(json!({ "url": "https://h/a.flac" })).unwrap();
+        assert_eq!(stream.quality, None);
+    }
+
+    #[test]
+    fn finds_the_song_and_nothing_else() {
+        let found = tracks(json!({ "tracks": [
+            { "id": "cover", "title": "Hello", "artist": "Some Cover Band", "duration": 295 },
+            { "id": "live", "title": "Hello (Live)", "artist": "Adele", "duration": 295 },
+            { "id": "short", "title": "Hello", "artist": "Adele", "duration": 200 },
+            { "id": "right", "title": "HELLO", "artist": "Adele & Guest", "duration": 296 },
+        ]}));
+        let find = |title, artist, seconds| {
+            find_track(&found, title, artist, seconds).map(|t| {
+                t.id.as_str()
+            })
+        };
+        assert_eq!(find("Hello", Some("Adele"), Some(295)), Some("right"));
+        assert_eq!(find("Hello", Some("Adele"), None), Some("short"));
+        assert_eq!(find("Hello (Live)", Some("Adele"), None), Some("live"));
+        assert_eq!(find("Hello", Some("Lionel Richie"), Some(295)), None);
+        assert_eq!(find("Someone Like You", Some("Adele"), None), None);
+        // Without a known artist only the title can decide.
+        assert_eq!(find("Hello", None, None), Some("cover"));
+    }
+
+    #[test]
+    fn titles_differ_only_when_the_recording_does() {
+        for same in [
+            "21 grammes",
+            "21 grammes (feat. pablopablo)",
+            "21 grammes [ft. pablopablo]",
+            "21 grammes feat. pablopablo",
+            "21 Grammes - Remastered 2011",
+            "21 grammes - 2011 Remaster",
+            "21 grammes (Remastered)",
+        ] {
+            assert_eq!(song_title(same), "21 grammes", "{same}");
+        }
+        for other in [
+            "21 grammes (Live)",
+            "21 grammes (Demo)",
+            "21 grammes - Live (feat. pablopablo)",
+            "21 grammes with strings",
+        ] {
+            assert_ne!(song_title(other), "21 grammes", "{other}");
+        }
+        assert_eq!(song_title("Déjà Vu"), song_title("Deja vu"));
+    }
+
+    #[test]
+    fn artists_match_on_a_shared_name() {
+        for (a, b) in [
+            ("Adele", "adele"),
+            ("Adele", "Adele, Sam Smith"),
+            ("Simon & Garfunkel", "Simon and Garfunkel"),
+            ("The Beatles", "Beatles"),
+            ("Beyoncé", "Beyonce feat. JAY-Z"),
+            ("Earth, Wind & Fire", "Earth, Wind & Fire"),
+        ] {
+            assert!(same_artist(a, b), "{a} / {b}");
+        }
+        for (a, b) in [("Queen", "Queen Latifah"), ("Adele", "Adele Tribute Band")] {
+            assert!(!same_artist(a, b), "{a} / {b}");
+        }
+    }
+
+    #[tokio::test]
+    async fn no_stream_is_asked_for_when_the_song_is_not_found() {
+        let (_s, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let server = httpmock::MockServer::start();
+        server.mock(|when, then| {
+            when.path("/search");
+            then.status(200)
+                .json_body(json!({ "tracks": [
+                    { "id": "cover", "title": "Hello", "artist": "Some Cover Band" },
+                    { "id": "right", "title": "Hello", "artist": "Adele" },
+                ]}));
+        });
+        let right = server.mock(|when, then| {
+            when.path("/stream/right");
+            then.status(200)
+                .json_body(json!({ "url": "https://h/hello.flac" }));
+        });
+        let cover = server.mock(|when, then| {
+            when.path("/stream/cover");
+            then.status(200)
+                .json_body(json!({ "url": "https://h/cover.flac" }));
+        });
+        let song = |artist: &str| db::Media {
+            kind: db::MediaKind::Track,
+            title: "Hello".to_string(),
+            external_ids: db::ExternalIds {
+                artist_name: Some(artist.to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let client = reqwest::Client::new();
+        let ctx = &guard.0;
+
+        let found = eclipse_streams(&client, &server.base_url(), &song("Adele"), ctx)
+            .await
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            found[0]
+                .name
+                .as_deref(),
+            Some("Eclipse")
+        );
+        assert_eq!(
+            found[0]
+                .description
+                .as_deref(),
+            Some("Adele")
+        );
+
+        let missing =
+            eclipse_streams(&client, &server.base_url(), &song("Lionel Richie"), ctx)
+                .await
+                .unwrap();
+        assert!(missing.is_empty());
+        right.assert_hits(1);
+        cover.assert_hits(0);
     }
 }
