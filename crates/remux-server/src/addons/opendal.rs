@@ -1246,15 +1246,49 @@ fn is_trailer_or_sample(media_kind: OpendalKind, folders: &str, stem: &str) -> b
 
 /// Read a video's or subtitle's name together with its folders if they say what
 /// it is: `Show/Season 1/03`, `Movie (2017)/movie`.
+///
+/// This sorts files. It doesn't tell hunch the addon's kind, because in a root that a
+/// movie and a series addon share, each would then claim files of the other:
+/// `Dark Harbor 205` as a movie, `Night Ferry 2` as an episode.
 fn parse_path(
     media_kind: OpendalKind,
     folders: &str,
     stem: &str,
 ) -> hunch::HunchResult {
+    parse_path_with(media_kind, folders, stem, |name| common::hunch().run(name))
+}
+
+/// Like [`parse_path`], but hunch is told what the addon holds, unless the file is of the
+/// other kind: `Night Ferry 13` is a movie called that, not episode 13 of "Night Ferry".
+fn parse_as_kind(
+    media_kind: OpendalKind,
+    folders: &str,
+    stem: &str,
+) -> hunch::HunchResult {
+    let media_type = match media_kind {
+        _ if is_other_kind(media_kind, folders, stem) => None,
+        OpendalKind::Movie => Some(hunch::MediaType::Movie),
+        OpendalKind::Episode => Some(hunch::MediaType::Episode),
+        OpendalKind::Track | OpendalKind::Subtitle => None,
+    };
+    let Some(media_type) = media_type else {
+        return parse_path(media_kind, folders, stem);
+    };
+    parse_path_with(media_kind, folders, stem, |name| {
+        common::hunch().run_as(name, media_type)
+    })
+}
+
+fn parse_path_with(
+    media_kind: OpendalKind,
+    folders: &str,
+    stem: &str,
+    parse: impl Fn(&str) -> hunch::HunchResult,
+) -> hunch::HunchResult {
     static YEAR: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
         Regex::new(r"[(\[](19|20)\d{2}[)\]]").expect("valid regex")
     });
-    let path = common::hunch().run(format!("{folders}/{stem}").trim_start_matches('/'));
+    let path = parse(format!("{folders}/{stem}").trim_start_matches('/'));
     let has_season = path
         .season()
         .is_some();
@@ -1263,13 +1297,8 @@ fn parse_path(
         .is_some();
     // A movie's own folder has its title, and the year in brackets. Any other, like
     // `Marvel/` or `Added 2024/`, could find another movie, and a wrong match stays.
-    let is_movie_folder = |folder: &str| {
-        YEAR.is_match(folder)
-            && common::hunch()
-                .run(folder)
-                .title()
-                == path.title()
-    };
+    let is_movie_folder =
+        |folder: &str| YEAR.is_match(folder) && parse(folder).title() == path.title();
     let use_folders = match media_kind {
         // A season folder alone doesn't make a file an episode.
         OpendalKind::Episode => has_episode,
@@ -1279,10 +1308,21 @@ fn parse_path(
             .split('/')
             .any(is_movie_folder),
     };
-    if use_folders {
-        path
+    if use_folders { path } else { parse(stem) }
+}
+
+/// Read the name of a series folder. hunch takes `Show (2017) [FLAC]` for an album, which
+/// has no title, so it is told then that this is a show. Only then, because it would also
+/// take the 1 in `Formula 1` for an episode.
+fn parse_series_folder(folder: &str) -> hunch::HunchResult {
+    let parsed = common::hunch().run(folder);
+    if parsed
+        .title()
+        .is_some()
+    {
+        parsed
     } else {
-        common::hunch().run(stem)
+        common::hunch().run_as(folder, hunch::MediaType::Episode)
     }
 }
 
@@ -1765,7 +1805,11 @@ async fn scan_addon(
                     } else {
                         stem.clone()
                     };
-                    let parsed = common::hunch().run(&clean_stem);
+                    // Without its ending, hunch reads the name like a movie's. It has to be
+                    // told so: the 66 in `Route 66` would be an episode, and a name with
+                    // `(MP3_160K)` an album, which has no title.
+                    let parsed =
+                        common::hunch().run_as(&clean_stem, hunch::MediaType::Movie);
                     let title = parsed
                         .title()
                         .unwrap_or(clean_stem.as_str())
@@ -1773,7 +1817,7 @@ async fn scan_addon(
                     (Some(title), None, None, track_number, None, None)
                 }
                 OpendalKind::Episode => {
-                    let parsed = parse_path(media_kind, dir_part, &stem);
+                    let parsed = parse_as_kind(media_kind, dir_part, &stem);
                     let season = parsed
                         .season()
                         .map(|s| s as i64);
@@ -1804,7 +1848,7 @@ async fn scan_addon(
                                 .split('/')
                                 .next()
                                 .unwrap_or(entry_rel);
-                            let dir_parsed = common::hunch().run(series_dir);
+                            let dir_parsed = parse_series_folder(series_dir);
                             let title = dir_parsed
                                 .title()
                                 .filter(|t| !t.is_empty())
@@ -1872,7 +1916,7 @@ async fn scan_addon(
                 }
                 _ => {
                     // movie
-                    let parsed = parse_path(media_kind, dir_part, &stem);
+                    let parsed = parse_as_kind(media_kind, dir_part, &stem);
                     let year = parsed
                         .year()
                         .map(|y| y as i64);
@@ -2125,7 +2169,7 @@ async fn scan_addon(
             .get(&(dir.clone(), stem.to_lowercase()))
             .or_else(|| videos.get(&(dir.clone(), base_stem.to_lowercase())));
         let jellyfin_ids = db::ExternalIds::from_path(&path);
-        let parsed = parse_path(media_kind, &folders, &base_stem);
+        let parsed = parse_as_kind(media_kind, &folders, &base_stem);
 
         let local_key = sibling.and_then(|video| {
             video
@@ -4487,10 +4531,14 @@ mod tests {
         for (rel, ..) in expected {
             write_files(&lib, &[(rel, b"fake")]);
         }
-        // A season folder alone doesn't make a file an episode.
+        // A season folder alone doesn't make a file an episode, and a movie's number
+        // doesn't either.
         write_files(
             &lib,
-            &[("Dark Harbor/Season 1/Making of Dark Harbor.mkv", b"fake")],
+            &[
+                ("Dark Harbor/Season 1/Making of Dark Harbor.mkv", b"fake"),
+                ("Dark Harbor 2 (2017).mkv", b"fake"),
+            ],
         );
 
         let tmdb = mock_tmdb_search("tv", Some("Dark Harbor"), "tt0000077");
@@ -4526,6 +4574,20 @@ mod tests {
         assert_eq!(found, expected);
     }
 
+    #[test]
+    fn series_folders_have_a_title() {
+        for (folder, title, year) in [
+            ("Show (2017) [FLAC]", "Show", Some(2017)),
+            ("Show (2017)", "Show", Some(2017)),
+            ("Formula 1", "Formula 1", None),
+            ("Formula 1 (2017)", "Formula 1", Some(2017)),
+        ] {
+            let parsed = parse_series_folder(folder);
+            assert_eq!(parsed.title(), Some(title), "{folder}");
+            assert_eq!(parsed.year(), year, "{folder}");
+        }
+    }
+
     #[tokio::test]
     async fn opendal_scan_reads_title_and_year_from_a_movies_own_folder() {
         let expected = [
@@ -4558,6 +4620,9 @@ mod tests {
             ("1980s/Blade Runner.mkv", "Blade Runner", None),
             ("Added 2024/Blade Runner.mkv", "Blade Runner", None),
             ("Added 2024/movie.mkv", "movie", None),
+            // A number without a year is part of a movie's title.
+            ("Night Ferry 13.mkv", "Night Ferry 13", None),
+            ("Subs/Night Ferry 13.en.srt", "Night Ferry 13", None),
         ];
         let dir = tempfile::tempdir().unwrap();
         let lib = dir
@@ -4572,6 +4637,7 @@ mod tests {
             &[
                 ("Night Ferry (2017)/Specials/Low Tide.mkv", b"fake"),
                 ("Dark Harbor/Season 1/03.mkv", b"fake"),
+                ("Dark Harbor 205 HDTV x264-GRP.mkv", b"fake"),
             ],
         );
 
@@ -6403,6 +6469,9 @@ mod tests {
             "Various Artists/Now That's What I Call Music/01 Uptown Funk.mp3",
             // loose track at the root
             "Loose Track.mp3",
+            // a number, and a tag that says how the song is stored
+            "Harbor Route 66.mp3",
+            "Harbor Lights - Low Tide(MP3_160K).mp3",
         ];
         let (_, guard) = new_test_server()
             .await
@@ -6428,7 +6497,7 @@ mod tests {
 
         assert_eq!(
             rows.len(),
-            4,
+            6,
             "every fixture file must be indexed; got: {rows:?}"
         );
         for r in &rows {
@@ -6499,6 +6568,20 @@ mod tests {
                         Some("Loose Track")
                     );
                     assert_eq!(r.track_number, None);
+                }
+                "Harbor Route 66.mp3" => {
+                    assert_eq!(
+                        r.title
+                            .as_deref(),
+                        Some("Harbor Route 66")
+                    );
+                }
+                "Harbor Lights - Low Tide(MP3_160K).mp3" => {
+                    assert_eq!(
+                        r.title
+                            .as_deref(),
+                        Some("Harbor Lights - Low Tide")
+                    );
                 }
                 other => panic!("unexpected fixture path: {other}"),
             }

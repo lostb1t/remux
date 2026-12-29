@@ -12,7 +12,9 @@ use sqlx::types::Json;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
-use super::{OpendalAddon, OpendalKind, is_extra_stem, stem_without_ext};
+use super::{
+    OpendalAddon, OpendalKind, is_extra_stem, parse_series_folder, stem_without_ext,
+};
 use crate::{
     AppContext,
     addons::{AddonOption, AddonOptionType, MetaAddon},
@@ -143,8 +145,7 @@ fn folder_title(folder: &str) -> String {
     });
     let folder = ID_TAGS.replace_all(folder, "");
     let folder = folder.trim();
-    common::hunch()
-        .run(folder)
+    parse_series_folder(folder)
         .title()
         .filter(|t| !t.is_empty())
         .unwrap_or(folder)
@@ -2189,5 +2190,6 @@ mod tests {
     fn series_folder_titles_drop_id_tags() {
         assert_eq!(folder_title("Show (2005) [tvdbid-81189]"), "Show");
         assert_eq!(folder_title("Formula 1"), "Formula 1");
+        assert_eq!(folder_title("Show (2017) [FLAC] [tvdbid-81189]"), "Show");
     }
 }
