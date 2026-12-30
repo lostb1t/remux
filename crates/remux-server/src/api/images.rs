@@ -58,6 +58,26 @@ async fn fetch_upstream(url: &str) -> anyhow::Result<(Vec<u8>, String)> {
     Ok((bytes, ct))
 }
 
+/// The bytes and type of the web picture `img` of `media`. A channel logo is
+/// kept on disk: a guide asks for hundreds at once.
+async fn fetch_item_image(
+    data_dir: &std::path::Path,
+    media: &db::Media,
+    img: &db::MediaImage,
+) -> anyhow::Result<(Vec<u8>, String)> {
+    if media.kind != db::MediaKind::TvChannel {
+        return fetch_upstream(&img.path).await;
+    }
+    if let Some((bytes, ct)) = ImageService::cached_remote(data_dir, img).await {
+        return Ok((bytes, ct.to_string()));
+    }
+    let (bytes, ct) = fetch_upstream(&img.path).await?;
+    if let Err(e) = ImageService::cache_remote(data_dir, img, &bytes).await {
+        warn!(id = %media.id, error = %e, "caching channel logo failed");
+    }
+    Ok((bytes, ct))
+}
+
 /// The type to serve a fetched image as: the declared one when it is an image
 /// type, else the format its bytes start with. `None` when it is no image.
 fn image_content_type(declared: Option<&str>, bytes: &[u8]) -> Option<String> {
@@ -293,9 +313,16 @@ async fn items_images_inner(
                             .await
                             .map(|(b, ct)| (b, ct.to_string(), false))
                     } else {
-                        fetch_upstream(&img.path)
-                            .await
-                            .map(|(b, ct)| (b, ct, true))
+                        fetch_item_image(
+                            &state
+                                .ctx
+                                .config
+                                .data_dir,
+                            &media,
+                            img,
+                        )
+                        .await
+                        .map(|(b, ct)| (b, ct, true))
                     };
                     match loaded {
                         Ok((b, ct, upstream)) => Some((
@@ -341,7 +368,16 @@ async fn items_images_inner(
                         } else {
                             // Always proxy external URLs rather than redirecting — some clients
                             // (e.g. Infuse) do not follow redirects for image requests.
-                            match fetch_upstream(&img.path).await {
+                            match fetch_item_image(
+                                &state
+                                    .ctx
+                                    .config
+                                    .data_dir,
+                                &media,
+                                &img,
+                            )
+                            .await
+                            {
                                 Ok((b, ct)) => Some((b, ct, source_key, true)),
                                 Err(e) if can_regenerate => {
                                     warn!(id = %id, error = %e, "stored collection image fetch failed, regenerating");
@@ -1148,6 +1184,84 @@ mod tests {
             )
             .unwrap();
         bytes
+    }
+
+    /// Asks twice for the picture of a `kind` item, then once more after its
+    /// images were refreshed. Returns how often the picture's host was asked
+    /// after the second and the third request.
+    async fn upstream_hits(kind: db::MediaKind) -> (usize, usize) {
+        let (server, guard, _auth, _dir) = image_server().await;
+        let upstream = httpmock::MockServer::start_async().await;
+        let picture = png(8, 8);
+        let mock = upstream
+            .mock_async(|when, then| {
+                when.path("/logo");
+                then.status(200)
+                    .header("content-type", "image/png")
+                    .body(&picture);
+            })
+            .await;
+        let db = &guard
+            .0
+            .db;
+        let mut item = db::Media {
+            title: "NRK 1".into(),
+            kind,
+            ..Default::default()
+        };
+        item.save(db)
+            .await
+            .unwrap();
+        db::MediaImage::save(
+            db,
+            item.id,
+            db::ImageKind::Primary,
+            &upstream.url("/logo"),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let url = format!("/items/{}/images/primary", item.id);
+        let get = async || {
+            let resp = server
+                .get(&url)
+                .await;
+            resp.assert_status_ok();
+            assert_eq!(resp.header("content-type"), "image/png");
+            assert_eq!(
+                resp.as_bytes()
+                    .as_ref(),
+                picture.as_slice()
+            );
+        };
+
+        get().await;
+        get().await;
+        let twice = mock
+            .hits_async()
+            .await;
+        db::MediaImage::rotate_remote_ids(db, &[item.id])
+            .await
+            .unwrap();
+        get().await;
+        (
+            twice,
+            mock.hits_async()
+                .await,
+        )
+    }
+
+    /// A channel logo is fetched once, and again after an image refresh.
+    #[tokio::test]
+    async fn a_channel_logo_is_fetched_once() {
+        assert_eq!(upstream_hits(db::MediaKind::TvChannel).await, (1, 2));
+    }
+
+    /// Other web pictures are not kept on disk.
+    #[tokio::test]
+    async fn other_web_pictures_are_not_cached() {
+        assert_eq!(upstream_hits(db::MediaKind::Collection).await, (2, 3));
     }
 
     /// A cover uploaded before the collection had an image config (before the

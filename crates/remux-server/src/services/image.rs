@@ -860,6 +860,49 @@ impl ImageService {
             .join("images")
     }
 
+    /// Where a picture fetched from the web is kept. An image refresh gives the
+    /// row a new id, so the picture is then fetched again.
+    fn remote_cache_path(data_dir: &std::path::Path, img: &db::MediaImage) -> PathBuf {
+        let key = format!("remote|{}|{}", img.id, img.path);
+        Self::cache_dir(data_dir).join(format!(
+            "{}.remote",
+            Uuid::new_v5(&Uuid::NAMESPACE_URL, key.as_bytes())
+        ))
+    }
+
+    /// The bytes and type of a web picture kept by [`Self::cache_remote`].
+    pub async fn cached_remote(
+        data_dir: &std::path::Path,
+        img: &db::MediaImage,
+    ) -> Option<(Vec<u8>, &'static str)> {
+        let bytes = tokio::fs::read(Self::remote_cache_path(data_dir, img))
+            .await
+            .ok()?;
+        let ct = image::guess_format(&bytes)
+            .ok()?
+            .to_mime_type();
+        Some((bytes, ct))
+    }
+
+    /// Keeps a fetched web picture in the image cache, which the daily Clean
+    /// Cache Directory task empties of files older than 30 days. Skips one
+    /// whose type its bytes don't tell, such as an SVG.
+    pub async fn cache_remote(
+        data_dir: &std::path::Path,
+        img: &db::MediaImage,
+        bytes: &[u8],
+    ) -> anyhow::Result<()> {
+        if image::guess_format(bytes).is_err() {
+            return Ok(());
+        }
+        let path = Self::remote_cache_path(data_dir, img);
+        // Renamed into place, so another request never reads half a file.
+        let tmp = path.with_extension(format!("{}.tmp", Uuid::new_v4()));
+        Self::write_image_to_disk(&tmp, bytes).await?;
+        tokio::fs::rename(&tmp, &path).await?;
+        Ok(())
+    }
+
     /// Apply image transformations described by `opts`, returning (bytes, content_type).
     ///
     /// * If no processing is needed, the raw bytes are returned as-is.
