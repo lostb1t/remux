@@ -2889,6 +2889,9 @@ mod e2e_tests {
         let dir = tempfile::tempdir().unwrap();
         let user = test_user_id(ctx).await;
         let item = Uuid::new_v4();
+        let source = Uuid::new_v4()
+            .simple()
+            .to_string();
 
         attach_transcode(ctx, dir.path(), "before", user, item).await;
         let start = json!({
@@ -2910,6 +2913,7 @@ mod e2e_tests {
         let progress = json!({
             "ItemId": item,
             "PlaySessionId": "after",
+            "MediaSourceId": source,
             "PlayMethod": "Transcode",
             "PositionTicks": 900_000_000,
             "IsPaused": true,
@@ -2922,12 +2926,18 @@ mod e2e_tests {
             .unwrap();
         assert_eq!(play_state.position_ticks, Some(900_000_000));
         assert!(play_state.is_paused);
+        let after = ctx
+            .sessions
+            .get("after")
+            .unwrap();
+        assert_eq!(after.user_id, user);
+        assert_eq!(after.media_source_id, Some(source));
+
+        // The old id would count as a second playback until reaped as idle.
         assert_eq!(
             ctx.sessions
-                .get("after")
-                .unwrap()
-                .user_id,
-            user
+                .active_session_ids(),
+            ["after"]
         );
     }
 
