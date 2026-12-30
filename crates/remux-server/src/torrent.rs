@@ -338,6 +338,7 @@ impl TorrentManager {
         })?;
         let file_idx =
             select_file_index(&files, file_idx_override, wanted_file.as_deref())?;
+        set_streamed_file_lengths(&handle, file_idx).await?;
 
         // Existing persisted torrents may have been created with every file
         // selected. Clear that natural queue as well; active FileStreams keep
@@ -538,6 +539,66 @@ fn stream_only_options() -> AddTorrentOptions {
         only_files: Some(Vec::new()),
         ..Default::default()
     }
+}
+
+/// Give the file about to be streamed its full length. librqbit only does that
+/// for selected files and we select none, so a read near the end would extend a
+/// tiny file by gigabytes, which macOS sometimes fills with zeros for minutes.
+/// Neighbours sharing a piece with the file are written to as well.
+async fn set_streamed_file_lengths(
+    handle: &librqbit::ManagedTorrent,
+    file_idx: usize,
+) -> Result<()> {
+    // librqbit marks files sparse on Windows at the first write. Setting the
+    // length before that would reserve the whole file on disk.
+    if cfg!(windows) {
+        return Ok(());
+    }
+    let folder = handle
+        .output_folder()
+        .to_path_buf();
+    let files: Vec<(PathBuf, u64)> = handle.with_metadata(|metadata| {
+        let streamed = &metadata.file_infos[file_idx].piece_range;
+        metadata
+            .file_infos
+            .iter()
+            .filter(|file| {
+                !file
+                    .attrs
+                    .padding
+                    && file
+                        .piece_range
+                        .start
+                        < streamed.end
+                    && streamed.start
+                        < file
+                            .piece_range
+                            .end
+            })
+            .map(|file| (folder.join(&file.relative_filename), file.len))
+            .collect()
+    })?;
+    tokio::task::spawn_blocking(move || {
+        for (path, length) in files {
+            // Playback still works without this, only possibly slower.
+            if let Err(error) = extend_file(&path, length) {
+                warn!(path = %path.display(), "failed to set torrent file length: {error}");
+            }
+        }
+    })
+    .await?;
+    Ok(())
+}
+
+/// Only ever grows the file, so it is safe while librqbit is writing to it.
+fn extend_file(path: &std::path::Path, length: u64) -> std::io::Result<()> {
+    if std::fs::metadata(path)?.len() < length {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)?
+            .set_len(length)?;
+    }
+    Ok(())
 }
 
 fn is_video_file(name: &str) -> bool {
@@ -919,6 +980,76 @@ mod tests {
         .expect("resolve_url fetched the metadata of a managed torrent")
         .unwrap();
         assert!(url.ends_with("/stream/0"), "{url}");
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn streaming_sets_the_length_of_the_file_and_its_neighbours() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = TorrentManager::new(
+            dir.path()
+                .join("data"),
+            dir.path()
+                .join("cache"),
+            None,
+            true,
+            None,
+        )
+        .await
+        .unwrap();
+        // Pieces of 16384 bytes: e2 shares one with e1 and one with e3, not e4.
+        let files: String = [
+            ("e1", 20_000),
+            ("e2", 20_000),
+            ("e3", 40_000),
+            ("e4", 20_000),
+        ]
+        .iter()
+        .map(|(name, length)| format!("d6:lengthi{length}e4:pathl6:{name}.mkvee"))
+        .collect();
+        let torrent = format!(
+            "d4:infod5:filesl{files}e4:name4:pack12:piece lengthi16384e6:pieces140:{}ee",
+            ".".repeat(140)
+        );
+        let handle = manager
+            .session
+            .add_torrent(
+                AddTorrent::from_bytes(torrent.into_bytes()),
+                Some(AddTorrentOptions {
+                    paused: true,
+                    disable_trackers: true,
+                    ..stream_only_options()
+                }),
+            )
+            .await
+            .unwrap()
+            .into_handle()
+            .unwrap();
+        let hash = handle
+            .info_hash()
+            .as_string();
+        let lengths = || {
+            ["e1", "e2", "e3", "e4"].map(|name| {
+                std::fs::metadata(
+                    handle
+                        .output_folder()
+                        .join(format!("{name}.mkv")),
+                )
+                .unwrap()
+                .len()
+            })
+        };
+        handle
+            .wait_until_initialized()
+            .await
+            .unwrap();
+        assert_eq!(lengths(), [0; 4]);
+
+        manager
+            .resolve_url(&format!("magnet:?xt=urn:btih:{hash}&file=e2.mkv"))
+            .await
+            .unwrap();
+        assert_eq!(lengths(), [20_000, 20_000, 40_000, 0]);
     }
 
     #[tokio::test]
