@@ -322,16 +322,24 @@ impl TorznabAddon {
             .idx
             .unwrap_or(1);
         let se = format!("S{:02}E{:02}", season, episode);
-        let query = format!("{} {}", media.title, se);
+        let title = media
+            .grandparent
+            .as_ref()
+            .map(|series| {
+                series
+                    .title
+                    .trim()
+            })
+            .filter(|title| !title.is_empty())
+            .unwrap_or(&media.title);
+        let query = format!("{title} {se}");
 
-        debug!(query, title = %media.title, %se, "torznab episode stream lookup");
+        debug!(query, %title, %se, "torznab episode stream lookup");
 
         let search = MediaSearch {
-            title: media
-                .title
-                .clone(),
+            title: title.to_owned(),
             extra: Some(se.clone()),
-            title_tokens: significant_tokens(&media.title),
+            title_tokens: significant_tokens(title),
             extra_tokens: vec![se.to_ascii_lowercase()],
         };
 
@@ -376,7 +384,7 @@ impl TorznabAddon {
             .take(MAX_RESULTS)
             .filter_map(|item| {
                 Some(crate::stream::StreamInfo {
-                    descriptor: magnet_to_descriptor(&item.url()?, None)?,
+                    descriptor: magnet_to_descriptor(&item.url()?, Some(se.clone()))?,
                     name: Some(item.label(&self.name)),
                     size: item.size,
                     ..Default::default()
@@ -923,6 +931,80 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+        search.assert_hits(1);
+    }
+
+    #[tokio::test]
+    async fn episode_search_uses_series_title_for_query_and_filter_and_passes_hint() {
+        let server = httpmock::MockServer::start();
+        let search = server.mock(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path("/api")
+                .query_param("q", "Example Series S02E03")
+                .query_param("cat", "5000");
+            then.status(200)
+                .body(
+                    r#"<rss><channel>
+                <item><title>Pilot S02E03</title>
+                <enclosure url="magnet:?xt=urn:btih:aaa"/></item>
+                <item><title>Example Series Season 2</title>
+                <enclosure url="magnet:?xt=urn:btih:bbb"/></item>
+            </channel></rss>"#,
+                );
+        });
+        let addon = TorznabAddon {
+            url: server.url("/api"),
+            name: "Test".into(),
+            client: build_client(),
+        };
+        let episode = db::Media {
+            kind: db::MediaKind::Episode,
+            title: "Pilot".into(),
+            grandparent: Some(Arc::new(db::Media {
+                title: "Example Series".into(),
+                ..Default::default()
+            })),
+            parent_idx: Some(2),
+            idx: Some(3),
+            ..Default::default()
+        };
+        let streams = addon
+            .resolve_episode(&episode)
+            .await
+            .unwrap();
+        search.assert_hits(1);
+        assert_eq!(streams.len(), 1);
+        assert!(matches!(
+            &streams[0].descriptor,
+            crate::stream::StreamDescriptor::Torrent {
+                info_hash, file_hint: Some(hint), ..
+            } if info_hash == "bbb" && hint == "S02E03"
+        ));
+    }
+
+    #[tokio::test]
+    async fn episode_search_falls_back_to_episode_title_without_series() {
+        let server = httpmock::MockServer::start();
+        let search = server.mock(|when, then| {
+            when.method(httpmock::Method::GET)
+                .query_param("q", "Pilot S01E01");
+            then.status(200)
+                .body("<rss><channel/></rss>");
+        });
+        let addon = TorznabAddon {
+            url: server.url("/api"),
+            name: "Test".into(),
+            client: build_client(),
+        };
+        let episode = db::Media {
+            kind: db::MediaKind::Episode,
+            title: "Pilot".into(),
+            ..Default::default()
+        };
+        addon
+            .resolve_episode(&episode)
+            .await
+            .unwrap();
         search.assert_hits(1);
     }
 
