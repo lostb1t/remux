@@ -28,20 +28,6 @@ fn program_mark(media: &db::Media, mark: &str) -> Option<bool> {
     .then_some(true)
 }
 
-/// A guide programme's `<sub-title>`, which the IPTV refresh keeps as a tag.
-/// None for a movie, as in Jellyfin.
-fn program_sub_title(media: &db::Media) -> Option<String> {
-    media
-        .tags
-        .iter()
-        .filter(|_| {
-            media.kind == db::MediaKind::TvProgram
-                && !matches!(media.program_kind, Some(db::ProgramKind::Movie))
-        })
-        .find_map(|tag| tag.strip_prefix(crate::iptv::SUB_TITLE_TAG))
-        .map(str::to_string)
-}
-
 /// A guide programme's genres: its guide's `<category>` values, which the
 /// IPTV refresh keeps as tags (`iptv::GENRE_TAG`), in the guide's order.
 fn program_genres(media: &db::Media) -> Vec<String> {
@@ -638,7 +624,7 @@ fn db_media_to_item_inner(
                     .idx
                     .is_some()
                     // As in Jellyfin: an episode title makes it a series.
-                    || program_sub_title(&media).is_some())))
+                    || crate::iptv::sub_title(&media).is_some())))
         .then_some(true),
         is_news: media
             .program_kind
@@ -789,7 +775,7 @@ fn db_media_to_item_inner(
                     None
                 }
             }),
-        episode_title: program_sub_title(&media),
+        episode_title: crate::iptv::sub_title(&media).map(str::to_string),
         genres: if media.kind == db::MediaKind::TvProgram {
             program_genres(&media)
         } else {

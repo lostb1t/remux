@@ -4925,6 +4925,15 @@ impl Media {
             media.images = MediaImage::get_for_media(db, &media.id)
                 .await
                 .unwrap_or_default();
+            // The guide's marks, genres and sub-title are tags.
+            if media.kind == MediaKind::TvProgram {
+                media.tags = sqlx::query_scalar(
+                    "SELECT tag FROM media_tags WHERE media_id = ? ORDER BY tag",
+                )
+                .bind(media.id)
+                .fetch_all(db)
+                .await?;
+            }
         }
         // A film's cut is a stream group without a row of its own.
         Ok(row.or_else(|| super::stream_group::cut_group(id)))

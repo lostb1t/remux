@@ -419,6 +419,19 @@ pub const GENRE_TAG: &str = "xmltv-genre:";
 /// sent back as its `EpisodeTitle` (`api::models`).
 pub const SUB_TITLE_TAG: &str = "xmltv-sub-title:";
 
+/// A guide programme's `<sub-title>`. None for a movie, as in Jellyfin.
+pub fn sub_title(media: &db::Media) -> Option<&str> {
+    if media.kind != db::MediaKind::TvProgram
+        || media.program_kind == Some(ProgramKind::Movie)
+    {
+        return None;
+    }
+    media
+        .tags
+        .iter()
+        .find_map(|tag| tag.strip_prefix(SUB_TITLE_TAG))
+}
+
 /// SQL for a `media_tags` row that isn't such a carrier, for the tag lists.
 pub const LISTED_TAG_SQL: &str =
     "tag NOT GLOB 'xmltv-genre:*' AND tag NOT GLOB 'xmltv-sub-title:*'";

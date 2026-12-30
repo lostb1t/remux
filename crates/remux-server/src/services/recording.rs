@@ -579,9 +579,7 @@ fn library_item(
 ) -> db::Media {
     let mut recording = db::Media {
         id: timer.id,
-        title: timer
-            .title
-            .clone(),
+        title: timer.full_title(),
         kind: db::MediaKind::Recording,
         description: timer
             .description
@@ -1309,23 +1307,32 @@ async fn duration(path: &Path) -> Result<f64> {
         .context("ffprobe found no duration")
 }
 
-/// `Title S01E02 2026-12-22 20-30`, safe as a file name everywhere.
+/// `Title - Episode S01E02 2026-12-22 20-30`, safe as a file name everywhere.
 fn file_stem(timer: &RecordingTimer) -> String {
-    let title: String = timer
-        .title
-        .chars()
-        .map(|c| match c {
-            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => ' ',
-            c if c.is_control() => ' ',
-            c => c,
-        })
-        // File systems stop at 255 bytes, and a character takes up to four.
-        .take(50)
-        .collect();
-    let title = title
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let clean = |text: &str| {
+        text.chars()
+            .map(|c| match c {
+                '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => ' ',
+                c if c.is_control() => ' ',
+                c => c,
+            })
+            .take(50)
+            .collect::<String>()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let mut title = clean(&timer.title);
+    let episode = clean(
+        timer
+            .episode_title
+            .as_deref()
+            .unwrap_or_default(),
+    );
+    // File systems stop at 255 bytes, and a character takes up to four.
+    if !episode.is_empty() && title.len() + episode.len() <= 210 {
+        title = format!("{title} - {episode}");
+    }
     let title = title.trim_matches(['.', ' ']);
     let title = if title.is_empty() { "Recording" } else { title };
     let number = match (timer.season, timer.episode) {
@@ -1760,6 +1767,20 @@ mod tests {
             ..Default::default()
         };
         assert!(file_stem(&blank).starts_with("Recording "));
+        let long = "\u{1f3c8}".repeat(60);
+        for (episode, start) in [
+            ("Everton / Arsenal", "Cup - Everton Arsenal 2"),
+            (long.as_str(), "Cup - \u{1f3c8}"),
+        ] {
+            let mut timer = RecordingTimer {
+                title: "Cup".into(),
+                episode_title: Some(episode.into()),
+                ..Default::default()
+            };
+            assert!(file_stem(&timer).starts_with(start));
+            timer.title = long.clone();
+            assert!(file_stem(&timer).len() < 240);
+        }
     }
 
     #[test]

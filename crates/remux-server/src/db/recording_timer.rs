@@ -49,6 +49,8 @@ pub struct RecordingTimer {
     pub iptv_source_id: Option<String>,
     pub program_id: Option<Uuid>,
     pub title: String,
+    /// The guide's second line, e.g. the teams of a match.
+    pub episode_title: Option<String>,
     pub description: Option<String>,
     pub season: Option<i64>,
     pub episode: Option<i64>,
@@ -90,12 +92,24 @@ impl RecordingTimer {
         )
     }
 
+    /// The title with the guide's second line, which tells two matches of
+    /// "Premier League" apart.
+    pub fn full_title(&self) -> String {
+        match &self.episode_title {
+            Some(episode) => format!("{} - {episode}", self.title),
+            None => self
+                .title
+                .clone(),
+        }
+    }
+
     /// Takes over what the guide says about `program`.
     pub fn copy_program(&mut self, program: &Media) {
         self.program_id = Some(program.id);
         self.title = program
             .title
             .clone();
+        self.episode_title = crate::iptv::sub_title(program).map(str::to_string);
         self.description = program
             .description
             .as_ref()
@@ -125,10 +139,11 @@ impl RecordingTimer {
                 id, user_id, channel_id, channel_name, iptv_source_id, program_id,
                 title, description, season, episode, program_kind, image_url,
                 start_at, end_at, pre_padding_secs, post_padding_secs,
-                status, error, path, created_at, series_timer_id, folder
+                status, error, path, created_at, series_timer_id, folder,
+                episode_title
             )
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
-                    $15, $16, $17, $18, $19, $20, $21, $22)
+                    $15, $16, $17, $18, $19, $20, $21, $22, $23)
             ON CONFLICT DO NOTHING
             "#,
         )
@@ -154,6 +169,7 @@ impl RecordingTimer {
         .bind(self.created_at)
         .bind(self.series_timer_id)
         .bind(&self.folder)
+        .bind(&self.episode_title)
         .execute(db)
         .await?;
         Ok(result.rows_affected() > 0)
@@ -364,7 +380,13 @@ impl RecordingTimer {
             let Some(program) = program else {
                 continue;
             };
-            if program.id == program_id && program.live_end == Some(timer.end_at) {
+            if program.id == program_id
+                && program.live_end == Some(timer.end_at)
+                && crate::iptv::sub_title(&program)
+                    == timer
+                        .episode_title
+                        .as_deref()
+            {
                 continue;
             }
             timer.copy_program(&program);
@@ -383,7 +405,7 @@ impl RecordingTimer {
             "UPDATE OR IGNORE recording_timers \
              SET program_id = ?, title = ?, description = ?, season = ?, \
                  episode = ?, program_kind = ?, image_url = ?, start_at = ?, \
-                 end_at = ? \
+                 end_at = ?, episode_title = ? \
              WHERE id = ? AND status = ?",
         )
         .bind(self.program_id)
@@ -395,6 +417,7 @@ impl RecordingTimer {
         .bind(&self.image_url)
         .bind(self.start_at)
         .bind(self.end_at)
+        .bind(&self.episode_title)
         .bind(self.id)
         .bind(self.status)
         .execute(db)
@@ -565,6 +588,45 @@ mod tests {
         assert_eq!(timer.program_id, Some(moved.id));
         assert_eq!(timer.start_at, start + Duration::minutes(10));
         assert_eq!(timer.end_at, start + Duration::minutes(40));
+    }
+
+    /// Guides often name the teams of a match only on the day itself.
+    #[tokio::test]
+    async fn a_timer_takes_over_a_new_sub_title() {
+        let (_s, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        let channel = channel(db).await;
+        let program = guide_program(db, channel.id, "Premier League", tomorrow()).await;
+        let timer = timer_for(&program, &channel);
+        timer
+            .insert(db)
+            .await
+            .unwrap();
+        assert_eq!(timer.full_title(), "Premier League");
+
+        sqlx::query("INSERT INTO media_tags (media_id, tag) VALUES (?, ?)")
+            .bind(program.id)
+            .bind(format!("{}Everton - Arsenal", crate::iptv::SUB_TITLE_TAG))
+            .execute(db)
+            .await
+            .unwrap();
+        for changed in [true, false] {
+            assert_eq!(
+                RecordingTimer::follow_guide(db)
+                    .await
+                    .unwrap(),
+                changed
+            );
+        }
+        let timer = RecordingTimer::get_by_id(db, timer.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(timer.full_title(), "Premier League - Everton - Arsenal");
     }
 
     #[tokio::test]
