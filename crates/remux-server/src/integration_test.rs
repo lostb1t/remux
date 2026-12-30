@@ -209,14 +209,18 @@ async fn insert_source(
         ..Default::default()
     };
 
-    // Tracks are rejected without a music provider id.
-    let external_ids = if kind == db::MediaKind::Track {
-        db::ExternalIds {
+    // Tracks and movies are rejected without a provider id.
+    let external_ids = match kind {
+        db::MediaKind::Track => db::ExternalIds {
             deezer_track: Some(1),
             ..Default::default()
-        }
-    } else {
-        db::ExternalIds::default()
+        },
+        db::MediaKind::Movie => db::ExternalIds {
+            // Unique, so a test can insert several.
+            tmdb: Some((Uuid::new_v4().as_u128() % 1_000_000_000) as _),
+            ..Default::default()
+        },
+        _ => db::ExternalIds::default(),
     };
 
     let mut media = db::Media {
