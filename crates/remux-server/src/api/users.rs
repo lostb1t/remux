@@ -290,6 +290,7 @@ async fn build_auth_response(
         ),
         user_id: device
             .user_id
+            .simple()
             .to_string(),
         user_name: Some(
             user.username

@@ -1305,6 +1305,7 @@ pub(crate) async fn build_session_list(
             ),
             user_id: device
                 .user_id
+                .simple()
                 .to_string(),
             user_name: Some(user_name),
             last_activity_date: device
@@ -1372,7 +1373,10 @@ pub async fn get_sessions(
             .as_ref()
             .map_or(false, |u| u.can_remote_control_others());
         if !can_control_others {
-            sessions.retain(|s| s.user_id == ctrl_uid.to_string());
+            let ctrl_uid = ctrl_uid
+                .simple()
+                .to_string();
+            sessions.retain(|s| s.user_id == ctrl_uid);
         }
     }
 
@@ -2734,6 +2738,115 @@ mod e2e_tests {
         ctx.sessions
             .stop_all()
             .await;
+    }
+
+    /// A session's UserId is the user's Id as `/Users` and the sign-in give it,
+    /// without dashes: jellyfin-web, Jellystat and Streamystats find a
+    /// session's user by comparing the two as text.
+    #[tokio::test]
+    async fn a_sessions_user_id_is_the_users_id() {
+        let (server, _guard, token) = authenticated_server().await;
+        let auth = auth_header_with_token(&token);
+        let me: serde_json::Value = server
+            .get("/users/me")
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth).unwrap(),
+            )
+            .await
+            .json();
+        let user_id = me["Id"]
+            .as_str()
+            .unwrap();
+        assert!(!user_id.contains('-'));
+
+        assert_eq!(
+            device_session(&server, &auth)
+                .await
+                .user_id,
+            user_id
+        );
+
+        let signed_in: serde_json::Value = server
+            .post("/users/authenticatebyname")
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_static(AUTH_HEADER),
+            )
+            .json(&json!({ "Username": "test", "Pw": "test" }))
+            .await
+            .json();
+        assert_eq!(signed_in["SessionInfo"]["UserId"], signed_in["User"]["Id"]);
+    }
+
+    /// Someone who may not control other users' sessions still gets their own
+    /// from `ControllableByUserId`, now that a session's UserId has no dashes.
+    #[tokio::test]
+    async fn controllable_sessions_of_a_user_who_cant_control_others() {
+        let (server, _guard, token) = authenticated_server().await;
+        let auth = auth_header_with_token(&token);
+        let other: serde_json::Value = server
+            .post("/users/new")
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth).unwrap(),
+            )
+            .json(&json!({ "Name": "other", "Password": "other" }))
+            .await
+            .json();
+        let other_id = other["Id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let other_token = server
+            .post("/users/authenticatebyname")
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_static(AUTH_HEADER),
+            )
+            .json(&json!({ "Username": "other", "Pw": "other" }))
+            .await
+            .json::<serde_json::Value>()["AccessToken"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        for t in [&token, &other_token] {
+            post_capabilities_full(
+                &server,
+                t,
+                json!({ "PlayableMediaTypes": ["Video"], "SupportsMediaControl": true }),
+            )
+            .await;
+        }
+
+        let controllable = |uid: String, t: String| {
+            let server = &server;
+            async move {
+                server
+                    .get("/sessions")
+                    .add_query_param("ControllableByUserId", uid)
+                    .add_header(
+                        http::header::AUTHORIZATION,
+                        HeaderValue::from_str(&auth_header_with_token(&t)).unwrap(),
+                    )
+                    .await
+                    .json::<Vec<crate::api::SessionInfoDto>>()
+            }
+        };
+        let own = controllable(other_id.clone(), other_token.clone()).await;
+        assert_eq!(own.len(), 1);
+        assert_eq!(own[0].user_id, other_id);
+        // The dashed form names the same user.
+        let dashed = Uuid::parse_str(&other_id)
+            .unwrap()
+            .hyphenated()
+            .to_string();
+        assert_eq!(
+            controllable(dashed, other_token)
+                .await
+                .len(),
+            1
+        );
     }
 
     /// A client reporting without PlaySessionId gets a start under a random
