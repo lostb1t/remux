@@ -1286,9 +1286,10 @@ pub(crate) fn AddonOptionField(
                     let current_list: Vec<String> = values
                         .read()
                         .get(&id)
-                        .and_then(|v| v.as_array())
-                        .map(|arr| {
-                            arr.iter()
+                        .cloned()
+                        .map(|mut v| {
+                            string_list_mut(&mut v)
+                                .iter()
                                 .filter_map(|v| v.as_str().map(str::to_string))
                                 .collect()
                         })
@@ -1313,10 +1314,8 @@ pub(crate) fn AddonOptionField(
                                                     let arr = map
                                                         .entry(id_input.clone())
                                                         .or_insert_with(|| serde_json::Value::Array(vec![]));
-                                                    if let Some(arr) = arr.as_array_mut() {
-                                                        if let Some(slot) = arr.get_mut(i) {
-                                                            *slot = serde_json::Value::String(e.value());
-                                                        }
+                                                    if let Some(slot) = string_list_mut(arr).get_mut(i) {
+                                                        *slot = serde_json::Value::String(e.value());
                                                     }
                                                 },
                                             }
@@ -1326,10 +1325,9 @@ pub(crate) fn AddonOptionField(
                                                 onclick: move |_| {
                                                     let mut map = values.write();
                                                     if let Some(arr) = map.get_mut(&id_remove) {
-                                                        if let Some(arr) = arr.as_array_mut() {
-                                                            if i < arr.len() {
-                                                                arr.remove(i);
-                                                            }
+                                                        let arr = string_list_mut(arr);
+                                                        if i < arr.len() {
+                                                            arr.remove(i);
                                                         }
                                                     }
                                                 },
@@ -1348,9 +1346,8 @@ pub(crate) fn AddonOptionField(
                                     let arr = map
                                         .entry(id_add.clone())
                                         .or_insert_with(|| serde_json::Value::Array(vec![]));
-                                    if let Some(arr) = arr.as_array_mut() {
-                                        arr.push(serde_json::Value::String(String::new()));
-                                    }
+                                    string_list_mut(arr)
+                                        .push(serde_json::Value::String(String::new()));
                                 },
                                 "+ Add"
                             }
@@ -1360,6 +1357,25 @@ pub(crate) fn AddonOptionField(
             }
         }
     }
+}
+
+/// The entries of a string list option. A single value, saved before the
+/// option was a list, becomes its first entry.
+fn string_list_mut(value: &mut serde_json::Value) -> &mut Vec<serde_json::Value> {
+    if !value.is_array() {
+        let single = value
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(|s| serde_json::Value::String(s.to_string()));
+        *value = serde_json::Value::Array(
+            single
+                .into_iter()
+                .collect(),
+        );
+    }
+    value
+        .as_array_mut()
+        .expect("made an array above")
 }
 
 /// Builds the Stremio addon's configuration endpoint from its manifest URL.
@@ -1419,7 +1435,7 @@ fn manifest_configure_url(value: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{initial_option_values, manifest_configure_url};
+    use super::{initial_option_values, manifest_configure_url, string_list_mut};
     use remux_sdks::remux::{AddonOption, AddonOptionType, AddonSelectOption};
 
     fn select(id: &str, required: bool, default: Option<&str>) -> AddonOption {
@@ -1441,6 +1457,23 @@ mod tests {
                     },
                 ],
             },
+        }
+    }
+
+    #[test]
+    fn a_single_saved_value_is_the_first_of_a_string_list() {
+        for (saved, list) in [
+            (
+                serde_json::json!("http://a"),
+                serde_json::json!(["http://a"]),
+            ),
+            (serde_json::json!(["a", "b"]), serde_json::json!(["a", "b"])),
+            (serde_json::json!(""), serde_json::json!([])),
+            (serde_json::json!(null), serde_json::json!([])),
+        ] {
+            let mut value = saved;
+            string_list_mut(&mut value);
+            assert_eq!(value, list);
         }
     }
 

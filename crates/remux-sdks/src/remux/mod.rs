@@ -664,14 +664,6 @@ pub struct AuthenticateWithQuickConnect {
     pub secret: String,
 }
 
-/// A sanitized, non-empty URL string used for IPTV channel sources and EPG feeds.
-#[nutype(
-    sanitize(trim),
-    validate(not_empty),
-    derive(Debug, Clone, Display, PartialEq, Serialize, Deserialize, AsRef, Deref)
-)]
-pub struct SourceUrl(String);
-
 /// A validated Jellyfin-compatible username.
 ///
 /// Rules (mirrors Jellyfin's `UserManager.ThrowIfInvalidUsername`):
@@ -6781,14 +6773,6 @@ pub struct TunerHostInfo {
     pub status: Option<String>,
 }
 
-#[skip_serializing_none]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EpgSourceInfo {
-    pub id: Option<String>,
-    pub name: String,
-    pub url: SourceUrl,
-}
-
 #[dto]
 pub struct ChannelEditorItem {
     pub id: String,
@@ -8275,52 +8259,6 @@ impl Endpoint for DeleteTunerHost {
     type Output = ();
     fn path(&self) -> String {
         "/livetv/tunerhosts".into()
-    }
-    fn method(&self) -> Method {
-        Method::DELETE
-    }
-    fn query_params(&self) -> impl serde::Serialize + '_ {
-        self
-    }
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct GetEpgSources;
-
-impl Endpoint for GetEpgSources {
-    type Output = Vec<EpgSourceInfo>;
-    fn path(&self) -> String {
-        "/remux/iptv/epgsources".into()
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct SaveEpgSource {
-    pub info: EpgSourceInfo,
-}
-
-impl Endpoint for SaveEpgSource {
-    type Output = EpgSourceInfo;
-    fn path(&self) -> String {
-        "/remux/iptv/epgsources".into()
-    }
-    fn method(&self) -> Method {
-        Method::POST
-    }
-    fn body(&self) -> Body {
-        Body::Json(serde_json::to_value(&self.info).unwrap_or_default())
-    }
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct DeleteEpgSource {
-    pub id: String,
-}
-
-impl Endpoint for DeleteEpgSource {
-    type Output = ();
-    fn path(&self) -> String {
-        "/remux/iptv/epgsources".into()
     }
     fn method(&self) -> Method {
         Method::DELETE

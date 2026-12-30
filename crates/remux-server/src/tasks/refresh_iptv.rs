@@ -222,12 +222,8 @@ impl Task for RefreshIptvTask {
                 .config
                 .expose();
 
-            // An explicit guide URL wins; an Xtream add-on without one falls
-            // back to the provider's own xmltv.php.
-            let custom_epg_url = config["epg_url"]
-                .as_str()
-                .filter(|s| !s.is_empty());
-            if custom_epg_url.is_none()
+            let guides = crate::addons::iptv::guide_urls(kind, config);
+            if guides.is_empty()
                 && let Some(source) = &runtime.catalog
             {
                 match source
@@ -245,53 +241,7 @@ impl Task for RefreshIptvTask {
                     }
                 }
             }
-            let epg_url = if let Some(url) = custom_epg_url {
-                url.to_string()
-            } else if kind == "iptv-xtream" {
-                let server_url = config["server_url"]
-                    .as_str()
-                    .unwrap_or("")
-                    .trim_end_matches('/');
-                let user = config["username"]
-                    .as_str()
-                    .unwrap_or("");
-                let pass = config["password"]
-                    .as_str()
-                    .unwrap_or("");
-                if server_url.is_empty() || user.is_empty() {
-                    continue;
-                }
-                format!("{server_url}/xmltv.php?username={user}&password={pass}")
-            } else {
-                continue;
-            };
-
-            let source_id = addon_id
-                .simple()
-                .to_string();
-            let channel_refs: Vec<(Uuid, Option<String>, String)> = sqlx::query_as(
-                "SELECT id, COALESCE(guide_id, tvg_id), title FROM media \
-                 WHERE kind = 'tv_channel' \
-                   AND json_extract(external_ids, '$.iptv_source_id') = ? \
-                   AND enabled = TRUE",
-            )
-            .bind(&source_id)
-            .fetch_all(&ctx.db)
-            .await
-            .unwrap_or_default();
-
-            if channel_refs.is_empty() {
-                debug!(addon = %addon_id, "no channels found for EPG import, skipping");
-                continue;
-            }
-
-            debug!(addon = %addon_id, channels = channel_refs.len(), url = %crate::playback::probe::redact_url(&epg_url), "fetching EPG");
-            match crate::iptv::stream_import_epg(client, &epg_url, &channel_refs, &ctx)
-                .await
-            {
-                Ok(count) => info!(addon = %addon_id, programs = count, "imported EPG"),
-                Err(e) => warn!(addon = %addon_id, error = %e, "failed to fetch EPG"),
-            }
+            import_guides(&ctx, client, addon_id, &guides).await;
         }
 
         // Planned recordings follow programmes the new guide moved.
@@ -313,6 +263,70 @@ impl Task for RefreshIptvTask {
 
         progress.set(100.0);
         Ok(LibraryChange::Changed)
+    }
+}
+
+/// Read an add-on's guides in turn, each for its channels that got no
+/// programmes from the ones before it.
+async fn import_guides(
+    ctx: &AppContext,
+    client: &reqwest::Client,
+    addon_id: Uuid,
+    guides: &[String],
+) {
+    let started = Utc::now().naive_utc();
+    let several = guides.len() > 1;
+    for url in guides {
+        let shown = crate::playback::probe::redact_url(url);
+        // With several guides, a pinned guide id is not matched by name when it
+        // is missing from one: it may belong to another.
+        let channels: Vec<(Uuid, Option<String>, String)> = match sqlx::query_as(
+            "SELECT c.id, COALESCE(c.guide_id, c.tvg_id), \
+               CASE WHEN c.guide_id IS NULL OR NOT ? THEN c.title ELSE '' END \
+             FROM media c \
+             WHERE c.kind = 'tv_channel' AND c.enabled = TRUE \
+               AND json_extract(c.external_ids, '$.iptv_source_id') = ? \
+               AND NOT EXISTS (SELECT 1 FROM media p \
+                 WHERE p.parent_id = c.id AND p.kind = 'tv_program' \
+                   AND p.updated_at >= ?)",
+        )
+        .bind(several)
+        .bind(
+            addon_id
+                .simple()
+                .to_string(),
+        )
+        .bind(started)
+        .fetch_all(&ctx.db)
+        .await
+        {
+            Ok(channels) => channels,
+            Err(e) => {
+                warn!(addon = %addon_id, error = %e, "failed to list channels without a guide");
+                return;
+            }
+        };
+        if channels.is_empty() {
+            debug!(addon = %addon_id, "no channels left without a guide");
+            return;
+        }
+
+        debug!(addon = %addon_id, channels = channels.len(), url = %shown, "fetching EPG");
+        let imported = if several {
+            crate::iptv::stream_import_one_epg_of_several(client, url, &channels, ctx)
+                .await
+        } else {
+            crate::iptv::stream_import_epg(client, url, &channels, ctx).await
+        };
+        match imported {
+            Ok(count) => {
+                info!(addon = %addon_id, url = %shown, programs = count, "imported EPG")
+            }
+            Err(e) => {
+                let error = crate::playback::probe::redact_urls_in(&e.to_string());
+                warn!(addon = %addon_id, url = %shown, error = %error, "failed to fetch EPG");
+            }
+        }
     }
 }
 
@@ -366,8 +380,8 @@ mod tests {
         assert_eq!(change, LibraryChange::Unchanged);
     }
 
-    /// An Xtream add-on with an EPG URL takes its guide from that URL instead
-    /// of the provider's xmltv.php.
+    /// An Xtream add-on with an EPG URL, saved as a single address, takes its
+    /// guide from there; the provider's xmltv.php isn't needed.
     #[tokio::test]
     async fn xtream_addon_uses_its_epg_url() {
         let (server, guard, token) = authenticated_server().await;
@@ -545,6 +559,98 @@ mod tests {
         .unwrap();
         assert_eq!(tvg_id.as_deref(), Some("wrong.id"));
         assert_eq!(guide_id.as_deref(), Some("ch1"));
+    }
+
+    /// An add-on's guides fill its channels in order, by guide id or name. A
+    /// pinned channel only takes the guide it is pinned to, a channel keeps its
+    /// programmes while its guide is down, and other add-ons' channels are left
+    /// alone.
+    #[tokio::test]
+    async fn guides_fill_the_channels_still_without_one() {
+        let (_server, guard, _token) = authenticated_server().await;
+        let ctx = &guard.0;
+        let web = httpmock::MockServer::start();
+        let guide = |ids: &[&str], title: &str| {
+            let channels: String = ids
+                .iter()
+                .map(|id| format!(r#"<channel id="{id}"><display-name>Name {id}</display-name></channel>"#))
+                .collect();
+            let programmes: String = ids
+                .iter()
+                .map(|id| format!(r#"<programme start="20990101120000 +0000" stop="20990101130000 +0000" channel="{id}"><title>{title}</title></programme>"#))
+                .collect();
+            format!("<tv>{channels}{programmes}</tv>")
+        };
+        let mut mocks = Vec::new();
+        // The last guide has both channels, so it shows which one won.
+        for (path, body) in [
+            ("/a.xml", guide(&["a"], "first")),
+            ("/last.xml", guide(&["a", "b"], "last")),
+        ] {
+            mocks.push(web.mock(|when, then| {
+                when.path(path);
+                then.status(200)
+                    .body(body);
+            }));
+        }
+        let guides = ["/a.xml", "/last.xml"].map(|path| web.url(path));
+        let addon = Uuid::new_v4();
+        for (title, tvg_id, pin, owner) in [
+            ("One", None, Some("a"), addon),
+            ("Two", Some("b"), None, addon),
+            ("Name b", None, None, addon),
+            ("Name a", Some("a"), Some("gone"), addon),
+            ("Other", Some("a"), None, Uuid::new_v4()),
+        ] {
+            let mut channel = db::Media {
+                title: title.to_string(),
+                kind: db::MediaKind::TvChannel,
+                enabled: true,
+                ..Default::default()
+            };
+            channel
+                .save(&ctx.db)
+                .await
+                .unwrap();
+            sqlx::query(
+                "UPDATE media SET guide_id = ?, tvg_id = ?, enabled = TRUE, \
+                 external_ids = json_object('iptv_source_id', ?) WHERE id = ?",
+            )
+            .bind(pin)
+            .bind(tvg_id)
+            .bind(
+                owner
+                    .simple()
+                    .to_string(),
+            )
+            .bind(channel.id)
+            .execute(&ctx.db)
+            .await
+            .unwrap();
+        }
+
+        // The last time, the last guide is down.
+        for run in 0..3 {
+            if run == 2 {
+                mocks
+                    .remove(1)
+                    .delete();
+            }
+            import_guides(ctx, &reqwest::Client::new(), addon, &guides).await;
+            let got: Vec<(String, String)> = sqlx::query_as(
+                "SELECT c.title, p.title FROM media p JOIN media c ON c.id = p.parent_id \
+                 WHERE p.kind = 'tv_program' ORDER BY c.title",
+            )
+            .fetch_all(&ctx.db)
+            .await
+            .unwrap();
+            assert_eq!(
+                got,
+                [("Name b", "last"), ("One", "first"), ("Two", "last")]
+                    .map(|(c, p)| (c.to_string(), p.to_string())),
+                "run {run}"
+            );
+        }
     }
 
     /// Titles of the channels in the default channel list order.
