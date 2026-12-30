@@ -8,8 +8,8 @@ use uuid::Uuid;
 
 use super::{
     AddonCapabilities, AddonKind, AddonMetadata, AddonOption, AddonOptionType,
-    AddonPreset, AddonPresetRegistration, MediaKind, ResourceType, StreamAddon,
-    stremio::StremioManifestUrl,
+    AddonPreset, AddonPresetRegistration, ApiAddon, MediaKind, ResourceType,
+    StreamAddon, stremio::StremioManifestUrl,
 };
 use crate::{
     AppContext, db,
@@ -23,6 +23,13 @@ use crate::{
 #[derive(Deserialize)]
 struct EclipseManifest {
     #[serde(default)]
+    id: String,
+    #[serde(
+        default,
+        deserialize_with = "remux_sdks::stremio::deserialize_remux_block"
+    )]
+    remux: Option<remux_sdks::stremio::ManifestRemux>,
+    #[serde(default)]
     resources: Vec<String>,
     #[serde(default)]
     types: Vec<String>,
@@ -30,7 +37,7 @@ struct EclipseManifest {
 
 impl EclipseManifest {
     fn info(&self) -> super::ManifestInfo {
-        let resources = self
+        let mut resources: Vec<_> = self
             .resources
             .iter()
             .filter_map(|r| {
@@ -46,6 +53,13 @@ impl EclipseManifest {
                 id_prefixes: None,
             })
             .collect();
+        if self
+            .remux
+            .as_ref()
+            .is_some_and(|r| r.api)
+        {
+            resources.push(super::api_resource());
+        }
         let types = self
             .types
             .iter()
@@ -180,10 +194,12 @@ fn eclipse_from_cfg(cfg: &serde_json::Value) -> Result<AddonCapabilities> {
         manifest_url,
         client,
         manifest: Default::default(),
+        manifest_id: Default::default(),
     });
     Ok(AddonCapabilities {
         kind: Some(addon.clone()),
-        stream: Some(addon),
+        stream: Some(addon.clone()),
+        api: Some(addon),
         ..Default::default()
     })
 }
@@ -273,6 +289,20 @@ pub struct EclipseAddon {
     manifest_url: StremioManifestUrl,
     client: reqwest::Client,
     manifest: super::ManifestCache,
+    /// The `id` in the manifest, set when that is loaded.
+    manifest_id: std::sync::OnceLock<String>,
+}
+
+impl ApiAddon for EclipseAddon {
+    fn manifest_id(&self) -> Option<String> {
+        self.manifest_id
+            .get()
+            .cloned()
+    }
+
+    fn address(&self) -> Result<url::Url> {
+        Ok(url::Url::parse(self.base_url())?)
+    }
 }
 
 impl EclipseAddon {
@@ -308,6 +338,18 @@ impl AddonKind for EclipseAddon {
                     .error_for_status()?
                     .json::<EclipseManifest>()
                     .await?;
+                if !manifest
+                    .id
+                    .is_empty()
+                {
+                    let _ = self
+                        .manifest_id
+                        .set(
+                            manifest
+                                .id
+                                .clone(),
+                        );
+                }
                 Ok(manifest.info())
             })
             .await?;

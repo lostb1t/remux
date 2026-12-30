@@ -1335,6 +1335,14 @@ pub trait EventAddon: Send + Sync {
     async fn send_event(&self, event: &AddonEvent) -> Result<()>;
 }
 
+/// An addon that can have endpoints of its own (see `api::addon_api`).
+pub trait ApiAddon: Send + Sync {
+    /// The `id` in its manifest, once that has been loaded.
+    fn manifest_id(&self) -> Option<String>;
+    /// The address its manifest is at, without `/manifest.json`.
+    fn address(&self) -> Result<url::Url>;
+}
+
 #[async_trait]
 pub trait LyricAddon: Send + Sync {
     fn provider_id(&self) -> String;
@@ -1370,6 +1378,7 @@ pub struct AddonCapabilities {
     pub index: Option<Arc<dyn IndexAddon>>,
     pub media_tracker: Option<Arc<dyn media_tracker::MediaTrackerAddon>>,
     pub event: Option<Arc<dyn EventAddon>>,
+    pub api: Option<Arc<dyn ApiAddon>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1834,6 +1843,15 @@ fn kind_in_type_list(kind: &db::MediaKind, list: &[db::MediaKind]) -> bool {
             && list.contains(&db::MediaKind::Series))
 }
 
+/// The entry for an addon that has endpoints of its own.
+pub(crate) fn api_resource() -> remux_sdks::stremio::ResourceRef {
+    remux_sdks::stremio::ResourceRef {
+        name: ResourceType::Api,
+        types: vec![],
+        id_prefixes: None,
+    }
+}
+
 pub(crate) type ManifestInfo = (
     Vec<remux_sdks::stremio::ResourceRef>,
     Vec<remux_sdks::stremio::MediaType>,
@@ -2229,6 +2247,84 @@ impl AddonService {
             }
         }
         out
+    }
+
+    /// The address of the addon with `manifest_id` whose endpoints are switched
+    /// on, among those `user_id` is scoped to, first by priority. Without a user
+    /// any addon can answer, the default ones first: someone may have to reach
+    /// it before they can sign in.
+    pub async fn api_address(
+        &self,
+        db: &SqlitePool,
+        user_id: Option<Uuid>,
+        manifest_id: &str,
+    ) -> Option<url::Url> {
+        let is_on = |r: &AddonRuntime| {
+            r.caps
+                .api
+                .is_some()
+                && r.row
+                    .resources
+                    .contains(&ResourceType::Api)
+        };
+        if !self
+            .inner
+            .load()
+            .iter()
+            .any(is_on)
+        {
+            return None;
+        }
+        let mut candidates = self
+            .scoped(db, user_id)
+            .await;
+        if user_id.is_none() {
+            let others = self
+                .inner
+                .load()
+                .iter()
+                .filter(|r| {
+                    !candidates
+                        .iter()
+                        .any(|c| {
+                            c.row
+                                .id
+                                == r.row
+                                    .id
+                        })
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            candidates.extend(others);
+        }
+        for runtime in candidates
+            .iter()
+            .filter(|r| is_on(r))
+        {
+            // Also loads a manifest that couldn't be reached before.
+            if runtime
+                .live_resource(&ResourceType::Api)
+                .await
+                .is_none()
+            {
+                continue;
+            }
+            let Some(api) = &runtime
+                .caps
+                .api
+            else {
+                continue;
+            };
+            if api
+                .manifest_id()
+                .is_some_and(|id| id.eq_ignore_ascii_case(manifest_id))
+            {
+                return api
+                    .address()
+                    .ok();
+            }
+        }
+        None
     }
 
     /// The media tracker capability of one enabled addon, if it has one. Returns

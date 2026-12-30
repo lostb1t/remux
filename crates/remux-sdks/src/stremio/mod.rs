@@ -66,6 +66,8 @@ pub enum ResourceType {
     Library,
 
     // custom
+    /// The addon's own endpoints, from the manifest's `remux` block.
+    Api,
     Search,
     Lyrics,
     Segment,
@@ -81,6 +83,12 @@ impl ResourceType {
     /// Whether this resource tells the addon what users watch.
     pub fn shares_activity(&self) -> bool {
         matches!(self, Self::Player | Self::Library)
+    }
+
+    /// Whether this gives an addon something of the users, so that an admin has
+    /// to switch it on.
+    pub fn needs_consent(&self) -> bool {
+        self.shares_activity() || matches!(self, Self::Api)
     }
 }
 
@@ -110,6 +118,28 @@ pub struct Manifest {
     pub id_prefixes: Option<Vec<String>>,
     pub logo: Option<String>,
     pub behavior_hints: Option<ManifestBehaviorHints>,
+    #[serde(default, deserialize_with = "deserialize_remux_block")]
+    pub remux: Option<ManifestRemux>,
+}
+
+/// What an addon adds for Remux, in the `remux` block of a Stremio or Eclipse
+/// manifest.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ManifestRemux {
+    /// The addon has endpoints of its own, below `/api`.
+    #[serde(default)]
+    pub api: bool,
+}
+
+/// A block that isn't what Remux expects doesn't cost the rest of the manifest.
+pub fn deserialize_remux_block<'de, D>(
+    deserializer: D,
+) -> Result<Option<ManifestRemux>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|v| serde_json::from_value(v).ok()))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

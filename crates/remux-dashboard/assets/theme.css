@@ -1306,6 +1306,23 @@ html, body {
 .help-text { margin: 0; font-size: .85rem; line-height: 1.5; overflow-wrap: anywhere; }
 .help-text a { color: var(--primary); }
 
+.support-row { display: flex; gap: 10px; font-size: .8rem; line-height: 1.4; }
+.support-row code { overflow-wrap: anywhere; }
+.support-mark { width: 1em; flex-shrink: 0; color: var(--text-dim); }
+.support-yes { color: var(--success); }
+.support-note { font-size: .75rem; color: var(--text-muted); }
+.code-block {
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  font-family: var(--font-mono);
+  font-size: .75rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .field-hint a {
   color: var(--primary);
   text-decoration: underline;

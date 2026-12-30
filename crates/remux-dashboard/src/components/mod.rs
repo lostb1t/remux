@@ -1,3 +1,4 @@
+pub mod addon_support;
 pub mod button;
 pub mod card;
 pub mod device_details;
@@ -14,6 +15,7 @@ pub mod sessions;
 pub mod states;
 pub mod tasks;
 
+pub use addon_support::AddonSupportModal;
 pub use button::{Button, ButtonVariant};
 pub use card::Card;
 pub use device_details::{four_k_label, DeviceDetailsModal};

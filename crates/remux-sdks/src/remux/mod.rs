@@ -432,6 +432,8 @@ pub struct AddonDto {
     /// supported resources/types shown are the static fallback.
     #[serde(default)]
     pub manifest_unreachable: bool,
+    /// The `id` in the addon's manifest, which its own endpoints are found by.
+    pub manifest_id: Option<String>,
     pub created_at: NaiveDateTime,
     pub updated_at: NaiveDateTime,
 }

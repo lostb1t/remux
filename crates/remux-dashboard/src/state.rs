@@ -159,6 +159,7 @@ pub fn resource_label(resource: &ResourceType) -> String {
         ResourceType::Segment => "Segments",
         ResourceType::Player => "Playback",
         ResourceType::Library => "Watched & watchlist",
+        ResourceType::Api => "Custom endpoints",
         other => return other.to_string(),
     }
     .to_string()

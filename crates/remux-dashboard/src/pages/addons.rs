@@ -1,8 +1,8 @@
 use crate::{
     components::{
         discover_catalogs::{summary, window_label},
-        DiscoverCatalogModal, DragAndDropList, EmptyState, ErrorAlert, FormGroup,
-        HelpLabel, LoadingText, Switch, ToggleRow, WindowModal,
+        AddonSupportModal, DiscoverCatalogModal, DragAndDropList, EmptyState,
+        ErrorAlert, FormGroup, HelpLabel, LoadingText, Switch, ToggleRow, WindowModal,
     },
     state::{resource_label, AppState},
 };
@@ -54,6 +54,7 @@ pub fn AddonsPage(app_state: AppState) -> Element {
     let mut error: Signal<Option<String>> = use_signal(|| None);
     let mut refresh = use_signal(|| 0_u32);
     let mut active_tab: Signal<&'static str> = use_signal(|| "global");
+    let mut show_support = use_signal(|| false);
 
     // Add-addon modal state
     let mut show_create = use_signal(|| false);
@@ -150,18 +151,24 @@ pub fn AddonsPage(app_state: AppState) -> Element {
         div { class: "card",
             div { class: "card-header",
                 span { class: "card-title", "Addons" }
-                button {
-                    class: "btn btn-primary",
-                    style: "height:32px;font-size:.68rem",
-                    onclick: move |_| {
-                        name_input.set(String::new());
-                        form_values.set(std::collections::HashMap::new());
-                        selected_kind.set(None);
-                        create_step.set(0);
-                        create_is_default.set(*active_tab.read() == "global");
-                        show_create.set(true);
-                    },
-                    "+ New Addon"
+                div { class: "card-actions",
+                    button {
+                        class: "btn btn-ghost",
+                        onclick: move |_| show_support.set(true),
+                        "What's supported"
+                    }
+                    button {
+                        class: "btn btn-primary",
+                        onclick: move |_| {
+                            name_input.set(String::new());
+                            form_values.set(std::collections::HashMap::new());
+                            selected_kind.set(None);
+                            create_step.set(0);
+                            create_is_default.set(*active_tab.read() == "global");
+                            show_create.set(true);
+                        },
+                        "+ New Addon"
+                    }
                 }
             }
             div { class: "card-body tight",
@@ -202,7 +209,7 @@ pub fn AddonsPage(app_state: AppState) -> Element {
                                     let res_list = if is_user_tab {
                                         addon.supported_resources_user
                                             .iter()
-                                            .filter(|r| !r.shares_activity() || addon.resources.contains(r))
+                                            .filter(|r| !r.needs_consent() || addon.resources.contains(r))
                                             .cloned()
                                             .collect()
                                     } else {
@@ -234,8 +241,8 @@ pub fn AddonsPage(app_state: AppState) -> Element {
                                                     span { class: "addon-kind-type", "{t}" }
                                                 }
                                             }
-                                            if addon.supported_resources.iter().any(|r| r.shares_activity() && !addon.resources.contains(r)) {
-                                                span { class: "field-hint", "Can receive watch activity. Off until switched on under Edit." }
+                                            if addon.supported_resources.iter().any(|r| r.needs_consent() && !addon.resources.contains(r)) {
+                                                span { class: "field-hint", "Has features that are off until you switch them on under Edit." }
                                             }
                                             div { class: "addon-card-actions",
                                                 button {
@@ -554,6 +561,10 @@ pub fn AddonsPage(app_state: AppState) -> Element {
             }
         }
 
+        if *show_support.read() {
+            AddonSupportModal { on_close: move |_| show_support.set(false) }
+        }
+
         if let Some(edit_id) = *id_to_edit.read() {
             {
                 let edit_kind = find_addon(edit_id).map(|a| a.kind);
@@ -561,6 +572,7 @@ pub fn AddonsPage(app_state: AppState) -> Element {
                 // Use supported_resources from the addon row (manifest-derived for Stremio,
                 // kind-static for others) as the checkbox option list.
                 let is_user_addon = !*edit_is_default.read();
+                let edit_manifest_id = find_addon(edit_id).and_then(|a| a.manifest_id);
                 let resource_options: Vec<ResourceType> = find_addon(edit_id)
                     .map(|a| if is_user_addon { a.supported_resources_user } else { a.supported_resources })
                     .unwrap_or_default();
@@ -599,7 +611,7 @@ pub fn AddonsPage(app_state: AppState) -> Element {
                                     }
                                 }
                                 // Resources section — options come from the addon row.
-                                for (label , help , options) in resource_groups(resource_options.clone(), is_user_addon) {
+                                for (label , help , options) in resource_groups(resource_options.clone(), is_user_addon, edit_manifest_id.as_deref()) {
                                     div { class: "form-group", key: "{label}",
                                         HelpLabel { label, help }
                                         div { class: "check-row-group",
@@ -1108,13 +1120,17 @@ pub fn AddonsPage(app_state: AppState) -> Element {
 
 /// Generic form-field renderer driven by an [`AddonOption`] descriptor.
 /// Stores the current value back into a shared `values` map keyed by option id.
-/// The switches of an addon's resources: what it provides, then what it is told,
-/// each group with its label and explanation.
+/// The switches of an addon's resources: what it provides, what it is told, and
+/// its own endpoints, each group with its label and explanation.
 fn resource_groups(
     options: Vec<ResourceType>,
     is_user_addon: bool,
+    manifest_id: Option<&str>,
 ) -> Vec<(&'static str, Option<String>, Vec<ResourceType>)> {
-    let (shared, provided): (Vec<_>, Vec<_>) = options
+    let (consent, provided): (Vec<_>, Vec<_>) = options
+        .into_iter()
+        .partition(ResourceType::needs_consent);
+    let (shared, own): (Vec<_>, Vec<_>) = consent
         .into_iter()
         .partition(ResourceType::shares_activity);
     let who = if is_user_addon {
@@ -1128,9 +1144,16 @@ fn resource_groups(
          Watched & watchlist: what is marked as watched or unwatched, and what is added to or removed from the watchlist.\n\n\
          {who}"
     );
+    let endpoints = format!(
+        "This addon has endpoints of its own. Remux passes requests to them on, at:\n\n\
+         /remux/addons/{}/...\n\n\
+         The addon gets the sign-in of everyone who uses them, and can do in Remux what they can. If an admin uses them, that is everything. Only switch this on for an addon you trust.",
+        manifest_id.unwrap_or("{manifest id}")
+    );
     [
         ("Resources", None, provided),
         ("Share activity", Some(sharing), shared),
+        ("API", Some(endpoints), own),
     ]
     .into_iter()
     .filter(|(.., options)| !options.is_empty())

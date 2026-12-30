@@ -15,10 +15,10 @@ use uuid::Uuid;
 
 use super::{
     AddonCapabilities, AddonEvent, AddonKind, AddonMetadata, AddonOption,
-    AddonOptionType, AddonPreset, AddonPresetRegistration, CatalogAddon, CatalogInfo,
-    CatalogStream, EventAddon, MediaKind, MetaAddon, ResolvedCatalog, ResourceType,
-    SearchAddon, StreamAddon, SubtitleAddon, SubtitleInfo, SubtitleQuery, TreeAddon,
-    opendal,
+    AddonOptionType, AddonPreset, AddonPresetRegistration, ApiAddon, CatalogAddon,
+    CatalogInfo, CatalogStream, EventAddon, MediaKind, MetaAddon, ResolvedCatalog,
+    ResourceType, SearchAddon, StreamAddon, SubtitleAddon, SubtitleInfo, SubtitleQuery,
+    TreeAddon, opendal,
 };
 use crate::{
     AppContext, common, db, sdks,
@@ -99,6 +99,7 @@ impl AddonPreset for StremioPreset {
             )),
             failed: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             manifest: Default::default(),
+            manifest_id: Default::default(),
         });
         Ok(AddonCapabilities {
             kind: Some(addon.clone()),
@@ -108,7 +109,8 @@ impl AddonPreset for StremioPreset {
             subtitle: Some(addon.clone()),
             stream: Some(addon.clone()),
             tree: Some(addon.clone()),
-            event: Some(addon),
+            event: Some(addon.clone()),
+            api: Some(addon),
             ..Default::default()
         })
     }
@@ -133,7 +135,8 @@ pub(super) fn parse_manifest_info(
         .cloned()
     {
         let name = res.resource_type();
-        if seen_names.contains(&name) {
+        // Only the `remux` block says that an addon has endpoints.
+        if seen_names.contains(&name) || name == ResourceType::Api {
             continue;
         }
         seen_names.push(name.clone());
@@ -169,6 +172,14 @@ pub(super) fn parse_manifest_info(
             types: vec![],
             id_prefixes: None,
         });
+    }
+
+    if manifest
+        .remux
+        .as_ref()
+        .is_some_and(|r| r.api)
+    {
+        resources.push(super::api_resource());
     }
 
     let types = manifest
@@ -226,6 +237,8 @@ pub struct StremioAddon {
     /// `medias_cache` and evicted at the same point, by `on_series_done`.
     failed: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     manifest: super::ManifestCache,
+    /// The `id` in the manifest, set when that is loaded.
+    manifest_id: std::sync::OnceLock<String>,
 }
 
 impl StremioAddon {
@@ -258,6 +271,13 @@ impl AddonKind for StremioAddon {
                     .service()?
                     .get_manifest()
                     .await?;
+                let _ = self
+                    .manifest_id
+                    .set(
+                        manifest
+                            .id
+                            .clone(),
+                    );
                 Ok(parse_manifest_info(&manifest))
             })
             .await?;
@@ -919,6 +939,18 @@ impl StreamAddon for StremioAddon {
     ) -> Result<Vec<crate::stream::StreamInfo>> {
         let svc = self.service()?;
         stremio_streams(&svc, &self.manifest_url, media, id_prefixes).await
+    }
+}
+
+impl ApiAddon for StremioAddon {
+    fn manifest_id(&self) -> Option<String> {
+        self.manifest_id
+            .get()
+            .cloned()
+    }
+
+    fn address(&self) -> Result<url::Url> {
+        Ok(url::Url::parse(&self.manifest_url)?)
     }
 }
 
@@ -2975,6 +3007,7 @@ mod tests {
                 std::collections::HashMap::new(),
             )),
             failed: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            manifest_id: Default::default(),
             manifest: Default::default(),
         };
         let media = db::Media {

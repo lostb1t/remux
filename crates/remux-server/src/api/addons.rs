@@ -59,8 +59,8 @@ async fn capability_snapshot(
     let resources = resources
         .into_iter()
         .map(|resource| resource.name)
-        // Telling an addon what users watch is for the admin to switch on.
-        .filter(|resource| !resource.shares_activity())
+        // What gives an addon something of the users is for the admin to switch on.
+        .filter(|resource| !resource.needs_consent())
         .collect();
     let types: Vec<_> = types
         .into_iter()
@@ -86,6 +86,20 @@ fn addon_to_dto(addon: Addon, addons: &AddonService) -> AddonDto {
         });
 
     let mut manifest_unreachable = false;
+    let manifest_id = addons
+        .list()
+        .iter()
+        .find(|r| {
+            r.row
+                .id
+                == addon.id
+        })
+        .and_then(|r| {
+            r.caps
+                .api
+                .as_ref()?
+                .manifest_id()
+        });
     let (
         supported_resources,
         supported_types,
@@ -126,11 +140,11 @@ fn addon_to_dto(addon: Addon, addons: &AddonService) -> AddonDto {
             .map(|r| r.name)
             .collect();
         // The preset lists what a user's own addon can do, but only the manifest
-        // knows whether it wants to be told what they watch.
+        // knows whether it wants to be told what they watch or has endpoints.
         resources_user.extend(
             resources
                 .iter()
-                .filter(|r| r.shares_activity())
+                .filter(|r| r.needs_consent())
                 .cloned(),
         );
         let mut types = meta.supported_types;
@@ -195,6 +209,7 @@ fn addon_to_dto(addon: Addon, addons: &AddonService) -> AddonDto {
                 .description
         }),
         manifest_unreachable,
+        manifest_id,
         created_at: addon.created_at,
         updated_at: addon.updated_at,
     }
@@ -1356,10 +1371,11 @@ mod test {
         );
     }
 
-    /// `player` and `library` tell an addon what users watch.
+    /// `player` and `library` tell an addon what users watch, and its own
+    /// endpoints get their sign-in.
     #[tokio::test]
-    async fn an_addon_is_not_told_what_users_watch_until_it_is_switched_on() {
-        use remux_sdks::stremio::ResourceType::{Library, Player, Stream};
+    async fn an_addon_gets_nothing_of_the_users_until_it_is_switched_on() {
+        use remux_sdks::stremio::ResourceType::{Api, Library, Player, Stream};
         let (server, _ctx, token) = authenticated_server().await;
         let (h, v) = auth(&token);
         let manifest = httpmock::MockServer::start();
@@ -1370,6 +1386,7 @@ mod test {
                     "id": "org.test", "name": "Test", "version": "1.0.0",
                     "resources": ["stream", "player", "library"],
                     "types": ["movie"], "catalogs": [],
+                    "remux": { "api": true },
                 }));
         });
 
@@ -1387,8 +1404,14 @@ mod test {
             .await
             .json();
         assert_eq!(created.resources, vec![Stream]);
+        assert_eq!(
+            created
+                .manifest_id
+                .as_deref(),
+            Some("org.test")
+        );
         // Offered in the dashboard, for a user's own addon too.
-        for resource in [Player, Library] {
+        for resource in [Player, Library, Api] {
             assert!(
                 created
                     .supported_resources
