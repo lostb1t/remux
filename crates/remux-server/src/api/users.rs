@@ -288,9 +288,7 @@ async fn build_auth_response(
                 .app_version
                 .clone(),
         ),
-        user_id: device
-            .user_id
-            .to_string(),
+        user_id: device.user_id,
         user_name: Some(
             user.username
                 .clone(),

@@ -831,11 +831,13 @@ pub async fn system_activity_log(
             type_: Some(r.action),
             item_id: r.item_id,
             date: Some(r.timestamp),
-            user_id: Some(r.user_id),
+            user_id: Uuid::parse_str(&r.user_id).ok(),
             severity: Some("Information".to_string()),
             remux: Some(ActivityLogEntryRemux {
                 user_name: Some(r.user_name),
-                target_user_id: r.target_user_id,
+                target_user_id: r
+                    .target_user_id
+                    .and_then(|id| Uuid::parse_str(&id).ok()),
                 target_user_name: r.target_user_name,
                 device_id: r.device_id,
                 device_name: r.device_name,

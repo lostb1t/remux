@@ -347,6 +347,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_log_endpoint_gives_user_ids_as_users_does() {
+        let (server, guard, token) = authenticated_server().await;
+        let ctx = &guard.0;
+        let episode = seed_episode(ctx).await;
+        let sub = PlaybackActivitySubscriber { ctx: ctx.clone() };
+
+        let start = playback(ctx, episode.id).await;
+        let user_id = start.user_id;
+        sub.handle(Event::PlaybackStarted(start))
+            .await
+            .unwrap();
+
+        let auth =
+            http::HeaderValue::from_str(&auth_header_with_token(&token)).unwrap();
+        let me: serde_json::Value = server
+            .get("/users/me")
+            .add_header(http::header::AUTHORIZATION, auth.clone())
+            .await
+            .json();
+        let resp = server
+            .get("/system/activitylog/entries")
+            .add_query_param("searchTerm", "The Target")
+            .add_header(http::header::AUTHORIZATION, auth)
+            .await;
+        resp.assert_status_ok();
+        let body: serde_json::Value = resp.json();
+        let entry = &body["Items"][0];
+        assert_eq!(
+            entry["UserId"],
+            user_id
+                .simple()
+                .to_string()
+        );
+        assert_eq!(entry["UserId"], me["Id"]);
+    }
+
+    #[tokio::test]
     async fn an_unknown_item_is_not_logged() {
         let (_s, guard) = new_test_server()
             .await
