@@ -295,14 +295,12 @@ pub fn SessionsCard(app_state: AppState) -> Element {
     let mut details_error = use_signal(|| Option::<String>::None);
 
     let client = app_state.clone();
-    let open_details = use_callback(move |(user_id, device_id): (String, String)| {
+    let open_details = use_callback(move |(user_id, device_id): (Uuid, String)| {
         let client = client.clone();
         spawn(async move {
             let result = client
                 .execute(GetDevices {
-                    user_id: user_id
-                        .parse()
-                        .ok(),
+                    user_id: Some(user_id),
                     ..Default::default()
                 })
                 .await;
@@ -312,8 +310,7 @@ pub fn SessionsCard(app_state: AppState) -> Element {
                     .into_iter()
                     .find(|d| {
                         d.id.as_deref() == Some(device_id.as_str())
-                            && d.last_user_id
-                                .is_some_and(|u| Uuid::parse_str(&user_id) == Ok(u))
+                            && d.last_user_id == Some(user_id)
                     })
                     .ok_or_else(|| "This device is no longer signed in".to_string()),
                 Err(e) => Err(format!("Failed to load the device: {e}")),
@@ -474,9 +471,9 @@ pub fn SessionsCard(app_state: AppState) -> Element {
                                         button {
                                             class: "btn btn-ghost btn-device-details",
                                             onclick: {
-                                                let user_id = session.user_id.clone();
+                                                let user_id = session.user_id;
                                                 let device_id = session.device_id.clone().unwrap_or_default();
-                                                move |_| open_details.call((user_id.clone(), device_id.clone()))
+                                                move |_| open_details.call((user_id, device_id.clone()))
                                             },
                                             "Details"
                                         }

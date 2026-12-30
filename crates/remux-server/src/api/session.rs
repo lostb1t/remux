@@ -1303,10 +1303,7 @@ pub(crate) async fn build_session_list(
                     .app_version
                     .clone(),
             ),
-            user_id: device
-                .user_id
-                .simple()
-                .to_string(),
+            user_id: device.user_id,
             user_name: Some(user_name),
             last_activity_date: device
                 .last_activity_at
@@ -1373,9 +1370,6 @@ pub async fn get_sessions(
             .as_ref()
             .map_or(false, |u| u.can_remote_control_others());
         if !can_control_others {
-            let ctrl_uid = ctrl_uid
-                .simple()
-                .to_string();
             sessions.retain(|s| s.user_id == ctrl_uid);
         }
     }
@@ -2760,12 +2754,16 @@ mod e2e_tests {
             .unwrap();
         assert!(!user_id.contains('-'));
 
-        assert_eq!(
-            device_session(&server, &auth)
-                .await
-                .user_id,
-            user_id
-        );
+        // As text, since `SessionInfoDto` reads either form.
+        let sessions: serde_json::Value = server
+            .get("/sessions")
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth).unwrap(),
+            )
+            .await
+            .json();
+        assert_eq!(sessions[0]["UserId"], user_id);
 
         let signed_in: serde_json::Value = server
             .post("/users/authenticatebyname")
@@ -2835,10 +2833,10 @@ mod e2e_tests {
         };
         let own = controllable(other_id.clone(), other_token.clone()).await;
         assert_eq!(own.len(), 1);
+        let other_id = Uuid::parse_str(&other_id).unwrap();
         assert_eq!(own[0].user_id, other_id);
         // The dashed form names the same user.
-        let dashed = Uuid::parse_str(&other_id)
-            .unwrap()
+        let dashed = other_id
             .hyphenated()
             .to_string();
         assert_eq!(

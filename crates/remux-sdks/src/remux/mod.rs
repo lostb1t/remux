@@ -1779,7 +1779,7 @@ pub struct ActivityLogEntry {
     pub type_: Option<String>,
     pub item_id: Option<String>,
     pub date: Option<DateTime<Utc>>,
-    pub user_id: Option<String>,
+    pub user_id: Option<Uuid>,
     pub severity: Option<String>,
     pub remux: Option<ActivityLogEntryRemux>,
 }
@@ -1789,7 +1789,9 @@ pub struct ActivityLogEntry {
 )]
 pub struct ActivityLogEntryRemux {
     pub user_name: Option<String>,
-    pub target_user_id: Option<String>,
+    #[serde(default, with = "remux_utils::uuid_serde::opt")]
+    #[schemars(with = "Option<crate::JellyfinUuid>")]
+    pub target_user_id: Option<Uuid>,
     pub target_user_name: Option<String>,
     pub device_id: Option<String>,
     pub device_name: Option<String>,
@@ -5871,8 +5873,9 @@ pub struct SessionInfoDto {
     pub remote_end_point: Option<String>,
     pub playable_media_types: Vec<String>,
     pub id: Option<String>,
-    #[default(String::new())]
-    pub user_id: String,
+    #[serde(with = "remux_utils::uuid_serde")]
+    #[schemars(with = "crate::JellyfinUuid")]
+    pub user_id: Uuid,
     pub user_name: Option<String>,
     pub client: Option<String>,
     #[default(Utc::now())]

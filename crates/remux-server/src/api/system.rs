@@ -766,18 +766,6 @@ fn action_display_name(action: &str) -> String {
     .to_string()
 }
 
-/// A stored user id in Jellyfin's form, without dashes, as `/Users` gives it:
-/// jellyfin-web's Activity page finds an entry's user by that id. The log
-/// stores user ids with dashes.
-fn jellyfin_user_id(id: String) -> String {
-    Uuid::parse_str(&id)
-        .map(|u| {
-            u.simple()
-                .to_string()
-        })
-        .unwrap_or(id)
-}
-
 /// The label of an entry: Jellyfin's sentence for a playback start or stop,
 /// built from the entry's raw parts, or the action's display name.
 fn entry_display_name(entry: &db::ActivityLog) -> String {
@@ -843,13 +831,13 @@ pub async fn system_activity_log(
             type_: Some(r.action),
             item_id: r.item_id,
             date: Some(r.timestamp),
-            user_id: Some(jellyfin_user_id(r.user_id)),
+            user_id: Uuid::parse_str(&r.user_id).ok(),
             severity: Some("Information".to_string()),
             remux: Some(ActivityLogEntryRemux {
                 user_name: Some(r.user_name),
                 target_user_id: r
                     .target_user_id
-                    .map(jellyfin_user_id),
+                    .and_then(|id| Uuid::parse_str(&id).ok()),
                 target_user_name: r.target_user_name,
                 device_id: r.device_id,
                 device_name: r.device_name,
