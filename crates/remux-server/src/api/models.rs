@@ -763,12 +763,12 @@ fn db_media_to_item_inner(
             })
             .or_else(|| {
                 if let (Some(start), Some(end)) = (media.live_start, media.live_end) {
-                    let secs = (end - start).num_seconds();
-                    if secs > 0 {
-                        secs.to_ticks(common::TickUnit::Seconds)
-                    } else {
-                        None
-                    }
+                    // 0 for a programme that ends when it starts, as Jellyfin
+                    // sends. Wholphin crashes on one without a length.
+                    (end - start)
+                        .num_seconds()
+                        .max(0)
+                        .to_ticks(common::TickUnit::Seconds)
                 } else {
                     None
                 }
@@ -1621,6 +1621,30 @@ mod stream_row_tests {
                 .media_sources
                 .is_none()
         );
+    }
+}
+
+#[cfg(test)]
+mod program_length_tests {
+    use super::*;
+
+    /// Some guides list programmes that end when they start.
+    #[test]
+    fn a_programme_that_ends_when_it_starts_has_length_0() {
+        let start = chrono::NaiveDate::from_ymd_opt(2026, 12, 29)
+            .unwrap()
+            .and_hms_opt(20, 0, 0)
+            .unwrap();
+        for (minutes, ticks) in [(30, 18_000_000_000), (0, 0), (-5, 0)] {
+            let media = db::Media {
+                kind: db::MediaKind::TvProgram,
+                live_start: Some(start),
+                live_end: Some(start + chrono::Duration::minutes(minutes)),
+                ..Default::default()
+            };
+            let item = db_media_to_item(media, false, &db::Translations::none());
+            assert_eq!(item.run_time_ticks, Some(ticks), "{minutes} minutes");
+        }
     }
 }
 
