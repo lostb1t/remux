@@ -28,6 +28,20 @@ fn program_mark(media: &db::Media, mark: &str) -> Option<bool> {
     .then_some(true)
 }
 
+/// A guide programme's `<sub-title>`, which the IPTV refresh keeps as a tag.
+/// None for a movie, as in Jellyfin.
+fn program_sub_title(media: &db::Media) -> Option<String> {
+    media
+        .tags
+        .iter()
+        .filter(|_| {
+            media.kind == db::MediaKind::TvProgram
+                && !matches!(media.program_kind, Some(db::ProgramKind::Movie))
+        })
+        .find_map(|tag| tag.strip_prefix(crate::iptv::SUB_TITLE_TAG))
+        .map(str::to_string)
+}
+
 /// A guide programme's genres: its guide's `<category>` values, which the
 /// IPTV refresh keeps as tags (`iptv::GENRE_TAG`), in the guide's order.
 fn program_genres(media: &db::Media) -> Vec<String> {
@@ -620,9 +634,11 @@ fn db_media_to_item_inner(
         // Jellyfin also counts a programme with an episode number as a series.
         is_series: (matches!(media.program_kind, Some(db::ProgramKind::Series))
             || (media.kind == db::MediaKind::TvProgram
-                && media
+                && (media
                     .idx
-                    .is_some()))
+                    .is_some()
+                    // As in Jellyfin: an episode title makes it a series.
+                    || program_sub_title(&media).is_some())))
         .then_some(true),
         is_news: media
             .program_kind
@@ -773,6 +789,7 @@ fn db_media_to_item_inner(
                     None
                 }
             }),
+        episode_title: program_sub_title(&media),
         genres: if media.kind == db::MediaKind::TvProgram {
             program_genres(&media)
         } else {
@@ -1036,7 +1053,10 @@ fn db_media_to_item_inner(
         tags: media
             .tags
             .iter()
-            .filter(|tag| !tag.starts_with(crate::iptv::GENRE_TAG))
+            .filter(|tag| {
+                !tag.starts_with(crate::iptv::GENRE_TAG)
+                    && !tag.starts_with(crate::iptv::SUB_TITLE_TAG)
+            })
             .cloned()
             .collect(),
         status: media
@@ -1661,12 +1681,18 @@ mod program_genre_tests {
                 "Live".into(),
                 format!("{}Handball", crate::iptv::GENRE_TAG),
                 format!("{}Sports", crate::iptv::GENRE_TAG),
+                format!("{}Matchday 1", crate::iptv::SUB_TITLE_TAG),
             ],
             ..Default::default()
         };
         let item = db_media_to_item(media, false, &db::Translations::none());
         assert_eq!(item.genres, vec!["Handball", "Sports"]);
         assert_eq!(item.tags, vec!["Live"]);
+        assert_eq!(
+            item.episode_title
+                .as_deref(),
+            Some("Matchday 1")
+        );
         assert_eq!(item.is_live, Some(true));
     }
 }
@@ -1784,6 +1810,36 @@ mod programme_mark_tests {
             (Some(2), Some(5), Some(true))
         );
         assert_eq!(programme(&[]).is_series, None);
+    }
+
+    /// An episode title makes a programme a series, except a movie, which
+    /// gets neither.
+    #[test]
+    fn a_programme_with_a_sub_title_is_a_series() {
+        for (program_kind, title, is_series) in [
+            (None, Some("Everton - Manchester City"), Some(true)),
+            (Some(db::ProgramKind::Movie), None, None),
+        ] {
+            let media = db::Media {
+                kind: db::MediaKind::TvProgram,
+                title: "Premier League".into(),
+                program_kind,
+                tags: vec![format!(
+                    "{}Everton - Manchester City",
+                    crate::iptv::SUB_TITLE_TAG
+                )],
+                ..Default::default()
+            };
+            let item = db_media_to_item(media, false, &db::Translations::none());
+            assert_eq!(
+                (
+                    item.episode_title
+                        .as_deref(),
+                    item.is_series
+                ),
+                (title, is_series)
+            );
+        }
     }
 }
 
