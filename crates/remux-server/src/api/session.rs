@@ -358,6 +358,17 @@ pub async fn report_playback_progress(
                 .id,
         )
         .is_some_and(|s| s.is_paused);
+    state
+        .ctx
+        .sessions
+        .start_if_unknown(
+            &state
+                .ctx
+                .db,
+            &session,
+            &data,
+        )
+        .await;
     let effective_psid = data
         .play_session_id
         .clone()
@@ -2939,6 +2950,145 @@ mod e2e_tests {
                 .active_session_ids(),
             ["after"]
         );
+    }
+
+    async fn saved_position(ctx: &AppContext, movie: &crate::db::Media) -> i64 {
+        let user = crate::db::User::get_by_username(&ctx.db, "test")
+            .await
+            .unwrap()
+            .unwrap();
+        crate::db::UserMediaState::get_or_new(&ctx.db, &user, movie)
+            .await
+            .unwrap()
+            .playback_position
+    }
+
+    /// jellyfin-web turning burned-in subtitles off: the new PlaySessionId is
+    /// for direct play, so no transcode announced it and progress is the first
+    /// Remux hears of it. As in Jellyfin, the report is the device's playback.
+    #[tokio::test]
+    async fn a_switch_to_direct_play_takes_over_the_playback() {
+        let (server, guard, token) = authenticated_server().await;
+        let ctx = &guard.0;
+        let auth = auth_header_with_token(&token);
+        let dir = tempfile::tempdir().unwrap();
+        let user = test_user_id(ctx).await;
+        let movie = crate::integration_test::seed_movie(ctx).await;
+        let playing = |psid: &str, method: &str, seconds: i64| {
+            json!({
+                "ItemId": movie.id,
+                "PlaySessionId": psid,
+                "PlayMethod": method,
+                "PositionTicks": seconds * 10_000_000,
+            })
+        };
+
+        attach_transcode(ctx, dir.path(), "before", user, movie.id).await;
+        report(
+            &server,
+            &auth,
+            "/sessions/playing",
+            playing("before", "Transcode", 0),
+        )
+        .await;
+        report(
+            &server,
+            &auth,
+            "/sessions/playing/progress",
+            playing("after", "DirectPlay", 600),
+        )
+        .await;
+
+        assert_eq!(
+            ctx.sessions
+                .active_session_ids(),
+            ["after"]
+        );
+        let play_state = device_session(&server, &auth)
+            .await
+            .play_state
+            .unwrap();
+        assert_eq!(play_state.position_ticks, Some(6_000_000_000));
+        assert_eq!(saved_position(ctx, &movie).await, 600);
+
+        // Reports that were still on their way don't bring either back.
+        report(
+            &server,
+            &auth,
+            "/sessions/playing/progress",
+            playing("before", "Transcode", 10),
+        )
+        .await;
+        assert_eq!(
+            ctx.sessions
+                .active_session_ids(),
+            ["after"]
+        );
+        report(
+            &server,
+            &auth,
+            "/sessions/playing/stopped",
+            playing("after", "DirectPlay", 700),
+        )
+        .await;
+        report(
+            &server,
+            &auth,
+            "/sessions/playing/progress",
+            playing("after", "DirectPlay", 650),
+        )
+        .await;
+        assert!(
+            ctx.sessions
+                .active_session_ids()
+                .is_empty()
+        );
+        assert_eq!(saved_position(ctx, &movie).await, 700);
+
+        // The id can be played again.
+        report(
+            &server,
+            &auth,
+            "/sessions/playing",
+            playing("after", "DirectPlay", 0),
+        )
+        .await;
+        report(
+            &server,
+            &auth,
+            "/sessions/playing/progress",
+            playing("after", "DirectPlay", 800),
+        )
+        .await;
+        assert_eq!(saved_position(ctx, &movie).await, 800);
+    }
+
+    /// Remux restarted while a client was playing: its reports go on, and so
+    /// does the playback.
+    #[tokio::test]
+    async fn progress_after_a_restart_goes_on() {
+        let (server, guard, token) = authenticated_server().await;
+        let ctx = &guard.0;
+        let auth = auth_header_with_token(&token);
+        let movie = crate::integration_test::seed_movie(ctx).await;
+        report(
+            &server,
+            &auth,
+            "/sessions/playing/progress",
+            json!({
+                "ItemId": movie.id,
+                "PlaySessionId": "from-before",
+                "PlayMethod": "DirectPlay",
+                "PositionTicks": 6_000_000_000_i64,
+            }),
+        )
+        .await;
+        assert_eq!(
+            ctx.sessions
+                .active_session_ids(),
+            ["from-before"]
+        );
+        assert_eq!(saved_position(ctx, &movie).await, 600);
     }
 
     /// A stop before master.m3u8's transcode spawns ffmpeg (#613) leaves it

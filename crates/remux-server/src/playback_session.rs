@@ -2,7 +2,7 @@ use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::task::JoinHandle;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 pub use crate::playback::engine::ProgressiveProgress;
@@ -274,6 +274,10 @@ impl FfmpegTrack {
     }
 }
 
+/// How long an ended play session is remembered: longer than a report can be on
+/// its way.
+const ENDED_KEPT: chrono::Duration = chrono::Duration::minutes(1);
+
 #[derive(Clone)]
 pub struct PlaybackSessionManager {
     sessions: Arc<DashMap<String, PlaybackSession>>,
@@ -283,6 +287,9 @@ pub struct PlaybackSessionManager {
     pending_torrents:
         Arc<DashMap<String, (DateTime<Utc>, Vec<Arc<crate::torrent::TorrentLease>>)>>,
     pending_play_methods: Arc<DashMap<String, (DateTime<Utc>, ServedPlayback)>>,
+    // When a play session was stopped or replaced: a progress report that was
+    // still on its way must not start it again.
+    ended: Arc<DashMap<String, DateTime<Utc>>>,
     // Makes that handoff atomic: a request cannot be stranded in pending
     // while playback-start inserts its session. True once `stop_all` began:
     // no transcode is attached after.
@@ -298,6 +305,7 @@ impl PlaybackSessionManager {
             sessions: Arc::new(DashMap::new()),
             pending_torrents: Arc::new(DashMap::new()),
             pending_play_methods: Arc::new(DashMap::new()),
+            ended: Arc::new(DashMap::new()),
             handoff: Arc::new(std::sync::Mutex::new(false)),
             base_dir,
         }
@@ -538,6 +546,42 @@ impl PlaybackSessionManager {
         Ok(())
     }
 
+    /// Start the play session of a progress report when Remux doesn't know it:
+    /// a client can switch streams without a start report, and goes on playing
+    /// when Remux restarts. Jellyfin has one session per device and takes any
+    /// report as what plays on it.
+    pub async fn start_if_unknown(
+        &self,
+        db: &sqlx::SqlitePool,
+        auth_session: &auth::AuthSession,
+        data: &PlaybackInfo,
+    ) {
+        let Some(id) = &data.play_session_id else {
+            return;
+        };
+        let just_ended = self
+            .ended
+            .get(id)
+            .is_some_and(|at| Utc::now() - *at < ENDED_KEPT);
+        if just_ended
+            || data
+                .item_id
+                .is_nil()
+            || self
+                .sessions
+                .contains_key(id)
+        {
+            return;
+        }
+        // Over the user's stream limit it stays unknown, as a refused start.
+        if let Err(e) = self
+            .start(db, auth_session, data)
+            .await
+        {
+            debug!(play_session_id = %id, error = %e, "progress of an unknown play session ignored");
+        }
+    }
+
     /// Handle a `POST /sessions/playing/progress` report.
     ///
     /// Updates the in-memory session state, notifies the transcode buffer
@@ -693,7 +737,7 @@ impl PlaybackSessionManager {
         });
 
         if !ps.is_reported() {
-            self.replace_switched(&ps.device_id, psid, item_id)
+            self.replace_switched(&ps.device_id, psid)
                 .await;
         }
 
@@ -807,6 +851,8 @@ impl PlaybackSessionManager {
         let ps = self
             .stop(psid)
             .await;
+        self.ended
+            .insert(psid.to_string(), Utc::now());
         drop(create);
 
         let item_id = Some(data.item_id)
@@ -984,8 +1030,10 @@ impl PlaybackSessionManager {
         // Remove any previous session for this device (different play_session_id).
         // Unreported transcode stubs are left alone: a start report without
         // (or with another) PlaySessionId must not kill the stream it reports.
-        self.stop_others_of_device(&session.device_id, &session.play_session_id, None)
+        self.stop_others_of_device(&session.device_id, &session.play_session_id)
             .await;
+        self.ended
+            .remove(&session.play_session_id);
         let _handoff = self
             .handoff
             .lock()
@@ -1052,10 +1100,10 @@ impl PlaybackSessionManager {
             );
     }
 
-    /// A stream switch's new session `id` takes over from the session of
-    /// `item_id` it replaces, whose stop the client never reports: that one
-    /// would count as a second playback until it is reaped as idle.
-    async fn replace_switched(&self, device_id: &str, id: &str, item_id: Uuid) {
+    /// A stream switch's new session `id` takes over from the one it replaces,
+    /// whose stop the client never reports: that one would count as a second
+    /// playback until it is reaped as idle.
+    async fn replace_switched(&self, device_id: &str, id: &str) {
         {
             // Only a start report hands these over otherwise.
             let _handoff = self
@@ -1069,30 +1117,20 @@ impl PlaybackSessionManager {
                 self.update(id, |s| retain_leases(&mut s.torrents, pending));
             }
         }
-        self.stop_others_of_device(device_id, id, Some(item_id))
+        self.stop_others_of_device(device_id, id)
             .await;
     }
 
-    /// Ends the device's reported sessions other than `keep`, only those of
-    /// `item_id` if given.
-    async fn stop_others_of_device(
-        &self,
-        device_id: &str,
-        keep: &str,
-        item_id: Option<Uuid>,
-    ) {
+    /// Ends the device's reported sessions other than `keep`: a device plays one
+    /// thing at a time.
+    async fn stop_others_of_device(&self, device_id: &str, keep: &str) {
         if device_id.is_empty() {
             return;
         }
         let stale: Vec<String> = self
             .sessions
             .iter()
-            .filter(|e| {
-                e.device_id == device_id
-                    && e.is_reported()
-                    && e.key() != keep
-                    && item_id.is_none_or(|item| e.item_id == item)
-            })
+            .filter(|e| e.device_id == device_id && e.is_reported() && e.key() != keep)
             .map(|e| {
                 e.key()
                     .clone()
@@ -1101,6 +1139,8 @@ impl PlaybackSessionManager {
         for id in stale {
             self.stop(&id)
                 .await;
+            self.ended
+                .insert(id, Utc::now());
         }
     }
 
@@ -1600,6 +1640,8 @@ impl PlaybackSessionManager {
                     .retain(|_, (seen, _)| *seen >= cutoff);
                 self.pending_play_methods
                     .retain(|_, (seen, _)| *seen >= cutoff);
+                self.ended
+                    .retain(|_, at| Utc::now() - *at < ENDED_KEPT);
             }
         })
     }
@@ -1672,9 +1714,9 @@ mod tests {
     use super::*;
 
     /// A stream switch's session takes the torrent its master.m3u8 picked and
-    /// ends the device's session of the same item, not of another one.
+    /// ends the device's other sessions, but not those of another device.
     #[tokio::test]
-    async fn a_switched_session_replaces_only_its_own_item() {
+    async fn a_switched_session_replaces_the_devices_others() {
         let dir = tempfile::tempdir().unwrap();
         let torrents = Arc::new(
             crate::torrent::TorrentManager::new(
@@ -1698,10 +1740,14 @@ mod tests {
                 "abcdefabcdefabcdefabcdefabcdefabcdefabcd",
             )
             .await;
-        for (id, item) in [("before", item), ("after", item), ("other", Uuid::new_v4())]
-        {
+        for (id, item, device) in [
+            ("before", item, "tv"),
+            ("after", item, "tv"),
+            ("other", Uuid::new_v4(), "tv"),
+            ("phone", item, "phone"),
+        ] {
             let mut session = PlaybackSession::playing_for_test(id, item, None);
-            session.device_id = "tv".into();
+            session.device_id = device.into();
             // Not `insert`: that is the start report a switch doesn't send.
             sessions
                 .sessions
@@ -1709,12 +1755,12 @@ mod tests {
         }
 
         sessions
-            .replace_switched("tv", "after", item)
+            .replace_switched("tv", "after")
             .await;
 
         let mut left = sessions.active_session_ids();
         left.sort();
-        assert_eq!(left, ["after", "other"]);
+        assert_eq!(left, ["after", "phone"]);
         assert_eq!(
             sessions
                 .get("after")
