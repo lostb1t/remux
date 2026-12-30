@@ -45,6 +45,13 @@ fn bool_to_outcome(hit: bool) -> MatchOutcome {
 }
 
 impl StreamGroup {
+    /// Whether groups are used for an item of this kind. They sort the releases
+    /// of films and episodes. A song, channel, recording or trailer has no
+    /// release name to match, so groups could only hide what there is to play.
+    pub fn applies_to(kind: &MediaKind) -> bool {
+        matches!(kind, MediaKind::Movie | MediaKind::Episode)
+    }
+
     pub fn display_name(&self) -> String {
         if !self
             .name

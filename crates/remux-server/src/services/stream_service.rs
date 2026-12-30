@@ -518,12 +518,8 @@ impl StreamService {
                 .ctx
                 .store,
         );
-        // Groups and the user's filter sort the releases of films and episodes.
-        // A live channel, recording or trailer often has no release name to
-        // match, and would be left with nothing to play when ungrouped streams
-        // are hidden.
-        let has_releases =
-            matches!(root_kind, db::MediaKind::Movie | db::MediaKind::Episode);
+        // The user's filter is for the same items as the groups.
+        let has_releases = db::StreamGroup::applies_to(&root_kind);
         let groups = if has_releases {
             db::StreamGroup::list_enabled(
                 &self

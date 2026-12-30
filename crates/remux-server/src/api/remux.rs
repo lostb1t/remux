@@ -204,13 +204,17 @@ async fn streams_metadata(
             .unwrap_or(0)
     });
 
-    let enabled_groups = db::StreamGroup::list_enabled(
-        &state
-            .ctx
-            .db,
-    )
-    .await
-    .unwrap_or_default();
+    let enabled_groups = if db::StreamGroup::applies_to(&parent.kind) {
+        db::StreamGroup::list_enabled(
+            &state
+                .ctx
+                .db,
+        )
+        .await
+        .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
 
     let config = db::Settings::get_config_or_default(
         &state
@@ -510,9 +514,9 @@ mod tests {
             .await
             .unwrap();
         }
-        let listed = async || {
+        let listed = async |id: uuid::Uuid| {
             let resp = server
-                .get(&format!("/remux/streams/{}", movie.id))
+                .get(&format!("/remux/streams/{id}"))
                 .add_header(http::header::AUTHORIZATION, auth_header_with_token(&token))
                 .await;
             resp.assert_status_ok();
@@ -546,13 +550,31 @@ mod tests {
         ];
         let mut all = versions.to_vec();
         all.push(("Film.2001.720p.WEB-DL.x264-B.mkv".to_string(), None));
-        assert_eq!(listed().await, all);
+        assert_eq!(listed(movie.id).await, all);
 
         let mut config = db::Settings::get_config_or_default(&ctx.db).await;
         config.stream_groups_show_ungrouped = Some(false);
         db::Settings::set_config(&ctx.db, &config)
             .await
             .unwrap();
-        assert_eq!(listed().await, versions);
+        assert_eq!(listed(movie.id).await, versions);
+
+        // Groups are for films and episodes: a song keeps its streams.
+        let track = crate::integration_test::insert_test_source_of_kind(
+            ctx,
+            db::MediaKind::Track,
+        )
+        .await;
+        db::Media {
+            title: "Song.flac".to_string(),
+            kind: db::MediaKind::Stream,
+            parent_id: Some(track.id),
+            stream_info: Some(Default::default()),
+            ..Default::default()
+        }
+        .save(&ctx.db)
+        .await
+        .unwrap();
+        assert_eq!(listed(track.id).await, [("Song.flac".to_string(), None)]);
     }
 }
