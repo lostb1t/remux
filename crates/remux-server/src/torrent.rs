@@ -742,6 +742,25 @@ fn episode_numbers(name: &str) -> Option<(u32, Vec<u32>)> {
     None
 }
 
+/// The video the others are only samples or extras of: the one at least twice as
+/// large as the next. Similarly sized videos indicate a real bundle, which needs
+/// a provider hint.
+fn main_video(videos: &mut [(usize, &TorrentFile)]) -> Option<usize> {
+    videos.sort_by_key(|(_, file)| std::cmp::Reverse(file.length));
+    match videos {
+        [] => None,
+        [only] => Some(only.0),
+        [largest, second, ..] => (largest
+            .1
+            .length
+            >= second
+                .1
+                .length
+                .saturating_mul(2))
+        .then_some(largest.0),
+    }
+}
+
 fn select_file_index(
     files: &[TorrentFile],
     requested_idx: Option<usize>,
@@ -793,9 +812,9 @@ fn select_file_index(
         .filter(|name| !is_supported_sidecar_subtitle(name))
         .and_then(episode_numbers)
     {
-        let mut selected = None;
         let mut labeled = false;
-        for (index, file) in &videos {
+        let mut matching = Vec::new();
+        for &(index, file) in &videos {
             if let Some((s, episodes)) = episode_numbers(&file.name) {
                 labeled = true;
                 if s == season
@@ -803,33 +822,23 @@ fn select_file_index(
                         .iter()
                         .all(|ep| episodes.contains(ep))
                 {
-                    anyhow::ensure!(
-                        selected.is_none(),
-                        "multiple videos match the requested episode"
-                    );
-                    selected = Some(*index);
+                    matching.push((index, file));
                 }
             }
         }
         if labeled {
-            return selected.context("no video matches the requested episode");
+            anyhow::ensure!(
+                !matching.is_empty(),
+                "no video matches the requested episode"
+            );
+            // A release's sample is named after the same episode.
+            return main_video(&mut matching)
+                .context("multiple videos match the requested episode");
         }
     }
 
-    videos.sort_by_key(|(_, file)| std::cmp::Reverse(file.length));
-    if let [largest, second, ..] = videos.as_slice() {
-        // Samples and extras are common, but similarly sized videos indicate
-        // a real bundle and require a provider hint.
-        if largest
-            .1
-            .length
-            >= second
-                .1
-                .length
-                .saturating_mul(2)
-        {
-            return Ok(largest.0);
-        }
+    if let Some(index) = main_video(&mut videos) {
+        return Ok(index);
     }
 
     match requested_idx {
@@ -1188,6 +1197,25 @@ mod tests {
         );
         assert!(select_file_index(&files, None, Some("S02E01")).is_err());
         assert!(select_file_index(&files, None, Some("S01E05")).is_err());
+    }
+
+    #[test]
+    fn episode_hint_ignores_the_episodes_sample() {
+        let release = vec![
+            file("Sample/show.s01e02.sample.mkv", 50),
+            file("Show.S01E02.1080p.mkv", 2_000),
+        ];
+        assert_eq!(
+            select_file_index(&release, None, Some("S01E02")).unwrap(),
+            1
+        );
+        // In a pack too, where another episode is larger.
+        let pack = vec![
+            file("Show.S01E01.mkv", 5_000),
+            file("Show.S01E02.mkv", 2_000),
+            file("Samples/Show.S01E02.sample.mkv", 50),
+        ];
+        assert_eq!(select_file_index(&pack, None, Some("S01E02")).unwrap(), 1);
     }
 
     #[test]
