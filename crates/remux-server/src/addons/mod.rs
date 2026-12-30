@@ -1560,6 +1560,16 @@ impl AddonRuntime {
 /// changing that default doesn't change this.
 const EMPTY_STREAMS_RETRY_SECS: i64 = 60;
 
+/// How long one addon may take to list an item's streams, retries included.
+/// Kept under 30 s because most clients time out a request after 30 s (Moonfin
+/// and the Jellyfin Kotlin SDK, so Jellyfin for Android TV, do): an addon that
+/// hangs has to be left out before that, with time to spare to store and send
+/// what the other addons found.
+#[cfg(not(test))]
+const STREAM_FETCH_TIMEOUT: Duration = Duration::from_secs(25);
+#[cfg(test)]
+const STREAM_FETCH_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// The addons among `addons` with no streams fetched for `media_id`, or
 /// fetched `ttl_secs` or more ago (the server's `stream_ttl_secs`). A fetch
 /// that returned nothing counts for [`EMPTY_STREAMS_RETRY_SECS`] at most.
@@ -4344,14 +4354,25 @@ impl AddonService {
                 let addon_id = r
                     .row
                     .id;
-                let streams = Self::fetch_addon_streams(&r, media, ctx)
-                    .await
-                    .map(|streams| {
-                        streams
-                            .into_iter()
-                            .map(db::Media::from)
-                            .collect()
-                    });
+                let streams = tokio::time::timeout(
+                    STREAM_FETCH_TIMEOUT,
+                    Self::fetch_addon_streams(&r, media, ctx),
+                )
+                .await
+                .unwrap_or_else(|_| {
+                    warn!(
+                        addon = %r.row.name,
+                        timeout = ?STREAM_FETCH_TIMEOUT,
+                        "stream addon timed out"
+                    );
+                    Err(anyhow!("no answer within {STREAM_FETCH_TIMEOUT:?}"))
+                })
+                .map(|streams| {
+                    streams
+                        .into_iter()
+                        .map(db::Media::from)
+                        .collect()
+                });
                 (addon_id, streams)
             })
             .collect();
@@ -4813,15 +4834,18 @@ impl AddonService {
                 )
             })
             .collect();
-        let probe_t = std::time::Instant::now();
-        let (fetched, probe_versions) = tokio::join!(
-            Self::fetch_streams(addons, media, ctx),
-            tokio::time::timeout(std::time::Duration::from_secs(5), probe_versions_fut,)
-        );
+        let (fetched, (probe_versions, remuxdb_elapsed)) =
+            tokio::join!(Self::fetch_streams(addons, media, ctx), async {
+                let t = Instant::now();
+                let versions =
+                    tokio::time::timeout(Duration::from_secs(5), probe_versions_fut)
+                        .await;
+                (versions, t.elapsed())
+            });
         let probe_versions = match probe_versions {
             Ok(v) => v,
             Err(_) => {
-                debug!(remuxdb_elapsed = ?probe_t.elapsed(), "remuxdb probe timed out");
+                debug!(?remuxdb_elapsed, "remuxdb probe timed out");
                 None
             }
         };
@@ -4883,7 +4907,7 @@ impl AddonService {
             streams = sources.len(),
             sources = ?source_names,
             addons = stale.len(),
-            remuxdb_elapsed = ?probe_t.elapsed(),
+            ?remuxdb_elapsed,
             elapsed = ?instant.elapsed(),
             "streams synced"
         );
@@ -8115,6 +8139,7 @@ mod tests {
                     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                     Err(anyhow!("addon timed out"))
                 }
+                6 => std::future::pending().await,
                 _ => Err(anyhow!("addon down")),
             }
         }
@@ -8639,6 +8664,34 @@ mod tests {
         assert_eq!(stubs[0].calls(), 2);
         urls_for(ctx, movie, user).await;
         assert_eq!(stubs[0].calls(), 2);
+    }
+
+    // An addon that never answers is left out in time for the client to still
+    // get what the others found.
+    #[tokio::test]
+    async fn an_addon_that_hangs_does_not_hold_up_the_others() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let (ids, stubs, movie) =
+            stream_fixture(ctx, &["http://a/coco.mkv", "http://b/coco.mkv"]).await;
+        let user = user_with_addons(ctx, "user", &ids).await;
+
+        stubs[1].set_mode(6);
+        let urls =
+            tokio::time::timeout(STREAM_FETCH_TIMEOUT * 5, urls_for(ctx, movie, user))
+                .await
+                .expect("the hanging addon held up the request");
+        assert_eq!(urls, ["http://a/coco.mkv"]);
+
+        // It counts as failed, not as empty: the next request asks it again.
+        stubs[1].set_mode(0);
+        assert_eq!(
+            urls_for(ctx, movie, user).await,
+            ["http://a/coco.mkv", "http://b/coco.mkv"]
+        );
+        assert_eq!(stubs[0].calls(), 1);
     }
 
     // Requests that queued behind a fetch that then failed take that answer
