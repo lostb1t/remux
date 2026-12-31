@@ -8040,7 +8040,7 @@ mod tests {
         for (idx, name) in [
             "Film.2001.Extended.2160p.BluRay.x265-A.mkv",
             "Film.2001.2160p.BluRay.x265-B.mkv",
-            "Film.2001.Extended.1080p.BluRay.x264-C.mkv",
+            "Film.2001.Extended.2160p.WEB-DL.x265-C.mkv",
         ]
         .into_iter()
         .enumerate()

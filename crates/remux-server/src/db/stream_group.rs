@@ -325,24 +325,29 @@ impl StreamGroup {
             }
         }
 
-        // Each other cut is one version named by the cut ("Extended Edition"),
-        // which stands in for its releases as a group's representative does.
-        // Its id is the cut's (`cut_id`), whichever release is behind it.
+        // Each other cut a shown group matches is one version named by the cut
+        // ("Extended Edition"), which stands in for those releases as a group's
+        // representative does. Its id is the cut's (`cut_id`), whichever release
+        // is behind it. What no group matches is ungrouped, whatever its cut.
         for (cut, releases) in other_cuts {
-            let shown: Vec<Media> = cut_tiers(enabled, &releases, show_ungrouped)
+            for s in enabled
+                .iter()
+                .filter(|g| g.hidden)
+                .flat_map(|g| g.matching(&releases))
+            {
+                matched_ids.insert(s.id);
+                hidden_ids.insert(s.id);
+            }
+            let grouped: Vec<Media> = cut_tiers(enabled, &releases, false)
                 .into_iter()
                 .flatten()
                 .collect();
-            for s in &releases {
-                matched_ids.insert(s.id);
-                if !shown
+            matched_ids.extend(
+                grouped
                     .iter()
-                    .any(|v| v.id == s.id)
-                {
-                    hidden_ids.insert(s.id);
-                }
-            }
-            if let Some(mut version) = shown
+                    .map(|s| s.id),
+            );
+            if let Some(mut version) = grouped
                 .into_iter()
                 .next()
             {
@@ -425,13 +430,15 @@ impl StreamGroup {
             pools.insert(group.id, pool);
         }
         for (cut, releases) in other_cuts {
+            // Without a match the cut isn't listed (`lay_out`).
+            if cut_tiers(enabled, &releases, false).is_empty() {
+                continue;
+            }
             let pool: Vec<Media> = cut_tiers(enabled, &releases, show_ungrouped)
                 .into_iter()
                 .flatten()
                 .collect();
-            if !pool.is_empty() {
-                pools.insert(cut_id(cut), pool);
-            }
+            pools.insert(cut_id(cut), pool);
         }
         pools
     }
@@ -2308,7 +2315,7 @@ mod tests {
             Some(id)
         );
         assert_eq!(
-            extended_id(&["Film.2001.Extended.720p.WEB-DL.x264-D.mkv"]),
+            extended_id(&["Film.2001.Extended.2160p.WEB-DL.x265-D.mkv"]),
             Some(id)
         );
         let group = cut_group(&id).unwrap();
@@ -2340,7 +2347,10 @@ mod tests {
             .map(|s| s.id)
             .collect::<Vec<_>>()
         };
-        assert_eq!(layout(false), vec![standard.id, extended_uhd.id]);
+        assert_eq!(
+            layout(false),
+            vec![standard.id, extended_uhd.id, extended_hd.id]
+        );
         assert_eq!(
             layout(true),
             vec![
@@ -2352,9 +2362,9 @@ mod tests {
         );
     }
 
-    /// "List ungrouped streams" off leaves the releases no group matches out of
-    /// a cut too: out of its version, what that falls back to and what is
-    /// listed below it. A cut with no other release isn't listed.
+    /// "List ungrouped streams" off leaves another cut's releases that no group
+    /// matches out too: out of the list, and out of what the cut's version
+    /// falls back to.
     #[test]
     fn a_cut_has_no_ungrouped_releases_when_they_are_off() {
         let uhd = resolution_group(StreamResolution::R2160p, false);
@@ -2375,7 +2385,11 @@ mod tests {
                 .map(|s| s.id)
                 .collect::<Vec<_>>()
         };
-        assert_eq!(layout(true, false), [standard.id, extended_uhd.id, dc.id]);
+        assert_eq!(
+            layout(true, false),
+            [standard.id, extended_uhd.id, extended_sd.id, dc.id],
+            "what no group matches is listed on its own"
+        );
         assert_eq!(layout(false, false), [standard.id, extended_uhd.id]);
         assert_eq!(
             layout(false, true),
@@ -2398,6 +2412,59 @@ mod tests {
         );
         assert_eq!(pool("Extended Edition", false), Some(vec![extended_uhd.id]));
         assert_eq!(pool("Director's Cut", false), None);
+    }
+
+    /// An enabled group that shows nothing for a title doesn't touch its other
+    /// cuts either: they keep their names and the addon's order (#1104).
+    #[test]
+    fn a_cut_no_group_matches_stays_ungrouped() {
+        let extended_uhd = release("Film.2001.Extended.2160p.BluRay.x265-A.mkv");
+        let extended_hd = release("Film.2001.Extended.1080p.BluRay.x264-B.mkv");
+        let standard_uhd = release("Film.2001.2160p.BluRay.x265-C.mkv");
+        let standard_hd = release("Film.2001.1080p.BluRay.x264-D.mkv");
+        let sources = vec![
+            extended_uhd.clone(),
+            standard_uhd.clone(),
+            extended_hd.clone(),
+            standard_hd.clone(),
+        ];
+        let listed = |group: StreamGroup, sources: &[Media]| {
+            StreamGroup::lay_out(&[group], sources.to_vec(), true, false)
+                .into_iter()
+                .map(|s| (s.id, s.title))
+                .collect::<Vec<_>>()
+        };
+        let own = |s: &Media| (s.id, String::new());
+
+        let sd = resolution_group(StreamResolution::R720p, false);
+        assert_eq!(
+            listed(sd.clone(), &sources),
+            sources
+                .iter()
+                .map(own)
+                .collect::<Vec<_>>(),
+            "nothing matches the group"
+        );
+        assert!(StreamGroup::fallback_pools(&[sd], &sources, true).is_empty());
+
+        let hidden_hd = resolution_group(StreamResolution::R1080p, true);
+        assert_eq!(
+            listed(hidden_hd, &sources),
+            [own(&extended_uhd), own(&standard_uhd)],
+            "a hidden group only takes its matches out"
+        );
+
+        // Only what the group matches goes into the cut's version.
+        let hd = resolution_group(StreamResolution::R1080p, false);
+        assert_eq!(
+            listed(hd.clone(), &sources),
+            [
+                (standard_hd.id, hd.display_name()),
+                (extended_hd.id, "Extended Edition".to_string()),
+                own(&extended_uhd),
+                own(&standard_uhd),
+            ]
+        );
     }
 
     /// Within a cut the groups' order of formats holds: with the 1080p group
