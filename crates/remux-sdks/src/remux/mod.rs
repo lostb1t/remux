@@ -5496,6 +5496,24 @@ pub struct RemuxInfo {
     /// episode, what stream addons are asked for first (the series' IMDb id
     /// with the season and episode in TVDB's order, e.g. `tt3121722:2:9`).
     pub stremio_id: Option<String>,
+    /// The item's score from each source that has one. Only on a single item,
+    /// never in lists.
+    pub ratings: Option<Vec<RemuxRating>>,
+}
+
+/// One source's score of an item.
+#[dto]
+pub struct RemuxRating {
+    /// Who gave it, as RemuxDB names its sources: `imdb`, `tmdb`, `trakt`,
+    /// `letterboxd`, `metacritic`, `tomatoes` (critics), `tomatoesaudience`,
+    /// `rogerebert`...
+    pub source: String,
+    /// The score as RemuxDB keeps it: `imdb`, `tmdb` and `letterboxd` out of
+    /// 10, `trakt`, `metacritic`, `tomatoes` and `tomatoesaudience` out of
+    /// 100, `rogerebert` out of 4.
+    pub value: f64,
+    /// How many votes it rests on, where the source says.
+    pub votes: Option<u32>,
 }
 
 /// A user's remux-only marks on one item, as returned by the watchlist and

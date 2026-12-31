@@ -1167,6 +1167,45 @@ impl ExternalRatings {
             .map(|r| r.score)
     }
 
+    /// Each source's score: RemuxDB's, and TMDB's own where RemuxDB has none
+    /// from TMDB. One with 0 votes is no score and is left out.
+    pub fn by_source(&self) -> Vec<sdks::remux::RemuxRating> {
+        let given = |r: &sdks::remux::RemuxRating| {
+            r.value
+                .is_finite()
+                && r.votes != Some(0)
+        };
+        let mut ratings: Vec<_> = self
+            .remuxdb
+            .iter()
+            .flat_map(|r| &r.sources)
+            .map(|s| sdks::remux::RemuxRating {
+                source: s
+                    .source
+                    .clone(),
+                value: s.value,
+                votes: s.votes,
+            })
+            .filter(given)
+            .collect();
+        if !ratings
+            .iter()
+            .any(|r| r.source == "tmdb")
+        {
+            ratings.extend(
+                self.tmdb
+                    .as_ref()
+                    .map(|r| sdks::remux::RemuxRating {
+                        source: "tmdb".to_string(),
+                        value: r.score,
+                        votes: r.vote_count,
+                    })
+                    .filter(given),
+            );
+        }
+        ratings
+    }
+
     /// RemuxDB's average over IMDb, TMDB, Trakt, MAL, ..., set by the daily
     /// popularity sync.
     pub fn remuxdb_average(&self) -> Option<f64> {
