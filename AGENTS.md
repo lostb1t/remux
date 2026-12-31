@@ -55,6 +55,16 @@ The deliberate exceptions are the collection visibility rules, `CollectionId` an
   - field names
   - field semantics
 
+### API types use `#[dto]`
+
+Every struct that is part of the Jellyfin API MUST use `#[dto]` (from `remux-macros`). Don't write the derives and serde attributes out by hand: a type that does misses what the macro gives all the others, such as
+
+- leaving empty fields out instead of sending `null`, as Jellyfin does
+- writing `Uuid` fields without dashes, as Jellyfin does (so make an id a `Uuid`, never a `String`)
+- PascalCase names, `Default`, and defaults for missing fields
+
+Only leave it out when the macro can't express the type (an enum, a type that must send `null`, a Remux type that isn't PascalCase), and say why in a comment. When you touch an older type that is still written out by hand, switch it to `#[dto]`.
+
 ### Extension rules (remux namespace)
 
 - Custom fields are allowed only as **additive extensions**.
