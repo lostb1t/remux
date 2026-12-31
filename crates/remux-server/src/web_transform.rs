@@ -18,11 +18,17 @@ const BRANDING_CONFIG_KEY: &str = "branding_configuration";
 #[derive(Clone)]
 pub struct TransformLayer {
     pool: Option<sqlx::SqlitePool>,
+    /// HTML added at the end of each page's body.
+    body_end: &'static str,
 }
 
 impl TransformLayer {
     pub fn new(pool: Option<sqlx::SqlitePool>) -> Self {
-        Self { pool }
+        Self { pool, body_end: "" }
+    }
+
+    pub fn with_body_end(self, body_end: &'static str) -> Self {
+        Self { body_end, ..self }
     }
 }
 
@@ -34,6 +40,7 @@ impl<S> Layer<S> for TransformLayer {
             pool: self
                 .pool
                 .clone(),
+            body_end: self.body_end,
         }
     }
 }
@@ -42,6 +49,7 @@ impl<S> Layer<S> for TransformLayer {
 pub struct TransformService<S> {
     inner: S,
     pool: Option<sqlx::SqlitePool>,
+    body_end: &'static str,
 }
 
 impl<S, ReqBody, ResBody> Service<Request<ReqBody>> for TransformService<S>
@@ -82,6 +90,7 @@ where
         let pool = self
             .pool
             .clone();
+        let body_end = self.body_end;
         let fut = self
             .inner
             .call(req);
@@ -135,6 +144,10 @@ where
                     .unwrap_or("");
                 let tag = format!("<script data-remux>{JS}{extra}</script></body>");
                 html = html.replace("</body>", &tag);
+            }
+
+            if !body_end.is_empty() {
+                html = html.replace("</body>", &format!("{body_end}</body>"));
             }
 
             let out = Bytes::from(html.into_bytes());

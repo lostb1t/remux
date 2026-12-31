@@ -33,6 +33,33 @@ self.addEventListener('activate', (event) => {
 self.addEventListener('fetch', () => {});
 "#;
 
+/// Jellyfin's Android app takes a server for reachable only once its page asks
+/// for a `main.*.bundle.js`, as Jellyfin Web does, and goes back to its connect
+/// screen after 10 seconds without one. Remux Web's page asks for this one.
+const ANDROID_BUNDLE_PATH: &str = "/main.remux.bundle.js";
+const ANDROID_BUNDLE_TAG: &str =
+    r#"<script src="/remux/main.remux.bundle.js"></script>"#;
+
+/// The app answers the first request for the bundle itself, with a script that
+/// sets up its own helpers and then asks for the bundle again. That one gets
+/// here, and gives the app the only thing it calls on its own: the back button.
+/// A browser runs it too, where it does nothing.
+const ANDROID_BUNDLE_SCRIPT: &str = r#"if (window.NativeInterface) {
+    window.NavigationHelper = {
+        goBack() {
+            const canGoBack = window.navigation
+                ? window.navigation.canGoBack
+                : window.history.length > 1;
+            if (canGoBack) {
+                window.history.back();
+            } else {
+                window.NativeInterface.exitApp();
+            }
+        },
+    };
+}
+"#;
+
 type StaticService = BoxCloneSyncService<Request<Body>, Response<Body>, Infallible>;
 
 fn spa_path(path: &str) -> &str {
@@ -137,7 +164,9 @@ impl WebClientService {
     /// for clients that bring their own UI (Remux Web).
     pub fn from_filesystem_plain(web_path: &str) -> Self {
         let inner = BoxCloneSyncService::new(
-            TransformLayer::new(None).layer(ServeDir::new(web_path)),
+            TransformLayer::new(None)
+                .with_body_end(ANDROID_BUNDLE_TAG)
+                .layer(ServeDir::new(web_path)),
         );
         Self { inner }
     }
@@ -167,11 +196,14 @@ impl RemuxWeb {
     /// Serve a client compiled into the binary (desktop builds).
     #[cfg(feature = "desktop")]
     pub fn from_embedded(dir: &'static include_dir::Dir<'static>) -> Self {
-        let inner =
-            BoxCloneSyncService::new(TransformLayer::new(None).layer(EmbeddedDir {
-                dir,
-                spa_fallback: true,
-            }));
+        let inner = BoxCloneSyncService::new(
+            TransformLayer::new(None)
+                .with_body_end(ANDROID_BUNDLE_TAG)
+                .layer(EmbeddedDir {
+                    dir,
+                    spa_fallback: true,
+                }),
+        );
         Self {
             service: WebClientService { inner },
             installed: dir
@@ -259,6 +291,18 @@ impl Service<Request<Body>> for WebClientService {
                     .unwrap_or_else(|_| {
                         Response::new(Body::from(UNREGISTER_SW_SCRIPT))
                     }));
+            }
+
+            // Only Remux Web's page asks for it.
+            if path == ANDROID_BUNDLE_PATH {
+                return Ok(Response::builder()
+                    .header(
+                        header::CONTENT_TYPE,
+                        "application/javascript; charset=utf-8",
+                    )
+                    .header(header::CACHE_CONTROL, "no-cache")
+                    .body(Body::from(ANDROID_BUNDLE_SCRIPT))
+                    .unwrap());
             }
 
             let req = rewrite_request_path(req, spa_path(&path));
@@ -418,6 +462,42 @@ mod tests {
                 .await
                 .text(),
             "remux shell"
+        );
+    }
+
+    /// Jellyfin's Android app waits for the page to ask for a script by this
+    /// pattern (`MAIN_BUNDLE_PATH_REGEX` in its source).
+    #[tokio::test]
+    async fn remux_web_asks_for_the_bundle_the_android_app_waits_for() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path()
+                .join("index.html"),
+            "<html><body>remux shell</body></html>",
+        )
+        .unwrap();
+        let (server, _ctx) = server(dir.path(), api::DefaultWebClient::Remux).await;
+        let page = server
+            .get("/remux/library/42")
+            .await
+            .text();
+        let bundle = regex::Regex::new(r#"src="(/remux/main\.[^/\s]+\.bundle\.js)""#)
+            .unwrap()
+            .captures(&page)
+            .expect("the page asks for no main bundle")[1]
+            .to_string();
+        // The app asks for it again under this query, from the server.
+        let resp = server
+            .get(&format!("{bundle}?deferred=true&ts=1"))
+            .await;
+        assert_eq!(resp.status_code(), http::StatusCode::OK);
+        assert_eq!(
+            resp.header("content-type"),
+            "application/javascript; charset=utf-8"
+        );
+        assert!(
+            resp.text()
+                .contains("NavigationHelper")
         );
     }
 
