@@ -1526,8 +1526,8 @@ async fn localized_season(
 /// A movie or series overview in the metadata language. When nobody
 /// translated it, TMDB answers with an empty overview, so it falls back to the
 /// same language written for another country (`pt-PT` for `pt-BR`), then to
-/// English, as an episode does (see `localized_season`), then to the original
-/// language.
+/// the language's other code (`no` for `nb`), then to English, as an episode
+/// does (see `localized_season`), then to the original language.
 fn overview_or_fallback(
     overview: Option<String>,
     metadata_language: Option<&str>,
@@ -1540,13 +1540,23 @@ fn overview_or_fallback(
                 .next()
         })
         .unwrap_or("en");
+    let other_code = language
+        .parse::<MetadataLanguage>()
+        .ok()
+        .and_then(|l| l.other_code());
     overview
         .and_then(|o| db::NonEmptyString::try_new(o).ok())
         .or_else(|| {
             let translations = translations?;
-            [language, "en", original_language]
-                .into_iter()
-                .find_map(|l| translations.overview(l))
+            [
+                Some(language),
+                other_code,
+                Some("en"),
+                Some(original_language),
+            ]
+            .into_iter()
+            .flatten()
+            .find_map(|l| translations.overview(l))
         })
 }
 
@@ -4685,6 +4695,23 @@ mod tests {
                 "id": n, "name": name, "overview": overview, "season_number": 1, "episode_number": n
             })).collect::<Vec<_>>()
         })
+    }
+
+    #[test]
+    fn an_overview_is_read_under_the_languages_other_code_before_english() {
+        let translations: sdks::tmdb::Translations =
+            serde_json::from_value(serde_json::json!({ "translations": [
+                { "iso_639_1": "en", "iso_3166_1": "US", "data": { "overview": "English" } },
+                { "iso_639_1": "no", "iso_3166_1": "NO", "data": { "overview": "Norsk" } }
+            ] }))
+            .unwrap();
+        let overview = |language| {
+            overview_or_fallback(None, Some(language), "en", Some(&translations))
+                .map(|o| o.to_string())
+        };
+        assert_eq!(overview("nb").as_deref(), Some("Norsk"));
+        assert_eq!(overview("nb-NO").as_deref(), Some("Norsk"));
+        assert_eq!(overview("nn").as_deref(), Some("English"));
     }
 
     /// An episode without an overview in the metadata language takes its name
