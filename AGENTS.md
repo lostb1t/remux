@@ -57,7 +57,7 @@ The deliberate exceptions are the collection visibility rules, `CollectionId` an
 
 ### API types use `#[dto]`
 
-Every struct that is part of the Jellyfin API MUST use `#[dto]` (from `remux-macros`). Don't write the derives and serde attributes out by hand: a type that does misses what the macro gives all the others, such as
+Every struct in a Jellyfin API request or response body MUST use `#[dto]` (from `remux-macros`); query parameters use `#[query]`. Don't write the derives and serde attributes out by hand: a type that does misses what the macro gives all the others, such as
 
 - leaving empty fields out instead of sending `null`, as Jellyfin does
 - writing `Uuid` fields without dashes, as Jellyfin does (so make an id a `Uuid`, never a `String`)
