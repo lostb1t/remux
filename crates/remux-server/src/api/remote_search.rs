@@ -920,6 +920,7 @@ mod tests {
                     http_redirect_stream: false,
                     subtitle_extraction: false,
                     probe_on_scan: false,
+                    seek_previews: false,
                     service_filter: vec![],
                 },
                 caps: crate::addons::AddonCapabilities {

@@ -32,6 +32,19 @@ struct CatalogSettings {
     window: Option<YearlyWindow>,
 }
 
+/// Seek previews are for films and episodes, and Torznab only has torrents.
+fn shows_seek_previews(
+    kind: Option<&str>,
+    resources: &std::collections::HashSet<String>,
+    types: &std::collections::HashSet<String>,
+) -> bool {
+    kind != Some("torznab")
+        && resources.contains("stream")
+        && ["movie", "series", "episode"]
+            .iter()
+            .any(|t| types.contains(*t))
+}
+
 #[component]
 pub fn AddonsPage(app_state: AppState) -> Element {
     // Addons split by tab: `is_default` addons on Global, the rest on User.
@@ -97,6 +110,7 @@ pub fn AddonsPage(app_state: AppState) -> Element {
     let mut edit_http_redirect_stream = use_signal(|| false);
     let mut edit_subtitle_extraction = use_signal(|| false);
     let mut edit_probe_on_scan = use_signal(|| false);
+    let mut edit_seek_previews = use_signal(|| false);
     let mut edit_service_filter = use_signal(String::new);
 
     // Confirm-delete state
@@ -282,6 +296,7 @@ pub fn AddonsPage(app_state: AppState) -> Element {
                                                                 edit_http_redirect_stream.set(a.http_redirect_stream);
                                                                 edit_subtitle_extraction.set(a.subtitle_extraction);
                                                                 edit_probe_on_scan.set(a.probe_on_scan);
+                                                                edit_seek_previews.set(a.seek_previews);
                                                                 edit_service_filter.set(a.service_filter.join(", "));
                                                                 let has_catalog = a.resources.contains(&ResourceType::Catalog);
                                                                 edit_catalogs.set(Vec::new());
@@ -692,6 +707,16 @@ pub fn AddonsPage(app_state: AppState) -> Element {
                                         }
                                     }
                                 }
+                                if shows_seek_previews(edit_kind.as_deref(), &edit_resources.read(), &edit_types.read()) {
+                                    div { class: "form-group",
+                                        ToggleRow {
+                                            label: "Seek previews",
+                                            help: "Show pictures of the video while you drag the seek bar, one for every 10 seconds.\n\nThey are made in the background while a film or episode is played, from the beginning to the end. For a large file it can take several minutes before the later parts have pictures. If you stop before they are finished, they start over on the next play.\n\nThe file is read a second time to make them, which roughly doubles what that play downloads. Some debrid services limit this. Torrents never get previews.\n\nPreviews of files nobody played for 30 days are deleted.",
+                                            checked: *edit_seek_previews.read(),
+                                            on_change: move |v| edit_seek_previews.set(v),
+                                        }
+                                    }
+                                }
                                 if edit_kind.as_deref().is_some_and(|k| k.starts_with("opendal")) && edit_resources.read().contains("stream") {
                                     div { class: "form-group",
                                         ToggleRow {
@@ -1003,6 +1028,7 @@ pub fn AddonsPage(app_state: AppState) -> Element {
                                             let http_redirect_stream = *edit_http_redirect_stream.peek();
                                             let subtitle_extraction = *edit_subtitle_extraction.peek();
                                             let probe_on_scan = *edit_probe_on_scan.peek();
+                                            let seek_previews = *edit_seek_previews.peek();
                                             let service_filter: Vec<String> = edit_service_filter
                                                 .peek()
                                                 .split(',')
@@ -1021,6 +1047,7 @@ pub fn AddonsPage(app_state: AppState) -> Element {
                                                     http_redirect_stream: Some(http_redirect_stream),
                                                     subtitle_extraction: Some(subtitle_extraction),
                                                     probe_on_scan: Some(probe_on_scan),
+                                                    seek_previews: Some(seek_previews),
                                                     service_filter: Some(service_filter),
                                                 };
                                                 let addon_res = c.execute(UpdateAddon { id: edit_id, payload }).await;
