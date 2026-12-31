@@ -3,6 +3,7 @@ pub use remux_sdks::remux::*;
 use crate::{common, db};
 use anyhow::Result;
 use chrono::Datelike;
+use remux_macros::dto;
 
 pub fn fields_include_relations(fields: Option<&[ItemFields]>) -> bool {
     fields.is_some_and(|fields| {
@@ -298,7 +299,14 @@ pub fn db_user_to_dto(data_dir: &std::path::Path, user: db::User) -> UserDto {
         configuration: Some(config),
         policy,
         primary_image_tag,
-        ..Default::default()
+        enable_auto_login: Some(false),
+        has_configured_easy_password: false,
+        has_configured_password: true,
+        has_password: true,
+        last_activity_date: None,
+        last_login_date: None,
+        primary_image_aspect_ratio: None,
+        server_name: None,
     }
 }
 
@@ -1504,8 +1512,7 @@ pub struct ApplySearchResultRequest {
     pub production_year: Option<i64>,
 }
 
-#[derive(Debug, Clone, Default, serde::Serialize)]
-#[serde(rename_all = "PascalCase")]
+#[dto]
 pub struct RemoteSearchResult {
     pub name: Option<String>,
     pub production_year: Option<i64>,
@@ -1516,8 +1523,7 @@ pub struct RemoteSearchResult {
     pub premiere_date: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, serde::Serialize)]
-#[serde(rename_all = "PascalCase")]
+#[dto]
 pub struct RemoteSubtitleInfo {
     pub id: String,
     pub name: Option<String>,

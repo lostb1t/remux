@@ -778,9 +778,24 @@ fn query_field_aliases(snake: &str) -> Vec<String> {
 /// on the struct. Field-level `#[default(...)]` annotations work without a separate derive.
 ///
 /// Add extra derives (`PartialEq`, `Hash`, etc.) as a separate `#[derive(...)]` above `#[dto]`.
+///
+/// `#[dto(required)]` leaves the defaults out: reading it without a field that isn't an
+/// `Option` is an error, and it has no `Default` of its own. For what a client posts, where
+/// a made-up value would be saved as if it was sent.
 #[proc_macro_attribute]
-pub fn dto(_args: TokenStream, input: TokenStream) -> TokenStream {
+pub fn dto(args: TokenStream, input: TokenStream) -> TokenStream {
     let mut item = parse_macro_input!(input as ItemStruct);
+    let required = match args
+        .to_string()
+        .as_str()
+    {
+        "" => false,
+        "required" => true,
+        other => {
+            let message = format!("unknown dto option `{other}`, expected `required`");
+            return quote!(compile_error!(#message);).into();
+        }
+    };
 
     // Inject #[serde(with = "remux_utils::uuid_serde[::opt|::vec|::opt_vec]")]
     // on every field whose type is Uuid / Option<Uuid> / Vec<Uuid> / Option<Vec<Uuid>>.
@@ -814,6 +829,15 @@ pub fn dto(_args: TokenStream, input: TokenStream) -> TokenStream {
             field
                 .attrs
                 .push(syn::parse_quote!(#[serde(with = #lit)]));
+            // `serde(with)` makes even an `Option` required.
+            if required
+                && with_path.contains("::opt")
+                && !has_serde_field_meta(field, "default")
+            {
+                field
+                    .attrs
+                    .push(syn::parse_quote!(#[serde(default)]));
+            }
             // `serde(with)` names a module, so tell schemars the real type.
             field
                 .attrs
@@ -821,10 +845,18 @@ pub fn dto(_args: TokenStream, input: TokenStream) -> TokenStream {
         }
     }
 
+    let defaults = if required {
+        quote!(#[serde(rename_all = "PascalCase")])
+    } else {
+        quote!(
+            #[derive(default2::Default)]
+            #[serde(rename_all = "PascalCase", default)]
+        )
+    };
     quote! {
         #[serde_with::skip_serializing_none]
-        #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, default2::Default, ::schemars::JsonSchema)]
-        #[serde(rename_all = "PascalCase", default)]
+        #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, ::schemars::JsonSchema)]
+        #defaults
         #item
     }
     .into()

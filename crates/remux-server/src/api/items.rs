@@ -14,9 +14,8 @@ use axum::{
 };
 use axum_extra::extract::Query;
 use http::StatusCode;
-use remux_macros::{delete, get, patch, post, query};
+use remux_macros::{delete, dto, get, patch, post, query};
 use remux_utils::merge_option;
-use serde::Deserialize;
 use std::collections::HashMap;
 
 use crate::db::title_search::{MatchTier, match_title};
@@ -3985,8 +3984,7 @@ fn media_to_virtual_folder(m: db::Media) -> api::VirtualFolderInfo {
     }
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "PascalCase")]
+#[dto(required)]
 pub struct VirtualFolderRequest {
     name: String,
     collection_type: Option<String>,
@@ -4039,8 +4037,7 @@ pub async fn create_virtual_folder(
     Ok(Json(media_to_virtual_folder(media)))
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "PascalCase")]
+#[dto(required)]
 pub struct UpdateVirtualFolderRequest {
     id: uuid::Uuid,
     name: String,
@@ -4786,8 +4783,7 @@ async fn set_tags(db: &SqlitePool, id: Uuid, tags: &[String]) -> anyhow::Result<
     Ok(())
 }
 
-#[derive(Debug, Deserialize, Default)]
-#[serde(rename_all = "PascalCase")]
+#[dto(required)]
 struct UpdateItemPerson {
     id: Option<Uuid>,
     name: String,
@@ -4796,8 +4792,7 @@ struct UpdateItemPerson {
     role: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "PascalCase")]
+#[dto]
 pub struct UpdateItemRequest {
     name: Option<String>,
     overview: Option<String>,
@@ -5222,8 +5217,7 @@ pub async fn update_item_content_type(
 /// each time the row is.
 const MAX_LATEST_SHUFFLE: i64 = 500;
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "PascalCase")]
+#[dto]
 pub struct PatchItemRequest {
     name: Option<String>,
     collection_type: Option<String>,

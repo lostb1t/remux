@@ -6,6 +6,7 @@ use axum::{
     },
     response::IntoResponse,
 };
+use remux_macros::dto;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use tokio::time::Instant;
@@ -26,7 +27,9 @@ use crate::{
 /// pings from that message.
 const KEEP_ALIVE_TIMEOUT_SECS: u32 = 60;
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[derive(
+    ::schemars::JsonSchema, Debug, Clone, Copy, Serialize, Deserialize, PartialEq,
+)]
 pub enum SessionMessageType {
     ForceKeepAlive,
     GeneralCommand,
@@ -44,17 +47,14 @@ pub enum SessionMessageType {
     Other,
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "PascalCase")]
-struct OutboundMessage<T: Serialize> {
+#[dto(required)]
+struct OutboundMessage<T> {
     message_type: SessionMessageType,
     message_id: Uuid,
-    #[serde(skip_serializing_if = "Option::is_none")]
     data: Option<T>,
 }
 
-#[derive(Debug, Default, Serialize)]
-#[serde(rename_all = "PascalCase")]
+#[dto]
 struct LibraryUpdateInfo {
     folders_added_to: Vec<String>,
     folders_removed_from: Vec<String>,
@@ -65,18 +65,15 @@ struct LibraryUpdateInfo {
     is_empty: bool,
 }
 
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "PascalCase")]
+#[dto]
 struct UserDataChangeInfo {
-    /// Jellyfin's dash-less form: jellyfin-web compares it to its current user
-    /// id as a string and ignores the message otherwise.
-    #[serde(with = "remux_utils::uuid_serde")]
+    /// Without dashes: jellyfin-web compares it to its current user id as a
+    /// string and ignores the message otherwise.
     user_id: Uuid,
     user_data_list: Vec<api::UserItemDataDto>,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "PascalCase")]
+#[dto(required)]
 struct InboundMessage {
     message_type: SessionMessageType,
     data: Option<serde_json::Value>,

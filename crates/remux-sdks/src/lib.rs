@@ -896,7 +896,7 @@ impl<EP: Endpoint> Endpoint for WithExtraQuery<EP> {
 }
 
 /// On the wire this is a single comma-separated string (`a,b,c`).
-#[derive(Debug, Clone, Default)]
+#[derive(PartialEq, Debug, Clone, Default)]
 pub struct CommaSeparatedList<T> {
     data: Vec<T>,
 }
@@ -912,6 +912,15 @@ impl<T> ::schemars::JsonSchema for CommaSeparatedList<T> {
 
     fn json_schema(_: &mut ::schemars::SchemaGenerator) -> ::schemars::Schema {
         ::schemars::json_schema!({ "type": "string", "description": "Comma-separated list of values." })
+    }
+}
+
+impl<T: fmt::Display> serde::Serialize for CommaSeparatedList<T> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
     }
 }
 

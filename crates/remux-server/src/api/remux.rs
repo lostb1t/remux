@@ -5,8 +5,7 @@ use axum::{
     http::StatusCode,
     response::IntoResponse,
 };
-use remux_macros::{get, post};
-use serde::Serialize;
+use remux_macros::{dto, get, post};
 
 use crate::{
     AppState,
@@ -21,8 +20,7 @@ use uuid::Uuid;
 const WATCH_PROVIDERS_CACHE_TTL: std::time::Duration =
     std::time::Duration::from_secs(72 * 60 * 60);
 
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "PascalCase")]
+#[dto]
 pub struct StreamMetadataDto {
     pub id: Uuid,
     pub name: Option<String>,
@@ -31,8 +29,7 @@ pub struct StreamMetadataDto {
     pub size: Option<i64>,
 }
 
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "PascalCase")]
+#[dto]
 pub struct StreamsResponse {
     pub streams: Vec<StreamMetadataDto>,
 }
@@ -258,8 +255,7 @@ async fn streams_metadata(
     Ok(StreamsResponse { streams })
 }
 
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "PascalCase")]
+#[dto]
 pub struct MetricsStatusResponse {
     pub last_updated_days_ago: Option<i64>,
 }
