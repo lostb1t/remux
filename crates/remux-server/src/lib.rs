@@ -11,6 +11,7 @@ use std::{self, env, sync::Arc};
 use tower::{Layer, util::MapRequestLayer};
 use tower_http::{
     cors::{Any, CorsLayer},
+    map_response_body::MapResponseBodyLayer,
     services::{ServeDir, ServeFile},
 };
 use tracing::{self, debug, error, info, warn};
@@ -19,6 +20,7 @@ use tracing_subscriber::{
     util::SubscriberInitExt,
 };
 
+mod compression;
 mod conversions;
 pub mod device_profile;
 mod downloaded_subtitles;
@@ -173,9 +175,15 @@ async fn shutdown_signal() -> std::io::Result<()> {
 }
 
 pub async fn bind_and_serve(router: Router, addr: std::net::SocketAddr) -> Result<()> {
-    let app = MapRequestLayer::new(rewrite_request_uri).layer(router);
     info!("starting webserver at {addr}");
-    let listener = tokio::net::TcpListener::bind(addr).await?;
+    serve_on(tokio::net::TcpListener::bind(addr).await?, router).await
+}
+
+async fn serve_on(listener: tokio::net::TcpListener, router: Router) -> Result<()> {
+    let app = MapRequestLayer::new(rewrite_request_uri).layer(router);
+    // Around the router once, rather than around each of its routes.
+    let app = MapResponseBodyLayer::new(axum::body::Body::new)
+        .layer(compression::layer().layer(app));
     // With the peer address, for clients that reach us without a proxy.
     axum::serve(
         listener,
