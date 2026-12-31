@@ -1417,12 +1417,71 @@ pub async fn change_password(
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
+/// Reads a posted policy, which replaces the stored one: what it leaves out
+/// goes back to its default, as in Jellyfin. Two exceptions:
+/// - Without the provider ids it is refused, as Jellyfin does. A client that
+///   sends only what it changes would reset everything else.
+/// - Remux's own fields are kept when they are left out. Jellyfin clients don't
+///   know them, and saving a user there would lift its filters. An empty filter
+///   clears one.
+fn read_policy(
+    body: serde_json::Value,
+    stored: Option<&api::UserPolicy>,
+) -> Result<api::UserPolicy> {
+    for id in ["AuthenticationProviderId", "PasswordResetProviderId"] {
+        if body[id]
+            .as_str()
+            .is_none_or(str::is_empty)
+        {
+            return Err(anyhow::anyhow!("{id} is missing"))
+                .context_bad_request("The policy is incomplete.");
+        }
+    }
+    let left_out = |field: &str| {
+        body.get(field)
+            .is_none()
+    };
+    let keep_filter_rules = left_out("FilterRules");
+    let keep_stream_filter = left_out("StreamFilter");
+    let keep_remote_search = left_out("EnableRemoteSearch");
+    let mut policy: api::UserPolicy =
+        serde_json::from_value(body).context_bad_request("Invalid policy")?;
+    if let Some(stored) = stored {
+        if keep_filter_rules {
+            policy.filter_rules = stored
+                .filter_rules
+                .clone();
+        }
+        if keep_stream_filter {
+            policy.stream_filter = stored
+                .stream_filter
+                .clone();
+        }
+        if keep_remote_search {
+            policy.enable_remote_search = stored.enable_remote_search;
+        }
+    }
+    policy
+        .filter_rules
+        .take_if(|f| {
+            f.groups
+                .is_empty()
+        });
+    policy
+        .stream_filter
+        .take_if(|f| {
+            f.rules
+                .is_empty()
+        });
+    Ok(policy)
+}
+
 #[post("/users/{user_id}/policy")]
 pub async fn update_user_policy(
     State(state): State<AppState>,
     _session: auth::AdminSession,
     Path(user_id): Path<Uuid>,
-    Json(policy): Json<api::UserPolicy>,
+    Json(body): Json<serde_json::Value>,
 ) -> Result<impl IntoResponse> {
     let mut user = db::User::get_by_id(
         &state
@@ -1431,7 +1490,33 @@ pub async fn update_user_policy(
         &user_id,
     )
     .await?
-    .ok_or_else(|| anyhow::anyhow!("User not found"))?;
+    .context_not_found("User not found")?;
+    let policy = read_policy(
+        body,
+        user.policy
+            .as_ref()
+            .map(|p| &p.0),
+    )?;
+    // Both as in Jellyfin: someone has to be able to manage the server.
+    if user.is_admin && !policy.is_administrator {
+        let admins: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE is_admin = 1")
+                .fetch_one(
+                    &state
+                        .ctx
+                        .db,
+                )
+                .await?;
+        if admins <= 1 {
+            return Err(anyhow::anyhow!("the last administrator").context_forbidden(
+                "There must be at least one user with administrative access.",
+            ));
+        }
+    }
+    if user.is_admin && policy.is_disabled {
+        return Err(anyhow::anyhow!("disabling an administrator")
+            .context_forbidden("Administrators cannot be disabled."));
+    }
     user.is_admin = policy.is_administrator;
     user.policy = Some(sqlx::types::Json(policy));
     user.save(
@@ -3360,6 +3445,193 @@ mod e2e_tests {
                 .json();
             assert_eq!(body["CustomPrefs"]["homesection0"], first);
         }
+    }
+
+    /// The policy as a client gets it, with `changes` made to it; `null` leaves
+    /// a field out.
+    async fn save_policy(
+        server: &axum_test::TestServer,
+        auth: &HeaderValue,
+        user_id: Uuid,
+        changes: serde_json::Value,
+        status: StatusCode,
+    ) {
+        let user: serde_json::Value = server
+            .get(&format!("/users/{user_id}"))
+            .add_header(http::header::AUTHORIZATION, auth.clone())
+            .await
+            .json();
+        let mut policy = user["Policy"].clone();
+        for (field, value) in changes
+            .as_object()
+            .unwrap()
+        {
+            if value.is_null() {
+                policy
+                    .as_object_mut()
+                    .unwrap()
+                    .remove(field);
+            } else {
+                policy[field] = value.clone();
+            }
+        }
+        let request = server
+            .post(&format!("/users/{user_id}/policy"))
+            .add_header(http::header::AUTHORIZATION, auth.clone())
+            .json(&policy);
+        let answer = if status.is_success() {
+            request.await
+        } else {
+            request
+                .expect_failure()
+                .await
+        };
+        assert_eq!(answer.status_code(), status, "{changes}");
+    }
+
+    #[tokio::test]
+    async fn the_last_administrator_keeps_their_rights() {
+        let (server, guard, token) = authenticated_server().await;
+        let db = &guard
+            .0
+            .db;
+        let auth = HeaderValue::from_str(&auth_header_with_token(&token)).unwrap();
+        let admin = db::User::get_by_username(db, "test")
+            .await
+            .unwrap()
+            .unwrap()
+            .id;
+        let other: serde_json::Value = server
+            .post("/users/new")
+            .add_header(http::header::AUTHORIZATION, auth.clone())
+            .json(&json!({ "Name": "other", "Password": "other" }))
+            .await
+            .json();
+        let other = Uuid::parse_str(
+            other["Id"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        let demote = json!({ "IsAdministrator": false });
+
+        let promote = json!({ "IsAdministrator": true });
+        let disable = json!({ "IsDisabled": true });
+
+        for (user, changes, status) in [
+            (admin, &demote, StatusCode::FORBIDDEN),
+            (admin, &disable, StatusCode::FORBIDDEN),
+            // With a second administrator, one can go.
+            (other, &promote, StatusCode::NO_CONTENT),
+            (other, &disable, StatusCode::FORBIDDEN),
+            (other, &demote, StatusCode::NO_CONTENT),
+            (admin, &demote, StatusCode::FORBIDDEN),
+            (other, &disable, StatusCode::NO_CONTENT),
+        ] {
+            save_policy(&server, &auth, user, changes.clone(), status).await;
+        }
+    }
+
+    /// Jellyfin clients don't know Remux's own fields and leave them out.
+    #[tokio::test]
+    async fn saving_a_policy_elsewhere_keeps_the_filters() {
+        let (server, guard, token) = authenticated_server().await;
+        let db = &guard
+            .0
+            .db;
+        let auth = HeaderValue::from_str(&auth_header_with_token(&token)).unwrap();
+        let mut user = db::User::get_by_username(db, "test")
+            .await
+            .unwrap()
+            .unwrap();
+        user.policy = Some(sqlx::types::Json(api::UserPolicy {
+            is_administrator: true,
+            filter_rules: Some(api::CollectionFilter {
+                groups: vec![Default::default()],
+                ..Default::default()
+            }),
+            stream_filter: Some(remux_sdks::remux::StreamFilter {
+                rules: vec![remux_sdks::remux::StreamRule::Cached { value: true }],
+                ..Default::default()
+            }),
+            enable_remote_search: false,
+            ..Default::default()
+        }));
+        user.save(db)
+            .await
+            .unwrap();
+        let stored = async || {
+            db::User::get_by_id(db, &user.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .policy
+                .unwrap()
+                .0
+        };
+
+        save_policy(
+            &server,
+            &auth,
+            user.id,
+            json!({
+                "FilterRules": null,
+                "StreamFilter": null,
+                "EnableRemoteSearch": null,
+                "EnableContentDownloading": false,
+            }),
+            StatusCode::NO_CONTENT,
+        )
+        .await;
+        let policy = stored().await;
+        assert!(!policy.enable_content_downloading, "the change is saved");
+        assert!(
+            policy
+                .filter_rules
+                .is_some()
+        );
+        assert!(
+            policy
+                .stream_filter
+                .is_some()
+        );
+        assert!(!policy.enable_remote_search);
+
+        // Only part of a policy is refused, as in Jellyfin.
+        save_policy(
+            &server,
+            &auth,
+            user.id,
+            json!({ "AuthenticationProviderId": null }),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+
+        // The dashboard clears them with empty ones.
+        save_policy(
+            &server,
+            &auth,
+            user.id,
+            json!({
+                "FilterRules": { "groups": [] },
+                "StreamFilter": { "rules": [] },
+                "EnableRemoteSearch": true,
+            }),
+            StatusCode::NO_CONTENT,
+        )
+        .await;
+        let policy = stored().await;
+        assert!(
+            policy
+                .filter_rules
+                .is_none()
+        );
+        assert!(
+            policy
+                .stream_filter
+                .is_none()
+        );
+        assert!(policy.enable_remote_search);
     }
 
     #[tokio::test]
@@ -6333,7 +6605,9 @@ mod e2e_tests {
             .json(&json!({
                 "IsAdministrator": true,
                 "EnableAllFolders": false,
-                "EnabledFolders": [allowed.id.to_string()]
+                "EnabledFolders": [allowed.id.to_string()],
+                "AuthenticationProviderId": "Default",
+                "PasswordResetProviderId": "Default"
             }))
             .await
             .assert_status(http::StatusCode::NO_CONTENT);
