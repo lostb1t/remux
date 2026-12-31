@@ -189,7 +189,9 @@ impl MediaTranslation {
     /// Upsert provider text, and Primary images through
     /// [`MediaImage::upsert_translated`]. Name and Overview locked on the
     /// media row lock them in every language, an admin's text in a manual
-    /// row is kept, and item-locked or missing media are skipped.
+    /// row is kept, and item-locked or missing media are skipped. A missing
+    /// title (`None`) leaves the stored one; an empty one says the provider
+    /// has none, which removes one it gave before.
     pub async fn upsert_provider(
         db: &SqlitePool,
         rows: &[(Uuid, TranslatedText)],
@@ -209,6 +211,25 @@ impl MediaTranslation {
                 row.description
                     .as_deref(),
             );
+            if row
+                .title
+                .is_some()
+                && title.is_none()
+            {
+                sqlx::query(
+                    "UPDATE media_translations SET title = NULL, updated_at = CURRENT_TIMESTAMP \
+                     WHERE media_id = ? AND language = ? AND source = 'provider' AND title IS NOT NULL \
+                       AND EXISTS (SELECT 1 FROM media m WHERE m.id = media_translations.media_id AND NOT m.is_locked \
+                         AND NOT EXISTS (SELECT 1 FROM json_each(COALESCE(m.locked_fields, '[]')) WHERE value = 'Name'))",
+                )
+                .bind(media_id)
+                .bind(
+                    row.language
+                        .as_str(),
+                )
+                .execute(&mut *tx)
+                .await?;
+            }
             if title.is_none() && description.is_none() {
                 continue;
             }
@@ -1301,6 +1322,78 @@ mod tests {
         );
         assert_eq!(t.description, None, "unchanged fallback text isn't copied");
         assert_eq!(t.source, TranslationSource::Manual);
+    }
+
+    /// An empty title from the provider removes the one it gave before, but
+    /// not an admin's, nor one on an item whose name or whole row is locked.
+    #[tokio::test]
+    async fn an_empty_provider_title_drops_only_the_providers_own() {
+        let db = test_db().await;
+        let es = lang("es");
+        let refresh = |title: Option<&str>| TranslatedText {
+            language: es.clone(),
+            title: title.map(str::to_string),
+            description: Some("Texto".into()),
+            primary_image: None,
+        };
+        let open = insert_movie(&db, "Open").await;
+        let edited = insert_movie(&db, "Edited").await;
+        let name_locked = insert_movie(&db, "Name locked").await;
+        let locked = insert_movie(&db, "Locked").await;
+        let all = [&open, &edited, &name_locked, &locked];
+        let upsert = |title: Option<&str>| {
+            let rows: Vec<_> = all
+                .iter()
+                .map(|m| (m.id, refresh(title)))
+                .collect();
+            let db = &db;
+            async move {
+                MediaTranslation::upsert_provider(db, &rows)
+                    .await
+                    .unwrap()
+            }
+        };
+        upsert(Some("Episodio 1")).await;
+        MediaTranslation::set_manual(&db, edited.id, &es, Some("Piloto"), None)
+            .await
+            .unwrap();
+        for (set, id) in [
+            ("locked_fields = '[\"Name\"]'", name_locked.id),
+            ("is_locked = 1", locked.id),
+        ] {
+            sqlx::query(&format!("UPDATE media SET {set} WHERE id = ?"))
+                .bind(id)
+                .execute(&db)
+                .await
+                .unwrap();
+        }
+
+        let stored_name = Some("Episodio 1");
+        for (title, left) in [(None, stored_name), (Some(""), None)] {
+            upsert(title).await;
+            for (m, expected) in [
+                (&open, left),
+                (&edited, Some("Piloto")),
+                (&name_locked, stored_name),
+                (&locked, stored_name),
+            ] {
+                let t = stored(&db, m.id, "es")
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    t.title
+                        .as_deref(),
+                    expected,
+                    "{} after {title:?}",
+                    m.title
+                );
+                assert_eq!(
+                    t.description
+                        .as_deref(),
+                    Some("Texto")
+                );
+            }
+        }
     }
 
     #[tokio::test]

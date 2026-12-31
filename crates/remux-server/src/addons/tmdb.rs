@@ -2786,22 +2786,29 @@ async fn fetch_tmdb_meta(
                     else {
                         continue;
                     };
-                    if let Some(ep) = season
+                    if let Some(translated) = season
                         .episodes
                         .as_deref()
                         .unwrap_or_default()
                         .iter()
                         .find(|e| e.episode_number == e_n)
                     {
+                        // A placeholder must not hide a real name. Empty
+                        // rather than missing, so one stored earlier goes.
+                        let is_placeholder = is_numbered_name(&translated.name, e_n)
+                            && !is_numbered_name(&ep.name, e_n);
                         patch
                             .translations
                             .push(db::TranslatedText {
                                 language: lang.clone(),
-                                title: Some(
-                                    ep.name
-                                        .clone(),
-                                ),
-                                description: ep
+                                title: Some(if is_placeholder {
+                                    String::new()
+                                } else {
+                                    translated
+                                        .name
+                                        .clone()
+                                }),
+                                description: translated
                                     .overview
                                     .clone(),
                                 primary_image: None,
@@ -3387,6 +3394,32 @@ async fn attach_genre_translations(
             }
         }
     }
+}
+
+/// Whether an episode's name only says its number: TMDB answers "Episode 5"
+/// ("Folge 5", "第 5 集") in a language nobody named the episode in.
+fn is_numbered_name(name: &str, number: i64) -> bool {
+    let digits: String = name
+        .chars()
+        .filter(char::is_ascii_digit)
+        .collect();
+    let words: Vec<&str> = name
+        .split_whitespace()
+        .filter(|w| {
+            w.chars()
+                .any(char::is_alphabetic)
+        })
+        .collect();
+    // "第 5 集" has its one word spelled around the number.
+    let around_the_number = words.len() == 2
+        && words
+            .iter()
+            .all(|w| {
+                w.chars()
+                    .count()
+                    == 1
+            });
+    digits == number.to_string() && (words.len() <= 1 || around_the_number)
 }
 
 /// A season in one active language: season and episode names/overviews.
@@ -4644,6 +4677,94 @@ mod tests {
             ]
         );
         default.assert_hits(1);
+    }
+
+    #[test]
+    fn a_numbered_name_only_says_the_episodes_number() {
+        for name in [
+            "Episode 12",
+            "Folge 12",
+            "Episodio 12",
+            "12. epizoda",
+            "第 12 集",
+            "第12話",
+        ] {
+            assert!(is_numbered_name(name, 12), "{name}");
+        }
+        for name in ["Pilot", "Episode 1", "12 Angry Men", "Part 12: The End", ""] {
+            assert!(!is_numbered_name(name, 12), "{name}");
+        }
+    }
+
+    /// In a language nobody named an episode in, TMDB answers "Folge 2". A
+    /// reader of that language keeps the server-language name, also where an
+    /// earlier refresh stored the placeholder. A real name is kept without an
+    /// overview, and a placeholder where the server language has no better.
+    #[tokio::test]
+    async fn a_placeholder_episode_name_is_no_translation() {
+        let tmdb = httpmock::MockServer::start();
+        for (language, episodes) in [
+            (
+                "en",
+                [
+                    (1, "The Beginning", "It begins."),
+                    (2, "The Promise", "She wakes up."),
+                    (3, "The Return", ""),
+                    (4, "Episode 4", ""),
+                ],
+            ),
+            (
+                "de",
+                [
+                    (1, "Der Anfang", "Es beginnt."),
+                    (2, "Folge 2", "Sie wacht auf."),
+                    (3, "Die Rückkehr", ""),
+                    (4, "Folge 4", ""),
+                ],
+            ),
+        ] {
+            tmdb.mock(|when, then| {
+                when.path("/tv/900501/season/1")
+                    .query_param("language", language);
+                then.status(200)
+                    .json_body(season_json(&episodes));
+            });
+        }
+        let guard = ctx_with_tmdb(&tmdb).await;
+        let ctx = &guard.0;
+        set_user_language(ctx, "de").await;
+        let series = db::Media {
+            id: Uuid::new_v4(),
+            title: "Show".into(),
+            kind: db::MediaKind::Series,
+            external_ids: db::ExternalIds {
+                tmdb: Some(900501),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut names = Vec::new();
+        for number in 1..=4 {
+            let episode = db::Media {
+                kind: db::MediaKind::Episode,
+                idx: Some(number),
+                parent_idx: Some(1),
+                grandparent: Some(Arc::new(series.clone())),
+                ..Default::default()
+            };
+            let patch = TmdbAddon
+                .meta_fetch(&episode, ctx, &Default::default())
+                .await
+                .unwrap()
+                .expect("episode patch");
+            names.push(
+                patch.translations[0]
+                    .title
+                    .clone()
+                    .unwrap(),
+            );
+        }
+        assert_eq!(names, ["Der Anfang", "", "Die Rückkehr", "Folge 4"]);
     }
 
     /// The default-language answer is asked only when it can help: never
