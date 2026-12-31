@@ -5848,6 +5848,7 @@ pub struct ClientCapabilitiesDto {
     pub icon_url: Option<String>,
 }
 
+#[skip_serializing_none]
 #[derive(
     ::schemars::JsonSchema,
     Debug,
