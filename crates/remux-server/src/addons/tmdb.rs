@@ -1295,6 +1295,8 @@ enum Held {
     Season(Arc<sdks::tmdb::Season>),
     /// A series' season list, from its detail call.
     SeriesSeasons(Arc<SeriesSeasons>),
+    /// The translations of some episodes of a season.
+    EpisodeTranslations(Arc<sdks::tmdb::series::EpisodeTranslationsBatch>),
 }
 
 impl Held {
@@ -1306,6 +1308,9 @@ impl Held {
                 .map_or(0, Vec::len),
             Self::SeriesSeasons(series) => series
                 .seasons
+                .len(),
+            Self::EpisodeTranslations(batch) => batch
+                .episodes
                 .len(),
         }
     }
@@ -2777,44 +2782,9 @@ async fn fetch_tmdb_meta(
                 {
                     patch.relations = Some(build_person_relations(media.id, &credits));
                 }
-                for lang in translation_languages(ctx, config)
-                    .await
-                    .iter()
-                {
-                    let Some(season) =
-                        season_in_language(&client, tmdb_id, s_n, lang).await
-                    else {
-                        continue;
-                    };
-                    if let Some(translated) = season
-                        .episodes
-                        .as_deref()
-                        .unwrap_or_default()
-                        .iter()
-                        .find(|e| e.episode_number == e_n)
-                    {
-                        // A placeholder must not hide a real name. Empty
-                        // rather than missing, so one stored earlier goes.
-                        let is_placeholder = is_numbered_name(&translated.name, e_n)
-                            && !is_numbered_name(&ep.name, e_n);
-                        patch
-                            .translations
-                            .push(db::TranslatedText {
-                                language: lang.clone(),
-                                title: Some(if is_placeholder {
-                                    String::new()
-                                } else {
-                                    translated
-                                        .name
-                                        .clone()
-                                }),
-                                description: translated
-                                    .overview
-                                    .clone(),
-                                primary_image: None,
-                            });
-                    }
-                }
+                patch.translations =
+                    episode_translations(&client, tmdb_id, &season, ep, ctx, config)
+                        .await;
                 return Ok(Some(patch));
             }
         }
@@ -3396,30 +3366,133 @@ async fn attach_genre_translations(
     }
 }
 
-/// Whether an episode's name only says its number: TMDB answers "Episode 5"
-/// ("Folge 5", "第 5 集") in a language nobody named the episode in.
-fn is_numbered_name(name: &str, number: i64) -> bool {
-    let digits: String = name
-        .chars()
-        .filter(char::is_ascii_digit)
-        .collect();
-    let words: Vec<&str> = name
-        .split_whitespace()
-        .filter(|w| {
-            w.chars()
-                .any(char::is_alphabetic)
+/// What TMDB has of `episode` in every active language, read from its
+/// translations. The season asked in a language can't tell: where nobody
+/// wrote a name it answers a placeholder ("Folge 5"), which would hide the real
+/// one. It is only used where TMDB has no name to show instead, in the server
+/// language or in one `lang` falls back to. Elsewhere a missing title comes as
+/// an empty one, so a placeholder stored earlier goes.
+async fn episode_translations(
+    client: &sdks::RestClient<sdks::BearerAuth>,
+    series_id: i64,
+    season: &sdks::tmdb::Season,
+    episode: &sdks::tmdb::Episode,
+    ctx: &AppContext,
+    config: &crate::api::ServerConfiguration,
+) -> Vec<db::TranslatedText> {
+    let langs = translation_languages(ctx, config).await;
+    if langs.is_empty() {
+        return vec![];
+    }
+    let (season_number, number) = (episode.season_number, episode.episode_number);
+    let batch = match fetch_episode_translations(client, series_id, season, episode)
+        .await
+    {
+        Ok(batch) => batch,
+        Err(error) => {
+            warn!(%error, series_id, season_number, "TMDB episode translations unavailable");
+            return vec![];
+        }
+    };
+    let Some(written) = batch.get(season_number, number) else {
+        return vec![];
+    };
+    let named: Vec<&MetadataLanguage> = langs
+        .iter()
+        .filter(|l| {
+            written
+                .text_for(l)
+                .0
+                .is_some()
         })
         .collect();
-    // "第 5 集" has its one word spelled around the number.
-    let around_the_number = words.len() == 2
-        && words
-            .iter()
-            .all(|w| {
-                w.chars()
-                    .count()
-                    == 1
-            });
-    digits == number.to_string() && (words.len() <= 1 || around_the_number)
+    // `localized_season` names the episode in one of these.
+    let server_named = config
+        .preferred_metadata_language
+        .as_deref()
+        .into_iter()
+        .chain(["en"])
+        .filter_map(|l| {
+            l.parse()
+                .ok()
+        })
+        .any(|l| {
+            written
+                .text_for(&l)
+                .0
+                .is_some()
+        });
+    let mut out = Vec::new();
+    for lang in langs.iter() {
+        let (title, description) = written.text_for(lang);
+        let fallbacks = lang.fallbacks();
+        let has_name = server_named
+            || named
+                .iter()
+                .any(|l| fallbacks.contains(&l.as_str()));
+        let title = match title {
+            Some(title) => Some(title),
+            None if has_name => Some(String::new()),
+            None => season_in_language(client, series_id, season_number, lang)
+                .await
+                .and_then(|s| {
+                    s.episodes
+                        .as_deref()?
+                        .iter()
+                        .find(|e| e.episode_number == number)
+                        .map(|e| {
+                            e.name
+                                .clone()
+                        })
+                }),
+        };
+        out.push(db::TranslatedText {
+            language: lang.clone(),
+            title,
+            description,
+            primary_image: None,
+        });
+    }
+    out
+}
+
+/// The translations of `episode` and of those asked with it: `season`'s
+/// episodes in groups of [`MAX_APPENDS`], each held in [`SEASONS`] for the
+/// others to read.
+///
+/// [`MAX_APPENDS`]: sdks::tmdb::series::MAX_APPENDS
+async fn fetch_episode_translations(
+    client: &sdks::RestClient<sdks::BearerAuth>,
+    series_id: i64,
+    season: &sdks::tmdb::Season,
+    episode: &sdks::tmdb::Episode,
+) -> Result<Arc<sdks::tmdb::series::EpisodeTranslationsBatch>, sdks::ClientError> {
+    let numbers: Vec<i64> = season
+        .episodes
+        .iter()
+        .flatten()
+        .map(|e| e.episode_number)
+        .collect();
+    let endpoint = sdks::tmdb::series::EpisodeTranslationsBatchEndpoint {
+        series_id,
+        season_number: episode.season_number,
+        episode_numbers: numbers
+            .chunks(sdks::tmdb::series::MAX_APPENDS)
+            .find(|group| group.contains(&episode.episode_number))
+            .unwrap_or_default()
+            .to_vec(),
+    };
+    let key = client
+        .url(&endpoint)
+        .to_string();
+    if let Some(Held::EpisodeTranslations(batch)) = SEASONS.get(&key) {
+        return Ok(batch);
+    }
+    let batch = client
+        .execute_arc(endpoint)
+        .await?;
+    SEASONS.insert(key, Held::EpisodeTranslations(Arc::clone(&batch)));
+    Ok(batch)
 }
 
 /// A season in one active language: season and episode names/overviews.
@@ -4679,50 +4752,25 @@ mod tests {
         default.assert_hits(1);
     }
 
-    #[test]
-    fn a_numbered_name_only_says_the_episodes_number() {
-        for name in [
-            "Episode 12",
-            "Folge 12",
-            "Episodio 12",
-            "12. epizoda",
-            "第 12 集",
-            "第12話",
-        ] {
-            assert!(is_numbered_name(name, 12), "{name}");
-        }
-        for name in ["Pilot", "Episode 1", "12 Angry Men", "Part 12: The End", ""] {
-            assert!(!is_numbered_name(name, 12), "{name}");
-        }
-    }
-
-    /// In a language nobody named an episode in, TMDB answers "Folge 2". A
-    /// reader of that language keeps the server-language name, also where an
-    /// earlier refresh stored the placeholder. A real name is kept without an
-    /// overview, and a placeholder where the server language has no better.
+    /// In a language nobody named an episode in, TMDB fills the season
+    /// in with "Folge 2", but has no such translation. A reader of that language keeps
+    /// the server-language name, also where an earlier refresh stored the
+    /// placeholder. That stays where the server language has no name either. A
+    /// written name is kept whatever it looks like.
     #[tokio::test]
     async fn a_placeholder_episode_name_is_no_translation() {
         let tmdb = httpmock::MockServer::start();
-        for (language, episodes) in [
+        for (language, names) in [
             (
                 "en",
-                [
-                    (1, "The Beginning", "It begins."),
-                    (2, "The Promise", "She wakes up."),
-                    (3, "The Return", ""),
-                    (4, "Episode 4", ""),
-                ],
+                ["The Beginning", "The Promise", "Day Three", "Episode 4"],
             ),
-            (
-                "de",
-                [
-                    (1, "Der Anfang", "Es beginnt."),
-                    (2, "Folge 2", "Sie wacht auf."),
-                    (3, "Die Rückkehr", ""),
-                    (4, "Folge 4", ""),
-                ],
-            ),
+            ("de", ["Der Anfang", "Folge 2", "Tag 3", "Folge 4"]),
         ] {
+            let episodes: Vec<_> = (1..)
+                .zip(names)
+                .map(|(n, name)| (n, name, "Text."))
+                .collect();
             tmdb.mock(|when, then| {
                 when.path("/tv/900501/season/1")
                     .query_param("language", language);
@@ -4730,6 +4778,39 @@ mod tests {
                     .json_body(season_json(&episodes));
             });
         }
+        let written = |texts: &[(&str, &str, &str)]| {
+            let translations: Vec<_> = texts
+                .iter()
+                .map(|(language, name, overview)| {
+                    serde_json::json!({
+                        "iso_639_1": language,
+                        "iso_3166_1": if *language == "en" { "US" } else { "DE" },
+                        "data": { "name": name, "overview": overview }
+                    })
+                })
+                .collect();
+            serde_json::json!({ "translations": translations })
+        };
+        let translations = tmdb.mock(|when, then| {
+            when.path("/tv/900501")
+                .query_param(
+                    "append_to_response",
+                    "season/1/episode/1/translations,season/1/episode/2/translations,\
+                     season/1/episode/3/translations,season/1/episode/4/translations",
+                );
+            then.status(200)
+                .json_body(serde_json::json!({
+                    "id": 900501,
+                    "season/1/episode/1/translations":
+                        written(&[("en", "The Beginning", ""), ("de", "Der Anfang", "")]),
+                    "season/1/episode/2/translations":
+                        written(&[("en", "The Promise", ""), ("de", "", "Sie wacht auf.")]),
+                    "season/1/episode/3/translations":
+                        written(&[("en", "Day Three", ""), ("de", "Tag 3", "")]),
+                    "season/1/episode/4/translations":
+                        written(&[("en", "", "It ends.")]),
+                }));
+        });
         let guard = ctx_with_tmdb(&tmdb).await;
         let ctx = &guard.0;
         set_user_language(ctx, "de").await;
@@ -4764,7 +4845,8 @@ mod tests {
                     .unwrap(),
             );
         }
-        assert_eq!(names, ["Der Anfang", "", "Die Rückkehr", "Folge 4"]);
+        assert_eq!(names, ["Der Anfang", "", "Tag 3", "Folge 4"]);
+        translations.assert_hits(1);
     }
 
     /// The default-language answer is asked only when it can help: never
@@ -5323,7 +5405,11 @@ mod tests {
                 .json_body(serde_json::json!({
                     "id": 1399,
                     "name": "Game of Thrones",
-                    "seasons": [{ "id": 3624, "name": "Season 1", "season_number": 1 }]
+                    "seasons": [{ "id": 3624, "name": "Season 1", "season_number": 1 }],
+                    "season/1/episode/1/translations": { "translations": [
+                        { "iso_639_1": "es", "iso_3166_1": "ES",
+                          "data": { "name": "Se acerca el invierno", "overview": "Episodio uno." } }
+                    ] }
                 }));
         });
         let translated_season = tmdb.mock(|when, then| {
@@ -6103,13 +6189,28 @@ mod tests {
         });
         let episode_ids = tmdb.mock(|when, then| {
             when.path("/tv/7000")
-                .matches(|req| appends(&req.query_params, "episode/"));
+                .matches(|req| appends(&req.query_params, "/external_ids"));
             then.status(200)
                 .json_body(serde_json::json!({
                     "id": 7_000,
                     "name": "Show",
                     "season/1/episode/1/external_ids": { "imdb_id": "tt7000001", "tvdb_id": 7001 },
                 }));
+        });
+        let episode_translations = tmdb.mock(|when, then| {
+            when.path("/tv/7000")
+                .matches(|req| appends(&req.query_params, "/translations"));
+            let mut answer = serde_json::json!({ "id": 7_000, "name": "Show" });
+            for n in 1..=10 {
+                answer[format!("season/1/episode/{n}/translations")] = serde_json::json!({
+                    "translations": [{ "iso_639_1": "es", "iso_3166_1": "ES", "data": {
+                        "name": format!("es episode {n}"),
+                        "overview": format!("es overview {n}")
+                    } }]
+                });
+            }
+            then.status(200)
+                .json_body(answer);
         });
         let season_en = tmdb.mock(|when, then| {
             when.path("/tv/7000/season/1")
@@ -6165,14 +6266,15 @@ mod tests {
             .unwrap();
 
         // Per season: the season with its ids, the season in each language
-        // users read, and the episodes' ids twenty at a time. Nothing per
-        // episode.
+        // users read, and the episodes' ids and translations twenty at a time.
+        // Nothing per episode.
         assert_eq!(
             [
                 ("season", season_en.hits()),
                 ("season in es", season_es.hits()),
                 ("season ids", season_ids.hits()),
                 ("episode ids", episode_ids.hits()),
+                ("episode translations", episode_translations.hits()),
                 ("episode", episode_calls.hits()),
             ],
             [
@@ -6180,6 +6282,7 @@ mod tests {
                 ("season in es", 1),
                 ("season ids", 0),
                 ("episode ids", 1),
+                ("episode translations", 1),
                 ("episode", 0),
             ]
         );
@@ -6265,7 +6368,7 @@ mod tests {
                 .get("new")
                 .and_then(|held| match held {
                     Held::Season(season) => Some(season.id),
-                    Held::SeriesSeasons(_) => None,
+                    Held::SeriesSeasons(_) | Held::EpisodeTranslations(_) => None,
                 }),
             Some(99)
         );
