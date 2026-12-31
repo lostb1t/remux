@@ -1648,7 +1648,7 @@ fn file_etag(meta: &std::fs::Metadata) -> String {
 }
 
 /// Whether an `If-None-Match` header names this ETag (or `*`).
-fn etag_matches(if_none_match: Option<&str>, etag: &str) -> bool {
+pub(crate) fn etag_matches(if_none_match: Option<&str>, etag: &str) -> bool {
     if_none_match.is_some_and(|v| {
         v.split(',')
             .map(str::trim)
@@ -1656,7 +1656,7 @@ fn etag_matches(if_none_match: Option<&str>, etag: &str) -> bool {
     })
 }
 
-fn if_none_match(headers: &axum::http::HeaderMap) -> Option<String> {
+pub(crate) fn if_none_match(headers: &axum::http::HeaderMap) -> Option<String> {
     headers
         .get(axum::http::header::IF_NONE_MATCH)
         .and_then(|v| {

@@ -1,7 +1,7 @@
 use axum::{
     Json,
     extract::{Path, State},
-    http::{StatusCode, header},
+    http::{HeaderMap, StatusCode, header},
     response::IntoResponse,
 };
 use axum_extra::extract::Query;
@@ -12,7 +12,9 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::{
-    AppState, OptionExt, ResultExt, api, db,
+    AppState, OptionExt, ResultExt, api,
+    api::hls::{etag_matches, if_none_match},
+    db,
     db::{ImageKind, auth},
     sdks,
     services::image::{ImageProcessOptions, ImageService},
@@ -103,6 +105,7 @@ async fn items_images_inner(
     id: Uuid,
     image_type: api::ImageType,
     q: api::ImageQuery,
+    headers: HeaderMap,
 ) -> Result<impl IntoResponse> {
     let opts = ImageProcessOptions {
         fill_width: q.fill_width,
@@ -534,13 +537,24 @@ async fn items_images_inner(
         (b, ct.to_string())
     };
 
+    // Told by its content: a tag also names the picture sent in place of one
+    // that can't be loaded right now.
+    let etag = format!("\"{}\"", Uuid::new_v5(&Uuid::NAMESPACE_OID, &final_bytes));
+    let caching = [
+        (header::CACHE_CONTROL, "max-age=86400".to_string()),
+        (header::ETAG, etag.clone()),
+    ];
+    if etag_matches(if_none_match(&headers).as_deref(), &etag) {
+        return Ok((StatusCode::NOT_MODIFIED, caching).into_response());
+    }
+
     Ok((
         [
-            (header::CONTENT_TYPE, content_type.to_string()),
-            (header::CACHE_CONTROL, "max-age=86400".to_string()),
+            (header::CONTENT_TYPE, content_type),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
             (header::CONTENT_SECURITY_POLICY, IMAGE_CSP.to_string()),
         ],
+        caching,
         final_bytes,
     )
         .into_response())
@@ -672,8 +686,9 @@ pub async fn items_images(
     State(state): State<AppState>,
     Path((id, image_type)): Path<(Uuid, api::ImageType)>,
     Query(q): Query<api::ImageQuery>,
+    headers: HeaderMap,
 ) -> Result<impl IntoResponse> {
-    items_images_inner(state, id, image_type, q).await
+    items_images_inner(state, id, image_type, q, headers).await
 }
 
 #[get("/items/{id}/images/{image_type}/{index}")]
@@ -681,8 +696,9 @@ pub async fn items_images_indexed(
     State(state): State<AppState>,
     Path((id, image_type, _index)): Path<(Uuid, api::ImageType, usize)>,
     Query(q): Query<api::ImageQuery>,
+    headers: HeaderMap,
 ) -> Result<impl IntoResponse> {
-    items_images_inner(state, id, image_type, q).await
+    items_images_inner(state, id, image_type, q, headers).await
 }
 
 /// Render a collection's generated image from draft, unsaved config — nothing
@@ -1628,6 +1644,55 @@ mod tests {
                 .assert_status(StatusCode::NOT_FOUND);
         }
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn an_image_a_client_kept_is_not_sent_again() {
+        let (server, guard, _auth, _dir) = image_server().await;
+        let db = &guard
+            .0
+            .db;
+        let poster = png(20, 30);
+        let (base, _hits) =
+            upstream(vec![("/poster.png", "image/png", poster.clone())]).await;
+        let movie = movie(db).await;
+        db::MediaImage::save(
+            db,
+            movie.id,
+            db::ImageKind::Primary,
+            &format!("{base}/poster.png"),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let url = format!("/items/{}/images/primary", movie.id);
+
+        let first = server
+            .get(&url)
+            .await;
+        assert_eq!(
+            first
+                .as_bytes()
+                .as_ref(),
+            poster
+        );
+        let ask = |etag: HeaderValue| {
+            server
+                .get(&url)
+                .add_header(axum::http::header::IF_NONE_MATCH, etag)
+        };
+        let same = ask(first.header("etag"))
+            .expect_failure()
+            .await;
+        assert_eq!(same.status_code(), StatusCode::NOT_MODIFIED);
+        assert!(
+            same.as_bytes()
+                .is_empty()
+        );
+        assert_eq!(same.header("etag"), first.header("etag"));
+        let other = ask(HeaderValue::from_static("\"other\"")).await;
+        assert_eq!(other.as_bytes(), first.as_bytes());
     }
 
     /// A stored remote image is served only when the upstream sends an image:
