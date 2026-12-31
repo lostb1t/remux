@@ -32,12 +32,96 @@ static IMAGE_CLIENT: std::sync::LazyLock<reqwest::Client> =
 
 /// Fetch an upstream URL, returning (bytes, content_type).
 async fn fetch_upstream(url: &str) -> anyhow::Result<(Vec<u8>, String)> {
+    let (bytes, ct, _) = fetch_seen(url).await?;
+    Ok((bytes, ct))
+}
+
+/// As [`fetch_upstream`], with what tells later whether it was changed.
+async fn fetch_seen(url: &str) -> anyhow::Result<(Vec<u8>, String, db::SeenImage)> {
     let resp = remux_utils::retry! {
         attempts: 3,
         delay: 500,
         { IMAGE_CLIENT.get(url).send().await }
     }
     .map_err(|e| anyhow::anyhow!("image fetch failed: {e}"))?;
+    let mut seen = seen_image(resp.headers());
+    let (bytes, ct) = read_image(resp).await?;
+    seen.content = Some(fingerprint(&bytes));
+    Ok((bytes, ct, seen))
+}
+
+/// Asks the provider of `url` what it has now. `etag` is the one it gave
+/// before, with which most answer that nothing changed without sending it.
+/// `None` when the provider answers, but not with a picture. An error means that
+/// the provider itself has trouble.
+pub(crate) async fn fetch_changed(
+    url: &str,
+    etag: Option<&str>,
+) -> anyhow::Result<Option<db::SeenImage>> {
+    let mut request = IMAGE_CLIENT.get(url);
+    if let Some(etag) = etag {
+        request = request.header(header::IF_NONE_MATCH, etag);
+    }
+    let resp = request
+        .send()
+        .await?;
+    let status = resp.status();
+    if status.is_server_error()
+        || matches!(
+            status,
+            StatusCode::TOO_MANY_REQUESTS | StatusCode::REQUEST_TIMEOUT
+        )
+    {
+        anyhow::bail!("upstream image returned {status}");
+    }
+    let mut seen = seen_image(resp.headers());
+    if status != StatusCode::NOT_MODIFIED {
+        let Ok((bytes, _)) = read_image(resp).await else {
+            return Ok(None);
+        };
+        seen.content = Some(fingerprint(&bytes));
+    }
+    Ok(Some(seen))
+}
+
+/// Names a picture by its content.
+fn fingerprint(bytes: &[u8]) -> String {
+    Uuid::new_v5(&Uuid::NAMESPACE_OID, bytes).to_string()
+}
+
+fn seen_image(headers: &HeaderMap) -> db::SeenImage {
+    let text = |name| {
+        headers
+            .get(name)
+            .and_then(|v: &header::HeaderValue| {
+                v.to_str()
+                    .ok()
+            })
+    };
+    let max_age = text(header::CACHE_CONTROL)
+        .and_then(|value| {
+            value
+                .split(',')
+                .find_map(|part| {
+                    part.trim()
+                        .strip_prefix("max-age=")
+                })
+        })
+        .and_then(|seconds| {
+            seconds
+                .parse::<u32>()
+                .ok()
+        })
+        .unwrap_or(0);
+    db::SeenImage {
+        content: None,
+        etag: text(header::ETAG).map(str::to_owned),
+        fresh_for: chrono::TimeDelta::seconds(max_age.into()),
+    }
+}
+
+/// The bytes and type of the image in an upstream's answer.
+async fn read_image(resp: reqwest::Response) -> anyhow::Result<(Vec<u8>, String)> {
     let status = resp.status();
     if !status.is_success() {
         anyhow::bail!("upstream image returned {status}");
@@ -60,20 +144,35 @@ async fn fetch_upstream(url: &str) -> anyhow::Result<(Vec<u8>, String)> {
     Ok((bytes, ct))
 }
 
+/// Notes what was sent for `img`, so that a later change of it is noticed. On
+/// its own, so that the client does not wait for the database.
+fn remember(db: &sqlx::SqlitePool, img: &db::MediaImage, seen: db::SeenImage) {
+    let (db, id) = (db.clone(), img.id);
+    tokio::spawn(async move {
+        if let Err(e) = db::MediaImage::seen(&db, id, &seen).await {
+            warn!(%id, error = %e, "remembering an image failed");
+        }
+    });
+}
+
 /// The bytes and type of the web picture `img` of `media`. A channel logo is
 /// kept on disk: a guide asks for hundreds at once.
 async fn fetch_item_image(
+    db: &sqlx::SqlitePool,
     data_dir: &std::path::Path,
     media: &db::Media,
     img: &db::MediaImage,
 ) -> anyhow::Result<(Vec<u8>, String)> {
     if media.kind != db::MediaKind::TvChannel {
-        return fetch_upstream(&img.path).await;
+        let (bytes, ct, seen) = fetch_seen(&img.path).await?;
+        remember(db, img, seen);
+        return Ok((bytes, ct));
     }
     if let Some((bytes, ct)) = ImageService::cached_remote(data_dir, img).await {
         return Ok((bytes, ct.to_string()));
     }
-    let (bytes, ct) = fetch_upstream(&img.path).await?;
+    let (bytes, ct, seen) = fetch_seen(&img.path).await?;
+    remember(db, img, seen);
     if let Err(e) = ImageService::cache_remote(data_dir, img, &bytes).await {
         warn!(id = %media.id, error = %e, "caching channel logo failed");
     }
@@ -319,6 +418,9 @@ async fn items_images_inner(
                         fetch_item_image(
                             &state
                                 .ctx
+                                .db,
+                            &state
+                                .ctx
                                 .config
                                 .data_dir,
                             &media,
@@ -372,6 +474,9 @@ async fn items_images_inner(
                             // Always proxy external URLs rather than redirecting — some clients
                             // (e.g. Infuse) do not follow redirects for image requests.
                             match fetch_item_image(
+                                &state
+                                    .ctx
+                                    .db,
                                 &state
                                     .ctx
                                     .config
@@ -539,7 +644,7 @@ async fn items_images_inner(
 
     // Told by its content: a tag also names the picture sent in place of one
     // that can't be loaded right now.
-    let etag = format!("\"{}\"", Uuid::new_v5(&Uuid::NAMESPACE_OID, &final_bytes));
+    let etag = format!("\"{}\"", fingerprint(&final_bytes));
     let caching = [
         (header::CACHE_CONTROL, "max-age=86400".to_string()),
         (header::ETAG, etag.clone()),

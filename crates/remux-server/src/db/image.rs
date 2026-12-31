@@ -1,5 +1,6 @@
 use std::{collections::HashMap, str::FromStr};
 
+use chrono::{NaiveDateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 use uuid::Uuid;
@@ -29,6 +30,32 @@ pub enum ImageKind {
 /// sidecar artwork. Unlike user uploads, images stored there are replaced by
 /// `MediaImage::sync_from_media`.
 pub const LOCAL_ART_DIR: &str = "local-art";
+
+/// A picture is checked this much before its time is over: runs of the task are
+/// a day apart, and one that is due a minute after a run would wait for another.
+const CHECK_EARLY: TimeDelta = TimeDelta::hours(4);
+/// Nor more often than this.
+const CHECK_AGAIN_AFTER: TimeDelta = TimeDelta::hours(20);
+/// Nor later than this, whatever its provider says.
+const CHECK_AGAIN_WITHIN: TimeDelta = TimeDelta::days(365);
+
+/// What a provider answered about one of its pictures.
+#[derive(Debug, Clone, Default)]
+pub struct SeenImage {
+    /// Fingerprint of the picture, or `None` when it has not changed.
+    pub content: Option<String>,
+    pub etag: Option<String>,
+    /// How long the provider says it stays the same.
+    pub fresh_for: TimeDelta,
+}
+
+/// A web picture to ask its provider about.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct DueImage {
+    pub id: Uuid,
+    pub path: String,
+    pub etag: Option<String>,
+}
 
 /// A single image row from `media_images`.
 #[derive(Debug, Clone, sqlx::FromRow, Serialize, Deserialize)]
@@ -133,7 +160,8 @@ impl MediaImage {
                    id = excluded.id, \
                    path = excluded.path, \
                    width = excluded.width, \
-                   height = excluded.height \
+                   height = excluded.height, \
+                   content = NULL, etag = NULL, check_after = NULL \
                  WHERE (media_images.path LIKE 'http%' \
                         OR media_images.path LIKE ? OR media_images.path LIKE ?) \
                    AND media_images.path <> excluded.path",
@@ -193,6 +221,77 @@ impl MediaImage {
         tx.commit()
             .await?;
         Ok(rotated)
+    }
+
+    /// Remembers what the provider of web picture `id` has now, and gives the
+    /// row a new id when that is another picture than before: clients keep one
+    /// for as long as its id stays the same. Returns whether it did.
+    ///
+    /// Does nothing before the picture is due, so a provider that never sends
+    /// the same bytes twice does not make clients load it again every time.
+    pub async fn seen(
+        db: &SqlitePool,
+        id: Uuid,
+        seen: &SeenImage,
+    ) -> Result<bool, sqlx::Error> {
+        let now = Utc::now().naive_utc();
+        let row: Option<(Option<String>, Option<NaiveDateTime>)> = sqlx::query_as(
+            "SELECT content, check_after FROM media_images \
+             WHERE id = ? AND path LIKE 'http%'",
+        )
+        .bind(id)
+        .fetch_optional(db)
+        .await?;
+        let Some((before, check_after)) = row else {
+            return Ok(false);
+        };
+        if check_after.is_some_and(|due| due > now) {
+            return Ok(false);
+        }
+        let changed = before.is_some()
+            && seen
+                .content
+                .is_some()
+            && before != seen.content;
+        let done = sqlx::query(
+            "UPDATE media_images SET id = ?1, content = COALESCE(?2, content), \
+               etag = CASE WHEN ?2 IS NULL THEN COALESCE(?3, etag) ELSE ?3 END, \
+               check_after = ?4 \
+             WHERE id = ?5 AND content IS ?6",
+        )
+        .bind(if changed { Uuid::new_v4() } else { id })
+        .bind(&seen.content)
+        .bind(&seen.etag)
+        .bind(
+            now + (seen.fresh_for - CHECK_EARLY)
+                .clamp(CHECK_AGAIN_AFTER, CHECK_AGAIN_WITHIN),
+        )
+        .bind(id)
+        .bind(&before)
+        .execute(db)
+        .await?;
+        Ok(changed && done.rows_affected() > 0)
+    }
+
+    /// Leaves web picture `id` for the next day, as its provider has none now.
+    pub async fn check_later(db: &SqlitePool, id: Uuid) -> Result<(), sqlx::Error> {
+        sqlx::query("UPDATE media_images SET check_after = ? WHERE id = ?")
+            .bind(Utc::now().naive_utc() + CHECK_AGAIN_AFTER)
+            .bind(id)
+            .execute(db)
+            .await?;
+        Ok(())
+    }
+
+    /// The web pictures clients have loaded whose provider may have another now.
+    pub async fn due_for_check(db: &SqlitePool) -> Result<Vec<DueImage>, sqlx::Error> {
+        sqlx::query_as(
+            "SELECT id, path, etag FROM media_images \
+             WHERE check_after <= ? AND path LIKE 'http%'",
+        )
+        .bind(Utc::now().naive_utc())
+        .fetch_all(db)
+        .await
     }
 
     /// When the default `kind` image (index 0) was stored, if there is one.
@@ -299,7 +398,8 @@ impl MediaImage {
                      AND language IS NULL AND path NOT LIKE 'http%') \
                  ON CONFLICT (media_id, image_type, image_index, language) \
                    WHERE language IS NOT NULL \
-                 DO UPDATE SET id = excluded.id, path = excluded.path \
+                 DO UPDATE SET id = excluded.id, path = excluded.path, \
+                   content = NULL, etag = NULL, check_after = NULL \
                  WHERE media_images.path LIKE 'http%' \
                    AND media_images.path <> excluded.path",
             )
@@ -332,7 +432,8 @@ impl MediaImage {
              ON CONFLICT (media_id, image_type, image_index, language) \
                WHERE language IS NOT NULL \
              DO UPDATE SET id = excluded.id, path = excluded.path, \
-               width = excluded.width, height = excluded.height",
+               width = excluded.width, height = excluded.height, \
+               content = NULL, etag = NULL, check_after = NULL",
         )
         .bind(Uuid::new_v4())
         .bind(media_id)

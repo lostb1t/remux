@@ -33,6 +33,7 @@ mod purge_music;
 mod purge_shared;
 mod purge_shows;
 mod refresh_all_meta;
+mod refresh_changed_images;
 mod refresh_iptv;
 mod refresh_library;
 mod refresh_popularity;
@@ -50,6 +51,7 @@ use purge_movies::PurgeMoviesTask;
 use purge_music::PurgeMusicTask;
 use purge_shows::PurgeShowsTask;
 pub(crate) use refresh_all_meta::RefreshAllMetaTask;
+use refresh_changed_images::RefreshChangedImagesTask;
 use refresh_iptv::RefreshIptvTask;
 use refresh_library::{
     RefreshCatalogsTask, RefreshIndexesTask, RefreshLibraryTask, RefreshMetadataTask,
@@ -411,6 +413,9 @@ impl TaskService {
             .await?;
         service
             .register_task(Arc::new(RefreshPopularityTask))
+            .await?;
+        service
+            .register_task(Arc::new(RefreshChangedImagesTask))
             .await?;
         service
             .register_task(Arc::new(PurgeMetricsTask))
