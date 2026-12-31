@@ -2777,6 +2777,32 @@ mod e2e_tests {
         assert_eq!(signed_in["SessionInfo"]["UserId"], signed_in["User"]["Id"]);
     }
 
+    /// Jellyfin writes no null properties, so a session that plays nothing has
+    /// no NowPlayingItem at all. Jellystat reads a null one as a play.
+    #[tokio::test]
+    async fn an_idle_session_leaves_out_its_empty_fields() {
+        let (server, _guard, token) = authenticated_server().await;
+        let sessions: serde_json::Value = server
+            .get("/sessions")
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth_header_with_token(&token)).unwrap(),
+            )
+            .await
+            .json();
+        let session = sessions[0]
+            .as_object()
+            .unwrap();
+        assert!(session.contains_key("PlayState"));
+        assert!(!session.contains_key("NowPlayingItem"));
+        let nulls: Vec<_> = session
+            .iter()
+            .filter(|(_, value)| value.is_null())
+            .map(|(key, _)| key)
+            .collect();
+        assert!(nulls.is_empty(), "{nulls:?}");
+    }
+
     /// Someone who may not control other users' sessions still gets their own
     /// from `ControllableByUserId`, now that a session's UserId has no dashes.
     #[tokio::test]

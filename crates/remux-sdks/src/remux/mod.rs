@@ -5848,16 +5848,7 @@ pub struct ClientCapabilitiesDto {
     pub icon_url: Option<String>,
 }
 
-#[derive(
-    ::schemars::JsonSchema,
-    Debug,
-    Clone,
-    PartialEq,
-    default2::Default,
-    Serialize,
-    Deserialize,
-)]
-#[serde(rename_all = "PascalCase")]
+#[dto]
 pub struct SessionInfoDto {
     pub play_state: Option<PlayerStateInfo>,
     pub additional_users: Vec<serde_json::Value>,
@@ -5865,8 +5856,6 @@ pub struct SessionInfoDto {
     pub remote_end_point: Option<String>,
     pub playable_media_types: Vec<String>,
     pub id: Option<String>,
-    #[serde(with = "remux_utils::uuid_serde")]
-    #[schemars(with = "crate::JellyfinUuid")]
     pub user_id: Uuid,
     pub user_name: Option<String>,
     pub client: Option<String>,
@@ -5885,9 +5874,7 @@ pub struct SessionInfoDto {
     pub is_active: bool,
     pub supports_media_control: bool,
     pub supports_remote_control: bool,
-    #[serde(default)]
     pub now_playing_queue: Vec<QueueItem>,
-    #[serde(default)]
     pub now_playing_queue_full_items: Vec<BaseItemDto>,
     pub has_custom_device_name: bool,
     pub playlist_item_id: Option<String>,
