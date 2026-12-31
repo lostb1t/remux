@@ -1330,6 +1330,11 @@ pub struct ExternalIds {
 /// became (see `Media::move_renumbered_episodes`). Matched by TMDB, TVDB or
 /// IMDb id; an id that two written episodes share, or a stored episode that
 /// matches more than one written episode, is ambiguous and left alone.
+///
+/// A Stremio addon's episodes have none of those ids, only the Stremio id that
+/// TMDB's episodes carry too. When the list came from the other source this
+/// time, that id links the two. It counts only where one side has nothing else:
+/// two TMDB episodes can share one (the streams have them as a single episode).
 fn renumbered_episodes<'a>(
     stored: &[(Uuid, ExternalIds)],
     written: &'a [Media],
@@ -1354,6 +1359,57 @@ fn renumbered_episodes<'a>(
         .flatten()
     }
 
+    let mut stored_by_stremio: HashMap<&str, usize> = HashMap::new();
+    for (_, ext) in stored {
+        if let Some(id) = ext
+            .custom_stremio_id
+            .as_deref()
+            .filter(|_| {
+                keys(ext)
+                    .next()
+                    .is_some()
+            })
+        {
+            *stored_by_stremio
+                .entry(id)
+                .or_default() += 1;
+        }
+    }
+    let mut by_stremio: HashMap<&str, Option<&Media>> = HashMap::new();
+    for episode in written {
+        if let Some(id) = episode
+            .external_ids
+            .custom_stremio_id
+            .as_deref()
+        {
+            by_stremio
+                .entry(id)
+                .and_modify(|e| *e = None)
+                .or_insert(Some(episode));
+        }
+    }
+    let same_stremio_id = |ext: &ExternalIds| -> Option<Uuid> {
+        let id = ext
+            .custom_stremio_id
+            .as_deref()?;
+        let episode = by_stremio
+            .get(id)
+            .copied()
+            .flatten()?;
+        let linked = if keys(ext)
+            .next()
+            .is_none()
+        {
+            true
+        } else {
+            keys(&episode.external_ids)
+                .next()
+                .is_none()
+                && stored_by_stremio.get(id) == Some(&1)
+        };
+        linked.then_some(episode.id)
+    };
+
     let mut by_key: HashMap<Key, Option<&Media>> = HashMap::new();
     for episode in written {
         for key in keys(&episode.external_ids) {
@@ -1376,7 +1432,9 @@ fn renumbered_episodes<'a>(
                 .map(|e| e.id)
                 .collect::<HashSet<_>>()
                 .into_iter();
-            let new_id = matches.next()?;
+            let new_id = matches
+                .next()
+                .or_else(|| same_stremio_id(ext))?;
             if matches
                 .next()
                 .is_some()
@@ -4562,7 +4620,8 @@ impl Media {
 
     /// Follows the episodes a refresh renumbered: a stored episode whose TMDB,
     /// TVDB or IMDb id the refresh wrote under another number (TMDB moved
-    /// S1E13 to S2E1). Its watch state and playlist/collection entries move to
+    /// S1E13 to S2E1), or that another source numbers differently
+    /// (`renumbered_episodes`). Its watch state and playlist/collection entries move to
     /// the episode it became. Its row is removed, as Jellyfin's
     /// `RemoveObsoleteEpisodes` does, unless the refresh wrote another episode
     /// to it. An episode that is merely missing from this refresh stays, so
@@ -14259,6 +14318,59 @@ mod tests {
             })
             .collect();
         assert_eq!(moves, [(10, 1), (14, 5), (15, 6)]);
+    }
+
+    /// Red Roses: the Stremio addon's S2E101 is TMDB's S2E1.
+    #[test]
+    fn an_episode_the_other_source_numbers_differently_is_matched_by_its_stremio_id() {
+        use super::{ExternalIds, Media, renumbered_episodes};
+        use uuid::Uuid;
+        let ext = |tmdb: Option<i64>, stremio: &str| ExternalIds {
+            tmdb,
+            custom_stremio_id: Some(stremio.to_string()),
+            ..Default::default()
+        };
+        let moves = |stored: &[(u128, ExternalIds)],
+                     written: &[(u128, ExternalIds)]| {
+            let stored: Vec<(Uuid, ExternalIds)> = stored
+                .iter()
+                .map(|(id, ext)| (Uuid::from_u128(*id), ext.clone()))
+                .collect();
+            let written: Vec<Media> = written
+                .iter()
+                .map(|(id, ext)| Media {
+                    id: Uuid::from_u128(*id),
+                    external_ids: ext.clone(),
+                    ..Default::default()
+                })
+                .collect();
+            renumbered_episodes(&stored, &written)
+                .into_iter()
+                .map(|(old, new)| {
+                    (
+                        old.as_u128(),
+                        new.id
+                            .as_u128(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let addon = (101, ext(None, "tt1:2:101"));
+        let tmdb = (1, ext(Some(11), "tt1:2:101"));
+
+        assert_eq!(moves(&[addon.clone()], &[tmdb.clone()]), [(101, 1)]);
+        assert_eq!(moves(&[tmdb.clone()], &[addon.clone()]), [(1, 101)]);
+        // A duplicate from before, whichever source answers.
+        let both = [addon.clone(), tmdb.clone()];
+        assert_eq!(moves(&both, &[tmdb.clone()]), [(101, 1)]);
+        assert_eq!(moves(&both, &[addon.clone()]), [(1, 101)]);
+
+        // Two TMDB episodes the streams have as one stay apart.
+        let second_half = (2, ext(Some(12), "tt1:2:101"));
+        assert_eq!(moves(&[tmdb.clone()], &[second_half.clone()]), []);
+        let halves = [tmdb, second_half];
+        assert_eq!(moves(&halves, &[addon.clone()]), []);
+        assert_eq!(moves(&[addon], &halves), []);
     }
 
     #[tokio::test]
