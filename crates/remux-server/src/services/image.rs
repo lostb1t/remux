@@ -243,102 +243,6 @@ fn collection_font_bytes(font: CollectionFontFamily) -> &'static [u8] {
 }
 
 // ---------------------------------------------------------------------------
-// Image processing options
-// ---------------------------------------------------------------------------
-
-/// Parameters controlling server-side image transformation.
-#[derive(Debug, Clone, Default)]
-pub struct ImageProcessOptions {
-    pub fill_width: Option<u32>,
-    pub fill_height: Option<u32>,
-    pub width: Option<u32>,
-    pub height: Option<u32>,
-    pub max_width: Option<u32>,
-    pub max_height: Option<u32>,
-    /// JPEG encode quality (0–100). `None` → default 90.
-    pub quality: Option<u8>,
-    /// Gaussian blur sigma in pixels.
-    pub blur: Option<u32>,
-    pub background_color: Option<String>,
-    /// "jpg" / "jpeg" / "png". `None` → jpeg.
-    pub format: Option<String>,
-}
-
-impl ImageProcessOptions {
-    /// Returns true when any transformation is requested.
-    ///
-    /// Disabled below (always `false`): different clients request wildly
-    /// different exact dimensions for the same item, and `apply_sizing`'s
-    /// crop-to-fill can cut into a generated collection image's text overlay
-    /// depending on which aspect ratio a given client happens to ask for
-    /// (#435). Until sizing is reworked to never crop into overlay content,
-    /// not resizing at all is safer than resizing inconsistently per client.
-    /// The real logic is kept below, dead, for when that rework happens.
-    #[allow(unreachable_code)]
-    pub fn needs_processing(&self) -> bool {
-        return false;
-        self.fill_width
-            .is_some()
-            || self
-                .fill_height
-                .is_some()
-            || self
-                .width
-                .is_some()
-            || self
-                .height
-                .is_some()
-            || self
-                .max_width
-                .is_some()
-            || self
-                .max_height
-                .is_some()
-            || self
-                .quality
-                .is_some()
-            || self
-                .blur
-                .is_some()
-            || self
-                .background_color
-                .is_some()
-            || self
-                .format
-                .is_some()
-    }
-
-    pub fn content_type(&self) -> &'static str {
-        match self
-            .format
-            .as_deref()
-        {
-            Some("png") => "image/png",
-            _ => "image/jpeg",
-        }
-    }
-
-    /// Stable cache key derived from source identifier + all transform params.
-    fn cache_key(&self, source: &str) -> String {
-        let key_data = format!(
-            "v2|{}|fw={:?}|fh={:?}|w={:?}|h={:?}|mw={:?}|mh={:?}|q={:?}|bl={:?}|bg={:?}|fmt={:?}",
-            source,
-            self.fill_width,
-            self.fill_height,
-            self.width,
-            self.height,
-            self.max_width,
-            self.max_height,
-            self.quality,
-            self.blur,
-            self.background_color,
-            self.format,
-        );
-        Uuid::new_v5(&Uuid::NAMESPACE_URL, key_data.as_bytes()).to_string()
-    }
-}
-
-// ---------------------------------------------------------------------------
 // ImageService
 // ---------------------------------------------------------------------------
 
@@ -896,61 +800,19 @@ impl ImageService {
             return Ok(());
         }
         let path = Self::remote_cache_path(data_dir, img);
-        // Renamed into place, so another request never reads half a file.
-        let tmp = path.with_extension(format!("{}.tmp", Uuid::new_v4()));
-        Self::write_image_to_disk(&tmp, bytes).await?;
-        tokio::fs::rename(&tmp, &path).await?;
-        Ok(())
+        Self::write_whole(&path, bytes).await
     }
 
-    /// Apply image transformations described by `opts`, returning (bytes, content_type).
-    ///
-    /// * If no processing is needed, the raw bytes are returned as-is.
-    /// * Processed results are cached at `cache_dir()/{uuid_key}.{ext}`.
-    pub async fn process_image(
-        data_dir: &std::path::Path,
-        bytes: Vec<u8>,
-        opts: &ImageProcessOptions,
-        source_key: &str,
-    ) -> anyhow::Result<(Vec<u8>, &'static str)> {
-        if !opts.needs_processing() {
-            let ct = detect_content_type(&bytes);
-            return Ok((bytes, ct));
-        }
-
-        // GIFs are always served as-is to preserve animation.
-        if detect_content_type(&bytes) == "image/gif" {
-            return Ok((bytes, "image/gif"));
-        }
-
-        let cache_key = opts.cache_key(source_key);
-        let cache_dir = Self::cache_dir(data_dir);
-
-        // Check both extensions — alpha auto-detection may produce PNG even when opts say JPEG.
-        for (ext, ct) in [("png", "image/png"), ("jpg", "image/jpeg")] {
-            let path = cache_dir.join(format!("{cache_key}.{ext}"));
-            if path.exists() {
-                let cached = tokio::fs::read(&path).await?;
-                return Ok((cached, ct));
-            }
-        }
-
-        let opts_clone = opts.clone();
-        let (processed, content_type) = tokio::task::spawn_blocking(move || {
-            process_image_sync(&bytes, &opts_clone)
-        })
-        .await??;
-
-        let ext = if content_type == "image/png" {
-            "png"
-        } else {
-            "jpg"
-        };
-        tokio::fs::create_dir_all(&cache_dir).await?;
-        tokio::fs::write(cache_dir.join(format!("{cache_key}.{ext}")), &processed)
-            .await?;
-
-        Ok((processed, content_type))
+    /// Writes a file and renames it into place, so another request never reads
+    /// half of it.
+    pub(super) async fn write_whole(
+        path: &std::path::Path,
+        bytes: &[u8],
+    ) -> anyhow::Result<()> {
+        let tmp = path.with_extension(format!("{}.tmp", Uuid::new_v4()));
+        Self::write_image_to_disk(&tmp, bytes).await?;
+        tokio::fs::rename(&tmp, path).await?;
+        Ok(())
     }
 
     async fn write_image_to_disk(path: &PathBuf, bytes: &[u8]) -> anyhow::Result<()> {
@@ -2626,113 +2488,6 @@ fn encode_jpeg_rgba(img: RgbaImage) -> anyhow::Result<Vec<u8>> {
     Ok(buf.into_inner())
 }
 
-// ---------------------------------------------------------------------------
-// Image processing helpers (sync — run in spawn_blocking)
-// ---------------------------------------------------------------------------
-
-fn process_image_sync(
-    bytes: &[u8],
-    opts: &ImageProcessOptions,
-) -> anyhow::Result<(Vec<u8>, &'static str)> {
-    let img = image::load_from_memory(bytes)?;
-    let has_alpha = img
-        .color()
-        .has_alpha();
-    let img = apply_sizing(img, opts);
-    let img = if let Some(sigma) = opts.blur {
-        img.blur(sigma as f32)
-    } else {
-        img
-    };
-
-    // Auto-preserve transparency: use PNG when the source has alpha and the caller
-    // didn't explicitly request a lossy format.
-    let use_png = matches!(
-        opts.format
-            .as_deref(),
-        Some("png")
-    ) || (has_alpha
-        && !matches!(
-            opts.format
-                .as_deref(),
-            Some("jpeg" | "jpg")
-        ));
-
-    let quality = opts
-        .quality
-        .unwrap_or(90);
-    let mut buf = Cursor::new(Vec::<u8>::new());
-    if use_png {
-        img.write_to(&mut buf, ImageFormat::Png)?;
-        Ok((buf.into_inner(), "image/png"))
-    } else {
-        use image::codecs::jpeg::JpegEncoder;
-        img.write_with_encoder(JpegEncoder::new_with_quality(&mut buf, quality))?;
-        Ok((buf.into_inner(), "image/jpeg"))
-    }
-}
-
-/// Resize `img` according to sizing params (fill → exact → max priority order).
-fn apply_sizing(img: DynamicImage, opts: &ImageProcessOptions) -> DynamicImage {
-    let orig_w = img.width();
-    let orig_h = img.height();
-
-    // Priority 1: fill — cover the requested box, including upscaling local
-    // generated art when the client asks for a larger rendition. With both
-    // dimensions supplied this deliberately crops the excess so the response
-    // has the exact dimensions requested by Jellyfin clients.
-    if opts
-        .fill_width
-        .is_some()
-        || opts
-            .fill_height
-            .is_some()
-    {
-        return match (opts.fill_width, opts.fill_height) {
-            (Some(width), Some(height)) => {
-                img.resize_to_fill(width, height, image::imageops::FilterType::Lanczos3)
-            }
-            (Some(width), None) => {
-                img.resize(width, u32::MAX, image::imageops::FilterType::Lanczos3)
-            }
-            (None, Some(height)) => {
-                img.resize(u32::MAX, height, image::imageops::FilterType::Lanczos3)
-            }
-            (None, None) => unreachable!("fill sizing requires a dimension"),
-        };
-    }
-
-    // Priority 2: exact width / height (missing dimension maintains AR).
-    if opts
-        .width
-        .is_some()
-        || opts
-            .height
-            .is_some()
-    {
-        let nw = opts
-            .width
-            .unwrap_or(u32::MAX);
-        let nh = opts
-            .height
-            .unwrap_or(u32::MAX);
-        return img.resize(nw, nh, image::imageops::FilterType::Lanczos3);
-    }
-
-    // Priority 3: max — cap size, scale down only.
-    let cap_w = opts
-        .max_width
-        .unwrap_or(u32::MAX);
-    let cap_h = opts
-        .max_height
-        .unwrap_or(u32::MAX);
-    if orig_w > cap_w || orig_h > cap_h {
-        return img.resize(cap_w, cap_h, image::imageops::FilterType::Lanczos3);
-    }
-
-    img
-}
-
 #[cfg(test)]
 mod tests {
     #[test]
@@ -2797,20 +2552,6 @@ mod tests {
                 3 * GRID_POSTER_H + 2 * GRID_GUTTER,
             )
         );
-    }
-
-    #[test]
-    fn fill_dimensions_upscale_and_crop_to_the_requested_size() {
-        let source = DynamicImage::new_rgba8(960, 540);
-        let opts = ImageProcessOptions {
-            fill_width: Some(1170),
-            fill_height: Some(657),
-            ..Default::default()
-        };
-
-        let result = apply_sizing(source, &opts);
-
-        assert_eq!((result.width(), result.height()), (1170, 657));
     }
 
     #[test]

@@ -110,8 +110,8 @@ fn tmdb_file(path: &str) -> std::borrow::Cow<'_, str> {
 
 fn tmdb_image(path: Option<&str>, kind: db::ImageKind) -> Option<String> {
     let size = match kind {
-        // A logo is proxied as is, never resized for the client, so it has
-        // to be sharp on a 4K screen: 500px was visibly soft there.
+        // A logo is never enlarged for the client, so it has to be sharp on a
+        // 4K screen: 500px was visibly soft there.
         db::ImageKind::Backdrop | db::ImageKind::Logo => "w1280",
         db::ImageKind::Primary | db::ImageKind::Thumb => "w780",
     };

@@ -15,7 +15,7 @@ use crate::{
     AppState, OptionExt, ResultExt, api, db,
     db::{ImageKind, auth},
     sdks,
-    services::image::{ImageProcessOptions, ImageService},
+    services::{image::ImageService, image_size::SizeAsked},
 };
 use axum_anyhow::ApiResult as Result;
 
@@ -58,13 +58,20 @@ async fn fetch_upstream(url: &str) -> anyhow::Result<(Vec<u8>, String)> {
     Ok((bytes, ct))
 }
 
-/// The bytes and type of the web picture `img` of `media`. A channel logo is
-/// kept on disk: a guide asks for hundreds at once.
+/// The bytes and type of the web picture `img` of `media`, at the size `asked`
+/// when it was sent at that size before. A channel logo is kept on disk: a guide
+/// asks for hundreds at once.
 async fn fetch_item_image(
     data_dir: &std::path::Path,
     media: &db::Media,
     img: &db::MediaImage,
+    asked: &SizeAsked,
 ) -> anyhow::Result<(Vec<u8>, String)> {
+    if let Some(sized) =
+        ImageService::cached_sized(data_dir, &remote_source(img), asked).await
+    {
+        return Ok(sized);
+    }
     if media.kind != db::MediaKind::TvChannel {
         return fetch_upstream(&img.path).await;
     }
@@ -76,6 +83,11 @@ async fn fetch_item_image(
         warn!(id = %media.id, error = %e, "caching channel logo failed");
     }
     Ok((bytes, ct))
+}
+
+/// Names a web picture. An image refresh gives the row a new id.
+fn remote_source(img: &db::MediaImage) -> String {
+    format!("{}|{}", img.id, img.path)
 }
 
 /// The type to serve a fetched image as: the declared one when it is an image
@@ -104,26 +116,10 @@ async fn items_images_inner(
     image_type: api::ImageType,
     q: api::ImageQuery,
 ) -> Result<impl IntoResponse> {
-    let opts = ImageProcessOptions {
-        fill_width: q.fill_width,
-        fill_height: q.fill_height,
-        width: q.width,
-        height: q.height,
-        max_width: q.max_width,
-        max_height: q.max_height,
-        quality: q.quality,
-        blur: q.blur,
-        background_color: q
-            .background_color
-            .clone(),
-        format: q
-            .format
-            .clone(),
-    };
+    let asked = SizeAsked::from(&q);
 
     // Resolve to (raw_bytes, content_type, source_key_for_cache, is_remote).
-    // is_remote=true means the bytes came from an external URL and must not be
-    // re-encoded — proxy them as-is.
+    // is_remote=true means the bytes came from an external URL, which names them.
     let (bytes, raw_ct, source_key, is_remote): (Vec<u8>, String, String, bool) = {
         let key = id.to_string();
         // A picked group's version id is no row of its own: serve its title's.
@@ -320,18 +316,15 @@ async fn items_images_inner(
                                 .data_dir,
                             &media,
                             img,
+                            &asked,
                         )
                         .await
                         .map(|(b, ct)| (b, ct, true))
                     };
                     match loaded {
-                        Ok((b, ct, upstream)) => Some((
-                            b,
-                            ct,
-                            img.id
-                                .to_string(),
-                            upstream,
-                        )),
+                        Ok((b, ct, upstream)) => {
+                            Some((b, ct, remote_source(img), upstream))
+                        }
                         Err(e) => {
                             warn!(id = %id, error = %e, "tagged image unavailable, serving the stored one");
                             None
@@ -375,10 +368,11 @@ async fn items_images_inner(
                                     .data_dir,
                                 &media,
                                 &img,
+                                &asked,
                             )
                             .await
                             {
-                                Ok((b, ct)) => Some((b, ct, source_key, true)),
+                                Ok((b, ct)) => Some((b, ct, remote_source(img), true)),
                                 Err(e) if can_regenerate => {
                                     warn!(id = %id, error = %e, "stored collection image fetch failed, regenerating");
                                     None
@@ -514,29 +508,26 @@ async fn items_images_inner(
         }
     };
 
-    // Apply resize/quality/blur/format transforms (cached) for local images only.
-    // Remote images are proxied as-is — re-encoding adds latency with no benefit.
-    let (final_bytes, content_type): (Vec<u8>, String) = if is_remote {
-        (bytes, raw_ct)
+    // A file here can be redrawn under the same name, so its content names it.
+    let source = if is_remote {
+        source_key
     } else {
-        let (b, ct) = ImageService::process_image(
-            &state
-                .ctx
-                .config
-                .data_dir,
-            bytes,
-            &opts,
-            &source_key,
-        )
-        .await
-        .map_err(|e| anyhow::anyhow!("{e}"))
-        .context_internal("image processing failed")?;
-        (b, ct.to_string())
+        Uuid::new_v5(&Uuid::NAMESPACE_OID, &bytes).to_string()
     };
+    let (final_bytes, content_type) = ImageService::sized(
+        &state
+            .ctx
+            .config
+            .data_dir,
+        &source,
+        &asked,
+        (bytes, raw_ct),
+    )
+    .await;
 
     Ok((
         [
-            (header::CONTENT_TYPE, content_type.to_string()),
+            (header::CONTENT_TYPE, content_type),
             (header::CACHE_CONTROL, "max-age=86400".to_string()),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
             (header::CONTENT_SECURITY_POLICY, IMAGE_CSP.to_string()),
@@ -1628,6 +1619,59 @@ mod tests {
                 .assert_status(StatusCode::NOT_FOUND);
         }
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_web_poster_comes_at_the_size_asked_for() {
+        let (server, guard, _auth, _dir) = image_server().await;
+        let db = &guard
+            .0
+            .db;
+        let mut poster = std::io::Cursor::new(Vec::new());
+        image::RgbImage::from_fn(1000, 1500, |x, y| {
+            image::Rgb([(x * 7) as u8, (y * 5) as u8, (x * y) as u8])
+        })
+        .write_to(&mut poster, image::ImageFormat::Jpeg)
+        .unwrap();
+        let poster = poster.into_inner();
+        let (base, hits) =
+            upstream(vec![("/poster.jpg", "image/jpeg", poster.clone())]).await;
+        let movie = movie(db).await;
+        db::MediaImage::save(
+            db,
+            movie.id,
+            db::ImageKind::Primary,
+            &format!("{base}/poster.jpg"),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let get = async |query: &str| {
+            server
+                .get(&format!("/items/{}/images/primary{query}", movie.id))
+                .await
+        };
+
+        assert_eq!(
+            get("?quality=96")
+                .await
+                .as_bytes()
+                .as_ref(),
+            poster
+        );
+        // Asked for another shape, it is whole: nothing of a cover is cut (#435).
+        for _ in 0..2 {
+            let sized = get("?fillWidth=300&fillHeight=200&quality=96").await;
+            assert_eq!(sized.header("content-type"), "image/jpeg");
+            let sized = image::load_from_memory(sized.as_bytes()).unwrap();
+            assert_eq!((sized.width(), sized.height()), (300, 450));
+        }
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "a size made before is not fetched again"
+        );
     }
 
     /// A stored remote image is served only when the upstream sends an image:
