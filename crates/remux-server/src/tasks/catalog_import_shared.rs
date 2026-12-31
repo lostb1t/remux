@@ -325,6 +325,25 @@ pub async fn import_catalog_items(
             }
         }
 
+        // A song that comes with its file (local folders and WebDAV) is named by the
+        // file's name and tags, and no metadata refresh covers it. So pick up here what
+        // changed since it was imported.
+        let existing_songs: Vec<db::Media> = existing_items
+            .iter()
+            .filter(|m| {
+                m.kind == db::MediaKind::Track
+                    && m.stream_info
+                        .is_some()
+            })
+            .cloned()
+            .collect();
+        match db::Media::update_track_names(&ctx.db, &existing_songs).await {
+            Ok(updated) => change |= (updated > 0).into(),
+            Err(e) => {
+                warn!(catalog = media_id, error = %e, "failed to update existing songs")
+            }
+        }
+
         // Rebuild existing playlist track memberships each refresh.
         let existing_playlists: Vec<db::Media> = existing_items
             .iter()
@@ -1270,6 +1289,109 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(orphans, 0, "every track must link to a saved album");
+    }
+
+    /// A song in the library gets a new title and new numbers from its file, unless a
+    /// user locked them. Importing the same again changes nothing.
+    #[tokio::test]
+    async fn catalog_import_updates_the_names_of_existing_songs() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        // No addon id, so there is no catalog membership to keep.
+        let catalog = ResolvedCatalog {
+            provider_catalog_id: "files".into(),
+            catalog_id: "files".into(),
+            collection_id: Uuid::nil(),
+            name: "Music".into(),
+            media_kind: Some(db::MediaKind::Track),
+            collection_media_kind: None,
+            enabled: true,
+            max_items: None,
+            tags: vec![],
+            collection: false,
+            window: None,
+        };
+        let ids: Vec<Uuid> = (0..4)
+            .map(|_| Uuid::new_v4())
+            .collect();
+        let import = |title: &'static str, idx, disc| {
+            let songs: Vec<db::Media> = ids
+                .iter()
+                .enumerate()
+                .map(|(i, id)| db::Media {
+                    id: *id,
+                    kind: db::MediaKind::Track,
+                    title: title.into(),
+                    idx,
+                    parent_idx: disc,
+                    // The last one is no file of a scanned library.
+                    stream_info: (i < 3).then(|| crate::stream::StreamInfo {
+                        descriptor: crate::stream::StreamDescriptor::Local(
+                            format!("/music/{i}.flac").into(),
+                        ),
+                        ..Default::default()
+                    }),
+                    external_ids: db::ExternalIds {
+                        custom_stremio_id: Some(format!("test:track:{i}")),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                })
+                .collect();
+            let catalog = &catalog;
+            async move {
+                import_catalog_items(
+                    ctx,
+                    catalog,
+                    &catalog.catalog_id,
+                    100,
+                    crate::addons::CatalogStream::complete(futures::stream::iter(
+                        songs,
+                    )),
+                    &ProgressReporter::new(Default::default()),
+                )
+                .await
+                .unwrap()
+                .change
+            }
+        };
+        import("night ferry", Some(1), Some(1)).await;
+        for (sql, id) in [
+            (
+                "UPDATE media SET locked_fields = '[\"Name\"]' WHERE id = ?",
+                ids[1],
+            ),
+            ("UPDATE media SET is_locked = 1 WHERE id = ?", ids[2]),
+        ] {
+            sqlx::query(sql)
+                .bind(id)
+                .execute(&ctx.db)
+                .await
+                .unwrap();
+        }
+
+        let change = import("Night Ferry (Live)", Some(7), None).await;
+        assert_eq!(change, LibraryChange::Changed);
+        let mut stored = Vec::new();
+        for id in &ids {
+            let song: (String, Option<i64>, Option<i64>) =
+                sqlx::query_as("SELECT title, idx, parent_idx FROM media WHERE id = ?")
+                    .bind(id)
+                    .fetch_one(&ctx.db)
+                    .await
+                    .unwrap();
+            stored.push(song);
+        }
+        let old = ("night ferry".to_string(), Some(1), Some(1));
+        assert_eq!(stored[0], ("Night Ferry (Live)".into(), Some(7), None));
+        assert_eq!(stored[1], ("night ferry".into(), Some(7), None));
+        assert_eq!(stored[2], old, "locked");
+        assert_eq!(stored[3], old, "not a file");
+
+        let change = import("Night Ferry (Live)", Some(7), None).await;
+        assert_eq!(change, LibraryChange::Unchanged);
     }
 
     /// Listing the collections that have catalog members runs on every catalog

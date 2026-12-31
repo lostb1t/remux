@@ -3418,6 +3418,41 @@ impl Media {
         Ok(())
     }
 
+    /// Give songs that are in the library already the title, track and disc number of
+    /// `tracks`. Everything else, and a title that a user locked, stays. Returns how
+    /// many songs changed.
+    pub async fn update_track_names(
+        db: &sqlx::SqlitePool,
+        tracks: &[Self],
+    ) -> Result<u64> {
+        const TITLE: &str = "CASE WHEN EXISTS (SELECT 1 FROM json_each(COALESCE(media.locked_fields, '[]')) WHERE value = 'Name') \
+             THEN media.title ELSE v.column2 END";
+        let mut changed = 0;
+        // 4 bind params a row.
+        for chunk in tracks.chunks(SQLITE_VAR_LIMIT / 4) {
+            let mut qb = sqlx::QueryBuilder::new(format!(
+                "UPDATE media SET title = {TITLE}, idx = v.column3, parent_idx = v.column4, \
+                 updated_at = CURRENT_TIMESTAMP FROM (",
+            ));
+            qb.push_values(chunk, |mut b, track| {
+                b.push_bind(track.id)
+                    .push_bind(&track.title)
+                    .push_bind(track.idx)
+                    .push_bind(track.parent_idx);
+            });
+            qb.push(format!(
+                ") AS v WHERE media.id = v.column1 AND NOT media.is_locked \
+                 AND (media.title, media.idx, media.parent_idx) IS NOT ({TITLE}, v.column3, v.column4)",
+            ));
+            changed += qb
+                .build()
+                .execute(db)
+                .await?
+                .rows_affected();
+        }
+        Ok(changed)
+    }
+
     pub async fn upsert(db: &sqlx::SqlitePool, items: &[Self]) -> Result<()> {
         if items.is_empty() {
             return Ok(());
