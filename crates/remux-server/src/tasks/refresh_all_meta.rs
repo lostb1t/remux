@@ -219,6 +219,7 @@ mod tests {
                     path: "https://tmdb.org/poster.jpg".into(),
                     width: None,
                     height: None,
+                    ..Default::default()
                 }],
                 backdrop: vec![db::MediaImage {
                     id: uuid::Uuid::new_v4(),
@@ -228,6 +229,7 @@ mod tests {
                     path: "/data/images/local-backdrop.jpg".into(),
                     width: None,
                     height: None,
+                    ..Default::default()
                 }],
                 ..Default::default()
             },

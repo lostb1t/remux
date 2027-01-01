@@ -315,7 +315,8 @@ fn media_image_tag(media: &db::Media, kind: db::ImageKind) -> Option<String> {
         .images
         .get(kind)
         .map(|i| {
-            i.id.to_string()
+            i.tag()
+                .to_string()
         })
 }
 
@@ -324,7 +325,8 @@ fn parent_image_tag(parent: Option<&db::Media>, kind: db::ImageKind) -> Option<S
         .images
         .get(kind)
         .map(|i| {
-            i.id.to_string()
+            i.tag()
+                .to_string()
         })
 }
 
@@ -512,14 +514,12 @@ fn db_media_to_item_inner(
             // tag so clients know to request the generated placeholder.
             // Include updated_at so deleting an image (which touches it)
             // produces a new tag and busts the client cache.
-            Some(format!(
-                "{}-{}",
-                media.id,
-                media
-                    .updated_at
-                    .and_utc()
-                    .timestamp()
-            ))
+            // A UUID like any other tag, as many clients accept nothing else.
+            let changed_at = media
+                .updated_at
+                .and_utc()
+                .timestamp();
+            Some(uuid::Uuid::new_v5(&media.id, &changed_at.to_be_bytes()).to_string())
         } else if matches!(media.kind, db::MediaKind::Movie | db::MediaKind::Series) {
             // A movie or series the provider has no poster for gets a
             // generated title card (see `api/images.rs`). Without a tag,
@@ -1932,6 +1932,7 @@ mod api_parity_model_tests {
                 path: "logo.png".into(),
                 width: None,
                 height: None,
+                ..Default::default()
             });
         series
             .images
@@ -1944,6 +1945,7 @@ mod api_parity_model_tests {
                 path: "series-primary.png".into(),
                 width: None,
                 height: None,
+                ..Default::default()
             });
 
         let mut season = db::Media {
@@ -1965,6 +1967,7 @@ mod api_parity_model_tests {
                 path: "season-primary.png".into(),
                 width: None,
                 height: None,
+                ..Default::default()
             });
 
         let episode = db::Media {

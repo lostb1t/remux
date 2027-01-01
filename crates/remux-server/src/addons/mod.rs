@@ -5485,6 +5485,7 @@ mod tests {
             path: path.into(),
             width: None,
             height: None,
+            ..Default::default()
         }
     }
 

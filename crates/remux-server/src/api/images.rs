@@ -27,10 +27,18 @@ static IMAGE_CLIENT: std::sync::LazyLock<reqwest::Client> =
             .expect("failed to build image proxy client")
     });
 
-/// Fetch an upstream URL, returning (bytes, content_type). A TMDB logo
+/// Fetch an upstream URL, returning (bytes, content_type).
+async fn fetch_upstream(url: &str) -> anyhow::Result<(Vec<u8>, String)> {
+    let (bytes, ct, _) = fetch_with_valid_days(url).await?;
+    Ok((bytes, ct))
+}
+
+/// As [`fetch_upstream`], with [`db::MediaImage::valid_days_of`]. A TMDB logo
 /// stored as an SVG, by any add-on, is fetched as TMDB's PNG of it: some
 /// clients (tvOS) cannot draw an SVG.
-async fn fetch_upstream(url: &str) -> anyhow::Result<(Vec<u8>, String)> {
+async fn fetch_with_valid_days(
+    url: &str,
+) -> anyhow::Result<(Vec<u8>, String, Option<i64>)> {
     let url = crate::addons::tmdb::tmdb_bitmap_url(url);
     let resp = remux_utils::retry! {
         attempts: 3,
@@ -50,6 +58,14 @@ async fn fetch_upstream(url: &str) -> anyhow::Result<(Vec<u8>, String)> {
                 .ok()
         })
         .map(str::to_owned);
+    let valid_days = db::MediaImage::valid_days_of(
+        resp.headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| {
+                v.to_str()
+                    .ok()
+            }),
+    );
     let bytes = resp
         .bytes()
         .await
@@ -57,27 +73,57 @@ async fn fetch_upstream(url: &str) -> anyhow::Result<(Vec<u8>, String)> {
         .to_vec();
     let ct = image_content_type(declared.as_deref(), &bytes)
         .ok_or_else(|| anyhow::anyhow!("upstream returned no image ({declared:?})"))?;
-    Ok((bytes, ct))
+    Ok((bytes, ct, valid_days))
 }
 
 /// The bytes and type of the web picture `img` of `media`. A channel logo is
 /// kept on disk: a guide asks for hundreds at once.
 async fn fetch_item_image(
+    db: &sqlx::SqlitePool,
     data_dir: &std::path::Path,
     media: &db::Media,
     img: &db::MediaImage,
 ) -> anyhow::Result<(Vec<u8>, String)> {
     if media.kind != db::MediaKind::TvChannel {
-        return fetch_upstream(&img.path).await;
+        let (bytes, ct, _) = fetch_and_learn(db, img).await?;
+        return Ok((bytes, ct));
     }
     if let Some((bytes, ct)) = ImageService::cached_remote(data_dir, img).await {
         return Ok((bytes, ct.to_string()));
     }
-    let (bytes, ct) = fetch_upstream(&img.path).await?;
-    if let Err(e) = ImageService::cache_remote(data_dir, img, &bytes).await {
+    let (bytes, ct, valid_days) = fetch_and_learn(db, img).await?;
+    // Kept under the tag the logo has from now on.
+    let img = db::MediaImage {
+        valid_days,
+        ..img.clone()
+    };
+    if let Err(e) = ImageService::cache_remote(data_dir, &img, &bytes).await {
         warn!(id = %media.id, error = %e, "caching channel logo failed");
     }
     Ok((bytes, ct))
+}
+
+/// Fetches `img`, and stores how long its provider says it stays the same when
+/// that is news: once for an image that changes, never for one that doesn't.
+/// One that changed before keeps its time when the provider gives none any more:
+/// its tag would go back to the first one, under which clients can still have
+/// the first picture. Returns the time that holds now as well.
+async fn fetch_and_learn(
+    db: &sqlx::SqlitePool,
+    img: &db::MediaImage,
+) -> anyhow::Result<(Vec<u8>, String, Option<i64>)> {
+    let (bytes, ct, valid_days) = fetch_with_valid_days(&img.path).await?;
+    let valid_days = valid_days.or(img.valid_days);
+    if valid_days != img.valid_days {
+        // On its own, so the client doesn't wait for the database.
+        let (db, id) = (db.clone(), img.id);
+        tokio::spawn(async move {
+            if let Err(e) = db::MediaImage::set_valid_days(&db, id, valid_days).await {
+                warn!(%id, error = %e, "storing how long an image is valid failed");
+            }
+        });
+    }
+    Ok((bytes, ct, valid_days))
 }
 
 /// The type to serve a fetched image as: the declared one when it is an image
@@ -161,7 +207,7 @@ async fn items_images_inner(
                 .unwrap_or(ImageKind::Primary);
             // A picked version comes back as an item with its own id but
             // the owner's image tags (see `item_for_user`), and a version
-            // has no artwork of its own. A tag is the image row's id, so it
+            // has no artwork of its own. A tag names the image row, so it
             // finds the owner's image without a user; a stream group is
             // shared between titles and has no other way to its owner.
             let media = if matches!(
@@ -177,11 +223,11 @@ async fn items_images_inner(
                     .as_deref()
                     .and_then(|t| Uuid::parse_str(t).ok())
                 {
-                    Some(tag) => db::MediaImage::get_by_id(
+                    Some(tag) => db::MediaImage::get_by_tag(
                         &state
                             .ctx
                             .db,
-                        &tag,
+                        tag,
                     )
                     .await?
                     .map(|img| img.media_id),
@@ -291,12 +337,12 @@ async fn items_images_inner(
                 .as_deref()
                 .and_then(|t| Uuid::parse_str(t).ok())
             {
-                Some(tag) if img_row.is_none_or(|img| img.id != tag) => {
-                    db::MediaImage::get_by_id(
+                Some(tag) if img_row.is_none_or(|img| !img.has_tag(tag)) => {
+                    db::MediaImage::get_by_tag(
                         &state
                             .ctx
                             .db,
-                        &tag,
+                        tag,
                     )
                     .await?
                     .filter(|img| {
@@ -316,6 +362,9 @@ async fn items_images_inner(
                             .map(|(b, ct)| (b, ct.to_string(), false))
                     } else {
                         fetch_item_image(
+                            &state
+                                .ctx
+                                .db,
                             &state
                                 .ctx
                                 .config
@@ -371,6 +420,9 @@ async fn items_images_inner(
                             // Always proxy external URLs rather than redirecting — some clients
                             // (e.g. Infuse) do not follow redirects for image requests.
                             match fetch_item_image(
+                                &state
+                                    .ctx
+                                    .db,
                                 &state
                                     .ctx
                                     .config
@@ -651,8 +703,7 @@ pub async fn get_item_image_infos(
                     Some(img.image_index)
                 },
                 image_tag: img
-                    .id
-                    .simple()
+                    .tag()
                     .to_string(),
                 path: img.path,
                 width: img.width,
@@ -1195,6 +1246,7 @@ mod tests {
                 when.path("/logo");
                 then.status(200)
                     .header("content-type", "image/png")
+                    .header("cache-control", "max-age=3600")
                     .body(&picture);
             })
             .await;
@@ -1234,6 +1286,8 @@ mod tests {
         };
 
         get().await;
+        // How long the picture is valid is stored after it was sent.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         get().await;
         let twice = mock
             .hits_async()
@@ -1625,6 +1679,90 @@ mod tests {
                 .assert_status(StatusCode::NOT_FOUND);
         }
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// An image whose provider says it changes soon gets a tag for the day once
+    /// it was loaded, which names the same image. Another keeps its tag.
+    #[tokio::test]
+    async fn an_image_that_changes_gets_a_tag_for_the_day() {
+        let (server, guard, auth, _dir) = image_server().await;
+        let db = &guard
+            .0
+            .db;
+        let provider = httpmock::MockServer::start_async().await;
+        let answer = |path: &str, cache_control: &str| {
+            provider.mock(|when, then| {
+                when.path(path);
+                then.status(200)
+                    .header("content-type", "image/png")
+                    .header("cache-control", cache_control)
+                    .body(png(8, 8));
+            })
+        };
+        let mut daily = answer("/daily", "public, max-age=21600");
+        answer("/fixed", "public, max-age=31919000");
+        let movie = movie(db).await;
+        let tag = async || {
+            let item: serde_json::Value = server
+                .get(&format!("/items/{}", movie.id))
+                .add_header(http::header::AUTHORIZATION, auth.clone())
+                .await
+                .json();
+            item["ImageTags"]["Primary"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        for (path, valid_days) in [("/daily", Some(1)), ("/fixed", None)] {
+            db::MediaImage::save(
+                db,
+                movie.id,
+                db::ImageKind::Primary,
+                &provider.url(path),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            let before = tag().await;
+            let load = async |tag: &str| {
+                server
+                    .get(&format!("/items/{}/images/primary", movie.id))
+                    .add_query_param("tag", tag)
+                    .await
+                    .assert_status_ok()
+            };
+            load(&before).await;
+            let id = uuid::Uuid::parse_str(&before).unwrap();
+            let mut stored = None;
+            for _ in 0..50 {
+                stored = db::MediaImage::get_by_tag(db, id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .valid_days;
+                if stored == valid_days && valid_days.is_some() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert_eq!(stored, valid_days, "{path}");
+            let after = tag().await;
+            assert_eq!(after != before, valid_days.is_some(), "{path}");
+            let named =
+                db::MediaImage::get_by_tag(db, uuid::Uuid::parse_str(&after).unwrap())
+                    .await
+                    .unwrap();
+            assert!(named.is_some_and(|img| img.media_id == movie.id));
+            load(&after).await;
+            if path == "/daily" {
+                daily.delete();
+                answer(path, "public");
+                load(&after).await;
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                assert_ne!(tag().await, before, "back to the first picture's tag");
+            }
+        }
     }
 
     /// A stored remote image is served only when the upstream sends an image:
