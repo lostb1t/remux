@@ -1513,7 +1513,9 @@ pub async fn update_user_policy(
             ));
         }
     }
-    if user.is_admin && policy.is_disabled {
+    // Jellyfin lets a disabled user be made an administrator, who would then count
+    // as the one that is left.
+    if (user.is_admin || policy.is_administrator) && policy.is_disabled {
         return Err(anyhow::anyhow!("disabling an administrator")
             .context_forbidden("Administrators cannot be disabled."));
     }
@@ -3517,10 +3519,12 @@ mod e2e_tests {
 
         let promote = json!({ "IsAdministrator": true });
         let disable = json!({ "IsDisabled": true });
+        let both = json!({ "IsAdministrator": true, "IsDisabled": true });
 
         for (user, changes, status) in [
             (admin, &demote, StatusCode::FORBIDDEN),
             (admin, &disable, StatusCode::FORBIDDEN),
+            (other, &both, StatusCode::FORBIDDEN),
             // With a second administrator, one can go.
             (other, &promote, StatusCode::NO_CONTENT),
             (other, &disable, StatusCode::FORBIDDEN),
