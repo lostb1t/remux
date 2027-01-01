@@ -5,6 +5,7 @@ use crate::{
         image::ImageService,
         recording::{self, delete_recording},
         resolve::PlayableItemId,
+        seek_previews,
     },
 };
 use axum::{
@@ -251,6 +252,7 @@ impl ItemsQueryResultBuilder {
                     .clone();
             }
         }
+        seek_previews::announce(db, &mut items, fields).await;
         ItemsQueryResult {
             items,
             total_count: self.total_count,
@@ -284,6 +286,7 @@ fn item_to_list_value(
         (F::Studios, &["Studios"][..]),
         (F::Taglines, &["Taglines"][..]),
         (F::Tags, &["Tags"][..]),
+        (F::Trickplay, &["Trickplay"][..]),
     ] {
         if !includes(field) {
             for name in names {
@@ -2809,6 +2812,43 @@ async fn rank_item_sources(
     .await;
 }
 
+/// Jellyfin's `Trickplay` field: the sources of `item` that get seek
+/// previews. `media.sources` are the rows they were built from.
+fn seek_preview_manifest(
+    ctx: &crate::AppContext,
+    media: &db::Media,
+    item: &api::BaseItemDto,
+) -> Option<seek_previews::Manifest> {
+    let manifest: seek_previews::Manifest = item
+        .media_sources
+        .as_ref()?
+        .iter()
+        .zip(
+            media
+                .sources
+                .as_ref()?,
+        )
+        .filter_map(|(source, row)| {
+            if !seek_previews::supports(ctx, row) {
+                return None;
+            }
+            let entry = seek_previews::manifest_entry(
+                source
+                    .run_time_ticks
+                    .or(item.run_time_ticks),
+            )?;
+            Some((
+                source
+                    .id
+                    .simple()
+                    .to_string(),
+                entry,
+            ))
+        })
+        .collect();
+    (!manifest.is_empty()).then_some(manifest)
+}
+
 /// The item as `user` sees it (user data, policy, preferences), with its
 /// sources ranked for the calling `device`.
 pub async fn item_for_user(
@@ -3603,6 +3643,24 @@ pub async fn item_for_user(
     };
     if let Some(version) = version {
         base_item.id = version;
+    }
+
+    // Seek previews go by the ids clients get, so after the last id is set.
+    if !matches!(media.kind, db::MediaKind::Movie | db::MediaKind::Episode) {
+        // Only films and episodes get them.
+    } else if want_streams {
+        base_item.trickplay = seek_preview_manifest(&state.ctx, &media, &base_item);
+    } else {
+        // Jellyfin Web's detail page asks without the sources first (see
+        // `web_patches`), and plays what it got then.
+        seek_previews::announce_title(
+            &state
+                .ctx
+                .db,
+            media.id,
+            &mut base_item,
+        )
+        .await;
     }
 
     // An app deletes a subtitle by an index of the item or source it was
@@ -10456,6 +10514,7 @@ mod tests {
             http_redirect_stream: false,
             subtitle_extraction: false,
             probe_on_scan: false,
+            seek_previews: false,
             service_filter: vec![],
             created_at: now,
             updated_at: now,
@@ -13567,6 +13626,7 @@ mod tests {
             http_redirect_stream: false,
             subtitle_extraction: false,
             probe_on_scan: false,
+            seek_previews: false,
             service_filter: vec![],
         };
         let catalog_id = uuid::Uuid::new_v5(&addon.id, b"trending");
@@ -13876,6 +13936,7 @@ mod remote_search_date_tests {
                 http_redirect_stream: false,
                 subtitle_extraction: false,
                 probe_on_scan: false,
+                seek_previews: false,
                 service_filter: vec![],
             },
             caps: AddonCapabilities {

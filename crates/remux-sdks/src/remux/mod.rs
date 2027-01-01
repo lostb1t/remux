@@ -426,6 +426,8 @@ pub struct AddonDto {
     #[serde(default)]
     pub probe_on_scan: bool,
     #[serde(default)]
+    pub seek_previews: bool,
+    #[serde(default)]
     pub service_filter: Vec<String>,
     pub description: Option<String>,
     /// The addon's manifest could not be fetched when it was loaded, so the
@@ -467,6 +469,7 @@ pub struct UpdateAddonRequest {
     pub http_redirect_stream: Option<bool>,
     pub subtitle_extraction: Option<bool>,
     pub probe_on_scan: Option<bool>,
+    pub seek_previews: Option<bool>,
     pub service_filter: Option<Vec<String>>,
 }
 
@@ -5602,7 +5605,21 @@ pub struct BaseItemDto {
     pub has_series_timer: Option<bool>,
     pub has_timer: Option<bool>,
     pub provider_ids: Option<ProviderIds>,
+    /// Jellyfin's seek previews: by media source id, then by picture width.
+    pub trickplay: Option<HashMap<String, HashMap<String, TrickplayInfoDto>>>,
     pub remux: Option<RemuxInfo>,
+}
+
+/// The seek previews of one media source at one width.
+#[dto]
+pub struct TrickplayInfoDto {
+    pub width: i32,
+    pub height: i32,
+    pub tile_width: i32,
+    pub tile_height: i32,
+    pub thumbnail_count: i32,
+    pub interval: i32,
+    pub bandwidth: i32,
 }
 
 #[dto]

@@ -4652,6 +4652,7 @@ mod tests {
             http_redirect_stream: true,
             subtitle_extraction: false,
             probe_on_scan: false,
+            seek_previews: false,
             service_filter: vec![],
             created_at: now,
             updated_at: now,
@@ -4733,6 +4734,7 @@ mod tests {
             http_redirect_stream: true,
             subtitle_extraction: false,
             probe_on_scan: false,
+            seek_previews: false,
             service_filter: vec![],
             created_at: now,
             updated_at: now,
@@ -8040,7 +8042,7 @@ mod tests {
         for (idx, name) in [
             "Film.2001.Extended.2160p.BluRay.x265-A.mkv",
             "Film.2001.2160p.BluRay.x265-B.mkv",
-            "Film.2001.Extended.1080p.BluRay.x264-C.mkv",
+            "Film.2001.Extended.2160p.WEB-DL.x265-C.mkv",
         ]
         .into_iter()
         .enumerate()
@@ -8224,6 +8226,7 @@ mod tests {
             http_redirect_stream: false,
             subtitle_extraction: true,
             probe_on_scan: false,
+            seek_previews: false,
             service_filter: vec![],
             created_at: now,
             updated_at: now,

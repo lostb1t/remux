@@ -553,8 +553,17 @@ pub fn UserForm(
                         .policy
                         .clone();
                     policy.is_administrator = admin;
-                    policy.filter_rules = filter_rules.clone();
-                    policy.stream_filter = stream_filter.clone();
+                    // Empty rather than left out, which would keep the stored ones.
+                    policy.filter_rules = Some(
+                        filter_rules
+                            .clone()
+                            .unwrap_or_default(),
+                    );
+                    policy.stream_filter = Some(
+                        stream_filter
+                            .clone()
+                            .unwrap_or_default(),
+                    );
                     policy.enable_remote_search = remote_search_snapshot;
                     policy.max_active_sessions = max_sessions_snapshot;
                     policy.enable_video_playback_transcoding =
