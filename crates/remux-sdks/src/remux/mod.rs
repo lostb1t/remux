@@ -610,9 +610,8 @@ impl<'de> Deserialize<'de> for DefaultWebClient {
     }
 }
 
-#[skip_serializing_none]
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(rename_all = "PascalCase")]
+#[dto(required)]
+#[derive(Default)]
 pub struct QueryResult<T> {
     pub items: Vec<T>,
     pub total_record_count: i64,
@@ -1211,8 +1210,7 @@ pub enum IntroOrder {
     Sequential,
 }
 
-#[derive(::schemars::JsonSchema, Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase")]
+#[dto(required)]
 pub struct IntroTriggers {
     pub movies: bool,
     pub season_premieres: bool,
@@ -1348,8 +1346,7 @@ impl ServerConfiguration {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(rename_all = "PascalCase")]
+#[dto]
 pub struct StartupConfiguration {
     pub server_name: Option<String>,
     pub preferred_metadata_language: Option<String>,
@@ -1357,9 +1354,9 @@ pub struct StartupConfiguration {
     pub default_web_client: Option<DefaultWebClient>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(rename_all = "PascalCase")]
+#[dto]
 pub struct StartupUser {
+    #[schemars(with = "Option<String>")]
     pub name: Option<Username>,
     pub password: Option<String>,
     pub password_confirm: Option<String>,
@@ -1371,9 +1368,8 @@ pub struct LocalizationOption {
     pub value: String,
 }
 
-#[skip_serializing_none]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase")]
+#[dto]
+#[derive(Eq)]
 pub struct ParentalRatingScore {
     #[serde(alias = "score")]
     pub score: i32,
@@ -1381,9 +1377,8 @@ pub struct ParentalRatingScore {
     pub sub_score: Option<i32>,
 }
 
-#[skip_serializing_none]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase")]
+#[dto]
+#[derive(Eq)]
 pub struct ParentalRating {
     pub name: String,
     pub value: Option<i32>,
@@ -1409,8 +1404,7 @@ impl ParentalRating {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
-#[serde(rename_all = "PascalCase")]
+#[dto]
 pub struct CountryInfo {
     pub name: String,
     pub display_name: String,
@@ -1418,8 +1412,7 @@ pub struct CountryInfo {
     pub three_letter_iso_region_name: String,
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
-#[serde(rename_all = "PascalCase")]
+#[dto]
 pub struct CultureDto {
     pub name: String,
     pub display_name: String,
@@ -1431,6 +1424,7 @@ pub struct CultureDto {
     pub three_letter_iso_language_names: Vec<String>,
 }
 
+// No `#[dto]`: it reads itself, in any case.
 #[derive(Debug, Serialize, Clone)]
 #[serde(rename_all = "PascalCase")]
 pub struct AuthenticateUserByName {
@@ -1503,8 +1497,7 @@ pub struct PublicSystemInfo {
     pub remux_force_default_view_order: bool,
 }
 
-#[derive(::schemars::JsonSchema, Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase")]
+#[dto(required)]
 pub struct CastReceiverApplication {
     pub id: String,
     pub name: String,
@@ -1565,8 +1558,7 @@ pub struct VirtualFolderInfo {
     pub collection_max_items: Option<i64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase")]
+#[dto]
 pub struct CreateVirtualFolderPayload {
     pub name: String,
     pub collection_type: Option<String>,
@@ -1576,9 +1568,7 @@ pub struct CreateVirtualFolderPayload {
 }
 
 /// A single catalog discovered from a user-configured Stremio manifest.
-#[skip_serializing_none]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase")]
+#[dto]
 pub struct StremioManifestCatalogInfo {
     /// `"{manifest_url}||{kind}:{catalog_id}"` — the provider_catalog_id understood by StremioProvider.
     pub stremio_id: String,
@@ -1591,16 +1581,12 @@ pub struct StremioManifestCatalogInfo {
     pub media_id: Option<String>,
 }
 
-#[skip_serializing_none]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase")]
+#[dto]
 pub struct UpdateStremioManifestUrlsPayload {
     pub urls: Vec<String>,
 }
 
-#[skip_serializing_none]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase")]
+#[dto]
 pub struct UpdateStremioCatalogSettingsPayload {
     pub stremio_id: String,
     pub enabled: bool,
@@ -1609,9 +1595,7 @@ pub struct UpdateStremioCatalogSettingsPayload {
 }
 
 /// A user-created playlist catalog (e.g. a Deezer playlist).
-#[skip_serializing_none]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase")]
+#[dto]
 pub struct PlaylistInfo {
     pub id: String,
     pub title: String,
@@ -1621,9 +1605,7 @@ pub struct PlaylistInfo {
     pub max_items: Option<i64>,
 }
 
-#[skip_serializing_none]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase")]
+#[dto]
 pub struct CreatePlaylistPayload {
     pub title: String,
     pub provider: String,
@@ -1631,16 +1613,13 @@ pub struct CreatePlaylistPayload {
     pub url: String,
 }
 
-#[skip_serializing_none]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase")]
+#[dto]
 pub struct UpdatePlaylistSettingsPayload {
     pub enabled: bool,
     pub max_items: Option<i64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase")]
+#[dto]
 pub struct UpdateVirtualFolderPayload {
     pub id: String,
     pub name: String,
@@ -1793,8 +1772,7 @@ pub struct ActivityLogEntryRemux {
     pub item_name: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase")]
+#[dto]
 pub struct ActivityLogResult {
     pub items: Vec<ActivityLogEntry>,
     pub total_record_count: i64,
@@ -1822,8 +1800,7 @@ pub struct MediaPathInfo {
     pub path: String,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase")]
+#[dto]
 pub struct SpecialViewOptionDto {
     pub name: Option<String>,
     pub id: Option<String>,
@@ -2493,11 +2470,7 @@ pub struct VideoStreamQuery {
     pub live_stream_id: Option<String>,
 }
 
-#[skip_serializing_none]
-#[derive(
-    ::schemars::JsonSchema, Default, Debug, Serialize, Deserialize, Clone, PartialEq,
-)]
-#[serde(rename_all = "PascalCase", default)]
+#[dto]
 pub struct TranscodingProfile {
     #[serde(deserialize_with = "deser_opt_video_container")]
     pub container: Option<VideoContainer>,
@@ -2520,11 +2493,7 @@ pub struct TranscodingProfile {
     pub type_: Option<DlnaProfileType>,
 }
 
-#[skip_serializing_none]
-#[derive(
-    ::schemars::JsonSchema, Default, Debug, Serialize, Deserialize, Clone, PartialEq,
-)]
-#[serde(rename_all = "PascalCase", default)]
+#[dto]
 pub struct DeviceProfile {
     pub name: Option<String>,
     pub max_streaming_bitrate: Option<i64>,
@@ -2538,11 +2507,7 @@ pub struct DeviceProfile {
     pub subtitle_profiles: Vec<SubtitleProfile>,
 }
 
-#[skip_serializing_none]
-#[derive(
-    ::schemars::JsonSchema, Default, Debug, Serialize, Deserialize, Clone, PartialEq,
-)]
-#[serde(rename_all = "PascalCase", default)]
+#[dto]
 pub struct DirectPlayProfile {
     #[serde(
         deserialize_with = "deser_csv_video_containers",
@@ -2563,11 +2528,7 @@ pub struct DirectPlayProfile {
     pub type_: Option<DlnaProfileType>,
 }
 
-#[skip_serializing_none]
-#[derive(
-    ::schemars::JsonSchema, Default, Debug, Serialize, Deserialize, Clone, PartialEq,
-)]
-#[serde(rename_all = "PascalCase", default)]
+#[dto]
 pub struct ContainerProfile {
     #[serde(rename = "Type")]
     pub type_: Option<DlnaProfileType>,
@@ -2575,11 +2536,7 @@ pub struct ContainerProfile {
     pub conditions: Vec<ProfileCondition>,
 }
 
-#[skip_serializing_none]
-#[derive(
-    ::schemars::JsonSchema, Default, Debug, Serialize, Deserialize, Clone, PartialEq,
-)]
-#[serde(rename_all = "PascalCase", default)]
+#[dto]
 pub struct CodecProfile {
     #[serde(rename = "Type")]
     pub type_: Option<CodecProfileType>,
@@ -2590,11 +2547,7 @@ pub struct CodecProfile {
     pub apply_conditions: Vec<ProfileCondition>,
 }
 
-#[skip_serializing_none]
-#[derive(
-    ::schemars::JsonSchema, Default, Debug, Serialize, Deserialize, Clone, PartialEq,
-)]
-#[serde(rename_all = "PascalCase", default)]
+#[dto]
 pub struct SubtitleProfile {
     pub format: Option<String>,
     #[serde(default, deserialize_with = "deserialize_optional")]
@@ -2721,11 +2674,7 @@ impl<'de> Deserialize<'de> for ProfileConditionProperty {
     }
 }
 
-#[skip_serializing_none]
-#[derive(
-    ::schemars::JsonSchema, Default, Debug, Serialize, Deserialize, Clone, PartialEq,
-)]
-#[serde(rename_all = "PascalCase", default)]
+#[dto]
 pub struct ProfileCondition {
     pub condition: Option<ProfileConditionType>,
     pub property: Option<ProfileConditionProperty>,
@@ -3840,8 +3789,7 @@ pub struct QueryFiltersLegacy {
     pub years: Option<Vec<i64>>,
 }
 
-#[derive(Default, Deserialize, Serialize, Clone, Debug)]
-#[serde(rename_all = "PascalCase")]
+#[dto]
 pub struct MetadataEditorInfo {
     pub parental_rating_options: Vec<ParentalRating>,
     pub countries: Vec<CountryInfo>,
@@ -3935,9 +3883,7 @@ impl UserConfiguration {
     }
 }
 
-#[skip_serializing_none]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase")]
+#[dto(required)]
 pub struct DisplayPreferencesDto {
     pub id: Option<String>,
     pub view_type: Option<String>,
@@ -3962,8 +3908,10 @@ pub struct DisplayPreferencesDto {
     Default,
     strum_macros::EnumString,
     strum_macros::Display,
+    ::schemars::JsonSchema,
     Debug,
     Clone,
+    PartialEq,
     Serialize,
     Deserialize,
 )]
@@ -4078,24 +4026,13 @@ pub enum ImageType {
     Thumb,
 }
 
-/// Jellyfin renders user ids without dashes.
-fn serialize_uuid_simple<S: serde::Serializer>(
-    id: &Uuid,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    serializer.collect_str(&id.simple())
-}
-
-#[skip_serializing_none]
-#[derive(::schemars::JsonSchema, Deserialize, Serialize, Clone, Debug, PartialEq)]
-#[serde(rename_all = "PascalCase")]
+#[dto(required)]
 pub struct UserDto {
     pub configuration: Option<UserConfiguration>,
     pub enable_auto_login: Option<bool>,
     pub has_configured_easy_password: bool,
     pub has_configured_password: bool,
     pub has_password: bool,
-    #[serde(serialize_with = "serialize_uuid_simple")]
     pub id: Uuid,
     pub last_activity_date: Option<DateTime<Utc>>,
     pub last_login_date: Option<DateTime<Utc>>,
@@ -4105,27 +4042,6 @@ pub struct UserDto {
     pub primary_image_tag: Option<String>,
     pub server_id: String,
     pub server_name: Option<String>,
-}
-
-impl Default for UserDto {
-    fn default() -> Self {
-        Self {
-            configuration: Some(UserConfiguration::default()),
-            enable_auto_login: Some(false),
-            has_configured_easy_password: false,
-            has_configured_password: true,
-            has_password: true,
-            id: Uuid::new_v4(),
-            last_activity_date: None,
-            last_login_date: None,
-            name: "default".to_string(),
-            policy: UserPolicy::default(),
-            primary_image_aspect_ratio: None,
-            primary_image_tag: None,
-            server_id: "remux".to_string(),
-            server_name: None,
-        }
-    }
 }
 
 #[derive(
@@ -4296,15 +4212,14 @@ fn default_password_reset_provider_id() -> String {
     "Jellyfin.Server.Implementations.Users.DefaultPasswordResetProvider".to_string()
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "PascalCase")]
+#[dto(required)]
 pub struct CreateUserByName {
+    #[schemars(with = "String")]
     pub name: Username,
     pub password: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "PascalCase")]
+#[dto]
 pub struct UpdateUserPassword {
     pub current_pw: Option<String>,
     pub new_pw: Option<String>,
@@ -5952,10 +5867,8 @@ pub type PlaybackProgressInfo = PlaybackInfo;
 #[deprecated(note = "Use PlaybackInfo instead")]
 pub type PlaybackStopInfo = PlaybackInfo;
 
-#[derive(
-    ::schemars::JsonSchema, Debug, Default, Clone, PartialEq, Serialize, Deserialize,
-)]
-#[serde(rename_all = "PascalCase")]
+#[dto(required)]
+#[derive(Default)]
 pub struct QueueItem {
     pub id: Uuid,
     #[serde(default)]
@@ -6622,8 +6535,7 @@ pub struct HlsVideoQuery {
     pub actual_segment_length_ticks: Option<i64>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase")]
+#[dto]
 pub struct NetworkConfiguration {
     pub require_https: Option<bool>,
     pub base_url: Option<String>,
@@ -6648,8 +6560,7 @@ pub struct NetworkConfiguration {
     pub published_server_uri_by_subnet: Option<Vec<String>>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase")]
+#[dto]
 pub struct AuthenticationInfo {
     pub access_token: Option<String>,
     pub app_name: Option<String>,
@@ -6684,15 +6595,13 @@ pub struct SearchHint {
     pub artists: Vec<String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase")]
+#[dto]
 pub struct SearchHintResult {
     pub search_hints: Vec<SearchHint>,
     pub total_record_count: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase")]
+#[dto]
 pub struct UtcTimeResponse {
     pub request_reception_time: DateTime<Utc>,
     pub response_transmission_time: DateTime<Utc>,
@@ -6837,15 +6746,13 @@ pub struct LyricMetadata {
     pub is_synced: Option<bool>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(rename_all = "PascalCase")]
+#[dto]
 pub struct LyricDto {
     pub metadata: LyricMetadata,
     pub lyrics: Vec<LyricLine>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase")]
+#[dto]
 pub struct RemoteLyricInfoDto {
     pub id: String,
     pub provider_name: String,
@@ -6972,24 +6879,22 @@ impl MediaSegments {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase")]
+#[dto]
 pub struct MediaSegmentDto {
     pub id: Uuid,
     pub item_id: Uuid,
+    #[default(MediaSegmentType::Other)]
     pub r#type: MediaSegmentType,
     pub start_ticks: i64,
     pub end_ticks: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase")]
+#[dto]
 pub struct PlaylistCreationResult {
     pub id: String,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase")]
+#[dto]
 pub struct CreatePlaylistDto {
     pub name: Option<String>,
     #[serde(default)]
@@ -6999,8 +6904,7 @@ pub struct CreatePlaylistDto {
     pub is_public: Option<bool>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase")]
+#[dto]
 pub struct UpdatePlaylistDto {
     pub name: Option<String>,
     pub ids: Option<Vec<Uuid>>,
@@ -7216,16 +7120,14 @@ pub enum LogLevel {
     Error,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase")]
+#[dto]
 pub struct LogEntry {
     pub timestamp: String,
     pub level: String,
     pub message: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase")]
+#[dto]
 pub struct LogsResult {
     pub entries: Vec<LogEntry>,
     pub has_more: bool,
@@ -7820,8 +7722,7 @@ impl Endpoint for UploadItemImage {
 /// nothing is persisted server-side. Used for the dashboard's live preview so
 /// it never has to PATCH the real collection just to see what a change would
 /// produce; only the real save action does that.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase")]
+#[dto(required)]
 pub struct PreviewCollectionImagePayload {
     pub image_config: CollectionImageConfig,
     pub smart_filter: Option<CollectionFilter>,
@@ -9497,8 +9398,9 @@ impl Endpoint for TogglePlayed {
 }
 
 /// Query of `GET /Items/Filters` (Jellyfin `FilterController.GetQueryFiltersLegacy`).
+#[query]
 #[derive(Debug, Clone, Default, Serialize)]
-#[serde(rename_all = "PascalCase")]
+#[serde(rename_all(serialize = "PascalCase"))]
 pub struct ItemsFiltersQuery {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user_id: Option<Uuid>,
@@ -9620,8 +9522,9 @@ impl Endpoint for GetItemsLatest {
 }
 
 /// Query of `GET /Genres` (Jellyfin `GenresController.GetGenres`).
+#[query]
 #[derive(Debug, Clone, Default, Serialize)]
-#[serde(rename_all = "PascalCase")]
+#[serde(rename_all(serialize = "PascalCase"))]
 pub struct GenresQuery {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub start_index: Option<u32>,
@@ -10035,9 +9938,7 @@ impl Endpoint for GetNextUp {
 }
 
 /// Body of `POST /Items/{id}/PlaybackInfo` (Jellyfin `PlaybackInfoDto`).
-#[skip_serializing_none]
-#[derive(Debug, Clone, Default, Serialize)]
-#[serde(rename_all = "PascalCase")]
+#[dto]
 pub struct PlaybackInfoRequest {
     pub user_id: Option<Uuid>,
     pub max_streaming_bitrate: Option<i64>,
@@ -10080,6 +9981,7 @@ impl Endpoint for GetPlaybackInfo {
 }
 
 /// Query shared by the display preferences endpoints. `client` is required by Jellyfin.
+// No `#[query]`: it is only written, and borrows.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "PascalCase")]
 struct DisplayPreferencesQuery<'a> {

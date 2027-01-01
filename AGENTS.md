@@ -63,7 +63,9 @@ Every struct in a Jellyfin API request or response body MUST use `#[dto]` (from 
 - writing `Uuid` fields without dashes, as Jellyfin does (so make an id a `Uuid`, never a `String`)
 - PascalCase names, `Default`, and defaults for missing fields
 
-Only leave it out when the macro can't express the type (an enum, a type that must send `null`, a Remux type that isn't PascalCase), and say why in a comment. When you touch an older type that is still written out by hand, switch it to `#[dto]`.
+`#[dto]` also fills in a default for every field that is missing when it is read. For a request body that is dangerous: a default would be saved as if the client sent it. Use `#[dto(required)]` there, unless every field is an `Option` or a missing one really means the default. It is also the one for generic types and fields without a `Default`.
+
+Only leave the macro out when neither form can express the type (an enum, a type that must send `null` or reads itself, a Remux type that isn't PascalCase), and say why in a comment. When you touch an older type that is still written out by hand, switch it.
 
 ### Extension rules (remux namespace)
 

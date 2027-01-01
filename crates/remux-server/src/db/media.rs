@@ -233,6 +233,7 @@ pub fn merge_trailers(target: &mut Vec<Trailer>, source: &[Trailer]) {
 }
 
 #[derive(
+    ::schemars::JsonSchema,
     Default,
     strum_macros::EnumString,
     strum_macros::Display,

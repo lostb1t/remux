@@ -3449,6 +3449,42 @@ mod e2e_tests {
         }
     }
 
+    /// A made-up name or default settings must never be saved as if sent.
+    #[tokio::test]
+    async fn an_edit_that_leaves_out_required_fields_changes_nothing() {
+        let (server, guard, token) = authenticated_server().await;
+        let db = &guard
+            .0
+            .db;
+        let auth = HeaderValue::from_str(&auth_header_with_token(&token)).unwrap();
+        let before = db::User::get_by_username(db, "test")
+            .await
+            .unwrap()
+            .unwrap();
+        for body in [json!({}), json!({ "Name": "renamed" })] {
+            let answer = server
+                .post(&format!("/users/{}", before.id))
+                .add_header(http::header::AUTHORIZATION, auth.clone())
+                .json(&body)
+                .expect_failure()
+                .await;
+            assert_eq!(answer.status_code(), StatusCode::BAD_REQUEST, "{body}");
+        }
+        let after = db::User::get_by_id(db, &before.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.username, "test");
+        assert_eq!(
+            after
+                .configuration
+                .map(|c| c.0),
+            before
+                .configuration
+                .map(|c| c.0)
+        );
+    }
+
     /// The policy as a client gets it, with `changes` made to it; `null` leaves
     /// a field out.
     async fn save_policy(
