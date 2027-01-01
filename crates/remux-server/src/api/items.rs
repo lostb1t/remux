@@ -1031,68 +1031,38 @@ async fn query_items(
                         .clone(),
                 ));
             }
-            let relations = db::MediaRelation::get_playlist_items(
+            // Jellyfin returns the whole playlist unless the client sets a limit.
+            let (entries, total) = crate::api::playlists::playlist_page(
                 &state
                     .ctx
                     .db,
                 &parent.id,
+                user,
+                None,
+                q.start_index,
+                q.limit
+                    .filter(|l| *l != api::DEFAULT_ITEMS_LIMIT),
             )
             .await?;
-            let total = relations.len() as i64;
-            let start = q
-                .start_index
-                .unwrap_or(0) as usize;
-            let remaining = relations
-                .len()
-                .saturating_sub(start);
-            // Jellyfin returns the whole playlist unless the client sets a limit.
-            let limit = q
-                .limit
-                .filter(|l| *l != api::DEFAULT_ITEMS_LIMIT);
-            let slice = match limit {
-                Some(limit) => {
-                    &relations[start.min(relations.len())..]
-                        [..(limit as usize).min(remaining)]
-                }
-                None => &relations[start.min(relations.len())..],
-            };
-            let item_ids: Vec<Uuid> = slice
-                .iter()
-                .map(|r| r.right_media_id)
-                .collect();
-            let mut items = Vec::with_capacity(slice.len());
-            if !item_ids.is_empty() {
-                let rows = db::Media::get_by_ids(
+            let translations = user
+                .translations(
                     &state
                         .ctx
                         .db,
-                    &item_ids,
+                    entries
+                        .iter()
+                        .map(|(_, media)| media),
                 )
-                .await?;
-                let translations = user
-                    .translations(
-                        &state
-                            .ctx
-                            .db,
-                        &rows,
-                    )
-                    .await;
-                let mut by_id: std::collections::HashMap<Uuid, db::Media> = rows
-                    .into_iter()
-                    .map(|m| (m.id, m))
-                    .collect();
-                for rel in slice {
-                    if let Some(media) = by_id.remove(&rel.right_media_id) {
-                        let mut dto =
-                            api::db_media_to_item(media, hide_sources, &translations);
-                        dto.playlist_item_id = Some(
-                            rel.relation_id
-                                .to_string(),
-                        );
-                        items.push(dto);
-                    }
-                }
-            }
+                .await;
+            let items = entries
+                .into_iter()
+                .map(|(relation_id, media)| {
+                    let mut dto =
+                        api::db_media_to_item(media, hide_sources, &translations);
+                    dto.playlist_item_id = Some(relation_id.to_string());
+                    dto
+                })
+                .collect();
             return Ok(
                 ItemsQueryResultBuilder::with_dtos(user, device, items, total)
                     .with_fields(

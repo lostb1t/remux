@@ -5238,6 +5238,33 @@ impl Media {
         Ok(out)
     }
 
+    /// [`Self::get_by_ids`] as `user` sees them: with their watched state, and
+    /// without the titles their policy hides.
+    pub async fn get_by_ids_for(
+        db: &SqlitePool,
+        ids: &[Uuid],
+        user: &super::User,
+    ) -> Result<Vec<Self>> {
+        let mut out = Vec::with_capacity(ids.len());
+        for chunk in ids.chunks(SQLITE_VAR_LIMIT) {
+            let mut records = Self::get_by_filter(
+                db,
+                &MediaFilter {
+                    id: Some(chunk.to_vec()),
+                    user_id: Some(user.id),
+                    include_user_state: true,
+                    ..Default::default()
+                },
+            )
+            .await?
+            .records;
+            let hidden = Self::hidden_by_policy(db, user, &records).await?;
+            records.retain(|m| !hidden.contains(&m.id));
+            out.extend(records);
+        }
+        Ok(out)
+    }
+
     /// Which of `ids` are stored media rows. Remote search results that
     /// aren't stored are stubs, held only in memory.
     pub async fn stored_ids(db: &SqlitePool, ids: &[Uuid]) -> Result<HashSet<Uuid>> {
