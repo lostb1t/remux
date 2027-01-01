@@ -704,6 +704,86 @@ mod tests {
         }
     }
 
+    /// How long a picture is valid belongs to its address: a new one starts
+    /// without, whichever way it is stored.
+    #[tokio::test]
+    async fn another_address_is_valid_for_as_long_as_its_own_provider_says() {
+        let db = test_db().await;
+        let mut movie = crate::db::Media {
+            title: "Heat".into(),
+            kind: crate::db::MediaKind::Movie,
+            external_ids: crate::db::ExternalIds {
+                tmdb: Some(949),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        movie.set_image(ImageKind::Primary, "https://a.example/1.jpg".into());
+        movie
+            .save(&db)
+            .await
+            .unwrap();
+        let stored = async || {
+            MediaImage::get_for_media(&db, &movie.id)
+                .await
+                .unwrap()
+                .get(ImageKind::Primary)
+                .cloned()
+                .unwrap()
+        };
+        let learn = async || {
+            let id = stored()
+                .await
+                .id;
+            MediaImage::set_valid_days(&db, id, Some(1))
+                .await
+                .unwrap();
+            assert_eq!(
+                stored()
+                    .await
+                    .valid_days,
+                Some(1)
+            );
+        };
+
+        learn().await;
+        let mut refreshed = movie.clone();
+        refreshed.set_image(ImageKind::Primary, "https://b.example/2.jpg".into());
+        crate::db::Media::upsert(&db, &[refreshed.clone()])
+            .await
+            .unwrap();
+        assert_eq!(
+            stored()
+                .await
+                .path,
+            "https://b.example/2.jpg"
+        );
+        assert_eq!(
+            stored()
+                .await
+                .valid_days,
+            None
+        );
+
+        learn().await;
+        refreshed.set_image(ImageKind::Primary, "https://c.example/3.jpg".into());
+        MediaImage::sync_from_media(&db, movie.id, &refreshed.images)
+            .await
+            .unwrap();
+        assert_eq!(
+            stored()
+                .await
+                .path,
+            "https://c.example/3.jpg"
+        );
+        assert_eq!(
+            stored()
+                .await
+                .valid_days,
+            None
+        );
+    }
+
     #[test]
     fn only_an_image_that_changes_within_a_month_gets_an_end() {
         for (cache_control, days) in [

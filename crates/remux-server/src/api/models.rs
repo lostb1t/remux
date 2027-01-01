@@ -514,14 +514,12 @@ fn db_media_to_item_inner(
             // tag so clients know to request the generated placeholder.
             // Include updated_at so deleting an image (which touches it)
             // produces a new tag and busts the client cache.
-            Some(format!(
-                "{}-{}",
-                media.id,
-                media
-                    .updated_at
-                    .and_utc()
-                    .timestamp()
-            ))
+            // A UUID like any other tag, as many clients accept nothing else.
+            let changed_at = media
+                .updated_at
+                .and_utc()
+                .timestamp();
+            Some(uuid::Uuid::new_v5(&media.id, &changed_at.to_be_bytes()).to_string())
         } else if matches!(media.kind, db::MediaKind::Movie | db::MediaKind::Series) {
             // A movie or series the provider has no poster for gets a
             // generated title card (see `api/images.rs`). Without a tag,

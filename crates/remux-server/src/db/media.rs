@@ -3729,7 +3729,8 @@ impl Media {
                     " ON CONFLICT (media_id, image_type, image_index) WHERE language IS NULL \
                      DO UPDATE SET \
                        id = excluded.id, path = excluded.path, \
-                       width = excluded.width, height = excluded.height \
+                       width = excluded.width, height = excluded.height, \
+                       valid_days = NULL \
                      WHERE media_images.path LIKE 'http%' \
                        AND media_images.path <> excluded.path",
                 );
@@ -25077,6 +25078,7 @@ mod collection_cover_tag_tests {
         )
         .image_tags
         .and_then(|tags| tags.primary)
+        .inspect(|tag| assert!(Uuid::parse_str(tag).is_ok(), "{tag}"))
     }
 
     /// Back-date `updated_at`, so a touch within the same second still
