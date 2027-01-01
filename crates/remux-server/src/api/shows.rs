@@ -349,7 +349,7 @@ pub async fn shows_nextup(
             &enriched,
         )
         .await;
-    let items = enriched
+    let mut items: Vec<api::BaseItemDto> = enriched
         .into_iter()
         .map(|ep| {
             let user_data =
@@ -361,6 +361,15 @@ pub async fn shows_nextup(
             item
         })
         .collect();
+    crate::services::seek_previews::announce(
+        &state
+            .ctx
+            .db,
+        &mut items,
+        q.fields
+            .as_deref(),
+    )
+    .await;
 
     Ok(Json(api::BaseItemDtoQueryResult {
         items,

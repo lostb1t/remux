@@ -524,9 +524,17 @@ pub async fn get_playlist_items(
         let start_index = q
             .start_index
             .unwrap_or(0);
-        let (items, total) = watchlist
+        let (mut items, total) = watchlist
             .items(&state, &user, &session.device, q.into(), false)
             .await?;
+        crate::services::seek_previews::announce(
+            &state
+                .ctx
+                .db,
+            &mut items,
+            fields.as_deref(),
+        )
+        .await;
         return Ok(Json(serde_json::json!({
             "Items": super::items::serialize_item_list(&items, fields.as_deref()),
             "TotalRecordCount": total,
@@ -599,7 +607,7 @@ pub async fn get_playlist_items(
                 .map(|(_, media)| media),
         )
         .await;
-    let items: Vec<api::BaseItemDto> = slice
+    let mut items: Vec<api::BaseItemDto> = slice
         .iter()
         .map(|(relation_id, media)| {
             let mut dto = api::db_media_to_item_for_list(
@@ -613,6 +621,15 @@ pub async fn get_playlist_items(
             dto
         })
         .collect();
+    crate::services::seek_previews::announce(
+        &state
+            .ctx
+            .db,
+        &mut items,
+        q.fields
+            .as_deref(),
+    )
+    .await;
 
     Ok(Json(serde_json::json!({
         "Items": super::items::serialize_item_list(&items, q.fields.as_deref()),

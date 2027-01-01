@@ -189,6 +189,7 @@ fn addon_to_dto(addon: Addon, addons: &AddonService) -> AddonDto {
         http_redirect_stream: addon.http_redirect_stream,
         subtitle_extraction: addon.subtitle_extraction,
         probe_on_scan: addon.probe_on_scan,
+        seek_previews: addon.seek_previews,
         service_filter: addon.service_filter,
         description: preset.map(|p| {
             p.metadata()
@@ -361,6 +362,7 @@ pub async fn create_addon(
         http_redirect_stream: false,
         subtitle_extraction: false,
         probe_on_scan: false,
+        seek_previews: false,
         service_filter: vec![],
     };
 
@@ -413,6 +415,7 @@ pub async fn update_addon(
         http_redirect_stream,
         subtitle_extraction,
         probe_on_scan,
+        seek_previews,
         service_filter,
     } = payload;
     let mut addon = Addon::get(
@@ -468,6 +471,9 @@ pub async fn update_addon(
     }
     if let Some(probe_on_scan) = probe_on_scan {
         addon.probe_on_scan = probe_on_scan;
+    }
+    if let Some(seek_previews) = seek_previews {
+        addon.seek_previews = seek_previews;
     }
     if let Some(subtitle_extraction) = subtitle_extraction {
         addon.subtitle_extraction = subtitle_extraction;
@@ -918,6 +924,7 @@ mod test {
             http_redirect_stream: false,
             subtitle_extraction: false,
             probe_on_scan: false,
+            seek_previews: false,
             service_filter: vec![],
             created_at: now,
             updated_at: now,
@@ -1238,6 +1245,7 @@ mod test {
             http_redirect_stream: false,
             subtitle_extraction: false,
             probe_on_scan: false,
+            seek_previews: false,
             service_filter: vec![],
         };
         addon
@@ -1311,6 +1319,7 @@ mod test {
             http_redirect_stream: false,
             subtitle_extraction: false,
             probe_on_scan: false,
+            seek_previews: false,
             service_filter: vec![],
         };
         addon

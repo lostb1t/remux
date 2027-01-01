@@ -413,6 +413,10 @@ pub async fn init_app(
     ctx.signals
         .register(api::subtitles::SubtitleExtractionSubscriber { ctx: ctx.clone() });
     ctx.signals
+        .register(services::seek_previews::SeekPreviewSubscriber::new(
+            ctx.clone(),
+        ));
+    ctx.signals
         .register(services::four_k_capability::FourKCapabilitySubscriber::new(
             ctx.clone(),
         ));

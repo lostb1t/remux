@@ -644,7 +644,7 @@ impl TaskService {
     }
 }
 
-pub(super) fn iter_dir(
+pub(crate) fn iter_dir(
     path: impl AsRef<std::path::Path>,
 ) -> impl Iterator<Item = std::fs::DirEntry> {
     std::fs::read_dir(path)

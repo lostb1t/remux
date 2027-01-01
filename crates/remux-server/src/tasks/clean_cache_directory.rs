@@ -41,7 +41,7 @@ impl Task for CleanCacheDirectoryTask {
         "Clean Cache Directory"
     }
     fn description(&self) -> &str {
-        "Deletes cached images and extracted subtitles and fonts that haven't been rewritten in 30 days, images and downloaded subtitles of removed titles, stream lists older than a day, and activity log entries older than the retention setting. Cached files are created again on demand."
+        "Deletes cached images and extracted subtitles and fonts that haven't been rewritten in 30 days, seek previews of files not played for 30 days, images and downloaded subtitles of removed titles, stream lists older than a day, and activity log entries older than the retention setting. Cached files are created again on demand."
     }
     fn short_description(&self) -> &str {
         "Deletes cache files older than 30 days"
@@ -92,6 +92,19 @@ impl Task for CleanCacheDirectoryTask {
         })
         .await?;
         info!(removed, bytes, "cleaned cache directory");
+        let previews = crate::services::seek_previews::root_dir(
+            &ctx.config
+                .data_dir,
+        );
+        let (sets, bytes) = tokio::task::spawn_blocking(move || {
+            crate::services::seek_previews::clean_old_sets(
+                &previews,
+                SystemTime::now(),
+                MAX_AGE,
+            )
+        })
+        .await?;
+        info!(sets, bytes, "cleaned seek previews");
         progress.set(50.0);
         let streams = prune_stale_streams(&ctx.db).await?;
         info!(streams, "pruned stale stream rows");
