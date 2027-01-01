@@ -3829,6 +3829,17 @@ pub async fn item_for_user(
         base_item.can_download = Some(false);
     }
 
+    if let Some(remux) = base_item
+        .remux
+        .as_mut()
+    {
+        remux.ratings = media
+            .external_ratings
+            .as_ref()
+            .map(|r| r.by_source())
+            .filter(|r| !r.is_empty());
+    }
+
     apply_permissions(&mut base_item, user);
     if media.kind == db::MediaKind::Recording {
         base_item.can_delete = Some(user.can_manage_live_tv());
@@ -13062,6 +13073,108 @@ mod tests {
                 "Fields={fields}"
             );
         }
+    }
+
+    /// A single item has each source's score, by its own address or as the one
+    /// id of a list; a list of several doesn't, whatever `Fields` it asks. A
+    /// score with 0 votes is left out.
+    #[tokio::test]
+    async fn a_single_item_has_each_sources_rating() {
+        let (server, guard, token) = authenticated_server().await;
+        let auth = auth_header_with_token(&token);
+        let db = &guard
+            .0
+            .db;
+        let source =
+            |source: &str, value: f64, votes: Option<u32>| db::RemuxDbRatingSource {
+                source: source.into(),
+                value,
+                votes,
+            };
+        let rated = |sources: Vec<db::RemuxDbRatingSource>, tmdb_votes: u32| {
+            Some(db::ExternalRatings {
+                tmdb: Some(db::Rating {
+                    score: 7.4,
+                    vote_count: Some(tmdb_votes),
+                }),
+                remuxdb: Some(db::RemuxDbRatings {
+                    sources,
+                    ..Default::default()
+                }),
+            })
+        };
+        let mut movies = Vec::new();
+        for (title, imdb, ratings) in [
+            (
+                "Rated",
+                "tt9000021",
+                rated(
+                    vec![
+                        source("imdb", 7.5, Some(1_006_275)),
+                        source("metacritic", 73.0, None),
+                        source("trakt", 0.0, Some(0)),
+                    ],
+                    812,
+                ),
+            ),
+            (
+                "Unrated",
+                "tt9000022",
+                rated(vec![source("tmdb", 0.0, Some(0))], 0),
+            ),
+        ] {
+            let mut movie = insert_media(db, title, db::MediaKind::Movie, imdb).await;
+            movie.external_ratings = ratings;
+            movie
+                .save(db)
+                .await
+                .unwrap();
+            movies.push(movie.id);
+        }
+        let get = |path: String| {
+            let request = server
+                .get(&path)
+                .add_header(
+                    http::header::AUTHORIZATION,
+                    HeaderValue::from_str(&auth).unwrap(),
+                );
+            async move {
+                request
+                    .await
+                    .json::<serde_json::Value>()
+            }
+        };
+        let [first, second] = movies[..] else {
+            unreachable!()
+        };
+        let expected = serde_json::json!([
+            { "Source": "imdb", "Value": 7.5, "Votes": 1_006_275 },
+            { "Source": "metacritic", "Value": 73.0 },
+            // RemuxDB has none from TMDB, so TMDB's own.
+            { "Source": "tmdb", "Value": 7.4, "Votes": 812 },
+        ]);
+
+        let single = get(format!("/items/{first}?RemuxSkipSources=true")).await;
+        assert_eq!(single["Remux"]["Ratings"], expected);
+        let by_id = get(format!("/items?Ids={first}&Fields=Overview")).await;
+        assert_eq!(by_id["Items"][0]["Remux"]["Ratings"], expected);
+
+        let unrated = get(format!("/items/{second}?RemuxSkipSources=true")).await;
+        assert_eq!(unrated["Name"], "Unrated");
+        assert!(unrated["Remux"]["Ratings"].is_null(), "{unrated}");
+
+        let list =
+            get(format!("/items?Ids={first},{second}&Fields=ExternalUrls")).await;
+        let items = list["Items"]
+            .as_array()
+            .unwrap();
+        assert_eq!(items.len(), 2);
+        assert!(
+            items
+                .iter()
+                .all(|i| i["Remux"]["Ratings"].is_null()),
+            "{list}"
+        );
     }
 
     async fn set_policy_filter(db: &sqlx::SqlitePool, filter: CollectionFilter) {

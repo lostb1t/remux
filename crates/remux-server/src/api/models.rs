@@ -1149,6 +1149,8 @@ fn db_media_to_item_inner(
                 .external_ids
                 .custom_stremio_id
                 .clone(),
+            // Only a single item has them (`item_for_user`).
+            ratings: None,
         }),
         enable_media_source_display: Some(true),
         date_created: Some(
