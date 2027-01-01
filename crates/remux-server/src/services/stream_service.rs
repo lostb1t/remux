@@ -443,7 +443,11 @@ impl StreamService {
         self.list_grouped = server_config
             .stream_groups_list_grouped
             .unwrap_or(false);
+        let language = prefs
+            .user_cfg
+            .metadata_language_override(prefs.server_metadata_language);
         if media.kind == db::MediaKind::StreamGroup {
+            let mut group_name = media.title;
             if let Ok(Some(mut parent)) = db::Media::get_by_id(
                 &self
                     .ctx
@@ -458,8 +462,19 @@ impl StreamService {
                     .refresh_streams(&mut parent, &self.ctx, self.user_id)
                     .await
                     .inspect_err(|e| tracing::error!("refresh_streams failed: {e:#}"));
+                if group_name.contains("{title}") {
+                    let title = db::StreamGroup::localized_title(
+                        &self
+                            .ctx
+                            .db,
+                        &parent,
+                        language.as_ref(),
+                    )
+                    .await;
+                    group_name = db::StreamGroup::expand_name(group_name, Some(&title));
+                }
             }
-            self.resolve_stream_group(media, ranking, prefs)
+            self.resolve_stream_group(media.id, group_name, ranking, prefs)
                 .await?;
             return Ok(());
         }
@@ -480,9 +495,6 @@ impl StreamService {
             .await
             .inspect_err(|e| tracing::error!("refresh_streams failed: {e:#}"));
 
-        let root_kind = root
-            .kind
-            .clone();
         let db_streams = root
             .streams(
                 &self
@@ -499,7 +511,7 @@ impl StreamService {
                 .stream_info
                 .is_some()
             {
-                vec![root]
+                vec![root.clone()]
             } else {
                 vec![]
             }
@@ -519,7 +531,7 @@ impl StreamService {
                 .store,
         );
         // The user's filter is for the same items as the groups.
-        let has_releases = db::StreamGroup::applies_to(&root_kind);
+        let has_releases = db::StreamGroup::applies_to(&root.kind);
         let groups = if has_releases {
             db::StreamGroup::list_enabled(
                 &self
@@ -550,11 +562,17 @@ impl StreamService {
             None => db::StreamGroup::fallback_pools(&groups, &raw, self.show_ungrouped),
         };
         let streams = db::StreamGroup::lay_out(
+            &self
+                .ctx
+                .db,
+            &root,
+            language.as_ref(),
             &groups,
             raw,
             self.show_ungrouped,
             self.list_grouped,
-        );
+        )
+        .await;
         let streams = if let Some(sf) = user_filter {
             let before = streams.len();
             let filtered = db::apply_stream_filter(sf, streams);
@@ -897,14 +915,11 @@ impl StreamService {
 
     async fn resolve_stream_group(
         &mut self,
-        media: db::Media,
+        gid: Uuid,
+        gtitle: String,
         ranking: Option<SourceRankingContext<'_>>,
         prefs: DefaultStreamPrefs<'_>,
     ) -> anyhow::Result<()> {
-        let gid = media.id;
-        let gtitle = media
-            .title
-            .clone();
         let scope = Some(
             self.ctx
                 .addons

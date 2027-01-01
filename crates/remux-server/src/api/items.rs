@@ -3163,6 +3163,14 @@ pub async fn item_for_user(
             &state
                 .ctx
                 .db,
+            &media,
+            user_cfg
+                .metadata_language_override(
+                    server_config
+                        .preferred_metadata_language
+                        .as_deref(),
+                )
+                .as_ref(),
             raw,
             show_ungrouped,
             list_grouped,
@@ -11066,7 +11074,7 @@ mod tests {
 
         let bluray_group = db::StreamGroup::create(
             &ctx.db,
-            "1080p · Blu-ray",
+            "{title} 🇵🇹",
             StreamFilter {
                 match_mode: FilterMatchMode::All,
                 rules: vec![
@@ -11109,8 +11117,25 @@ mod tests {
         };
 
         let movie =
-            insert_media(&ctx.db, "Test Movie", db::MediaKind::Movie, "tt8888888")
+            insert_media(&ctx.db, "The Odyssey", db::MediaKind::Movie, "tt8888888")
                 .await;
+        sqlx::query(
+            "UPDATE users SET configuration = json_set(COALESCE(configuration, '{}'), '$.remux.metadata_language', 'pt-PT')",
+        )
+        .execute(&ctx.db)
+        .await
+        .unwrap();
+        db::MediaTranslation::set_manual(
+            &ctx.db,
+            movie.id,
+            &"pt-PT"
+                .parse()
+                .unwrap(),
+            Some("A Odisseia"),
+            None,
+        )
+        .await
+        .unwrap();
         sqlx::query("UPDATE media SET streams_refreshed_at = ? WHERE id = ?")
             .bind(now)
             .bind(movie.id)
@@ -11184,6 +11209,36 @@ mod tests {
                 .to_string(),
         );
 
+        let streams = server
+            .get(&format!("/remux/streams/{}", movie.id))
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth).unwrap(),
+            )
+            .await;
+        streams.assert_status_ok();
+        assert_eq!(
+            streams.json::<serde_json::Value>()["Streams"][1]["Name"],
+            "A Odisseia 🇵🇹"
+        );
+
+        let picked = server
+            .post(&format!(
+                "/items/{}/playbackinfo?mediaSourceId={}",
+                movie.id, bluray_group.id
+            ))
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth).unwrap(),
+            )
+            .json(&serde_json::json!({}))
+            .await;
+        picked.assert_status_ok();
+        assert_eq!(
+            picked.json::<serde_json::Value>()["MediaSources"][0]["Name"],
+            "A Odisseia 🇵🇹"
+        );
+
         let resp2 = server
             .get(&format!("/items/{}", bluray_group.id))
             .add_header(
@@ -11206,7 +11261,7 @@ mod tests {
             sources2[0]["Name"]
                 .as_str()
                 .unwrap(),
-            "1080p · Blu-ray",
+            "A Odisseia 🇵🇹",
             "the requested group must be MediaSources[0] — Android TV plays get(0)"
         );
         // A picked group comes back under its version id for this movie, not the
@@ -11258,7 +11313,7 @@ mod tests {
             request(http::Method::GET, format!("/items/{version}"))
                 .await
                 .json();
-        assert_eq!(again["Name"], "Test Movie");
+        assert_eq!(again["Name"], "A Odisseia");
         assert_eq!(again["Id"], simple(version));
 
         let resp3 = request(
@@ -11276,7 +11331,7 @@ mod tests {
             info["MediaSources"][0]["Name"]
                 .as_str()
                 .unwrap(),
-            "1080p · Blu-ray",
+            "A Odisseia 🇵🇹",
             "PlaybackInfo for the picked version must offer that group"
         );
 

@@ -933,6 +933,7 @@ pub fn StreamGroupsCard(app_state: AppState) -> Element {
                                 value: "{create_name}",
                                 oninput: move |e| create_name.set(e.value()),
                             }
+                            small { "Use {{title}} for the movie or episode title, e.g. {{title}} 🇵🇹." }
                         }
                         FormGroup { label: "Filter rules",
                             StreamFilterEditor { match_mode: create_match, rules: create_rules, addons }
@@ -1008,6 +1009,7 @@ pub fn StreamGroupsCard(app_state: AppState) -> Element {
                                 value: "{edit_name}",
                                 oninput: move |e| edit_name.set(e.value()),
                             }
+                            small { "Use {{title}} for the movie or episode title, e.g. {{title}} 🇵🇹." }
                         }
                         FormGroup { label: "Filter rules",
                             StreamFilterEditor { match_mode: edit_match, rules: edit_rules, addons }
