@@ -145,7 +145,7 @@ fn filter_description(filter: &remux_sdks::remux::StreamFilter) -> Option<String
 async fn streams_metadata(
     state: &AppState,
     id: Uuid,
-    user_id: Uuid,
+    user: &db::User,
 ) -> AnyResult<StreamsResponse> {
     let Some(media) = db::Media::get_by_id(
         &state
@@ -187,7 +187,7 @@ async fn streams_metadata(
                 &state
                     .ctx
                     .db,
-                Some(user_id),
+                Some(user.id),
             )
             .await,
     );
@@ -230,11 +230,27 @@ async fn streams_metadata(
         .unwrap_or(false);
 
     let streams = db::StreamGroup::lay_out(
+        &state
+            .ctx
+            .db,
+        &parent,
+        user.configuration
+            .as_ref()
+            .and_then(|cfg| {
+                cfg.0
+                    .metadata_language_override(
+                        config
+                            .preferred_metadata_language
+                            .as_deref(),
+                    )
+            })
+            .as_ref(),
         &enabled_groups,
         sources,
         show_ungrouped,
         list_grouped,
     )
+    .await
     .iter()
     .enumerate()
     .map(|(index, source)| match source.group_id {
@@ -293,15 +309,9 @@ pub async fn remux_streams(
     session: auth::AuthSession,
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse> {
-    let payload = streams_metadata(
-        &state,
-        id,
-        session
-            .user
-            .id,
-    )
-    .await
-    .unwrap_or(StreamsResponse { streams: vec![] });
+    let payload = streams_metadata(&state, id, &session.user)
+        .await
+        .unwrap_or(StreamsResponse { streams: vec![] });
     Ok(Json(payload))
 }
 

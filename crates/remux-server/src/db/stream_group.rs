@@ -1,8 +1,8 @@
 use anyhow::Result;
 use chrono::Utc;
 use remux_sdks::remux::{
-    FilterMatchMode, NumericOp, SetOp, StreamCodec, StreamFilter, StreamQuality,
-    StreamResolution, StreamRule, format_bitrate_rule, format_size_rule,
+    FilterMatchMode, MetadataLanguage, NumericOp, SetOp, StreamCodec, StreamFilter,
+    StreamQuality, StreamResolution, StreamRule, format_bitrate_rule, format_size_rule,
     language_label, normalize_lang_code,
 };
 use sqlx::SqlitePool;
@@ -270,20 +270,119 @@ impl StreamGroup {
     /// unchanged.
     pub async fn filter_sources(
         db: &SqlitePool,
+        parent: &Media,
+        language: Option<&MetadataLanguage>,
         sources: Vec<Media>,
         show_ungrouped: bool,
         list_grouped: bool,
     ) -> Vec<Media> {
         match Self::list_enabled(db).await {
             Ok(enabled) => {
-                Self::lay_out(&enabled, sources, show_ungrouped, list_grouped)
+                Self::lay_out(
+                    db,
+                    parent,
+                    language,
+                    &enabled,
+                    sources,
+                    show_ungrouped,
+                    list_grouped,
+                )
+                .await
             }
             Err(_) => sources,
         }
     }
 
     /// [`Self::filter_sources`] with the enabled groups already loaded.
-    pub fn lay_out(
+    pub async fn lay_out(
+        db: &SqlitePool,
+        parent: &Media,
+        language: Option<&MetadataLanguage>,
+        enabled: &[StreamGroup],
+        sources: Vec<Media>,
+        show_ungrouped: bool,
+        list_grouped: bool,
+    ) -> Vec<Media> {
+        let movie_title = if enabled
+            .iter()
+            .any(|group| {
+                !group.hidden
+                    && group
+                        .name
+                        .contains("{title}")
+            }) {
+            Self::movie_title(db, parent, language).await
+        } else {
+            None
+        };
+        Self::lay_out_sources(
+            movie_title.as_deref(),
+            enabled,
+            sources,
+            show_ungrouped,
+            list_grouped,
+        )
+    }
+
+    pub(crate) async fn movie_title(
+        db: &SqlitePool,
+        parent: &Media,
+        language: Option<&MetadataLanguage>,
+    ) -> Option<String> {
+        if parent.kind != MediaKind::Movie {
+            return None;
+        }
+        if let Some(language) = language
+            && let Ok(mut translations) =
+                super::MediaTranslation::get_for_media_ids(db, &[parent.id], language)
+                    .await
+            && let Some(title) = translations
+                .remove(&parent.id)
+                .and_then(|t| t.title)
+                .filter(|title| {
+                    !title
+                        .trim()
+                        .is_empty()
+                })
+        {
+            return Some(title);
+        }
+        if parent
+            .title
+            .trim()
+            .is_empty()
+            && let Some(language) = &parent.original_language
+        {
+            // Original-language titles are stored in media_translations.
+            if let Ok(Some(title)) = sqlx::query_scalar::<_, String>(
+                "SELECT title FROM media_translations WHERE media_id = ?1
+                 AND (language = ?2 OR substr(language, 1, length(?2) + 1) = ?2 || '-')
+                 AND trim(title) <> '' ORDER BY language LIMIT 1",
+            )
+            .bind(parent.id)
+            .bind(language.to_ascii_lowercase())
+            .fetch_optional(db)
+            .await
+            {
+                return Some(title);
+            }
+        }
+        Some(
+            parent
+                .title
+                .clone(),
+        )
+    }
+
+    pub(crate) fn expand_name(name: String, movie_title: Option<&str>) -> String {
+        match movie_title {
+            Some(title) => name.replace("{title}", title),
+            None => name,
+        }
+    }
+
+    fn lay_out_sources(
+        movie_title: Option<&str>,
         enabled: &[StreamGroup],
         sources: Vec<Media>,
         show_ungrouped: bool,
@@ -319,7 +418,7 @@ impl StreamGroup {
                 // group_id marks it as a group representative; the real stream
                 // UUID stays in best.id so internal probe URLs stay correct.
                 let mut best = matching[0].clone();
-                best.title = group.display_name();
+                best.title = Self::expand_name(group.display_name(), movie_title);
                 best.group_id = Some(group.id);
                 result.push(best);
             }
@@ -2111,6 +2210,90 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn movie_group_names_use_the_parent_title() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        let mut group = resolution_group(StreamResolution::R1080p, false);
+        for (tmdb_id, display, original, expected) in [
+            (1, "The Odyssey", "The Odyssey", "A Odisseia 🇵🇹"),
+            (2, "  ", "1917", "1917 🇵🇹"),
+        ] {
+            let mut movie = Media {
+                title: display.into(),
+                external_ids: crate::db::ExternalIds {
+                    tmdb: Some(tmdb_id),
+                    ..Default::default()
+                },
+                original_language: Some("en".into()),
+                ..Default::default()
+            };
+            movie
+                .save(db)
+                .await
+                .unwrap();
+            crate::db::MediaTranslation::set_manual(
+                db,
+                movie.id,
+                &"en"
+                    .parse()
+                    .unwrap(),
+                Some(original),
+                None,
+            )
+            .await
+            .unwrap();
+            let language = "pt-PT"
+                .parse()
+                .unwrap();
+            if tmdb_id == 1 {
+                crate::db::MediaTranslation::set_manual(
+                    db,
+                    movie.id,
+                    &language,
+                    Some("A Odisseia"),
+                    None,
+                )
+                .await
+                .unwrap();
+            }
+            let filename = format!("{original}.1080p.WEB-DL.mkv");
+            let source = Media {
+                title: filename.clone(),
+                parent_id: Some(movie.id),
+                kind: MediaKind::Stream,
+                ..release(&filename)
+            };
+            for (name, label) in [
+                ("{title} 🇵🇹", expected.to_owned()),
+                ("HD {year}", "HD {year}".into()),
+                ("", auto_name(&group.filter)),
+            ] {
+                group.name = name.into();
+                let listed = StreamGroup::lay_out(
+                    db,
+                    &movie,
+                    Some(&language),
+                    std::slice::from_ref(&group),
+                    vec![source.clone()],
+                    false,
+                    false,
+                )
+                .await;
+                let [representative] = listed.as_slice() else {
+                    panic!("expected one representative")
+                };
+                assert_eq!(representative.title, label);
+                assert_eq!(representative.id, source.id);
+                assert_eq!(representative.group_id, Some(group.id));
+            }
+        }
+    }
+
     /// Auto-play plays a group's representative; a dead one must fall back as
     /// an explicit pick of the group does (#910): the group's other streams,
     /// then each later group's, best first, each once. A hidden group lists no
@@ -2127,7 +2310,8 @@ mod tests {
         let sources = vec![hd_a.clone(), uhd_a.clone(), hd_b.clone(), sd_a.clone()];
         let groups = vec![hd.clone(), uhd.clone(), sd.clone()];
 
-        let listed = StreamGroup::lay_out(&groups, sources.clone(), false, false);
+        let listed =
+            StreamGroup::lay_out_sources(None, &groups, sources.clone(), false, false);
         assert_eq!(
             listed
                 .iter()
@@ -2175,10 +2359,16 @@ mod tests {
         ];
         let groups = vec![hd.clone(), uhd.clone(), sd.clone()];
         let layout = |show_ungrouped, list_grouped| {
-            StreamGroup::lay_out(&groups, sources.clone(), show_ungrouped, list_grouped)
-                .iter()
-                .map(|s| (s.id, s.group_id))
-                .collect::<Vec<_>>()
+            StreamGroup::lay_out_sources(
+                None,
+                &groups,
+                sources.clone(),
+                show_ungrouped,
+                list_grouped,
+            )
+            .iter()
+            .map(|s| (s.id, s.group_id))
+            .collect::<Vec<_>>()
         };
 
         assert_eq!(
@@ -2213,7 +2403,8 @@ mod tests {
             ],
             "off: a group stands in for its streams, as before"
         );
-        let first = StreamGroup::lay_out(&groups, sources.clone(), true, true);
+        let first =
+            StreamGroup::lay_out_sources(None, &groups, sources.clone(), true, true);
         assert_eq!(
             first[0].title,
             hd.display_name(),
@@ -2241,7 +2432,8 @@ mod tests {
             dc.clone(),
         ];
         let groups = vec![uhd.clone(), hd.clone()];
-        let listed = StreamGroup::lay_out(&groups, sources.clone(), true, false);
+        let listed =
+            StreamGroup::lay_out_sources(None, &groups, sources.clone(), true, false);
         assert_eq!(
             listed
                 .iter()
@@ -2303,8 +2495,14 @@ mod tests {
                     .iter()
                     .map(|name| release(name)),
             );
-            StreamGroup::lay_out(std::slice::from_ref(&uhd), sources, true, false)[1]
-                .group_id
+            StreamGroup::lay_out_sources(
+                None,
+                std::slice::from_ref(&uhd),
+                sources,
+                true,
+                false,
+            )[1]
+            .group_id
         };
         let id = uuid::uuid!("92e633e8-0d1b-563f-bdd1-d4ab03543fe3");
         assert_eq!(
@@ -2337,7 +2535,8 @@ mod tests {
         let standard = release("Film.2001.720p.WEB-DL.x264-C.mkv");
         let sources = vec![extended_uhd.clone(), extended_hd.clone(), standard.clone()];
         let layout = |list_grouped| {
-            StreamGroup::lay_out(
+            StreamGroup::lay_out_sources(
+                None,
                 std::slice::from_ref(&uhd),
                 sources.clone(),
                 true,
@@ -2380,10 +2579,16 @@ mod tests {
             standard.clone(),
         ];
         let layout = |show_ungrouped, list_grouped| {
-            StreamGroup::lay_out(&groups, sources.clone(), show_ungrouped, list_grouped)
-                .iter()
-                .map(|s| s.id)
-                .collect::<Vec<_>>()
+            StreamGroup::lay_out_sources(
+                None,
+                &groups,
+                sources.clone(),
+                show_ungrouped,
+                list_grouped,
+            )
+            .iter()
+            .map(|s| s.id)
+            .collect::<Vec<_>>()
         };
         assert_eq!(
             layout(true, false),
@@ -2429,7 +2634,7 @@ mod tests {
             standard_hd.clone(),
         ];
         let listed = |group: StreamGroup, sources: &[Media]| {
-            StreamGroup::lay_out(&[group], sources.to_vec(), true, false)
+            StreamGroup::lay_out_sources(None, &[group], sources.to_vec(), true, false)
                 .into_iter()
                 .map(|s| (s.id, s.title))
                 .collect::<Vec<_>>()
@@ -2486,7 +2691,8 @@ mod tests {
             extended_hd.clone(),
         ];
         let groups = [hd, uhd.clone(), sd];
-        let listed = StreamGroup::lay_out(&groups, sources.clone(), true, true);
+        let listed =
+            StreamGroup::lay_out_sources(None, &groups, sources.clone(), true, true);
         assert_eq!(
             listed
                 .iter()
@@ -2627,7 +2833,8 @@ mod tests {
         let only_hd = release("Film.2001.UNRATED.1080p.BluRay.x264-B.mkv");
         let sources = vec![only_uhd.clone(), only_hd.clone()];
         let groups = vec![uhd.clone(), hd.clone()];
-        let listed = StreamGroup::lay_out(&groups, sources.clone(), true, false);
+        let listed =
+            StreamGroup::lay_out_sources(None, &groups, sources.clone(), true, false);
         assert_eq!(
             listed
                 .iter()
