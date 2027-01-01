@@ -463,7 +463,7 @@ impl StreamService {
                     .await
                     .inspect_err(|e| tracing::error!("refresh_streams failed: {e:#}"));
                 if group_name.contains("{title}") {
-                    let title = db::StreamGroup::movie_title(
+                    let title = db::StreamGroup::localized_title(
                         &self
                             .ctx
                             .db,
@@ -471,8 +471,7 @@ impl StreamService {
                         language.as_ref(),
                     )
                     .await;
-                    group_name =
-                        db::StreamGroup::expand_name(group_name, title.as_deref());
+                    group_name = db::StreamGroup::expand_name(group_name, Some(&title));
                 }
             }
             self.resolve_stream_group(media.id, group_name, ranking, prefs)

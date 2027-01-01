@@ -303,7 +303,7 @@ impl StreamGroup {
         show_ungrouped: bool,
         list_grouped: bool,
     ) -> Vec<Media> {
-        let movie_title = if enabled
+        let title = if enabled
             .iter()
             .any(|group| {
                 !group.hidden
@@ -311,12 +311,12 @@ impl StreamGroup {
                         .name
                         .contains("{title}")
             }) {
-            Self::movie_title(db, parent, language).await
+            Some(Self::localized_title(db, parent, language).await)
         } else {
             None
         };
         Self::lay_out_sources(
-            movie_title.as_deref(),
+            title.as_deref(),
             enabled,
             sources,
             show_ungrouped,
@@ -324,14 +324,13 @@ impl StreamGroup {
         )
     }
 
-    pub(crate) async fn movie_title(
+    /// The title of `parent`, a movie or an episode, in `language` when it is
+    /// translated.
+    pub(crate) async fn localized_title(
         db: &SqlitePool,
         parent: &Media,
         language: Option<&MetadataLanguage>,
-    ) -> Option<String> {
-        if parent.kind != MediaKind::Movie {
-            return None;
-        }
+    ) -> String {
         if let Some(language) = language
             && let Ok(mut translations) =
                 super::MediaTranslation::get_for_media_ids(db, &[parent.id], language)
@@ -345,44 +344,22 @@ impl StreamGroup {
                         .is_empty()
                 })
         {
-            return Some(title);
+            return title;
         }
-        if parent
+        parent
             .title
-            .trim()
-            .is_empty()
-            && let Some(language) = &parent.original_language
-        {
-            // Original-language titles are stored in media_translations.
-            if let Ok(Some(title)) = sqlx::query_scalar::<_, String>(
-                "SELECT title FROM media_translations WHERE media_id = ?1
-                 AND (language = ?2 OR substr(language, 1, length(?2) + 1) = ?2 || '-')
-                 AND trim(title) <> '' ORDER BY language LIMIT 1",
-            )
-            .bind(parent.id)
-            .bind(language.to_ascii_lowercase())
-            .fetch_optional(db)
-            .await
-            {
-                return Some(title);
-            }
-        }
-        Some(
-            parent
-                .title
-                .clone(),
-        )
+            .clone()
     }
 
-    pub(crate) fn expand_name(name: String, movie_title: Option<&str>) -> String {
-        match movie_title {
+    pub(crate) fn expand_name(name: String, title: Option<&str>) -> String {
+        match title {
             Some(title) => name.replace("{title}", title),
             None => name,
         }
     }
 
     fn lay_out_sources(
-        movie_title: Option<&str>,
+        title: Option<&str>,
         enabled: &[StreamGroup],
         sources: Vec<Media>,
         show_ungrouped: bool,
@@ -418,7 +395,7 @@ impl StreamGroup {
                 // group_id marks it as a group representative; the real stream
                 // UUID stays in best.id so internal probe URLs stay correct.
                 let mut best = matching[0].clone();
-                best.title = Self::expand_name(group.display_name(), movie_title);
+                best.title = Self::expand_name(group.display_name(), title);
                 best.group_id = Some(group.id);
                 result.push(best);
             }
@@ -2211,7 +2188,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn movie_group_names_use_the_parent_title() {
+    async fn group_names_use_the_parent_title() {
         let (_server, guard) = crate::integration_test::new_test_server()
             .await
             .unwrap();
@@ -2219,43 +2196,55 @@ mod tests {
             .0
             .db;
         let mut group = resolution_group(StreamResolution::R1080p, false);
-        for (tmdb_id, display, original, expected) in [
-            (1, "The Odyssey", "The Odyssey", "A Odisseia 🇵🇹"),
-            (2, "  ", "1917", "1917 🇵🇹"),
+        let mut series = Media {
+            kind: MediaKind::Series,
+            title: "Series".into(),
+            external_ids: crate::db::ExternalIds {
+                tmdb: Some(100),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        series
+            .save(db)
+            .await
+            .unwrap();
+        for (tmdb_id, kind, original, translated, expected) in [
+            (
+                1,
+                MediaKind::Movie,
+                "The Odyssey",
+                Some("A Odisseia"),
+                "A Odisseia 🇵🇹",
+            ),
+            (2, MediaKind::Movie, "1917", None, "1917 🇵🇹"),
+            (3, MediaKind::Episode, "Pilot", Some("Piloto"), "Piloto 🇵🇹"),
+            (4, MediaKind::Episode, "Ozymandias", None, "Ozymandias 🇵🇹"),
         ] {
-            let mut movie = Media {
-                title: display.into(),
+            let mut parent = Media {
+                title: original.into(),
+                idx: (kind == MediaKind::Episode).then_some(tmdb_id),
+                grandparent_id: (kind == MediaKind::Episode).then_some(series.id),
+                kind,
                 external_ids: crate::db::ExternalIds {
                     tmdb: Some(tmdb_id),
                     ..Default::default()
                 },
-                original_language: Some("en".into()),
                 ..Default::default()
             };
-            movie
+            parent
                 .save(db)
                 .await
                 .unwrap();
-            crate::db::MediaTranslation::set_manual(
-                db,
-                movie.id,
-                &"en"
-                    .parse()
-                    .unwrap(),
-                Some(original),
-                None,
-            )
-            .await
-            .unwrap();
             let language = "pt-PT"
                 .parse()
                 .unwrap();
-            if tmdb_id == 1 {
+            if let Some(translated) = translated {
                 crate::db::MediaTranslation::set_manual(
                     db,
-                    movie.id,
+                    parent.id,
                     &language,
-                    Some("A Odisseia"),
+                    Some(translated),
                     None,
                 )
                 .await
@@ -2264,7 +2253,7 @@ mod tests {
             let filename = format!("{original}.1080p.WEB-DL.mkv");
             let source = Media {
                 title: filename.clone(),
-                parent_id: Some(movie.id),
+                parent_id: Some(parent.id),
                 kind: MediaKind::Stream,
                 ..release(&filename)
             };
@@ -2276,7 +2265,7 @@ mod tests {
                 group.name = name.into();
                 let listed = StreamGroup::lay_out(
                     db,
-                    &movie,
+                    &parent,
                     Some(&language),
                     std::slice::from_ref(&group),
                     vec![source.clone()],
