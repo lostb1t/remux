@@ -2830,9 +2830,9 @@ fn seek_preview_manifest(
                 .as_ref()?,
         )
         .filter_map(|(source, row)| {
-            row.stream_info
-                .as_ref()
-                .filter(|info| seek_previews::supports(ctx, info))?;
+            if !seek_previews::supports(ctx, row) {
+                return None;
+            }
             let entry = seek_previews::manifest_entry(
                 source
                     .run_time_ticks
@@ -3502,23 +3502,6 @@ pub async fn item_for_user(
         }
     }
 
-    if !matches!(media.kind, db::MediaKind::Movie | db::MediaKind::Episode) {
-        // Only films and episodes get seek previews.
-    } else if want_streams {
-        base_item.trickplay = seek_preview_manifest(&state.ctx, &media, &base_item);
-    } else {
-        // Jellyfin Web's detail page asks without the sources first (see
-        // `web_patches`), and plays what it got then.
-        seek_previews::announce(
-            &state
-                .ctx
-                .db,
-            std::slice::from_mut(&mut base_item),
-            Some(&[api::ItemFields::Trickplay]),
-        )
-        .await;
-    }
-
     // Append the Direct Play/Direct Stream/Transcode decision to the video
     // stream's DisplayTitle, same as PlaybackInfo — done here, after the
     // filename-guess fallback and default-stream resolution above, so both
@@ -3661,6 +3644,24 @@ pub async fn item_for_user(
     };
     if let Some(version) = version {
         base_item.id = version;
+    }
+
+    // Seek previews go by the ids clients get, so after the last id is set.
+    if !matches!(media.kind, db::MediaKind::Movie | db::MediaKind::Episode) {
+        // Only films and episodes get them.
+    } else if want_streams {
+        base_item.trickplay = seek_preview_manifest(&state.ctx, &media, &base_item);
+    } else {
+        // Jellyfin Web's detail page asks without the sources first (see
+        // `web_patches`), and plays what it got then.
+        seek_previews::announce_title(
+            &state
+                .ctx
+                .db,
+            media.id,
+            &mut base_item,
+        )
+        .await;
     }
 
     // An app deletes a subtitle by an index of the item or source it was

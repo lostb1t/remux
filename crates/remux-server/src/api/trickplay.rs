@@ -74,11 +74,7 @@ pub async fn trickplay_sheet(
     else {
         return Ok(no_sheet(StatusCode::SERVICE_UNAVAILABLE));
     };
-    if stream
-        .stream_info
-        .as_ref()
-        .is_none_or(|info| !seek_previews::supports(ctx, info))
-    {
+    if !seek_previews::supports(ctx, &stream) {
         return Ok(no_sheet(StatusCode::NOT_FOUND));
     }
     let root = seek_previews::root_dir(

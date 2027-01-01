@@ -29,7 +29,7 @@ use crate::{
     errors::LogErr,
     services::StreamService,
     signals::{Event, EventType, PlaybackContext, Subscriber},
-    stream::{StreamDescriptor, StreamInfo},
+    stream::StreamDescriptor,
 };
 
 pub const WIDTH: u32 = 320;
@@ -54,13 +54,16 @@ pub fn root_dir(data_dir: &Path) -> PathBuf {
         .join("seek-previews")
 }
 
-/// Whether `info` gets seek previews: its addon has them on, and it is a file
+/// Whether `stream` gets seek previews: its addon has them on, and it is a file
 /// ffmpeg can read from start to end.
-pub fn supports(ctx: &AppContext, info: &StreamInfo) -> bool {
+pub fn supports(ctx: &AppContext, stream: &db::Media) -> bool {
+    let Some(info) = &stream.stream_info else {
+        return false;
+    };
     let readable = match &info.descriptor {
         StreamDescriptor::Local(_) | StreamDescriptor::Opendal { .. } => true,
         StreamDescriptor::Http { url, .. } => {
-            !crate::playback::engine::is_hls_input_url(url)
+            !crate::playback::engine::is_hls_input_url(url) && !stream.probes_as_hls()
         }
         StreamDescriptor::Torrent { .. } | StreamDescriptor::Rtsp { .. } => false,
     };
@@ -126,16 +129,36 @@ pub async fn announce(
         .unwrap_or_default();
     for item in items {
         if expected.contains(&item.id) {
-            item.trickplay = manifest_entry(item.run_time_ticks).map(|entry| {
-                HashMap::from([(
-                    item.id
-                        .simple()
-                        .to_string(),
-                    entry,
-                )])
-            });
+            announce_as(item);
         }
     }
+}
+
+/// [`announce`] for the detail page of `title`, which may come back as one of
+/// its versions (see `item_for_user`) and then goes by that version's id.
+pub async fn announce_title(
+    db: &sqlx::SqlitePool,
+    title: Uuid,
+    item: &mut api::BaseItemDto,
+) {
+    let expected = expected_for(db, vec![title])
+        .await
+        .log_err("failed to look up seek previews")
+        .unwrap_or_default();
+    if expected.contains(&title) {
+        announce_as(item);
+    }
+}
+
+fn announce_as(item: &mut api::BaseItemDto) {
+    item.trickplay = manifest_entry(item.run_time_ticks).map(|entry| {
+        HashMap::from([(
+            item.id
+                .simple()
+                .to_string(),
+            entry,
+        )])
+    });
 }
 
 /// The films and episodes among `ids` that can get seek previews. Jellyfin Web
@@ -369,24 +392,26 @@ async fn played_source(
     play: &PlaybackContext,
 ) -> Result<Option<(Uuid, Source)>> {
     // Not every client reports the play session it was given; the version its
-    // device was last given says it then.
-    let stream_id = StreamService::played_release(
-        ctx,
-        &play.session_id,
-        play.media_id,
-        play.media_source_id
-            .as_deref(),
-    )
-    .filter(|id| *id != play.media_id)
-    .or_else(|| {
-        StreamService::selected_stream_id(
-            ctx,
-            Some(&play.device_id),
-            play.media_id,
-            None,
-            None,
-        )
-    });
+    // device was last given says it then. The source itself comes last: it can
+    // be a stream group, which only those two turn into a stream.
+    let source = play
+        .media_source_id
+        .as_deref()
+        .and_then(|id| Uuid::parse_str(id).ok());
+    let stream_id = [Some(play.media_id), source]
+        .into_iter()
+        .flatten()
+        .find_map(|id| StreamService::selected_stream_for(ctx, &play.session_id, id))
+        .or_else(|| {
+            StreamService::selected_stream_id(
+                ctx,
+                Some(&play.device_id),
+                play.media_id,
+                source,
+                None,
+            )
+        })
+        .or(source);
     let Some(stream_id) = stream_id else {
         return Ok(None);
     };
@@ -399,17 +424,27 @@ async fn played_source(
     let Some(stream) = db::Media::get_by_id(&ctx.db, &stream_id).await? else {
         return Ok(None);
     };
+    // A client can report a source of the title it played before this one.
+    if stream.parent_id != Some(item.id) || !supports(ctx, &stream) {
+        return Ok(None);
+    }
     Ok(stream
         .stream_info
-        .filter(|info| supports(ctx, info))
         .map(|info| {
             let source = match info.descriptor {
                 StreamDescriptor::Local(file) => Source::File(file),
-                _ => Source::Link(crate::stream::proxy_link(
-                    stream_id,
-                    ctx.config
-                        .port,
-                )),
+                descriptor => Source::Link {
+                    url: crate::stream::proxy_link(
+                        stream_id,
+                        ctx.config
+                            .port,
+                    ),
+                    size: info
+                        .size
+                        .filter(|_| {
+                            matches!(descriptor, StreamDescriptor::Opendal { .. })
+                        }),
+                },
             };
             (stream_id, source)
         }))
@@ -419,22 +454,29 @@ async fn played_source(
 enum Source {
     File(PathBuf),
     /// Our own stream proxy, which knows the headers and credentials.
-    Link(String),
+    Link {
+        url: String,
+        /// Of a file in a remote folder, where another one can take its place.
+        size: Option<i64>,
+    },
 }
 
 impl Source {
     fn input(&self) -> &std::ffi::OsStr {
         match self {
             Self::File(file) => file.as_os_str(),
-            Self::Link(url) => url.as_ref(),
+            Self::Link { url, .. } => url.as_ref(),
         }
     }
 
-    /// Tells a file apart from another one put in its place. A stream's id
-    /// already does.
+    /// Tells a file apart from another one put in its place. An addon's link
+    /// needs nothing: another file is another stream there.
     async fn fingerprint(&self) -> Result<String> {
-        let Self::File(file) = self else {
-            return Ok("stream".into());
+        let file = match self {
+            Self::File(file) => file,
+            Self::Link { size, .. } => {
+                return Ok(format!("stream {}", size.unwrap_or_default()));
+            }
         };
         let meta = tokio::fs::metadata(file).await?;
         let modified = meta
@@ -503,10 +545,12 @@ async fn make(source: &Source, dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// One low-priority thread that decodes key frames only.
+/// One low-priority thread that decodes key frames only. `eof_action=pass`
+/// keeps the picture of a last interval that isn't full, which
+/// [`manifest_entry`] counts as well.
 fn ffmpeg_args(source: &Source, dir: &Path) -> Vec<std::ffi::OsString> {
     let filter = format!(
-        "fps=1/{INTERVAL_SECS}:start_time=0,\
+        "fps=1/{INTERVAL_SECS}:start_time=0:eof_action=pass,\
          scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=decrease,\
          pad={WIDTH}:{HEIGHT}:(ow-iw)/2:(oh-ih)/2,setsar=1,\
          tile={TILES}x{TILES}"
@@ -531,7 +575,7 @@ fn ffmpeg_args(source: &Source, dir: &Path) -> Vec<std::ffi::OsString> {
     ]
     .map(Into::into)
     .to_vec();
-    if let Source::Link(url) = source {
+    if let Source::Link { url, .. } = source {
         args.extend(
             crate::playback::engine::ffmpeg_http_input_args(url)
                 .iter()
@@ -572,9 +616,12 @@ fn ffmpeg_args(source: &Source, dir: &Path) -> Vec<std::ffi::OsString> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::integration_test::{
-        auth_header_with_token, authenticated_server, new_test_server, seed_episode,
-        seed_movie,
+    use crate::{
+        integration_test::{
+            auth_header_with_token, authenticated_server, new_test_server,
+            seed_episode, seed_movie,
+        },
+        stream::StreamInfo,
     };
 
     async fn addon(ctx: &AppContext, kind: &str, seek_previews: bool) -> Uuid {
@@ -749,21 +796,33 @@ mod tests {
         let ctx = &guard.0;
         let on = addon(ctx, "opendal-local", true).await;
         let off = addon(ctx, "opendal-local", false).await;
-        let supported = |addon_id, descriptor| {
-            supports(
-                ctx,
-                &StreamInfo {
-                    descriptor,
-                    addon_id: Some(addon_id),
-                    ..Default::default()
-                },
-            )
-        };
+        let supported_as =
+            |addon_id, descriptor, container: Option<api::VideoContainer>| {
+                supports(
+                    ctx,
+                    &db::Media {
+                        stream_info: Some(StreamInfo {
+                            descriptor,
+                            addon_id: Some(addon_id),
+                            ..Default::default()
+                        }),
+                        probe_data: container.map(|container| api::MediaSourceInfo {
+                            container: Some(container),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                )
+            };
+        let supported = |addon_id, descriptor| supported_as(addon_id, descriptor, None);
         let http = StreamDescriptor::http;
         assert!(supported(on, http("https://example.com/a.mkv")));
         assert!(supported(on, StreamDescriptor::Local("/a.mkv".into())));
         assert!(!supported(off, http("https://example.com/a.mkv")));
         assert!(!supported(on, http("https://example.com/a.m3u8")));
+        // A relay's link that turned out to be a playlist.
+        let hls = api::VideoContainer::Other("hls".into());
+        assert!(!supported_as(on, http("https://example.com/a"), Some(hls)));
         assert!(!supported(
             on,
             StreamDescriptor::Torrent {
@@ -773,6 +832,103 @@ mod tests {
                 trackers: vec![],
             }
         ));
+    }
+
+    /// The streams of two files of `movie` in a folder with seek previews.
+    async fn two_streams(ctx: &AppContext, movie: &mut db::Media) -> [Uuid; 2] {
+        let addon_id = addon(ctx, "opendal-local", true).await;
+        for name in ["1080p", "2160p"] {
+            let path = format!("/nowhere/{name}.mkv");
+            scanned_file(ctx, addon_id, "movie", &path, "tt0113277", None).await;
+        }
+        ctx.addons
+            .refresh_streams(movie, ctx, None)
+            .await
+            .unwrap();
+        sqlx::query_scalar(
+            "SELECT id FROM media WHERE kind = 'stream' AND parent_id = ?",
+        )
+        .bind(movie.id)
+        .fetch_all(&ctx.db)
+        .await
+        .unwrap()
+        .try_into()
+        .unwrap()
+    }
+
+    /// A client looks previews up by the id of the source it plays, which for
+    /// a picked version is the version's own.
+    #[tokio::test]
+    async fn a_picked_version_is_announced_by_its_own_id() {
+        let (server, guard, token) = authenticated_server().await;
+        let ctx = &guard.0;
+        let mut movie = seed_movie(ctx).await;
+        let [_, picked] = two_streams(ctx, &mut movie).await;
+        for id in [movie.id, picked] {
+            for skip_sources in ["false", "true"] {
+                let item: serde_json::Value = server
+                    .get(&format!("/items/{id}"))
+                    .add_query_param("RemuxSkipSources", skip_sources)
+                    .add_header(
+                        http::header::AUTHORIZATION,
+                        auth_header_with_token(&token),
+                    )
+                    .await
+                    .json();
+                assert_eq!(
+                    item["Id"],
+                    id.simple()
+                        .to_string()
+                );
+                let first = item["MediaSources"][0]["Id"]
+                    .as_str()
+                    .filter(|_| skip_sources == "false")
+                    .unwrap_or(
+                        item["Id"]
+                            .as_str()
+                            .unwrap(),
+                    );
+                assert!(
+                    item["Trickplay"][first]["320"].is_object(),
+                    "skip_sources={skip_sources}: {item}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_played_stream_is_found_without_a_play_session() {
+        let (_s, guard) = new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let mut movie = seed_movie(ctx).await;
+        let [first, second] = two_streams(ctx, &mut movie).await;
+        let episode = seed_episode(ctx).await;
+        let played = async |title: &db::Media, source: Uuid| {
+            let play = PlaybackContext {
+                media_id: title.id,
+                media_source_id: Some(source.to_string()),
+                device_id: "tv".into(),
+                session_id: "unknown".into(),
+                ..Default::default()
+            };
+            played_source(ctx, &play)
+                .await
+                .unwrap()
+                .map(|(id, _)| id)
+        };
+        assert_eq!(played(&movie, first).await, Some(first));
+        // A stream group, for which PlaybackInfo picked the second stream.
+        let group = Uuid::new_v4();
+        assert_eq!(played(&movie, group).await, None);
+        StreamService::save_device_selection(ctx, "tv", movie.id, group, second);
+        assert_eq!(played(&movie, group).await, Some(second));
+        assert_eq!(
+            played(&episode, first).await,
+            None,
+            "another title's stream"
+        );
     }
 
     #[test]
@@ -833,7 +989,7 @@ mod tests {
                 "-i",
                 "testsrc=size=640x360:rate=5",
                 "-t",
-                "300",
+                "751",
                 "-g",
                 "10",
             ])
@@ -921,8 +1077,8 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         assert!(finished(), "the previews were never finished");
-        // 300 seconds: a full sheet of 250 and a partly filled one.
-        for n in [0, 1] {
+        // 751 seconds: three full sheets of 250 and one with the last second.
+        for n in 0..4 {
             let answer = sheet(n).await;
             assert_eq!(answer.header("content-type"), "image/jpeg");
             assert!(
@@ -931,7 +1087,7 @@ mod tests {
                     .starts_with(&[0xff, 0xd8])
             );
         }
-        assert_eq!(refused(2).await, 404, "past the end");
+        assert_eq!(refused(4).await, 404, "past the end");
     }
 
     #[tokio::test]
