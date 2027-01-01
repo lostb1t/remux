@@ -302,11 +302,23 @@ impl StreamGroup {
         // Groups are formats of the standard cut; each other cut is a version
         // of its own, unless a group has nothing else (`releases_for`).
         let (standard, other_cuts) = split_cuts(&sources);
-        let mut taken_cuts: HashSet<&str> = HashSet::new();
+        // Another cut's releases that a group which took it plays or falls back
+        // to, see `fallback_pools`.
+        let mut taken_ids: HashSet<Uuid> = HashSet::new();
 
-        for group in enabled {
+        for (i, group) in enabled
+            .iter()
+            .enumerate()
+        {
             let (cut, releases) = group.releases_for(enabled, &standard, &other_cuts);
-            taken_cuts.extend(cut);
+            if cut.is_some() {
+                taken_ids.extend(
+                    enabled[i..]
+                        .iter()
+                        .flat_map(|g| g.matching(&releases))
+                        .map(|s| s.id),
+                );
+            }
             let matching = group.matching(&releases);
 
             if matching.is_empty() {
@@ -335,7 +347,7 @@ impl StreamGroup {
         // ("Extended Edition"), which stands in for those releases as a group's
         // representative does. Its id is the cut's (`cut_id`), whichever release
         // is behind it. What no group matches is ungrouped, whatever its cut, and
-        // a cut that a group took is listed there already.
+        // a cut whose releases all belong to a group that took it is listed there.
         for (cut, releases) in other_cuts {
             for s in enabled
                 .iter()
@@ -354,10 +366,13 @@ impl StreamGroup {
                     .iter()
                     .map(|s| s.id),
             );
+            let all_taken = grouped
+                .iter()
+                .all(|s| taken_ids.contains(&s.id));
             if let Some(mut version) = grouped
                 .into_iter()
                 .next()
-                .filter(|_| !taken_cuts.contains(cut))
+                .filter(|_| !all_taken)
             {
                 version.title = cut.to_string();
                 version.group_id = Some(cut_id(cut));
@@ -2459,6 +2474,29 @@ mod tests {
         );
         assert_eq!(pools[&uhd.id], [extended_uhd.id, extended_hd.id]);
         assert_eq!(pools[&hd.id], [standard_hd.id]);
+
+        // A 4K group that keeps to its standard release doesn't hide the other
+        // cut's 4K one when the 1080p group takes that cut.
+        let standard_uhd = release("Film.2001.2160p.WEB-DL.x265-E.mkv");
+        let (both, pools) = listed(
+            &[uhd.clone(), hd.clone()],
+            &[&standard_uhd, &extended_hd, &extended_uhd],
+        );
+        assert_eq!(
+            both,
+            [
+                (standard_uhd.id, uhd.display_name()),
+                (
+                    extended_hd.id,
+                    format!("{} · Extended Edition", hd.display_name())
+                ),
+                (extended_uhd.id, "Extended Edition".to_string()),
+            ]
+        );
+        assert_eq!(
+            pools[&cut_id("Extended Edition")],
+            [extended_uhd.id, extended_hd.id]
+        );
 
         // What a hidden group matches is not taken.
         let hidden = resolution_group(StreamResolution::R2160p, true);
