@@ -27,12 +27,15 @@ static IMAGE_CLIENT: std::sync::LazyLock<reqwest::Client> =
             .expect("failed to build image proxy client")
     });
 
-/// Fetch an upstream URL, returning (bytes, content_type).
+/// Fetch an upstream URL, returning (bytes, content_type). A TMDB logo
+/// stored as an SVG, by any add-on, is fetched as TMDB's PNG of it: some
+/// clients (tvOS) cannot draw an SVG.
 async fn fetch_upstream(url: &str) -> anyhow::Result<(Vec<u8>, String)> {
+    let url = crate::addons::tmdb::tmdb_bitmap_url(url);
     let resp = remux_utils::retry! {
         attempts: 3,
         delay: 500,
-        { IMAGE_CLIENT.get(url).send().await }
+        { IMAGE_CLIENT.get(url.as_ref()).send().await }
     }
     .map_err(|e| anyhow::anyhow!("image fetch failed: {e}"))?;
     let status = resp.status();

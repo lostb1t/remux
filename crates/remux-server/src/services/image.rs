@@ -1372,8 +1372,10 @@ impl ImageService {
     }
 
     async fn fetch_rgba(url: &str) -> anyhow::Result<RgbaImage> {
+        // A TMDB logo may be stored as an SVG, which `image` cannot decode.
+        let url = crate::addons::tmdb::tmdb_bitmap_url(url);
         let bytes = HTTP_CLIENT
-            .get(url)
+            .get(url.as_ref())
             .send()
             .await?
             .bytes()

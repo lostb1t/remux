@@ -10157,6 +10157,9 @@ impl TryFrom<sdks::stremio::Meta> for Media {
             media.set_image(ImageKind::Primary, url);
         }
         if let Some(url) = meta.logo {
+            // An add-on may give TMDB's SVG of a logo: store its PNG, as the
+            // TMDB add-on does.
+            let url = crate::addons::tmdb::tmdb_bitmap_url(&url).into_owned();
             media.set_image(ImageKind::Logo, url);
         }
         if let Some(url) = meta.background {
@@ -24983,6 +24986,37 @@ mod trailer_tests {
                 .trailers,
             None
         );
+    }
+
+    #[test]
+    fn a_stremio_metas_tmdb_svg_logo_is_stored_as_png() {
+        let media = |logo: &str| {
+            let meta: sdks::stremio::Meta = serde_json::from_value(serde_json::json!({
+                "id": "tt0000001",
+                "type": "series",
+                "name": "Show",
+                "poster": "https://image.tmdb.org/t/p/w780/poster.jpg",
+                "logo": logo,
+            }))
+            .unwrap();
+            Media::try_from(meta).unwrap()
+        };
+
+        let show = media("https://image.tmdb.org/t/p/original/logo.svg");
+        assert_eq!(
+            show.get_image(ImageKind::Logo),
+            Some("https://image.tmdb.org/t/p/original/logo.png")
+        );
+        assert_eq!(
+            show.get_image(ImageKind::Primary),
+            Some("https://image.tmdb.org/t/p/w780/poster.jpg")
+        );
+        for kept in [
+            "https://image.tmdb.org/t/p/original/logo.png",
+            "https://cdn.example/logo.svg",
+        ] {
+            assert_eq!(media(kept).get_image(ImageKind::Logo), Some(kept));
+        }
     }
 }
 
