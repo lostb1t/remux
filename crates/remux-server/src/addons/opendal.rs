@@ -1607,6 +1607,7 @@ async fn scan_addon(
 
     let mut seen_ids: Vec<Uuid> = Vec::new();
     let mut upserted = 0usize;
+    let mut other_kind = 0usize;
 
     let probe_on_scan = addon.probe_on_scan && media_kind != OpendalKind::Track;
     // With probing off, existing probe data is kept, but it must still be dropped
@@ -1822,6 +1823,9 @@ async fn scan_addon(
                 .unwrap_or_else(|| is_other_kind(media_kind, dir_part, stem))
             {
                 debug!(path, kind = %media_kind, "opendal: video is not of this addon's kind, skipping");
+                // Addons that share a folder skip each other's files on every
+                // scan, so above debug they are only counted.
+                other_kind += 1;
                 continue;
             }
             let row_id = common::get_stable_uuid(format!("{}:{}", addon.id, path));
@@ -1962,13 +1966,12 @@ async fn scan_addon(
                             Ok(None)
                         }
                     };
-                    let Some(imdb_id) = matched_or_skip(imdb_id, &local_file, &path)
-                    else {
+                    let Some(imdb_id) = matched_or_skip(imdb_id, &path) else {
                         continue;
                     };
 
                     if imdb_id.is_none() && local_file.is_none() {
-                        debug!(path, title = %clean_title, "opendal: no IMDB id, skipping");
+                        info!(path, title = %clean_title, "opendal: no TMDB match with an IMDB id, skipping");
                         continue;
                     }
 
@@ -2020,13 +2023,12 @@ async fn scan_addon(
                             Ok(None)
                         }
                     };
-                    let Some(imdb_id) = matched_or_skip(imdb_id, &local_file, &path)
-                    else {
+                    let Some(imdb_id) = matched_or_skip(imdb_id, &path) else {
                         continue;
                     };
 
                     if imdb_id.is_none() && local_file.is_none() {
-                        debug!(path, title = %clean_title, "opendal: no IMDB id, skipping");
+                        info!(path, title = %clean_title, "opendal: no TMDB match with an IMDB id, skipping");
                         continue;
                     }
 
@@ -2036,13 +2038,15 @@ async fn scan_addon(
 
             let (title, season, episode, local_row) = match (&mut local, local_file) {
                 (Some(local), Some(file)) if imdb_id.is_none() => {
+                    let searched = title.clone();
                     let Some((title, season, episode, row)) = local
                         .unmatched(file, &path, title, season, episode)
                         .await
                     else {
-                        debug!(
+                        info!(
                             path,
-                            "opendal: no IMDB id and no episode number, skipping"
+                            title = searched,
+                            "opendal: no TMDB match, and the season or episode number is missing, skipping"
                         );
                         continue;
                     };
@@ -2400,6 +2404,7 @@ async fn scan_addon(
         addon = %addon.name,
         upserted,
         deleted,
+        other_kind,
         ?change,
         "opendal: scan complete"
     );
@@ -2972,20 +2977,18 @@ fn is_extra_stem(stem: &str) -> bool {
 }
 
 /// The IMDb id a video's lookup found, or `None` when the file is to be left
-/// as the last scan stored it: a TMDB request failed, and an unmatched file
-/// must not be listed under a local identity for that.
+/// as the last scan stored it: a TMDB request failed, which says nothing about
+/// whether the file has a match.
 fn matched_or_skip(
     found: Result<Option<String>>,
-    local_file: &Option<local::LocalFile>,
     path: &str,
 ) -> Option<Option<String>> {
     match found {
         Ok(found) => Some(found),
-        Err(e) if local_file.is_some() => {
+        Err(e) => {
             warn!(path, error = %e, "opendal: TMDB lookup failed, leaving the file to the next scan");
             None
         }
-        Err(_) => Some(None),
     }
 }
 
