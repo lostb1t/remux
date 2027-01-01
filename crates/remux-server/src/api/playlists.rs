@@ -497,6 +497,64 @@ impl From<PlaylistItemsQuery> for api::GetItemsQuery {
     }
 }
 
+/// A page of a playlist's entries as `user` sees them, each with its
+/// `PlaylistItemId`, and how many there are in all. What the user's policy
+/// hides is left out of both, as in Jellyfin.
+pub(crate) async fn playlist_page(
+    db: &sqlx::SqlitePool,
+    playlist_id: &Uuid,
+    user: &db::User,
+    kinds: Option<&[db::MediaKind]>,
+    start: Option<u32>,
+    limit: Option<u32>,
+) -> Result<(Vec<(Uuid, db::Media)>, i64)> {
+    let mut relations = db::MediaRelation::get_playlist_items(db, playlist_id).await?;
+    let start = start.unwrap_or(0) as usize;
+    let limit = limit.map_or(usize::MAX, |limit| limit as usize);
+    // Which entries count is only known once they are loaded; when all of them
+    // do, load no more than the page.
+    let all_count = kinds.is_none() && db::user_policy_filter(user).is_none();
+    let stored = relations.len() as i64;
+    if all_count {
+        relations = relations
+            .into_iter()
+            .skip(start)
+            .take(limit)
+            .collect();
+    }
+    let ids: Vec<Uuid> = relations
+        .iter()
+        .map(|r| r.right_media_id)
+        .collect();
+    let mut by_id: std::collections::HashMap<Uuid, db::Media> =
+        db::Media::get_by_ids_for(db, &ids, user)
+            .await?
+            .into_iter()
+            .map(|m| (m.id, m))
+            .collect();
+    let mut entries: Vec<(Uuid, db::Media)> = relations
+        .into_iter()
+        .filter_map(|rel| {
+            by_id
+                .remove(&rel.right_media_id)
+                .map(|m| (rel.relation_id, m))
+        })
+        .collect();
+    if all_count {
+        return Ok((entries, stored));
+    }
+    if let Some(kinds) = kinds {
+        entries.retain(|(_, m)| kinds.contains(&m.kind));
+    }
+    let total = entries.len() as i64;
+    let page = entries
+        .into_iter()
+        .skip(start)
+        .take(limit)
+        .collect();
+    Ok((page, total))
+}
+
 #[get("/playlists/{id}/items")]
 pub async fn get_playlist_items(
     State(state): State<AppState>,
@@ -542,76 +600,42 @@ pub async fn get_playlist_items(
         })));
     }
 
-    let relations = db::MediaRelation::get_playlist_items(
+    let kinds: Option<Vec<db::MediaKind>> = q
+        .include_item_types
+        .as_ref()
+        .map(|types| {
+            types
+                .iter()
+                .filter_map(|t| db::MediaKind::try_from(t.clone()).ok())
+                .collect()
+        });
+    let (entries, total) = playlist_page(
         &state
             .ctx
             .db,
         &id,
+        &user,
+        kinds.as_deref(),
+        q.start_index,
+        q.limit,
     )
     .await?;
-
-    let item_ids: Vec<Uuid> = relations
-        .iter()
-        .map(|r| r.right_media_id)
-        .collect();
-    let mut by_id: std::collections::HashMap<Uuid, db::Media> = if item_ids.is_empty() {
-        std::collections::HashMap::new()
-    } else {
-        db::Media::get_by_ids(
-            &state
-                .ctx
-                .db,
-            &item_ids,
-        )
-        .await?
-        .into_iter()
-        .map(|m| (m.id, m))
-        .collect()
-    };
-
-    let mut ordered: Vec<(Uuid, db::Media)> = relations
-        .into_iter()
-        .filter_map(|rel| {
-            by_id
-                .remove(&rel.right_media_id)
-                .map(|m| (rel.relation_id, m))
-        })
-        .collect();
-
-    if let Some(types) = &q.include_item_types {
-        let kinds: Vec<db::MediaKind> = types
-            .iter()
-            .filter_map(|t| db::MediaKind::try_from(t.clone()).ok())
-            .collect();
-        ordered.retain(|(_, m)| kinds.contains(&m.kind));
-    }
-
-    let total = ordered.len() as i64;
-
-    let start = q
-        .start_index
-        .unwrap_or(0) as usize;
-    let start = start.min(ordered.len());
-    let slice = match q.limit {
-        Some(limit) => &ordered[start..][..(limit as usize).min(ordered.len() - start)],
-        None => &ordered[start..],
-    };
 
     let translations = user
         .translations(
             &state
                 .ctx
                 .db,
-            slice
+            entries
                 .iter()
                 .map(|(_, media)| media),
         )
         .await;
-    let mut items: Vec<api::BaseItemDto> = slice
-        .iter()
+    let mut items: Vec<api::BaseItemDto> = entries
+        .into_iter()
         .map(|(relation_id, media)| {
             let mut dto = api::db_media_to_item_for_list(
-                media.clone(),
+                media,
                 false,
                 q.fields
                     .as_deref(),
@@ -1329,5 +1353,119 @@ mod tests {
             .await
             .json();
         assert_eq!(with_overview["Items"][0]["Overview"], "Secret synopsis");
+    }
+
+    /// Both routes that list a playlist show the reader's own watched state,
+    /// and leave out what their policy hides, also from the total.
+    #[tokio::test]
+    async fn playlist_items_are_listed_as_the_reader_sees_them() {
+        use crate::integration_test::{auth_header_with_token, authenticated_server};
+        use http::header::HeaderValue;
+
+        let (server, guard, token) = authenticated_server().await;
+        let auth = HeaderValue::from_str(&auth_header_with_token(&token)).unwrap();
+        let db = &guard
+            .0
+            .db;
+        let mut me: db::User = sqlx::query_as("SELECT * FROM users LIMIT 1")
+            .fetch_one(db)
+            .await
+            .unwrap();
+        let mut pl = insert_playlist(db, &me, false).await;
+        pl.user_id = Some(me.id);
+        pl.save(db)
+            .await
+            .unwrap();
+        let mut ids = vec![];
+        for (n, age) in [18, 6, 6]
+            .into_iter()
+            .enumerate()
+        {
+            let mut movie = db::Media {
+                title: format!("Film {n}"),
+                kind: db::MediaKind::Movie,
+                certification_age: Some(age),
+                external_ids: db::ExternalIds {
+                    imdb: db::NonEmptyString::try_new(format!("tt795100{n}")).ok(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            movie
+                .save(db)
+                .await
+                .unwrap();
+            ids.push(movie.id);
+        }
+        db::MediaRelation::add_playlist_items(db, &pl.id, &ids)
+            .await
+            .unwrap();
+        server
+            .post(&format!("/userplayeditems/{}", ids[1]))
+            .add_header(http::header::AUTHORIZATION, auth.clone())
+            .await
+            .assert_status_ok();
+        server
+            .post(&format!("/userfavoriteitems/{}", ids[2]))
+            .add_header(http::header::AUTHORIZATION, auth.clone())
+            .await
+            .assert_status_ok();
+
+        // (name, played, favourite) of each entry, and the total.
+        let listed = async |page: &str| {
+            let mut answers = vec![];
+            for url in [
+                format!("/playlists/{}/items?{page}", pl.id),
+                format!("/items?parentId={}&{page}", pl.id),
+            ] {
+                let body: serde_json::Value = server
+                    .get(&url)
+                    .add_header(http::header::AUTHORIZATION, auth.clone())
+                    .await
+                    .json();
+                let items: Vec<(String, bool, bool)> = body["Items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|i| {
+                        assert!(i["PlaylistItemId"].is_string());
+                        (
+                            i["Name"]
+                                .as_str()
+                                .unwrap()
+                                .to_string(),
+                            i["UserData"]["Played"] == true,
+                            i["UserData"]["IsFavorite"] == true,
+                        )
+                    })
+                    .collect();
+                answers.push((
+                    items,
+                    body["TotalRecordCount"]
+                        .as_i64()
+                        .unwrap(),
+                ));
+            }
+            assert_eq!(answers[0], answers[1], "both routes agree");
+            answers.remove(0)
+        };
+        let film = |n: usize| (format!("Film {n}"), n == 1, n == 2);
+        assert_eq!(listed("").await, (vec![film(0), film(1), film(2)], 3));
+        assert_eq!(listed("startIndex=1&limit=1").await, (vec![film(1)], 3));
+
+        let mut policy = me
+            .policy
+            .as_ref()
+            .map(|p| {
+                p.0.clone()
+            })
+            .unwrap_or_default();
+        policy.max_parental_rating = Some(12);
+        me.policy = Some(sqlx::types::Json(policy));
+        me.save(db)
+            .await
+            .unwrap();
+        assert_eq!(listed("").await, (vec![film(1), film(2)], 2));
+        assert_eq!(listed("startIndex=1&limit=1").await, (vec![film(2)], 2));
     }
 }
