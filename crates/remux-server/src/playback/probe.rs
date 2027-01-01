@@ -810,6 +810,75 @@ pub fn probe_media(url: &str) -> Result<(api::MediaSourceInfo, MediaSegments)> {
     probe_media_with(url, None, None)
 }
 
+/// The tags of a music file, with keys in lower case: ffprobe passes on `TITLE` or
+/// `title` as the file has it. See [`probe_media_with`] for `headers` and `timeout`.
+pub(crate) fn probe_tags(
+    url: &str,
+    headers: Option<&str>,
+    timeout: std::time::Duration,
+) -> Result<HashMap<String, String>> {
+    #[derive(Deserialize)]
+    struct Output {
+        #[serde(default)]
+        streams: Vec<Tagged>,
+        format: Tagged,
+    }
+    #[derive(Deserialize)]
+    struct Tagged {
+        codec_type: Option<String>,
+        #[serde(default)]
+        tags: HashMap<String, String>,
+    }
+
+    let mut args: Vec<String> = [
+        "-v",
+        "error",
+        "-print_format",
+        "json",
+        "-show_entries",
+        "format_tags:stream=codec_type:stream_tags",
+    ]
+    .map(String::from)
+    .to_vec();
+    if let Some(headers) = headers {
+        args.extend(["-headers".into(), headers.into()]);
+    }
+    args.push(url.into());
+    let output = run_ffprobe(&args, Some(std::time::Instant::now() + timeout))?;
+    if !output
+        .status
+        .success()
+    {
+        let shown = redact_url(url);
+        let stderr = String::from_utf8_lossy(&output.stderr).replace(url, &shown);
+        return Err(anyhow!("ffprobe failed for {}: {}", shown, stderr));
+    }
+    let probe: Output = serde_json::from_slice(&output.stdout)
+        .map_err(|e| anyhow!("Failed to parse ffprobe output: {}", e))?;
+
+    // Ogg and Opus files have their tags on the audio stream. A cover is a stream, too,
+    // with a title of its own.
+    let audio = probe
+        .streams
+        .into_iter()
+        .find(|s| {
+            s.codec_type
+                .as_deref()
+                == Some("audio")
+        })
+        .map(|s| s.tags)
+        .unwrap_or_default();
+    Ok(audio
+        .into_iter()
+        .chain(
+            probe
+                .format
+                .tags,
+        )
+        .map(|(key, value)| (key.to_ascii_lowercase(), value))
+        .collect())
+}
+
 /// `headers` is an ffmpeg `-headers` value (`"Name: value\r\n"` lines) sent with
 /// HTTP requests, e.g. for a WebDAV source that needs basic auth. `timeout`
 /// bounds the whole probe; ffprobe is killed when it expires.

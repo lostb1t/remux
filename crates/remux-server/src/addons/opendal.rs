@@ -23,7 +23,9 @@ use crate::{
 };
 
 mod local;
+mod tags;
 pub(crate) use local::is_local_only;
+use tags::SongTags;
 
 // ---------------------------------------------------------------------------
 // Shared option helper
@@ -521,10 +523,12 @@ impl CatalogAddon for OpendalAddon {
                     artist: Option<String>,
                     album: Option<String>,
                     disc_number: Option<i64>,
+                    tags: Option<sqlx::types::Json<SongTags>>,
                 }
                 let files: Vec<FileRow> = sqlx::query_as(
-                    "SELECT path, title, track_number, artist, album, disc_number FROM opendal_files \
-                     WHERE addon_id = ? AND media_kind = 'track' ORDER BY artist, album, disc_number, track_number",
+                    "SELECT path, title, track_number, artist, album, disc_number, tags FROM opendal_files \
+                     WHERE addon_id = ? AND media_kind = 'track' ORDER BY artist, album, \
+                     COALESCE(tags ->> '$.disc', disc_number), COALESCE(tags ->> '$.track', track_number)",
                 )
                 .bind(self.addon_id)
                 .fetch_all(&ctx.db)
@@ -540,6 +544,13 @@ impl CatalogAddon for OpendalAddon {
                 let mut out: Vec<db::Media> = Vec::with_capacity(files.len() * 2);
 
                 for f in &files {
+                    // The tags only change what is shown. Artist, album and all ids
+                    // come from the folders.
+                    let no_tags = SongTags::default();
+                    let tags = f
+                        .tags
+                        .as_ref()
+                        .map_or(&no_tags, |t| &t.0);
                     let artist_key = f
                         .artist
                         .as_deref()
@@ -590,13 +601,18 @@ impl CatalogAddon for OpendalAddon {
                     let descriptor = self.descriptor_for(&f.path);
                     out.push(db::Media {
                         id: common::get_stable_uuid(track_key.clone()),
-                        title: f
-                            .title
-                            .clone()
-                            .unwrap_or_default(),
+                        title: tags.title_or(
+                            f.title
+                                .as_deref()
+                                .unwrap_or_default(),
+                        ),
                         kind: db::MediaKind::Track,
-                        idx: f.track_number,
-                        parent_idx: f.disc_number,
+                        idx: tags
+                            .track
+                            .or(f.track_number),
+                        parent_idx: tags
+                            .disc
+                            .or(f.disc_number),
                         parent_id: album_id,
                         grandparent_id: artist_id,
                         stream_info: Some(crate::stream::StreamInfo {
@@ -1419,9 +1435,10 @@ struct Song {
     album: Option<String>,
 }
 
-/// Read a song's name with its folders, like `Artist/Album/1-04 Song (Live).flac`. Without
-/// embedded tags the folder names are the source of truth for artist and album, see
-/// [`music_layout`]. hunch reads the rest, and needs the folders to know that it is a song.
+/// Read a song's name with its folders, like `Artist/Album/1-04 Song (Live).flac`. The
+/// folder names are the source of truth for artist and album, see [`music_layout`]. hunch
+/// reads the rest, and needs the folders to know that it is a song. For title, track and
+/// disc this is the fallback for a file without [`SongTags`].
 fn parse_song(rel_path: &str, scan_dir: &str) -> Song {
     static LEADING_NUMBER: std::sync::LazyLock<Regex> =
         std::sync::LazyLock::new(|| {
@@ -1609,21 +1626,23 @@ async fn scan_addon(
     let mut upserted = 0usize;
     let mut other_kind = 0usize;
 
-    let probe_on_scan = addon.probe_on_scan && media_kind != OpendalKind::Track;
+    // Songs are always read, for their tags; videos only when asked to.
+    let probe_on_scan = addon.probe_on_scan || media_kind == OpendalKind::Track;
+    let probed = probed_column(media_kind);
     // With probing off, existing probe data is kept, but it must still be dropped
     // when its file changes, so changes are tracked while any probe data remains.
     let track_probes = probe_on_scan
-        || sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT 1 FROM opendal_files WHERE addon_id = ? AND probe_data IS NOT NULL)",
-        )
+        || sqlx::query_scalar::<_, bool>(&format!(
+            "SELECT EXISTS(SELECT 1 FROM opendal_files WHERE addon_id = ? AND {probed} IS NOT NULL)",
+        ))
         .bind(addon.id)
         .fetch_one(&ctx.db)
         .await?;
     let known_probes: std::collections::HashMap<Uuid, (Option<String>, bool)> =
         if track_probes {
-            sqlx::query_as::<_, (Uuid, Option<String>, bool)>(
-                "SELECT id, probe_version, probe_data IS NOT NULL FROM opendal_files WHERE addon_id = ?",
-            )
+            sqlx::query_as::<_, (Uuid, Option<String>, bool)>(&format!(
+                "SELECT id, probe_version, {probed} IS NOT NULL FROM opendal_files WHERE addon_id = ?",
+            ))
             .bind(addon.id)
             .fetch_all(&ctx.db)
             .await?
@@ -2121,7 +2140,8 @@ async fn scan_addon(
                    year = excluded.year, size = excluded.size, scanned_at = excluded.scanned_at, \
                    artist = excluded.artist, album = excluded.album, \
                    disc_number = excluded.disc_number, \
-                   probe_data = CASE WHEN ? IS NOT NULL AND ? IS NOT opendal_files.probe_version THEN NULL ELSE opendal_files.probe_data END",
+                   probe_data = CASE WHEN ? IS NOT NULL AND ? IS NOT opendal_files.probe_version THEN NULL ELSE opendal_files.probe_data END, \
+                   tags = CASE WHEN ? IS NOT NULL AND ? IS NOT opendal_files.probe_version THEN NULL ELSE opendal_files.tags END",
             )
             .bind(row_id)
             .bind(addon.id)
@@ -2141,6 +2161,8 @@ async fn scan_addon(
             .bind(disc_number)
             .bind(local_key.as_deref())
             .bind(local_row.and_then(|row| row.meta))
+            .bind(probe_version.as_deref())
+            .bind(probe_version.as_deref())
             .bind(probe_version.as_deref())
             .bind(probe_version.as_deref())
             .execute(&ctx.db)
@@ -2392,7 +2414,7 @@ async fn scan_addon(
         seen_ids.extend(rows_under(ctx, addon.id, &failed_roots).await?);
     }
     let deleted = prune_stale_paths(ctx, addon.id, &seen_ids).await?;
-    run_probe_jobs(ctx, addon, probe_jobs).await;
+    run_probe_jobs(ctx, addon, media_kind, probe_jobs).await;
 
     // Rows are only ever pruned or added (an upsert keeps the count), so
     // with nothing pruned an unchanged count means no file was added.
@@ -2494,10 +2516,60 @@ impl WebdavProbeBase {
     }
 }
 
+/// The column of `opendal_files` that a scan stores its reading of a file in.
+/// `probe_version` says which version of the file that was.
+fn probed_column(media_kind: OpendalKind) -> &'static str {
+    match media_kind {
+        OpendalKind::Track => "tags",
+        _ => "probe_data",
+    }
+}
+
+/// Read one file with ffprobe, as JSON for its [`probed_column`]. `None` when there is
+/// nothing to play in it.
+fn probe_file(
+    media_kind: OpendalKind,
+    job: &ProbeJob,
+    timeout: Duration,
+) -> Result<Option<String>> {
+    let input = job
+        .input
+        .expose();
+    let headers = job
+        .headers
+        .as_deref();
+    if media_kind == OpendalKind::Track {
+        // A song without tags is stored, too, so the next scan doesn't read it again.
+        let tags = crate::playback::probe::probe_tags(input, headers, timeout)?;
+        return Ok(Some(serde_json::to_string(&SongTags::from_ffprobe(&tags))?));
+    }
+    let (mut info, segments) =
+        crate::playback::probe::probe_media_with(input, headers, Some(timeout))?;
+    if info
+        .video_stream()
+        .is_none()
+        && info
+            .audio_stream()
+            .is_none()
+    {
+        return Ok(None);
+    }
+    if !segments.is_empty() {
+        info.segments = Some(segments);
+    }
+    Ok(Some(serde_json::to_string(&info)?))
+}
+
 /// Probes the queued files a few at a time and stores each result on its
-/// `opendal_files` row. A failed probe is only logged: the row keeps no
-/// probe data and playback probes it on demand as before.
-async fn run_probe_jobs(ctx: &AppContext, addon: &Addon, jobs: Vec<ProbeJob>) {
+/// `opendal_files` row. A failed probe is only logged: a video keeps no probe data
+/// and playback probes it on demand as before, a song keeps the title of its name.
+/// The next scan tries again.
+async fn run_probe_jobs(
+    ctx: &AppContext,
+    addon: &Addon,
+    media_kind: OpendalKind,
+    jobs: Vec<ProbeJob>,
+) {
     use futures::StreamExt;
     if jobs.is_empty() {
         return;
@@ -2509,35 +2581,20 @@ async fn run_probe_jobs(ctx: &AppContext, addon: &Addon, jobs: Vec<ProbeJob>) {
             .probe_timeout_secs
             .unwrap_or(20) as u64,
     );
+    let column = probed_column(media_kind);
     let mut stored = 0usize;
     let mut results = futures::stream::iter(jobs)
         .map(|job| async move {
+            let (row_id, version) = (
+                job.row_id,
+                job.version
+                    .clone(),
+            );
             let handle = tokio::task::spawn_blocking(move || {
-                crate::playback::probe::probe_media_with(
-                    job.input
-                        .expose(),
-                    job.headers
-                        .as_deref(),
-                    Some(probe_timeout),
-                )
+                probe_file(media_kind, &job, probe_timeout)
             });
             let probed = match tokio::time::timeout(probe_timeout, handle).await {
-                Ok(Ok(Ok((mut info, segments)))) => {
-                    if info
-                        .video_stream()
-                        .is_none()
-                        && info
-                            .audio_stream()
-                            .is_none()
-                    {
-                        None
-                    } else {
-                        if !segments.is_empty() {
-                            info.segments = Some(segments);
-                        }
-                        Some(info)
-                    }
-                }
+                Ok(Ok(Ok(probed))) => probed,
                 Ok(Ok(Err(e))) => {
                     debug!(error = %e, "opendal: probe failed");
                     None
@@ -2551,18 +2608,18 @@ async fn run_probe_jobs(ctx: &AppContext, addon: &Addon, jobs: Vec<ProbeJob>) {
                     None
                 }
             };
-            (job.row_id, job.version, probed)
+            (row_id, version, probed)
         })
         .buffer_unordered(PROBE_CONCURRENCY);
     while let Some((row_id, version, probed)) = results
         .next()
         .await
     {
-        let Some(info) = probed else { continue };
-        match sqlx::query(
-            "UPDATE opendal_files SET probe_data = ?, probe_version = ? WHERE id = ?",
-        )
-        .bind(sqlx::types::Json(&info))
+        let Some(probed) = probed else { continue };
+        match sqlx::query(&format!(
+            "UPDATE opendal_files SET {column} = ?, probe_version = ? WHERE id = ?",
+        ))
+        .bind(probed)
         .bind(version)
         .bind(row_id)
         .execute(&ctx.db)
@@ -2689,7 +2746,7 @@ struct IndexedRow {
     id: Uuid,
     path: String,
     scanned_at: chrono::NaiveDateTime,
-    /// A non-track row that never got an IMDB id.
+    /// A row that never got an IMDB id, or a song whose tags were never read.
     unresolved: bool,
 }
 
@@ -2709,8 +2766,10 @@ impl IncrementalIndex {
     ///   every row in it, so the oldest `scanned_at` of the addon is when the last
     ///   full walk finished at the latest. That needs no extra state or migration.
     async fn load(ctx: &AppContext, addon_id: Uuid) -> Result<Option<Self>> {
-        let raw: Vec<(Uuid, String, String, String, Option<String>)> = sqlx::query_as(
-            "SELECT id, path, scanned_at, media_kind, imdb_id FROM opendal_files \
+        let raw: Vec<(Uuid, String, String, Option<String>)> = sqlx::query_as(
+            "SELECT id, path, scanned_at, \
+                    CASE media_kind WHEN 'track' THEN tags ELSE imdb_id END \
+             FROM opendal_files \
              WHERE addon_id = ?",
         )
         .bind(addon_id)
@@ -2718,7 +2777,7 @@ impl IncrementalIndex {
         .await?;
         let mut rows: Vec<IndexedRow> = Vec::with_capacity(raw.len());
         let mut oldest: Option<chrono::NaiveDateTime> = None;
-        for (id, path, scanned_at, media_kind, imdb_id) in raw {
+        for (id, path, scanned_at, resolved) in raw {
             if path.starts_with("http://") || path.starts_with("https://") {
                 return Ok(None);
             }
@@ -2731,10 +2790,10 @@ impl IncrementalIndex {
             oldest = Some(oldest.map_or(at, |o| o.min(at)));
             // Files that cannot be resolved are normally not stored at all, so a
             // row with no id is the only trace of a failed resolution there can be.
-            let unresolved = media_kind != OpendalKind::Track.as_ref()
-                && imdb_id
-                    .as_deref()
-                    .is_none_or(str::is_empty);
+            // A song without `tags` hasn't been read yet, or couldn't be.
+            let unresolved = resolved
+                .as_deref()
+                .is_none_or(str::is_empty);
             rows.push(IndexedRow {
                 id,
                 path,
@@ -6916,6 +6975,155 @@ mod tests {
             discs,
             vec![(Some(1), Some(1)), (Some(2), Some(1)), (Some(3), Some(1)),]
         );
+    }
+
+    /// Write a second of silence with these tags. `false` without ffmpeg.
+    fn write_song(path: &std::path::Path, tags: &[&str]) -> bool {
+        std::fs::create_dir_all(
+            path.parent()
+                .unwrap(),
+        )
+        .unwrap();
+        std::process::Command::new(crate::tools::ffmpeg())
+            .args(["-v", "error", "-f", "lavfi", "-i", "anullsrc", "-t", "1"])
+            .args(
+                tags.iter()
+                    .flat_map(|t| ["-metadata", t]),
+            )
+            .arg("-y")
+            .arg(path)
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    async fn catalog_tracks(addon: &OpendalAddon, ctx: &AppContext) -> Vec<db::Media> {
+        let mut tracks: Vec<db::Media> = addon
+            .catalog_stream(ctx, "files")
+            .await
+            .unwrap()
+            .unwrap()
+            .filter(|m| futures::future::ready(m.kind == db::MediaKind::Track))
+            .collect()
+            .await;
+        tracks.sort_by_key(|t| (t.parent_idx, t.idx));
+        tracks
+    }
+
+    /// The tags are shown first and the names are the fallback, in every format that
+    /// keeps its tags in another place. No id changes.
+    #[tokio::test]
+    async fn opendal_track_tags_are_shown_before_the_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let album = dir
+            .path()
+            .join("Marlow/Harbor Hits");
+        let tags = [
+            "title=Night Ferry (Live)",
+            "track=7/12",
+            "disc=2/2",
+            "artist=Somebody Else",
+            "album=Another Album",
+        ];
+        if !write_song(&album.join("01 - night_ferry.flac"), &tags) {
+            eprintln!("ffmpeg unavailable, skipping");
+            return;
+        }
+        let songs = ["01 - a.mp3", "01 - b.m4a", "01 - c.ogg", "01 - d.wv"];
+        for song in songs {
+            assert!(write_song(&album.join(song), &tags), "{song}");
+        }
+        assert!(write_song(&album.join("1-04 Low Tide.flac"), &[]));
+        write_files(&album, &[("1-05 Not a Song.mp3", b"fake")]);
+
+        let (_, guard) = new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let (addon, db_addon) = make_local_addon(ctx, dir.path(), "track").await;
+        addon
+            .refresh_index(ctx, &db_addon, noop_progress())
+            .await
+            .unwrap();
+
+        let tracks = catalog_tracks(&addon, ctx).await;
+        let shown: Vec<_> = tracks
+            .iter()
+            .map(|t| {
+                (
+                    t.title
+                        .as_str(),
+                    t.parent_idx,
+                    t.idx,
+                )
+            })
+            .collect();
+        assert_eq!(shown[0], ("Low Tide", Some(1), Some(4)));
+        assert_eq!(shown[1], ("Not a Song", Some(1), Some(5)));
+        assert_eq!(shown[2..], [("Night Ferry (Live)", Some(2), Some(7)); 5]);
+
+        let album_id = common::get_stable_uuid(music_album_key(
+            db_addon.id,
+            Some("Marlow"),
+            "Harbor Hits",
+        ));
+        for track in &tracks {
+            let path = track
+                .stream_info
+                .as_ref()
+                .unwrap()
+                .name
+                .as_deref()
+                .unwrap();
+            assert_eq!(
+                track.id,
+                common::get_stable_uuid(format!("{}:track:{path}", db_addon.id))
+            );
+            assert_eq!(track.parent_id, Some(album_id));
+        }
+    }
+
+    /// A song is read once, with or without tags, and again when its file changes.
+    #[tokio::test]
+    async fn opendal_track_tags_are_read_again_only_for_changed_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let song = dir
+            .path()
+            .join("01 - Night Ferry.mp3");
+        if !write_song(&song, &[]) {
+            eprintln!("ffmpeg unavailable, skipping");
+            return;
+        }
+        let (_, guard) = new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let (addon, db_addon) = make_local_addon(ctx, dir.path(), "track").await;
+        let title_after_scan = || async {
+            addon
+                .refresh_index(ctx, &db_addon, noop_progress())
+                .await
+                .unwrap();
+            catalog_tracks(&addon, ctx).await[0]
+                .title
+                .clone()
+        };
+        assert_eq!(title_after_scan().await, "Night Ferry");
+
+        // What an unchanged file has stored stays, so it wasn't read again.
+        sqlx::query("UPDATE opendal_files SET tags = ? WHERE addon_id = ?")
+            .bind(r#"{"title":"Stored"}"#)
+            .bind(db_addon.id)
+            .execute(&ctx.db)
+            .await
+            .unwrap();
+        assert_eq!(title_after_scan().await, "Stored");
+
+        assert!(write_song(&song, &["title=Night Ferry (Live)"]));
+        assert_eq!(title_after_scan().await, "Night Ferry (Live)");
+
+        // A changed file that can't be read loses the old tags.
+        std::fs::write(&song, b"no longer a song").unwrap();
+        assert_eq!(title_after_scan().await, "Night Ferry");
     }
 
     /// Every music addon supports every track, so a track's stored stream must
