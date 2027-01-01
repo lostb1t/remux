@@ -2152,6 +2152,11 @@ pub struct Media {
     #[sqlx(skip)]
     #[serde(skip)]
     pub group_id: Option<Uuid>,
+    /// With `group_id`: the entry is a group's edition ("4K · Extended
+    /// Edition"), listed below the groups themselves.
+    #[sqlx(skip)]
+    #[serde(skip)]
+    pub is_edition: bool,
     #[sqlx(skip)]
     pub seasons: Option<Vec<Media>>,
     #[sqlx(skip)]
@@ -5071,8 +5076,11 @@ impl Media {
                 .await?;
             }
         }
-        // A film's cut is a stream group without a row of its own.
-        Ok(row.or_else(|| super::stream_group::cut_group(id)))
+        match row {
+            Some(row) => Ok(Some(row)),
+            // A group's edition has no row of its own.
+            None => super::StreamGroup::edition_media(db, id).await,
+        }
     }
 
     pub async fn get_ancestors(db: &SqlitePool, id: &Uuid) -> Result<Vec<Self>> {

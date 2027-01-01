@@ -8003,7 +8003,7 @@ mod tests {
         );
     }
 
-    /// A film's other cut is a version with an id of its own. A client that
+    /// A group's edition is a version with an id of its own. A client that
     /// kept the id gets that cut again when the release behind it is gone,
     /// never the standard cut, and can open the item by it.
     #[tokio::test]
@@ -8100,9 +8100,9 @@ mod tests {
         };
 
         let listed = sources(None).await;
-        assert_eq!(listed.len(), 2, "the 4K group, then the other cut");
+        assert_eq!(listed.len(), 2, "the 4K group, then its edition");
         assert!(plays(&listed[0], streams[1]), "Play is the standard cut");
-        assert_eq!(listed[1]["Name"], "Extended Edition");
+        assert_eq!(listed[1]["Name"], "4K · Extended Edition");
         let cut = listed[1]["Id"]
             .as_str()
             .unwrap()
@@ -8148,7 +8148,7 @@ mod tests {
                     .simple()
                     .to_string()
             );
-            assert_eq!(item["MediaSources"][0]["Name"], "Extended Edition");
+            assert_eq!(item["MediaSources"][0]["Name"], "4K · Extended Edition");
         }
     }
 

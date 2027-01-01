@@ -1,7 +1,7 @@
 //! The id of a stream group picked as a version of one title.
 //!
-//! A stream group ("1080p · Blu-ray"), or a cut ("Extended Edition", see
-//! `db::stream_group`), is shared by every title, so its id alone doesn't say
+//! A stream group ("1080p · Blu-ray"), or an edition of one ("4K · Extended
+//! Edition", see `db::stream_group`), is shared by every title, so its id alone doesn't say
 //! which movie or episode a client means. Clients that pick a version keep the
 //! version's id as the item id (Android TV refetches the item by it and plays
 //! it, see `item_for_user`), so that id must name the title too. A version id is the title's id XOR a mask derived from the group:
@@ -28,7 +28,7 @@ const NAMESPACE: Uuid = Uuid::from_u128(0x8f1f_3c6e_52a4_4d0b_9e57_6a2d_0c41_b7e
 pub(crate) struct VersionId {
     /// The movie or episode the version belongs to.
     pub owner: Uuid,
-    /// The stream group, or the cut, picked as the version.
+    /// The stream group, or its edition, picked as the version.
     pub group: Uuid,
 }
 
@@ -53,14 +53,17 @@ impl VersionId {
     /// The version `id` names, if it is one. Only call this for an id that is
     /// not a media row itself: it costs a query per call.
     pub(crate) async fn decode(db: &SqlitePool, id: Uuid) -> Option<Self> {
-        let mut groups: Vec<Uuid> =
+        let groups: Vec<Uuid> =
             sqlx::query_scalar("SELECT id FROM media WHERE kind = 'stream_group'")
                 .fetch_all(db)
                 .await
                 .ok()?;
-        groups.extend(crate::db::stream_group::cut_ids());
         let candidates: Vec<Self> = groups
-            .into_iter()
+            .iter()
+            .flat_map(|group| {
+                std::iter::once(*group)
+                    .chain(crate::db::stream_group::edition_ids(group))
+            })
             .map(|group| {
                 Self::new(Uuid::from_u128(id.as_u128() ^ Self::mask(group)), group)
             })

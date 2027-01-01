@@ -235,7 +235,7 @@ async fn streams_metadata(
     .iter()
     .enumerate()
     .map(|(index, source)| match source.group_id {
-        // A group's representative, or another cut's version: named by it.
+        // A group's representative, or its edition's: named by it.
         Some(gid) => StreamMetadataDto {
             name: Some(
                 source
@@ -244,7 +244,7 @@ async fn streams_metadata(
             ),
             description: enabled_groups
                 .iter()
-                .find(|group| group.id == gid)
+                .find(|group| group.lists(&gid))
                 .and_then(|group| filter_description(&group.filter)),
             index: index as i64,
             ..source_to_dto(source)
@@ -466,8 +466,7 @@ mod tests {
         FilterMatchMode, SetOp, StreamFilter, StreamResolution, StreamRule,
     };
 
-    /// The versions PlaybackInfo lists: the groups, another cut as one of its
-    /// own, then the ungrouped streams while they are on.
+    /// The versions PlaybackInfo lists: the groups, their editions, then the ungrouped streams while they are on.
     #[tokio::test]
     async fn streams_are_listed_as_playback_info_lists_them() {
         let (server, guard, token) = authenticated_server().await;
@@ -533,16 +532,14 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
+        let filter = Some(
+            StreamResolution::R2160p
+                .label()
+                .to_string(),
+        );
         let versions = [
-            (
-                "Best".to_string(),
-                Some(
-                    StreamResolution::R2160p
-                        .label()
-                        .to_string(),
-                ),
-            ),
-            ("Extended Edition".to_string(), None),
+            ("Best".to_string(), filter.clone()),
+            ("Best · Extended Edition".to_string(), filter),
         ];
         let mut all = versions.to_vec();
         all.push(("Film.2001.720p.WEB-DL.x264-B.mkv".to_string(), None));
