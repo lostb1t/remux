@@ -314,18 +314,14 @@ fn media_image_tag(media: &db::Media, kind: db::ImageKind) -> Option<String> {
     media
         .images
         .get(kind)
-        .map(|i| {
-            i.id.to_string()
-        })
+        .map(|i| i.tag())
 }
 
 fn parent_image_tag(parent: Option<&db::Media>, kind: db::ImageKind) -> Option<String> {
     parent?
         .images
         .get(kind)
-        .map(|i| {
-            i.id.to_string()
-        })
+        .map(|i| i.tag())
 }
 
 /// A series' or season's `PlayedPercentage`: Jellyfin reports it from the
@@ -1932,6 +1928,7 @@ mod api_parity_model_tests {
                 path: "logo.png".into(),
                 width: None,
                 height: None,
+                ..Default::default()
             });
         series
             .images
@@ -1944,6 +1941,7 @@ mod api_parity_model_tests {
                 path: "series-primary.png".into(),
                 width: None,
                 height: None,
+                ..Default::default()
             });
 
         let mut season = db::Media {
@@ -1965,6 +1963,7 @@ mod api_parity_model_tests {
                 path: "season-primary.png".into(),
                 width: None,
                 height: None,
+                ..Default::default()
             });
 
         let episode = db::Media {

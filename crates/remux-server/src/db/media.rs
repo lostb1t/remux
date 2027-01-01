@@ -2952,6 +2952,7 @@ impl Media {
                 path: url,
                 width: None,
                 height: None,
+                ..Default::default()
             });
         }
     }
@@ -24646,6 +24647,7 @@ mod trailer_tests {
                 path: "https://img.example/poster.jpg".into(),
                 width: None,
                 height: None,
+                ..Default::default()
             });
         item.translations = vec![crate::db::TranslatedText {
             language: "es"

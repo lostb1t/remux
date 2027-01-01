@@ -863,7 +863,8 @@ impl ImageService {
     /// Where a picture fetched from the web is kept. An image refresh gives the
     /// row a new id, so the picture is then fetched again.
     fn remote_cache_path(data_dir: &std::path::Path, img: &db::MediaImage) -> PathBuf {
-        let key = format!("remote|{}|{}", img.id, img.path);
+        // By the tag, so a logo that expired is fetched again.
+        let key = format!("remote|{}|{}", img.tag(), img.path);
         Self::cache_dir(data_dir).join(format!(
             "{}.remote",
             Uuid::new_v5(&Uuid::NAMESPACE_URL, key.as_bytes())
@@ -3155,6 +3156,7 @@ mod tests {
                             .into_owned(),
                         width: Some(200),
                         height: Some(300),
+                        ..Default::default()
                     });
                 poster_paths.push(
                     path.to_string_lossy()
@@ -3337,6 +3339,7 @@ mod tests {
                         path: title.into(),
                         width: Some(200),
                         height: Some(300),
+                        ..Default::default()
                     });
                 movie
             })
@@ -3544,6 +3547,7 @@ mod tests {
                 path: path.into(),
                 width: Some(width),
                 height: Some(height),
+                ..Default::default()
             });
         media
     }

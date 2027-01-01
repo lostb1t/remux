@@ -6836,11 +6836,14 @@ mod tests {
         .await
         .unwrap();
         let es_tag = primary_tag(&server, &auth, &user_id, movie.id, "es").await;
-        assert_eq!(es_tag, es_row.to_string());
+        assert_eq!(db::MediaImage::id_from_tag(&es_tag), Some(es_row));
         assert_eq!(image(&server, movie.id, &es_tag).await, "es poster");
 
         let server_tag = primary_tag(&server, &auth, &user_id, movie.id, "").await;
-        assert_eq!(server_tag, server_image_id.to_string());
+        assert_eq!(
+            db::MediaImage::id_from_tag(&server_tag),
+            Some(server_image_id)
+        );
         assert_eq!(image(&server, movie.id, &server_tag).await, "server poster");
 
         // A translated poster that fails to load falls back to the stored one.
@@ -14143,6 +14146,7 @@ mod remote_search_date_tests {
                     path: "https://tmdb.org/poster.jpg".into(),
                     width: None,
                     height: None,
+                    ..Default::default()
                 }],
                 ..Default::default()
             },

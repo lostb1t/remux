@@ -750,6 +750,7 @@ mod tests {
             path: "https://img/es.jpg".into(),
             width: None,
             height: None,
+            ..Default::default()
         };
         Translations {
             primary: [(m.id, translated.clone())].into(),

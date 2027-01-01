@@ -281,6 +281,7 @@ impl LocalMeta {
                             .clone(),
                         width: None,
                         height: None,
+                        ..Default::default()
                     })
                     .collect::<Vec<_>>(),
             );

@@ -31,7 +31,7 @@ pub enum ImageKind {
 pub const LOCAL_ART_DIR: &str = "local-art";
 
 /// A single image row from `media_images`.
-#[derive(Debug, Clone, sqlx::FromRow, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, sqlx::FromRow, Serialize, Deserialize)]
 pub struct MediaImage {
     pub id: Uuid,
     pub media_id: Uuid,
@@ -40,16 +40,105 @@ pub struct MediaImage {
     pub path: String,
     pub width: Option<i64>,
     pub height: Option<i64>,
+    /// See [`Self::valid_days_of`].
+    #[serde(default)]
+    pub valid_days: Option<i64>,
 }
 
+const DAY_SECS: u64 = 24 * 60 * 60;
+
 impl MediaImage {
+    /// The tag clients get for this image, and cache it under: its id, and for
+    /// a web image the number of the period it is in. Some clients (Infuse)
+    /// keep an image for as long as its tag stays the same, while a provider
+    /// can redraw it behind the same address. The period's number goes up by
+    /// itself when the time the provider gave is over, so nothing has to be
+    /// stored or checked for that. It is 0 for an image that doesn't change.
+    pub fn tag(&self) -> String {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        self.tag_at(now)
+    }
+
+    fn tag_at(&self, now_secs: u64) -> String {
+        if !self
+            .path
+            .starts_with("http")
+        {
+            return self
+                .id
+                .to_string();
+        }
+        let period = match self.valid_days {
+            Some(days) => {
+                let length = days.max(1) as u64 * DAY_SECS;
+                // Each image at its own time of day, so that clients don't load
+                // them all again at once.
+                let offset = self
+                    .id
+                    .as_u128()
+                    % u128::from(length);
+                (now_secs + offset as u64) / length
+            }
+            None => 0,
+        };
+        format!("{}-{period:x}", self.id)
+    }
+
+    /// The id of the image a [`Self::tag`] names, whatever its period.
+    pub fn id_from_tag(tag: &str) -> Option<Uuid> {
+        let id = match tag.split_at_checked(36) {
+            Some((id, period)) if period.starts_with('-') => id,
+            _ => tag,
+        };
+        Uuid::parse_str(id).ok()
+    }
+
+    /// What to remember of a provider's `Cache-Control`: in how many days the
+    /// image can be another one, or `None` when it says a month or more, or
+    /// nothing. Rounded up to whole days, so a provider that counts down to
+    /// midnight gives the same answer all day.
+    pub fn valid_days_of(cache_control: Option<&str>) -> Option<i64> {
+        let max_age: u64 = cache_control?
+            .split(',')
+            .find_map(|part| {
+                let (name, value) = part.split_once('=')?;
+                name.trim()
+                    .eq_ignore_ascii_case("max-age")
+                    .then_some(value)
+            })?
+            .trim()
+            .trim_matches('"')
+            .parse()
+            .ok()?;
+        let days = max_age
+            .div_ceil(DAY_SECS)
+            .max(1);
+        (days < 30).then_some(days as i64)
+    }
+
+    /// Stores [`Self::valid_days_of`] for image `id`.
+    pub async fn set_valid_days(
+        db: &SqlitePool,
+        id: Uuid,
+        valid_days: Option<i64>,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query("UPDATE media_images SET valid_days = ? WHERE id = ?")
+            .bind(valid_days)
+            .bind(id)
+            .execute(db)
+            .await?;
+        Ok(())
+    }
+
     /// Get images for a single media item.
     pub async fn get_for_media(
         db: &SqlitePool,
         media_id: &Uuid,
     ) -> Result<MediaImages, sqlx::Error> {
         let rows = sqlx::query_as::<_, Self>(
-            "SELECT id, media_id, image_type, image_index, path, width, height \
+            "SELECT id, media_id, image_type, image_index, path, width, height, valid_days \
              FROM media_images WHERE media_id = ? AND language IS NULL \
              ORDER BY image_type, image_index",
         )
@@ -59,14 +148,13 @@ impl MediaImage {
         Ok(MediaImages::from(rows))
     }
 
-    /// The image with this id, which is also its tag in item responses, in
-    /// whichever language it is for.
+    /// The image with this id, in whichever language it is for.
     pub async fn get_by_id(
         db: &SqlitePool,
         id: &Uuid,
     ) -> Result<Option<Self>, sqlx::Error> {
         sqlx::query_as::<_, Self>(
-            "SELECT id, media_id, image_type, image_index, path, width, height \
+            "SELECT id, media_id, image_type, image_index, path, width, height, valid_days \
              FROM media_images WHERE id = ?",
         )
         .bind(id)
@@ -85,7 +173,7 @@ impl MediaImage {
         let mut rows = Vec::new();
         for chunk in ids.chunks(super::media::SQLITE_VAR_LIMIT) {
             let mut qb = sqlx::QueryBuilder::new(
-                "SELECT id, media_id, image_type, image_index, path, width, height \
+                "SELECT id, media_id, image_type, image_index, path, width, height, valid_days \
                  FROM media_images WHERE language IS NULL AND media_id IN (",
             );
             let mut sep = qb.separated(", ");
@@ -133,7 +221,8 @@ impl MediaImage {
                    id = excluded.id, \
                    path = excluded.path, \
                    width = excluded.width, \
-                   height = excluded.height \
+                   height = excluded.height, \
+                   valid_days = NULL \
                  WHERE (media_images.path LIKE 'http%' \
                         OR media_images.path LIKE ? OR media_images.path LIKE ?) \
                    AND media_images.path <> excluded.path",
@@ -299,7 +388,7 @@ impl MediaImage {
                      AND language IS NULL AND path NOT LIKE 'http%') \
                  ON CONFLICT (media_id, image_type, image_index, language) \
                    WHERE language IS NOT NULL \
-                 DO UPDATE SET id = excluded.id, path = excluded.path \
+                 DO UPDATE SET id = excluded.id, path = excluded.path, valid_days = NULL \
                  WHERE media_images.path LIKE 'http%' \
                    AND media_images.path <> excluded.path",
             )
@@ -332,7 +421,7 @@ impl MediaImage {
              ON CONFLICT (media_id, image_type, image_index, language) \
                WHERE language IS NOT NULL \
              DO UPDATE SET id = excluded.id, path = excluded.path, \
-               width = excluded.width, height = excluded.height",
+               width = excluded.width, height = excluded.height, valid_days = NULL",
         )
         .bind(Uuid::new_v4())
         .bind(media_id)
@@ -400,7 +489,7 @@ impl MediaImage {
         let fallbacks = language.fallbacks();
         for chunk in ids.chunks(super::media::SQLITE_VAR_LIMIT - fallbacks.len() - 1) {
             let mut qb = sqlx::QueryBuilder::new(
-                "SELECT id, media_id, image_type, image_index, path, width, height, language \
+                "SELECT id, media_id, image_type, image_index, path, width, height, valid_days, language \
                  FROM media_images WHERE image_index = 0 AND image_type = ",
             );
             qb.push_bind(kind.to_string());
@@ -423,13 +512,23 @@ impl MediaImage {
                 String,
                 Option<i64>,
                 Option<i64>,
+                Option<i64>,
                 String,
             )> = qb
                 .build_query_as()
                 .fetch_all(db)
                 .await?;
-            for (id, media_id, image_type, image_index, path, width, height, tag) in
-                rows
+            for (
+                id,
+                media_id,
+                image_type,
+                image_index,
+                path,
+                width,
+                height,
+                valid_days,
+                tag,
+            ) in rows
             {
                 let rank = fallbacks
                     .iter()
@@ -443,6 +542,7 @@ impl MediaImage {
                     path,
                     width,
                     height,
+                    valid_days,
                 };
                 match out.get(&media_id) {
                     Some((best, _)) if *best <= rank => {}
@@ -564,6 +664,66 @@ impl From<Vec<MediaImage>> for MediaImages {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_tag_changes_when_the_time_of_its_image_is_over() {
+        const DAY: u64 = 24 * 60 * 60;
+        let image = |path: &str, valid_days| MediaImage {
+            id: Uuid::new_v4(),
+            path: path.into(),
+            valid_days,
+            ..Default::default()
+        };
+        let start = 1_800_000_000;
+        for days in [1, 3] {
+            let image = image("https://example.com/a.jpg", Some(days));
+            let tags: Vec<String> = (0..days as u64 * 24 * 5)
+                .map(|hour| image.tag_at(start + hour * 3600))
+                .collect();
+            let changes = tags
+                .windows(2)
+                .filter(|pair| pair[0] != pair[1])
+                .count();
+            assert_eq!(changes, 5, "every {days} days");
+            assert!(
+                tags.iter()
+                    .all(|t| MediaImage::id_from_tag(t) == Some(image.id))
+            );
+        }
+        for (path, valid_days) in [
+            ("https://example.com/a.jpg", None),
+            ("/data/meta/upload.jpg", None),
+            ("/data/meta/upload.jpg", Some(1)),
+        ] {
+            let image = image(path, valid_days);
+            let tag = image.tag_at(start);
+            assert_eq!(tag, image.tag_at(start + 400 * DAY));
+            assert_eq!(MediaImage::id_from_tag(&tag), Some(image.id));
+        }
+        for other in ["", "title-0123456789abcdef", "https://example.com/a.jpg"] {
+            assert_eq!(MediaImage::id_from_tag(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn only_an_image_that_changes_within_a_month_gets_an_end() {
+        for (cache_control, days) in [
+            (Some("public, max-age=21600, stale-if-error=14400"), Some(1)),
+            (Some("Max-Age=86400"), Some(1)),
+            (Some("max-age=0"), Some(1)),
+            (Some("s-maxage=60, max-age=90000"), Some(2)),
+            (Some("public, max-age=31919000"), None),
+            (Some("no-cache"), None),
+            (Some("max-age=soon"), None),
+            (None, None),
+        ] {
+            assert_eq!(
+                MediaImage::valid_days_of(cache_control),
+                days,
+                "{cache_control:?}"
+            );
+        }
+    }
+
     async fn test_db() -> SqlitePool {
         let db = crate::db::connect("sqlite::memory:", 10_000)
             .await
@@ -597,6 +757,7 @@ mod tests {
                 path: path.into(),
                 width: None,
                 height: None,
+                ..Default::default()
             }],
             ..Default::default()
         }
@@ -826,6 +987,7 @@ mod tests {
                     path: "https://tmdb.org/poster.jpg".into(),
                     width: None,
                     height: None,
+                    ..Default::default()
                 }],
                 backdrop: vec![MediaImage {
                     id: Uuid::new_v4(),
@@ -835,6 +997,7 @@ mod tests {
                     path: "/data/img/local-backdrop.jpg".into(),
                     width: None,
                     height: None,
+                    ..Default::default()
                 }],
                 ..Default::default()
             },
