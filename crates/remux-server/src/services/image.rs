@@ -613,14 +613,9 @@ impl ImageService {
     /// card apart.
     pub fn title_card_tag(title: &str, year: Option<i32>) -> String {
         let year = year.map_or_else(String::new, |y| y.to_string());
-        let hash =
-            Uuid::new_v5(&Uuid::NAMESPACE_URL, format!("{title}|{year}").as_bytes());
-        format!(
-            "title-{}",
-            &hash
-                .simple()
-                .to_string()[..16]
-        )
+        // A valid UUID, which many clients want a tag to be.
+        Uuid::new_v5(&Uuid::NAMESPACE_URL, format!("{title}|{year}").as_bytes())
+            .to_string()
     }
 
     /// Disk-cached title card for a movie or series the provider has no

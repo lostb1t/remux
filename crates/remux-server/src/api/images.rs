@@ -85,13 +85,19 @@ async fn fetch_item_image(
     img: &db::MediaImage,
 ) -> anyhow::Result<(Vec<u8>, String)> {
     if media.kind != db::MediaKind::TvChannel {
-        return fetch_and_learn(db, img).await;
+        let (bytes, ct, _) = fetch_and_learn(db, img).await?;
+        return Ok((bytes, ct));
     }
     if let Some((bytes, ct)) = ImageService::cached_remote(data_dir, img).await {
         return Ok((bytes, ct.to_string()));
     }
-    let (bytes, ct) = fetch_and_learn(db, img).await?;
-    if let Err(e) = ImageService::cache_remote(data_dir, img, &bytes).await {
+    let (bytes, ct, valid_days) = fetch_and_learn(db, img).await?;
+    // Kept under the tag the logo has from now on.
+    let img = db::MediaImage {
+        valid_days,
+        ..img.clone()
+    };
+    if let Err(e) = ImageService::cache_remote(data_dir, &img, &bytes).await {
         warn!(id = %media.id, error = %e, "caching channel logo failed");
     }
     Ok((bytes, ct))
@@ -99,11 +105,15 @@ async fn fetch_item_image(
 
 /// Fetches `img`, and stores how long its provider says it stays the same when
 /// that is news: once for an image that changes, never for one that doesn't.
+/// One that changed before keeps its time when the provider gives none any more:
+/// its tag would go back to the first one, under which clients can still have
+/// the first picture. Returns the time that holds now as well.
 async fn fetch_and_learn(
     db: &sqlx::SqlitePool,
     img: &db::MediaImage,
-) -> anyhow::Result<(Vec<u8>, String)> {
+) -> anyhow::Result<(Vec<u8>, String, Option<i64>)> {
     let (bytes, ct, valid_days) = fetch_with_valid_days(&img.path).await?;
+    let valid_days = valid_days.or(img.valid_days);
     if valid_days != img.valid_days {
         // On its own, so the client doesn't wait for the database.
         let (db, id) = (db.clone(), img.id);
@@ -113,7 +123,7 @@ async fn fetch_and_learn(
             }
         });
     }
-    Ok((bytes, ct))
+    Ok((bytes, ct, valid_days))
 }
 
 /// The type to serve a fetched image as: the declared one when it is an image
@@ -197,7 +207,7 @@ async fn items_images_inner(
                 .unwrap_or(ImageKind::Primary);
             // A picked version comes back as an item with its own id but
             // the owner's image tags (see `item_for_user`), and a version
-            // has no artwork of its own. A tag holds the image row's id, so it
+            // has no artwork of its own. A tag names the image row, so it
             // finds the owner's image without a user; a stream group is
             // shared between titles and has no other way to its owner.
             let media = if matches!(
@@ -211,13 +221,13 @@ async fn items_images_inner(
                 let tagged = match q
                     .tag
                     .as_deref()
-                    .and_then(db::MediaImage::id_from_tag)
+                    .and_then(|t| Uuid::parse_str(t).ok())
                 {
-                    Some(tag) => db::MediaImage::get_by_id(
+                    Some(tag) => db::MediaImage::get_by_tag(
                         &state
                             .ctx
                             .db,
-                        &tag,
+                        tag,
                     )
                     .await?
                     .map(|img| img.media_id),
@@ -325,14 +335,14 @@ async fn items_images_inner(
             let tagged_row = match q
                 .tag
                 .as_deref()
-                .and_then(db::MediaImage::id_from_tag)
+                .and_then(|t| Uuid::parse_str(t).ok())
             {
-                Some(tag) if img_row.is_none_or(|img| img.id != tag) => {
-                    db::MediaImage::get_by_id(
+                Some(tag) if img_row.is_none_or(|img| !img.has_tag(tag)) => {
+                    db::MediaImage::get_by_tag(
                         &state
                             .ctx
                             .db,
-                        &tag,
+                        tag,
                     )
                     .await?
                     .filter(|img| {
@@ -692,7 +702,9 @@ pub async fn get_item_image_infos(
                 } else {
                     Some(img.image_index)
                 },
-                image_tag: img.tag(),
+                image_tag: img
+                    .tag()
+                    .to_string(),
                 path: img.path,
                 width: img.width,
                 height: img.height,
@@ -1234,6 +1246,7 @@ mod tests {
                 when.path("/logo");
                 then.status(200)
                     .header("content-type", "image/png")
+                    .header("cache-control", "max-age=3600")
                     .body(&picture);
             })
             .await;
@@ -1273,6 +1286,8 @@ mod tests {
         };
 
         get().await;
+        // How long the picture is valid is stored after it was sent.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         get().await;
         let twice = mock
             .hits_async()
@@ -1675,18 +1690,17 @@ mod tests {
             .0
             .db;
         let provider = httpmock::MockServer::start_async().await;
-        for (path, cache_control) in [
-            ("/daily", "public, max-age=21600"),
-            ("/fixed", "public, max-age=31919000"),
-        ] {
+        let answer = |path: &str, cache_control: &str| {
             provider.mock(|when, then| {
                 when.path(path);
                 then.status(200)
                     .header("content-type", "image/png")
                     .header("cache-control", cache_control)
                     .body(png(8, 8));
-            });
-        }
+            })
+        };
+        let mut daily = answer("/daily", "public, max-age=21600");
+        answer("/fixed", "public, max-age=31919000");
         let movie = movie(db).await;
         let tag = async || {
             let item: serde_json::Value = server
@@ -1719,10 +1733,10 @@ mod tests {
                     .assert_status_ok()
             };
             load(&before).await;
-            let id = db::MediaImage::id_from_tag(&before).unwrap();
+            let id = uuid::Uuid::parse_str(&before).unwrap();
             let mut stored = None;
             for _ in 0..50 {
-                stored = db::MediaImage::get_by_id(db, &id)
+                stored = db::MediaImage::get_by_tag(db, id)
                     .await
                     .unwrap()
                     .unwrap()
@@ -1735,8 +1749,19 @@ mod tests {
             assert_eq!(stored, valid_days, "{path}");
             let after = tag().await;
             assert_eq!(after != before, valid_days.is_some(), "{path}");
-            assert_eq!(db::MediaImage::id_from_tag(&after), Some(id));
+            let named =
+                db::MediaImage::get_by_tag(db, uuid::Uuid::parse_str(&after).unwrap())
+                    .await
+                    .unwrap();
+            assert!(named.is_some_and(|img| img.media_id == movie.id));
             load(&after).await;
+            if path == "/daily" {
+                daily.delete();
+                answer(path, "public");
+                load(&after).await;
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                assert_ne!(tag().await, before, "back to the first picture's tag");
+            }
         }
     }
 

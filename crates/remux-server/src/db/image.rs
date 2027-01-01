@@ -48,27 +48,26 @@ pub struct MediaImage {
 const DAY_SECS: u64 = 24 * 60 * 60;
 
 impl MediaImage {
-    /// The tag clients get for this image, and cache it under: its id, and for
-    /// a web image the number of the period it is in. Some clients (Infuse)
-    /// keep an image for as long as its tag stays the same, while a provider
-    /// can redraw it behind the same address. The period's number goes up by
-    /// itself when the time the provider gave is over, so nothing has to be
-    /// stored or checked for that. It is 0 for an image that doesn't change.
-    pub fn tag(&self) -> String {
+    /// The tag clients get for this image, and cache it under: its id, with for
+    /// a web image the number of the period it is in as the last 4 bytes. Some
+    /// clients (Infuse) keep an image for as long as its tag stays the same,
+    /// while a provider can redraw it behind the same address. The period's
+    /// number goes up by itself when the time the provider gave is over, so
+    /// nothing has to be stored or checked for that. It is 0 for an image that
+    /// doesn't change. Always a valid UUID: many clients accept nothing else.
+    pub fn tag(&self) -> Uuid {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         self.tag_at(now)
     }
 
-    fn tag_at(&self, now_secs: u64) -> String {
+    fn tag_at(&self, now_secs: u64) -> Uuid {
         if !self
             .path
             .starts_with("http")
         {
-            return self
-                .id
-                .to_string();
+            return self.id;
         }
         let period = match self.valid_days {
             Some(days) => {
@@ -83,16 +82,17 @@ impl MediaImage {
             }
             None => 0,
         };
-        format!("{}-{period:x}", self.id)
+        Self::with_ending(self.id, period as u32)
     }
 
-    /// The id of the image a [`Self::tag`] names, whatever its period.
-    pub fn id_from_tag(tag: &str) -> Option<Uuid> {
-        let id = match tag.split_at_checked(36) {
-            Some((id, period)) if period.starts_with('-') => id,
-            _ => tag,
-        };
-        Uuid::parse_str(id).ok()
+    /// `id` with `ending` as its last 4 bytes.
+    fn with_ending(id: Uuid, ending: u32) -> Uuid {
+        Uuid::from_u128(id.as_u128() & !u128::from(u32::MAX) | u128::from(ending))
+    }
+
+    /// Whether `tag` is this image's [`Self::tag`], in any period.
+    pub fn has_tag(&self, tag: Uuid) -> bool {
+        Self::with_ending(self.id, 0) == Self::with_ending(tag, 0)
     }
 
     /// What to remember of a provider's `Cache-Control`: in how many days the
@@ -148,16 +148,18 @@ impl MediaImage {
         Ok(MediaImages::from(rows))
     }
 
-    /// The image with this id, in whichever language it is for.
-    pub async fn get_by_id(
+    /// The image with this [`Self::tag`], from any period and in whichever
+    /// language it is for.
+    pub async fn get_by_tag(
         db: &SqlitePool,
-        id: &Uuid,
+        tag: Uuid,
     ) -> Result<Option<Self>, sqlx::Error> {
         sqlx::query_as::<_, Self>(
             "SELECT id, media_id, image_type, image_index, path, width, height, valid_days \
-             FROM media_images WHERE id = ?",
+             FROM media_images WHERE id BETWEEN ? AND ?",
         )
-        .bind(id)
+        .bind(Self::with_ending(tag, 0))
+        .bind(Self::with_ending(tag, u32::MAX))
         .fetch_optional(db)
         .await
     }
@@ -676,7 +678,7 @@ mod tests {
         let start = 1_800_000_000;
         for days in [1, 3] {
             let image = image("https://example.com/a.jpg", Some(days));
-            let tags: Vec<String> = (0..days as u64 * 24 * 5)
+            let tags: Vec<Uuid> = (0..=days as u64 * 24 * 5)
                 .map(|hour| image.tag_at(start + hour * 3600))
                 .collect();
             let changes = tags
@@ -686,7 +688,7 @@ mod tests {
             assert_eq!(changes, 5, "every {days} days");
             assert!(
                 tags.iter()
-                    .all(|t| MediaImage::id_from_tag(t) == Some(image.id))
+                    .all(|t| image.has_tag(*t) && t.get_version_num() == 4)
             );
         }
         for (path, valid_days) in [
@@ -697,10 +699,8 @@ mod tests {
             let image = image(path, valid_days);
             let tag = image.tag_at(start);
             assert_eq!(tag, image.tag_at(start + 400 * DAY));
-            assert_eq!(MediaImage::id_from_tag(&tag), Some(image.id));
-        }
-        for other in ["", "title-0123456789abcdef", "https://example.com/a.jpg"] {
-            assert_eq!(MediaImage::id_from_tag(other), None, "{other}");
+            assert!(image.has_tag(tag));
+            assert!(!image.has_tag(Uuid::new_v4()));
         }
     }
 
