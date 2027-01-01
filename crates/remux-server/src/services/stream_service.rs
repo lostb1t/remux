@@ -950,6 +950,7 @@ impl StreamService {
                     .await,
             );
         }
+        let gtitle = db::stream_group::entry_name(&gid, gtitle, &candidates[0]);
         self.stream = Some(candidates[0].clone());
         self.group = Some((gid, gtitle, candidates));
         Ok(())
