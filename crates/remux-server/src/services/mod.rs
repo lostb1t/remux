@@ -6,6 +6,7 @@ pub mod media_tracker;
 pub mod playback_activity;
 pub mod recording;
 pub mod resolve;
+pub mod seek_previews;
 pub mod stream_provider;
 pub(crate) mod stream_service;
 pub mod stremio;

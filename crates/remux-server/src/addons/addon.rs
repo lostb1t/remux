@@ -49,11 +49,14 @@ pub struct Addon {
     pub subtitle_extraction: bool,
     /// OpenDAL only: ffprobe new and changed files during index scans.
     pub probe_on_scan: bool,
+    /// Make seek previews (trickplay) when a film or episode is played, by
+    /// reading its file a second time. Never for torrents.
+    pub seek_previews: bool,
     #[sqlx(json)]
     pub service_filter: Vec<String>,
 }
 
-const ADDON_COLS: &str = "id, name, preset, resources, types, enabled, priority, created_at, updated_at, system, is_default, http_redirect_stream, subtitle_extraction, probe_on_scan, service_filter";
+const ADDON_COLS: &str = "id, name, preset, resources, types, enabled, priority, created_at, updated_at, system, is_default, http_redirect_stream, subtitle_extraction, probe_on_scan, seek_previews, service_filter";
 
 impl Addon {
     pub async fn list(db: &SqlitePool) -> Result<Vec<Self>> {
@@ -78,8 +81,8 @@ impl Addon {
     pub async fn insert(&self, db: &SqlitePool) -> Result<()> {
         sqlx::query(
             "INSERT INTO addons \
-             (id, name, preset, resources, types, enabled, priority, created_at, updated_at, system, is_default, http_redirect_stream, subtitle_extraction, probe_on_scan, service_filter) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+             (id, name, preset, resources, types, enabled, priority, created_at, updated_at, system, is_default, http_redirect_stream, subtitle_extraction, probe_on_scan, seek_previews, service_filter) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
         )
         .bind(self.id)
         .bind(&self.name)
@@ -95,6 +98,7 @@ impl Addon {
         .bind(self.http_redirect_stream)
         .bind(self.subtitle_extraction)
         .bind(self.probe_on_scan)
+        .bind(self.seek_previews)
         .bind(sqlx::types::Json(&self.service_filter))
         .execute(db)
         .await?;
@@ -107,7 +111,8 @@ impl Addon {
              SET name = ?2, preset = ?3, resources = ?4, types = ?5, \
                  enabled = ?6, priority = ?7, updated_at = ?8, is_default = ?9, \
                  http_redirect_stream = ?10, service_filter = ?11, \
-                 subtitle_extraction = ?12, probe_on_scan = ?13 \
+                 subtitle_extraction = ?12, probe_on_scan = ?13, \
+                 seek_previews = ?14 \
              WHERE id = ?1",
         )
         .bind(self.id)
@@ -123,6 +128,7 @@ impl Addon {
         .bind(sqlx::types::Json(&self.service_filter))
         .bind(self.subtitle_extraction)
         .bind(self.probe_on_scan)
+        .bind(self.seek_previews)
         .execute(db)
         .await?;
         Ok(())

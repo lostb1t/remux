@@ -965,6 +965,7 @@ impl StreamService {
                     .await,
             );
         }
+        let gtitle = db::stream_group::entry_name(&gid, gtitle, &candidates[0]);
         self.stream = Some(candidates[0].clone());
         self.group = Some((gid, gtitle, candidates));
         Ok(())
@@ -2569,6 +2570,7 @@ mod tests {
             http_redirect_stream: false,
             subtitle_extraction: false,
             probe_on_scan: false,
+            seek_previews: false,
             service_filter: vec![],
         };
         addon

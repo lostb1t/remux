@@ -419,6 +419,7 @@ pub async fn register_media_tracker(
         http_redirect_stream: false,
         subtitle_extraction: false,
         probe_on_scan: false,
+        seek_previews: false,
         service_filter: vec![],
     };
     row.insert(&ctx.db)

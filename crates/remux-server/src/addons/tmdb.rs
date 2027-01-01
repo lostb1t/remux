@@ -108,6 +108,26 @@ fn tmdb_file(path: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// A TMDB image URL from any add-on, asked for as a bitmap the way
+/// [`tmdb_file`] asks for this add-on's own: an `image.tmdb.org` URL ending
+/// `.svg` ends `.png`, with its size path kept. Any other URL is returned
+/// as it is.
+pub(crate) fn tmdb_bitmap_url(url: &str) -> std::borrow::Cow<'_, str> {
+    let Ok(mut parsed) = url::Url::parse(url) else {
+        return url.into();
+    };
+    if parsed.host_str() != Some("image.tmdb.org") {
+        return url.into();
+    }
+    match tmdb_file(parsed.path()) {
+        std::borrow::Cow::Owned(path) => {
+            parsed.set_path(&path);
+            String::from(parsed).into()
+        }
+        std::borrow::Cow::Borrowed(_) => url.into(),
+    }
+}
+
 fn tmdb_image(path: Option<&str>, kind: db::ImageKind) -> Option<String> {
     let size = match kind {
         // A logo is proxied as is, never resized for the client, so it has
@@ -4161,6 +4181,32 @@ mod tests {
                 .as_deref(),
             Some("https://image.tmdb.org/t/p/w300/logo.png")
         );
+    }
+
+    #[test]
+    fn a_tmdb_svg_url_from_any_addon_is_asked_for_as_png() {
+        assert_eq!(
+            tmdb_bitmap_url("https://image.tmdb.org/t/p/original/abc.svg"),
+            "https://image.tmdb.org/t/p/original/abc.png"
+        );
+        assert_eq!(
+            tmdb_bitmap_url("http://image.tmdb.org/t/p/w500/abc.svg"),
+            "http://image.tmdb.org/t/p/w500/abc.png"
+        );
+        for kept in [
+            "https://image.tmdb.org/t/p/original/abc.png",
+            "https://image.tmdb.org/t/p/w780/poster.jpg",
+            "https://example.org/t/p/original/abc.svg",
+            "https://image.tmdb.org.example.org/t/p/original/abc.svg",
+            "https://images.metahub.space/logo/medium/tt1234567/img",
+            "/data/meta/logo.svg",
+            "",
+        ] {
+            assert!(
+                matches!(tmdb_bitmap_url(kept), std::borrow::Cow::Borrowed(u) if u == kept),
+                "{kept} changed"
+            );
+        }
     }
 
     #[test]

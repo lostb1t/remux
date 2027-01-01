@@ -5485,6 +5485,7 @@ mod tests {
             path: path.into(),
             width: None,
             height: None,
+            ..Default::default()
         }
     }
 
@@ -6356,6 +6357,7 @@ mod tests {
                 http_redirect_stream: false,
                 subtitle_extraction: false,
                 probe_on_scan: false,
+                seek_previews: false,
                 service_filter: vec![],
             },
             caps: AddonCapabilities {
@@ -6509,6 +6511,7 @@ mod tests {
                 http_redirect_stream: false,
                 subtitle_extraction: false,
                 probe_on_scan: false,
+                seek_previews: false,
                 service_filter: vec![],
             },
             caps: AddonCapabilities {
@@ -6736,6 +6739,7 @@ mod tests {
                 http_redirect_stream: false,
                 subtitle_extraction: false,
                 probe_on_scan: false,
+                seek_previews: false,
                 service_filter: vec![],
             },
             caps: AddonCapabilities {
@@ -6875,6 +6879,7 @@ mod tests {
                 http_redirect_stream: false,
                 subtitle_extraction: false,
                 probe_on_scan: false,
+                seek_previews: false,
                 service_filter: vec![],
             },
             caps: AddonCapabilities {
@@ -7009,6 +7014,7 @@ mod tests {
                 http_redirect_stream: false,
                 subtitle_extraction: false,
                 probe_on_scan: false,
+                seek_previews: false,
                 service_filter: vec![],
             },
             caps: AddonCapabilities {
@@ -7078,6 +7084,7 @@ mod tests {
                 http_redirect_stream: false,
                 subtitle_extraction: false,
                 probe_on_scan: false,
+                seek_previews: false,
                 service_filter: vec![],
             },
             caps: AddonCapabilities {
@@ -7211,6 +7218,7 @@ mod tests {
                 http_redirect_stream: false,
                 subtitle_extraction: false,
                 probe_on_scan: false,
+                seek_previews: false,
                 service_filter: vec![],
             },
             caps: AddonCapabilities {
@@ -8173,6 +8181,7 @@ mod tests {
                 http_redirect_stream: false,
                 subtitle_extraction: false,
                 probe_on_scan: false,
+                seek_previews: false,
                 service_filter: vec![],
             };
             row.insert(&ctx.db)

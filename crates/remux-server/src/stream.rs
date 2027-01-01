@@ -299,12 +299,7 @@ impl StreamDescriptor {
             Self::Local(path) => path
                 .to_string_lossy()
                 .into_owned(),
-            Self::Torrent { .. } | Self::Opendal { .. } => format!(
-                "http://127.0.0.1:{}/stream/{}?token={}",
-                port,
-                media_id,
-                stream_link_token(media_id)
-            ),
+            Self::Torrent { .. } | Self::Opendal { .. } => proxy_link(media_id, port),
         }
     }
 
@@ -822,6 +817,14 @@ pub(crate) fn lean_input(input: &str) -> std::borrow::Cow<'_, str> {
     } else {
         input.into()
     }
+}
+
+/// The link by which this server's own tools read a stream through its proxy.
+pub(crate) fn proxy_link(media_id: Uuid, port: u16) -> String {
+    format!(
+        "http://127.0.0.1:{port}/stream/{media_id}?token={}",
+        stream_link_token(media_id)
+    )
 }
 
 /// The token a `/stream/{id}` link carries. The route is unauthenticated (ffmpeg

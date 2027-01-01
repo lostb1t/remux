@@ -3,6 +3,7 @@ pub use remux_sdks::remux::*;
 use crate::{common, db};
 use anyhow::Result;
 use chrono::Datelike;
+use remux_macros::dto;
 
 pub fn fields_include_relations(fields: Option<&[ItemFields]>) -> bool {
     fields.is_some_and(|fields| {
@@ -298,7 +299,14 @@ pub fn db_user_to_dto(data_dir: &std::path::Path, user: db::User) -> UserDto {
         configuration: Some(config),
         policy,
         primary_image_tag,
-        ..Default::default()
+        enable_auto_login: Some(false),
+        has_configured_easy_password: false,
+        has_configured_password: true,
+        has_password: true,
+        last_activity_date: None,
+        last_login_date: None,
+        primary_image_aspect_ratio: None,
+        server_name: None,
     }
 }
 
@@ -307,7 +315,8 @@ fn media_image_tag(media: &db::Media, kind: db::ImageKind) -> Option<String> {
         .images
         .get(kind)
         .map(|i| {
-            i.id.to_string()
+            i.tag()
+                .to_string()
         })
 }
 
@@ -316,7 +325,8 @@ fn parent_image_tag(parent: Option<&db::Media>, kind: db::ImageKind) -> Option<S
         .images
         .get(kind)
         .map(|i| {
-            i.id.to_string()
+            i.tag()
+                .to_string()
         })
 }
 
@@ -504,14 +514,12 @@ fn db_media_to_item_inner(
             // tag so clients know to request the generated placeholder.
             // Include updated_at so deleting an image (which touches it)
             // produces a new tag and busts the client cache.
-            Some(format!(
-                "{}-{}",
-                media.id,
-                media
-                    .updated_at
-                    .and_utc()
-                    .timestamp()
-            ))
+            // A UUID like any other tag, as many clients accept nothing else.
+            let changed_at = media
+                .updated_at
+                .and_utc()
+                .timestamp();
+            Some(uuid::Uuid::new_v5(&media.id, &changed_at.to_be_bytes()).to_string())
         } else if matches!(media.kind, db::MediaKind::Movie | db::MediaKind::Series) {
             // A movie or series the provider has no poster for gets a
             // generated title card (see `api/images.rs`). Without a tag,
@@ -533,7 +541,6 @@ fn db_media_to_item_inner(
         id: media
             .id
             .clone(),
-        etag: Some(media.id),
         server_id: common::server_id(),
         name: Some(
             media
@@ -1141,6 +1148,8 @@ fn db_media_to_item_inner(
                 .external_ids
                 .custom_stremio_id
                 .clone(),
+            // Only a single item has them (`item_for_user`).
+            ratings: None,
         }),
         enable_media_source_display: Some(true),
         date_created: Some(
@@ -1476,7 +1485,32 @@ fn db_media_to_item_inner(
         );
     }
 
+    item.etag = Some(item_etag(&media, &item));
     item
+}
+
+/// Changes when the item's metadata or one of its images does, as Jellyfin's,
+/// which is made of the time it was last saved. Images and text in the reader's
+/// language are stored apart from the item, so they are looked at themselves.
+/// What the user did with it (watched, favorite) doesn't count, as in Jellyfin.
+fn item_etag(media: &db::Media, item: &BaseItemDto) -> uuid::Uuid {
+    // Live TV rows are stamped at every guide refresh, changed or not.
+    let saved_at = (!media
+        .kind
+        .is_live_tv())
+    .then_some(media.updated_at);
+    let content = format!(
+        "{:?}",
+        (
+            saved_at,
+            &item.name,
+            &item.overview,
+            &item.start_date,
+            &item.end_date,
+            &item.image_tags,
+        )
+    );
+    uuid::Uuid::new_v5(&media.id, content.as_bytes())
 }
 
 #[remux_macros::query]
@@ -1504,8 +1538,7 @@ pub struct ApplySearchResultRequest {
     pub production_year: Option<i64>,
 }
 
-#[derive(Debug, Clone, Default, serde::Serialize)]
-#[serde(rename_all = "PascalCase")]
+#[dto]
 pub struct RemoteSearchResult {
     pub name: Option<String>,
     pub production_year: Option<i64>,
@@ -1516,8 +1549,7 @@ pub struct RemoteSearchResult {
     pub premiere_date: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, serde::Serialize)]
-#[serde(rename_all = "PascalCase")]
+#[dto]
 pub struct RemoteSubtitleInfo {
     pub id: String,
     pub name: Option<String>,
@@ -1686,6 +1718,68 @@ mod program_genre_tests {
 #[cfg(test)]
 mod channel_tag_tests {
     use super::*;
+
+    #[test]
+    fn an_items_etag_changes_with_its_metadata_and_images_only() {
+        let etag = |media: &db::Media| {
+            db_media_to_item(media.clone(), false, &db::Translations::none())
+                .etag
+                .unwrap()
+        };
+        let now = chrono::Utc::now().naive_utc();
+        let mut movie = db::Media {
+            title: "Heat".into(),
+            kind: db::MediaKind::Movie,
+            updated_at: now,
+            ..Default::default()
+        };
+        movie.set_image(
+            db::ImageKind::Primary,
+            "https://example.com/poster.jpg".into(),
+        );
+        let first = etag(&movie);
+        assert_eq!(etag(&movie), first);
+        let mut watched = movie.clone();
+        watched.user_state = Some(db::UserMediaState {
+            play_count: 1,
+            ..Default::default()
+        });
+        assert_eq!(etag(&watched), first);
+
+        let changes: [fn(&mut db::Media); 4] = [
+            |m| m.updated_at += chrono::TimeDelta::seconds(1),
+            |m| m.title = "Hitte".into(),
+            |m| {
+                m.images
+                    .primary[0]
+                    .id = uuid::Uuid::new_v4()
+            },
+            // The picture can be another one from now on, see `MediaImage::tag`.
+            |m| {
+                m.images
+                    .primary[0]
+                    .valid_days = Some(1)
+            },
+        ];
+        for (n, change) in changes
+            .iter()
+            .enumerate()
+        {
+            let mut changed = movie.clone();
+            change(&mut changed);
+            assert_ne!(etag(&changed), first, "change {n}");
+        }
+
+        let mut channel = db::Media {
+            title: "News".into(),
+            kind: db::MediaKind::TvChannel,
+            updated_at: now,
+            ..Default::default()
+        };
+        let first = etag(&channel);
+        channel.updated_at += chrono::TimeDelta::hours(1);
+        assert_eq!(etag(&channel), first, "a guide refresh");
+    }
 
     fn channel(group: Option<&str>, tags: &[&str]) -> db::Media {
         db::Media {
@@ -1924,6 +2018,7 @@ mod api_parity_model_tests {
                 path: "logo.png".into(),
                 width: None,
                 height: None,
+                ..Default::default()
             });
         series
             .images
@@ -1936,6 +2031,7 @@ mod api_parity_model_tests {
                 path: "series-primary.png".into(),
                 width: None,
                 height: None,
+                ..Default::default()
             });
 
         let mut season = db::Media {
@@ -1957,6 +2053,7 @@ mod api_parity_model_tests {
                 path: "season-primary.png".into(),
                 width: None,
                 height: None,
+                ..Default::default()
             });
 
         let episode = db::Media {

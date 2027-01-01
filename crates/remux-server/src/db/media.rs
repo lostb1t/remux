@@ -233,6 +233,7 @@ pub fn merge_trailers(target: &mut Vec<Trailer>, source: &[Trailer]) {
 }
 
 #[derive(
+    ::schemars::JsonSchema,
     Default,
     strum_macros::EnumString,
     strum_macros::Display,
@@ -1165,6 +1166,45 @@ impl ExternalRatings {
             .as_ref()
             .filter(|r| r.vote_count != Some(0))
             .map(|r| r.score)
+    }
+
+    /// Each source's score: RemuxDB's, and TMDB's own where RemuxDB has none
+    /// from TMDB. One with 0 votes is no score and is left out.
+    pub fn by_source(&self) -> Vec<sdks::remux::RemuxRating> {
+        let given = |r: &sdks::remux::RemuxRating| {
+            r.value
+                .is_finite()
+                && r.votes != Some(0)
+        };
+        let mut ratings: Vec<_> = self
+            .remuxdb
+            .iter()
+            .flat_map(|r| &r.sources)
+            .map(|s| sdks::remux::RemuxRating {
+                source: s
+                    .source
+                    .clone(),
+                value: s.value,
+                votes: s.votes,
+            })
+            .filter(given)
+            .collect();
+        if !ratings
+            .iter()
+            .any(|r| r.source == "tmdb")
+        {
+            ratings.extend(
+                self.tmdb
+                    .as_ref()
+                    .map(|r| sdks::remux::RemuxRating {
+                        source: "tmdb".to_string(),
+                        value: r.score,
+                        votes: r.vote_count,
+                    })
+                    .filter(given),
+            );
+        }
+        ratings
     }
 
     /// RemuxDB's average over IMDb, TMDB, Trakt, MAL, ..., set by the daily
@@ -2912,6 +2952,7 @@ impl Media {
                 path: url,
                 width: None,
                 height: None,
+                ..Default::default()
             });
         }
     }
@@ -3418,6 +3459,41 @@ impl Media {
         Ok(())
     }
 
+    /// Give songs that are in the library already the title, track and disc number of
+    /// `tracks`. Everything else, and a title that a user locked, stays. Returns how
+    /// many songs changed.
+    pub async fn update_track_names(
+        db: &sqlx::SqlitePool,
+        tracks: &[Self],
+    ) -> Result<u64> {
+        const TITLE: &str = "CASE WHEN EXISTS (SELECT 1 FROM json_each(COALESCE(media.locked_fields, '[]')) WHERE value = 'Name') \
+             THEN media.title ELSE v.column2 END";
+        let mut changed = 0;
+        // 4 bind params a row.
+        for chunk in tracks.chunks(SQLITE_VAR_LIMIT / 4) {
+            let mut qb = sqlx::QueryBuilder::new(format!(
+                "UPDATE media SET title = {TITLE}, idx = v.column3, parent_idx = v.column4, \
+                 updated_at = CURRENT_TIMESTAMP FROM (",
+            ));
+            qb.push_values(chunk, |mut b, track| {
+                b.push_bind(track.id)
+                    .push_bind(&track.title)
+                    .push_bind(track.idx)
+                    .push_bind(track.parent_idx);
+            });
+            qb.push(format!(
+                ") AS v WHERE media.id = v.column1 AND NOT media.is_locked \
+                 AND (media.title, media.idx, media.parent_idx) IS NOT ({TITLE}, v.column3, v.column4)",
+            ));
+            changed += qb
+                .build()
+                .execute(db)
+                .await?
+                .rows_affected();
+        }
+        Ok(changed)
+    }
+
     pub async fn upsert(db: &sqlx::SqlitePool, items: &[Self]) -> Result<()> {
         if items.is_empty() {
             return Ok(());
@@ -3688,7 +3764,8 @@ impl Media {
                     " ON CONFLICT (media_id, image_type, image_index) WHERE language IS NULL \
                      DO UPDATE SET \
                        id = excluded.id, path = excluded.path, \
-                       width = excluded.width, height = excluded.height \
+                       width = excluded.width, height = excluded.height, \
+                       valid_days = NULL \
                      WHERE media_images.path LIKE 'http%' \
                        AND media_images.path <> excluded.path",
                 );
@@ -10156,6 +10233,9 @@ impl TryFrom<sdks::stremio::Meta> for Media {
             media.set_image(ImageKind::Primary, url);
         }
         if let Some(url) = meta.logo {
+            // An add-on may give TMDB's SVG of a logo: store its PNG, as the
+            // TMDB add-on does.
+            let url = crate::addons::tmdb::tmdb_bitmap_url(&url).into_owned();
             media.set_image(ImageKind::Logo, url);
         }
         if let Some(url) = meta.background {
@@ -24603,6 +24683,7 @@ mod trailer_tests {
                 path: "https://img.example/poster.jpg".into(),
                 width: None,
                 height: None,
+                ..Default::default()
             });
         item.translations = vec![crate::db::TranslatedText {
             language: "es"
@@ -24983,6 +25064,37 @@ mod trailer_tests {
             None
         );
     }
+
+    #[test]
+    fn a_stremio_metas_tmdb_svg_logo_is_stored_as_png() {
+        let media = |logo: &str| {
+            let meta: sdks::stremio::Meta = serde_json::from_value(serde_json::json!({
+                "id": "tt0000001",
+                "type": "series",
+                "name": "Show",
+                "poster": "https://image.tmdb.org/t/p/w780/poster.jpg",
+                "logo": logo,
+            }))
+            .unwrap();
+            Media::try_from(meta).unwrap()
+        };
+
+        let show = media("https://image.tmdb.org/t/p/original/logo.svg");
+        assert_eq!(
+            show.get_image(ImageKind::Logo),
+            Some("https://image.tmdb.org/t/p/original/logo.png")
+        );
+        assert_eq!(
+            show.get_image(ImageKind::Primary),
+            Some("https://image.tmdb.org/t/p/w780/poster.jpg")
+        );
+        for kept in [
+            "https://image.tmdb.org/t/p/original/logo.png",
+            "https://cdn.example/logo.svg",
+        ] {
+            assert_eq!(media(kept).get_image(ImageKind::Logo), Some(kept));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -25001,6 +25113,7 @@ mod collection_cover_tag_tests {
         )
         .image_tags
         .and_then(|tags| tags.primary)
+        .inspect(|tag| assert!(Uuid::parse_str(tag).is_ok(), "{tag}"))
     }
 
     /// Back-date `updated_at`, so a touch within the same second still

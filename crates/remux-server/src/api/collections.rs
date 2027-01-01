@@ -8,9 +8,9 @@ use axum_anyhow::ApiResult as Result;
 use axum_extra::extract::Query;
 use futures::StreamExt;
 use http::StatusCode;
-use remux_macros::{delete, get, post, query};
+use remux_macros::{delete, dto, get, post, query};
 use remux_sdks::CommaSeparatedList;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::{AppState, api, db, db::auth::AdminSession};
@@ -31,8 +31,7 @@ pub struct CreateCollectionQuery {
     pub is_locked: Option<bool>,
 }
 
-#[derive(schemars::JsonSchema, Debug, Serialize)]
-#[serde(rename_all = "PascalCase")]
+#[dto]
 pub struct CollectionCreationResult {
     pub id: Uuid,
 }
@@ -868,6 +867,7 @@ mod tests {
             http_redirect_stream: false,
             subtitle_extraction: false,
             probe_on_scan: false,
+            seek_previews: false,
             service_filter: vec![],
             created_at: now,
             updated_at: now,

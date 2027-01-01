@@ -8,8 +8,8 @@ use axum_anyhow::ApiResult as Result;
 use axum_extra::extract::Query;
 use chrono::{Duration, Utc};
 use http::StatusCode;
-use remux_macros::{delete, get, patch, post, query};
-use serde::{Deserialize, Serialize};
+use remux_macros::{delete, dto, get, patch, post, query};
+use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::{
@@ -456,8 +456,7 @@ pub async fn livetv_programs(
 // POST /livetv/programs
 // --------------------------------------------------------------------------
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "PascalCase")]
+#[dto]
 pub struct GetProgramsBody {
     #[serde(rename = "channelIds", alias = "ChannelIds", default)]
     pub channel_ids: remux_sdks::CommaSeparatedList<Uuid>,
@@ -719,8 +718,7 @@ pub async fn livetv_tuner_hosts(
 // POST /livetv/tunerhosts  (stub)
 // --------------------------------------------------------------------------
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "PascalCase")]
+#[dto]
 pub struct TunerHostInfo {
     pub id: Option<String>,
     #[serde(rename = "FriendlyName")]
@@ -989,8 +987,7 @@ pub async fn remux_patch_channel(
     Ok(StatusCode::NO_CONTENT)
 }
 
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "PascalCase")]
+#[dto]
 pub struct ChannelEditorDto {
     pub id: String,
     pub name: String,

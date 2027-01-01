@@ -750,6 +750,7 @@ mod tests {
             path: "https://img/es.jpg".into(),
             width: None,
             height: None,
+            ..Default::default()
         };
         Translations {
             primary: [(m.id, translated.clone())].into(),
@@ -1027,7 +1028,7 @@ mod tests {
             .unwrap();
         assert_eq!(es.path, "https://img/es.jpg");
         assert_eq!(
-            MediaImage::get_by_id(&db, &es.id)
+            MediaImage::get_by_tag(&db, es.id)
                 .await
                 .unwrap()
                 .unwrap()

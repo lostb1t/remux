@@ -613,14 +613,9 @@ impl ImageService {
     /// card apart.
     pub fn title_card_tag(title: &str, year: Option<i32>) -> String {
         let year = year.map_or_else(String::new, |y| y.to_string());
-        let hash =
-            Uuid::new_v5(&Uuid::NAMESPACE_URL, format!("{title}|{year}").as_bytes());
-        format!(
-            "title-{}",
-            &hash
-                .simple()
-                .to_string()[..16]
-        )
+        // A valid UUID, which many clients want a tag to be.
+        Uuid::new_v5(&Uuid::NAMESPACE_URL, format!("{title}|{year}").as_bytes())
+            .to_string()
     }
 
     /// Disk-cached title card for a movie or series the provider has no
@@ -863,7 +858,8 @@ impl ImageService {
     /// Where a picture fetched from the web is kept. An image refresh gives the
     /// row a new id, so the picture is then fetched again.
     fn remote_cache_path(data_dir: &std::path::Path, img: &db::MediaImage) -> PathBuf {
-        let key = format!("remote|{}|{}", img.id, img.path);
+        // By the tag, so a logo that expired is fetched again.
+        let key = format!("remote|{}|{}", img.tag(), img.path);
         Self::cache_dir(data_dir).join(format!(
             "{}.remote",
             Uuid::new_v5(&Uuid::NAMESPACE_URL, key.as_bytes())
@@ -1372,8 +1368,10 @@ impl ImageService {
     }
 
     async fn fetch_rgba(url: &str) -> anyhow::Result<RgbaImage> {
+        // A TMDB logo may be stored as an SVG, which `image` cannot decode.
+        let url = crate::addons::tmdb::tmdb_bitmap_url(url);
         let bytes = HTTP_CLIENT
-            .get(url)
+            .get(url.as_ref())
             .send()
             .await?
             .bytes()
@@ -3153,6 +3151,7 @@ mod tests {
                             .into_owned(),
                         width: Some(200),
                         height: Some(300),
+                        ..Default::default()
                     });
                 poster_paths.push(
                     path.to_string_lossy()
@@ -3335,6 +3334,7 @@ mod tests {
                         path: title.into(),
                         width: Some(200),
                         height: Some(300),
+                        ..Default::default()
                     });
                 movie
             })
@@ -3542,6 +3542,7 @@ mod tests {
                 path: path.into(),
                 width: Some(width),
                 height: Some(height),
+                ..Default::default()
             });
         media
     }
