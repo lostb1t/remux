@@ -710,8 +710,8 @@ pub fn AddonsPage(app_state: AppState) -> Element {
                                 if shows_seek_previews(edit_kind.as_deref(), &edit_resources.read(), &edit_types.read()) {
                                     div { class: "form-group",
                                         ToggleRow {
-                                            label: "Seek previews",
-                                            help: "Show pictures of the video while you drag the seek bar, one for every 10 seconds.\n\nThey are made in the background while a film or episode is played, from the beginning to the end. For a large file it can take several minutes before the later parts have pictures. If you stop before they are finished, they start over on the next play.\n\nThe file is read a second time to make them, which roughly doubles what that play downloads. Some debrid services limit this. Torrents never get previews.\n\nPreviews of files nobody played for 30 days are deleted.",
+                                            label: "Trickplay",
+                                            help: "Show pictures of the video while you drag the seek bar, one for every 10 seconds.\n\nThey are made in the background while a film or episode is played, from the beginning to the end. For a large file it can take several minutes before the later parts have pictures. If you stop before they are finished, they start over on the next play.\n\nThe file is read a second time to make them, which roughly doubles what that play downloads. Some debrid services limit this. Torrents never get trickplay images.\n\nTrickplay images of files nobody played for 30 days are deleted.",
                                             checked: *edit_seek_previews.read(),
                                             on_change: move |v| edit_seek_previews.set(v),
                                         }

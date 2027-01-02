@@ -41,7 +41,7 @@ impl Task for CleanCacheDirectoryTask {
         "Clean Cache Directory"
     }
     fn description(&self) -> &str {
-        "Deletes cached images and extracted subtitles and fonts that haven't been rewritten in 30 days, seek previews of files not played for 30 days, images and downloaded subtitles of removed titles, stream lists older than a day, and activity log entries older than the retention setting. Cached files are created again on demand."
+        "Deletes cached images and extracted subtitles and fonts that haven't been rewritten in 30 days, trickplay images of files not played for 30 days, images and downloaded subtitles of removed titles, stream lists older than a day, and activity log entries older than the retention setting. Cached files are created again on demand."
     }
     fn short_description(&self) -> &str {
         "Deletes cache files older than 30 days"
