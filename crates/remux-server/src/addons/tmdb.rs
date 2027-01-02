@@ -5012,6 +5012,32 @@ mod tests {
         );
     }
 
+    /// TMDB has no genre names in Croatian and sends `null`. The list is still
+    /// kept, so a refresh asks for it once rather than once per film.
+    #[tokio::test]
+    async fn a_genre_list_without_names_is_asked_for_once() {
+        let tmdb = httpmock::MockServer::start();
+        mock_spirited_away(&tmdb);
+        let list = tmdb.mock(|when, then| {
+            when.path("/genre/movie/list")
+                .query_param("language", "hr");
+            then.status(200)
+                .json_body(serde_json::json!({
+                    "genres": [{ "id": 16, "name": null }]
+                }));
+        });
+        let guard = ctx_with_tmdb(&tmdb).await;
+        let ctx = &guard.0;
+        set_user_language(ctx, "hr").await;
+
+        refresh_spirited_away(ctx).await;
+        refresh_spirited_away(ctx).await;
+
+        list.assert_hits(1);
+        let genre_id = common::stable_media_uuid(&db::MediaKind::Genre, "animation");
+        assert_eq!(stored_translations(ctx, genre_id).await, vec![]);
+    }
+
     /// Languages stored for Spirited Away after a full refresh during which
     /// the user's language changes from `before` to `during`. A `before`
     /// translation is stored first, as an earlier refresh would have.
