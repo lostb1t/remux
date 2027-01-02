@@ -1457,6 +1457,18 @@ async fn series_seasons(
     Ok(series)
 }
 
+/// Whether nobody translated the episode into the language it was asked in:
+/// it has no overview, and its name is a placeholder ("Folge 26").
+fn untranslated(episode: &sdks::tmdb::Episode) -> bool {
+    episode
+        .overview
+        .as_deref()
+        .is_none_or(|o| {
+            o.trim()
+                .is_empty()
+        })
+}
+
 /// A season in the metadata language. TMDB answers an episode nobody
 /// translated with a made-up name ("Folge 26") and an empty overview, so an
 /// episode without an overview takes its name and overview from TMDB's
@@ -1488,14 +1500,6 @@ async fn localized_season(
         .as_deref()
         .is_some_and(|l| !l.is_empty());
     let localized = season(language).await?;
-    let untranslated = |e: &sdks::tmdb::Episode| {
-        e.overview
-            .as_deref()
-            .is_none_or(|o| {
-                o.trim()
-                    .is_empty()
-            })
-    };
     if !has_language
         || !localized
             .episodes
@@ -2813,14 +2817,20 @@ async fn fetch_tmdb_meta(
                         .iter()
                         .find(|e| e.episode_number == e_n)
                     {
+                        // As in `localized_season`, no overview means nobody
+                        // translated it and the name is a placeholder. Empty
+                        // rather than missing, so one stored earlier goes.
+                        let title = if untranslated(ep) {
+                            String::new()
+                        } else {
+                            ep.name
+                                .clone()
+                        };
                         patch
                             .translations
                             .push(db::TranslatedText {
                                 language: lang.clone(),
-                                title: Some(
-                                    ep.name
-                                        .clone(),
-                                ),
+                                title: Some(title),
                                 description: ep
                                     .overview
                                     .clone(),
@@ -4690,6 +4700,66 @@ mod tests {
             ]
         );
         default.assert_hits(1);
+    }
+
+    /// In a language nobody translated an episode into, TMDB answers "Folge 2"
+    /// and no overview. A reader of that language keeps the server-language
+    /// name, also where an earlier refresh stored the placeholder.
+    #[tokio::test]
+    async fn a_placeholder_episode_name_is_no_translation() {
+        let tmdb = httpmock::MockServer::start();
+        for (language, episodes) in [
+            (
+                "en",
+                [
+                    (1, "The Beginning", "It begins."),
+                    (2, "The Promise", "She wakes up."),
+                ],
+            ),
+            ("de", [(1, "Der Anfang", "Es beginnt."), (2, "Folge 2", "")]),
+        ] {
+            tmdb.mock(|when, then| {
+                when.path("/tv/900501/season/1")
+                    .query_param("language", language);
+                then.status(200)
+                    .json_body(season_json(&episodes));
+            });
+        }
+        let guard = ctx_with_tmdb(&tmdb).await;
+        let ctx = &guard.0;
+        set_user_language(ctx, "de").await;
+        let series = db::Media {
+            id: Uuid::new_v4(),
+            title: "Show".into(),
+            kind: db::MediaKind::Series,
+            external_ids: db::ExternalIds {
+                tmdb: Some(900501),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut names = Vec::new();
+        for number in 1..=2 {
+            let episode = db::Media {
+                kind: db::MediaKind::Episode,
+                idx: Some(number),
+                parent_idx: Some(1),
+                grandparent: Some(Arc::new(series.clone())),
+                ..Default::default()
+            };
+            let patch = TmdbAddon
+                .meta_fetch(&episode, ctx, &Default::default())
+                .await
+                .unwrap()
+                .expect("episode patch");
+            names.push(
+                patch.translations[0]
+                    .title
+                    .clone()
+                    .unwrap(),
+            );
+        }
+        assert_eq!(names, ["Der Anfang", ""]);
     }
 
     /// The default-language answer is asked only when it can help: never
