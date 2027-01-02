@@ -40,22 +40,25 @@ impl MetadataLanguage {
             )
     }
 
+    /// The other code TMDB files the same language under. Bokmål is `nb`, but
+    /// most of TMDB's is under the older `no`. Nynorsk (`nn`) is its own.
+    pub fn other_code(&self) -> Option<&'static str> {
+        match self.base() {
+            "nb" => Some("no"),
+            "no" => Some("nb"),
+            _ => None,
+        }
+    }
+
     /// Tags to try in order when looking up a translation: the full tag,
-    /// then the primary language subtag when there is a region/script.
+    /// then the primary language subtag when there is a region/script, then
+    /// the language's [other code](Self::other_code).
     pub fn fallbacks(&self) -> Vec<&str> {
         let base = self.base();
-        if base == self.0 {
-            vec![
-                self.0
-                    .as_str(),
-            ]
-        } else {
-            vec![
-                self.0
-                    .as_str(),
-                base,
-            ]
-        }
+        std::iter::once(self.as_str())
+            .chain((base != self.0).then_some(base))
+            .chain(self.other_code())
+            .collect()
     }
 
     /// Whether text stored in `default` already serves a reader of this
@@ -172,6 +175,14 @@ mod tests {
     fn fallbacks_include_base_for_regional_tags() {
         assert_eq!(lang("pt-br").fallbacks(), vec!["pt-br", "pt"]);
         assert_eq!(lang("es").fallbacks(), vec!["es"]);
+    }
+
+    #[test]
+    fn fallbacks_end_with_the_languages_other_code() {
+        assert_eq!(lang("nb").fallbacks(), vec!["nb", "no"]);
+        assert_eq!(lang("nb-no").fallbacks(), vec!["nb-no", "nb", "no"]);
+        assert_eq!(lang("no").fallbacks(), vec!["no", "nb"]);
+        assert_eq!(lang("nn").fallbacks(), vec!["nn"]);
     }
 
     #[derive(Debug, serde::Deserialize)]

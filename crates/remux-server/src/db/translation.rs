@@ -38,7 +38,8 @@ pub struct TranslatedText {
 }
 
 /// Languages to fetch and keep translations for: every language a user has
-/// chosen, minus the server default (stored on the media row itself).
+/// chosen, and its other code, minus the server default (stored on the media
+/// row itself).
 pub async fn active_metadata_languages(
     db: &SqlitePool,
     server_default: Option<&str>,
@@ -59,6 +60,15 @@ pub async fn active_metadata_languages(
         .filter_map(|l| {
             l.parse::<MetadataLanguage>()
                 .ok()
+        })
+        .flat_map(|l| {
+            let other = l
+                .other_code()
+                .and_then(|code| {
+                    code.parse()
+                        .ok()
+                });
+            std::iter::once(l).chain(other)
         })
         .filter(|l| {
             !server_default
@@ -525,8 +535,9 @@ pub fn display_title_sql(alias: &str, language: &MetadataLanguage) -> String {
     format!(
         "COALESCE((SELECT mt.title FROM media_translations mt \
           WHERE mt.media_id = {alias}.id AND mt.language IN ({}) AND mt.title <> '' \
-          ORDER BY length(mt.language) DESC LIMIT 1), {alias}.title)",
-        language_list_sql(language)
+          ORDER BY length(mt.language) DESC, mt.language <> '{}' LIMIT 1), {alias}.title)",
+        language_list_sql(language),
+        language.base()
     )
 }
 
@@ -1895,5 +1906,80 @@ mod tests {
             .map(|l| l.to_string())
             .collect();
         assert_eq!(active, vec!["es", "es-es"]);
+    }
+
+    /// TMDB files most Norwegian text under `no`: a reader of `nb` gets each
+    /// field from `nb` first, then from there.
+    #[tokio::test]
+    async fn a_language_with_two_codes_is_read_under_both() {
+        let db = test_db().await;
+        sqlx::query(
+            "INSERT INTO users (id, username, password_hash, configuration) \
+             VALUES ('u', 'u', '', '{\"remux\":{\"metadata_language\":\"nb\"}}')",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        for (server_default, expected) in
+            [(Some("en"), vec!["nb", "no"]), (Some("no"), vec!["nb"])]
+        {
+            let active: Vec<String> = active_metadata_languages(&db, server_default)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|l| l.to_string())
+                .collect();
+            assert_eq!(active, expected, "server default {server_default:?}");
+        }
+
+        let text = |tag: &str, title: &str, description: &str| TranslatedText {
+            language: lang(tag),
+            title: Some(title.into()),
+            description: Some(description.into()),
+            primary_image: None,
+        };
+        let both = insert_movie(&db, "Both").await;
+        let one = insert_movie(&db, "One").await;
+        MediaTranslation::upsert_provider(
+            &db,
+            &[
+                (both.id, text("no", "no title", "no text")),
+                (both.id, text("nb", "nb title", "")),
+                (one.id, text("no", "no title", "no text")),
+            ],
+        )
+        .await
+        .unwrap();
+        for tag in ["nb", "nb-no"] {
+            let reader = lang(tag);
+            let found =
+                MediaTranslation::get_for_media_ids(&db, &[both.id, one.id], &reader)
+                    .await
+                    .unwrap();
+            for (m, title) in [(&both, "nb title"), (&one, "no title")] {
+                assert_eq!(
+                    found[&m.id]
+                        .title
+                        .as_deref(),
+                    Some(title)
+                );
+                assert_eq!(
+                    found[&m.id]
+                        .description
+                        .as_deref(),
+                    Some("no text")
+                );
+                // Lists sort and search by the same title.
+                let shown: String = sqlx::query_scalar(&format!(
+                    "SELECT {} FROM media m WHERE m.id = ?",
+                    display_title_sql("m", &reader)
+                ))
+                .bind(m.id)
+                .fetch_one(&db)
+                .await
+                .unwrap();
+                assert_eq!(shown, title, "{tag}");
+            }
+        }
     }
 }
