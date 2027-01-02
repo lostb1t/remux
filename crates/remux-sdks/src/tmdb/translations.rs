@@ -122,8 +122,31 @@ pub struct GenreListEndpoint {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GenreList {
-    #[serde(default)]
+    /// Only the genres that have a name: in a language nobody translated them
+    /// into, such as Norwegian or Croatian, TMDB sends every name as `null`.
+    #[serde(default, deserialize_with = "named_genres")]
     pub genres: Vec<super::Genre>,
+}
+
+fn named_genres<'de, D>(deserializer: D) -> Result<Vec<super::Genre>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    struct Entry {
+        id: u64,
+        name: Option<String>,
+    }
+    Ok(Vec::<Entry>::deserialize(deserializer)?
+        .into_iter()
+        .filter_map(|g| {
+            non_empty(
+                g.name
+                    .as_ref(),
+            )
+            .map(|name| super::Genre { id: g.id, name })
+        })
+        .collect())
 }
 
 impl Endpoint for GenreListEndpoint {
@@ -144,6 +167,22 @@ impl Endpoint for GenreListEndpoint {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_genre_without_a_name_is_left_out_of_the_list() {
+        let list: GenreList = serde_json::from_value(serde_json::json!({ "genres": [
+            { "id": 28, "name": null },
+            { "id": 12, "name": "" },
+            { "id": 16, "name": "Animasjon" }
+        ] }))
+        .unwrap();
+        let genres: Vec<_> = list
+            .genres
+            .into_iter()
+            .map(|g| (g.id, g.name))
+            .collect();
+        assert_eq!(genres, [(16, "Animasjon".to_string())]);
+    }
 
     fn lang(s: &str) -> MetadataLanguage {
         s.parse()

@@ -148,7 +148,8 @@ pub async fn names(client: &Client, kind: TmdbEntity, ids: &[i64]) -> Vec<TmdbNa
     .await
 }
 
-/// TMDB's genres for movies or series.
+/// TMDB's genres for movies or series, in English when it has no names in
+/// `language`.
 pub async fn genres(
     client: &Client,
     media: TmdbMedia,
@@ -158,10 +159,20 @@ pub async fn genres(
         TmdbMedia::Movie => sdks::tmdb::GenreListKind::Movie,
         TmdbMedia::Series => sdks::tmdb::GenreListKind::Tv,
     };
-    Ok(client
-        .execute(sdks::tmdb::GenreListEndpoint { kind, language }.with_cache(LIST_TTL))
+    let list = |language| {
+        client.execute(
+            sdks::tmdb::GenreListEndpoint { kind, language }.with_cache(LIST_TTL),
+        )
+    };
+    let mut genres = list(language)
         .await?
-        .genres
+        .genres;
+    if genres.is_empty() {
+        genres = list("en".to_string())
+            .await?
+            .genres;
+    }
+    Ok(genres
         .into_iter()
         .map(|g| TmdbNamedId {
             id: g.id as i64,
@@ -347,6 +358,25 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["HBO", "Netflix"]
         );
+    }
+
+    #[tokio::test]
+    async fn genres_without_names_in_the_language_are_listed_in_english() {
+        let tmdb = httpmock::MockServer::start();
+        for (language, name) in [("hr", None), ("en", Some("Comedy"))] {
+            tmdb.mock(|when, then| {
+                when.path("/genre/movie/list")
+                    .query_param("language", language);
+                then.status(200)
+                    .json_body(
+                        serde_json::json!({"genres": [{"id": 35, "name": name}]}),
+                    );
+            });
+        }
+        let genres = genres(&client(&tmdb), TmdbMedia::Movie, "hr".into())
+            .await
+            .unwrap();
+        assert_eq!(genres[0].name, "Comedy");
     }
 
     #[tokio::test]
