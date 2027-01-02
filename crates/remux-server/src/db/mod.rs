@@ -892,4 +892,56 @@ mod tests {
             .unwrap();
         assert_eq!(images, ["kept-poster"]);
     }
+
+    /// The deletion permission was stored as off for everyone while admins could
+    /// delete anyway. Migration 202701020001 keeps it that way for them.
+    #[tokio::test]
+    async fn upgrade_lets_admins_keep_deleting() {
+        let db = super::connect("sqlite::memory:", 10_000)
+            .await
+            .unwrap();
+        let mut before = sqlx::migrate!("./migrations");
+        before.migrations = before
+            .migrations
+            .iter()
+            .filter(|m| m.version < 202701020001)
+            .cloned()
+            .collect();
+        before
+            .run(&db)
+            .await
+            .unwrap();
+        for (name, is_admin, policy) in [
+            ("admin", true, Some(crate::api::UserPolicy::default())),
+            ("first admin", true, None),
+            ("user", false, Some(crate::api::UserPolicy::default())),
+            ("first user", false, None),
+        ] {
+            let mut user =
+                super::User::new_with_password(String::new(), name.into(), "pw", None)
+                    .unwrap();
+            user.is_admin = is_admin;
+            user.policy = policy.map(sqlx::types::Json);
+            user.save(&db)
+                .await
+                .unwrap();
+        }
+
+        super::migrate(&db)
+            .await
+            .unwrap();
+
+        for (name, allowed) in [
+            ("admin", true),
+            ("first admin", true),
+            ("user", false),
+            ("first user", false),
+        ] {
+            let user = super::User::get_by_username(&db, name)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(user.can_delete_content(), allowed, "{name}");
+        }
+    }
 }

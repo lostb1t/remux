@@ -100,6 +100,16 @@ impl User {
             .is_none_or(|p| p.enable_content_downloading)
     }
 
+    /// Whether this user may delete media (`Policy.EnableContentDeletion`).
+    /// Like Jellyfin, admins get no exception. Collections and playlists are
+    /// not media: those take an admin. The first admin has no stored policy and
+    /// may, as Jellyfin's may.
+    pub fn can_delete_content(&self) -> bool {
+        self.policy
+            .as_ref()
+            .map_or(self.is_admin, |p| p.enable_content_deletion)
+    }
+
     /// Whether this user may schedule, cancel and delete recordings
     /// (`Policy.EnableLiveTvManagement`). Admins always may.
     pub fn can_manage_live_tv(&self) -> bool {

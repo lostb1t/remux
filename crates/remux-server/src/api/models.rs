@@ -252,6 +252,7 @@ impl db::Media {
 }
 
 pub fn db_user_to_dto(data_dir: &std::path::Path, user: db::User) -> UserDto {
+    let can_delete_content = user.can_delete_content();
     let config = user
         .configuration
         .map(|c| c.0)
@@ -261,6 +262,7 @@ pub fn db_user_to_dto(data_dir: &std::path::Path, user: db::User) -> UserDto {
         .map(|p| p.0)
         .unwrap_or_default();
     policy.is_administrator = user.is_admin;
+    policy.enable_content_deletion = can_delete_content;
     if user.is_admin {
         policy.enable_collection_management = true;
         policy.enable_live_tv_management = true;

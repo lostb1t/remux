@@ -2962,11 +2962,6 @@ impl Media {
         }
     }
 
-    /// Whether the given user may delete media items.
-    pub fn can_delete(user: &super::User) -> bool {
-        user.is_admin
-    }
-
     pub fn is_promoted(&self) -> bool {
         self.promoted
     }
