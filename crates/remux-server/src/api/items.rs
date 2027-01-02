@@ -65,8 +65,16 @@ pub fn serialize_item_list(
 }
 
 pub(super) fn apply_permissions(item: &mut api::BaseItemDto, user: &db::User) {
+    let allowed = match item.type_ {
+        api::MediaType::BoxSet
+        | api::MediaType::CollectionFolder
+        | api::MediaType::Folder
+        | api::MediaType::Playlist
+        | api::MediaType::UserView => user.is_admin,
+        _ => user.can_delete_content(),
+    };
     item.can_delete = Some(
-        db::Media::can_delete(user)
+        allowed
             && !matches!(
                 item.type_,
                 api::MediaType::TvChannel | api::MediaType::Program
@@ -1975,6 +1983,83 @@ fn refuse_built_in_delete(ids: &[Uuid]) -> Result<()> {
     Ok(())
 }
 
+/// Whether the session may delete `item`. An API key may delete anything: it
+/// borrows an admin's account, but not that admin's own permission.
+async fn may_delete(
+    state: &AppState,
+    session: &auth::AuthSession,
+    item: Option<&db::Media>,
+) -> Result<bool> {
+    let user = &session.user;
+    let allowed = match item.map(|m| &m.kind) {
+        Some(db::MediaKind::Recording) => user.can_manage_live_tv(),
+        Some(
+            db::MediaKind::Collection | db::MediaKind::Folder | db::MediaKind::Playlist,
+        ) => user.is_admin,
+        _ => user.can_delete_content(),
+    };
+    Ok(allowed
+        || db::ApiKey::get_by_token(
+            &state
+                .ctx
+                .db,
+            session
+                .device
+                .access_token
+                .expose(),
+        )
+        .await?
+        .is_some())
+}
+
+/// Deletes `ids`, or nothing when the session may not delete one of them.
+/// Clients are told to refetch once for all of them.
+async fn delete_media(
+    state: &AppState,
+    session: &auth::AuthSession,
+    ids: &[Uuid],
+) -> Result<StatusCode> {
+    let db = &state
+        .ctx
+        .db;
+    let mut items = Vec::with_capacity(ids.len());
+    for id in ids {
+        let item = db::Media::get_by_id(db, id).await?;
+        if !may_delete(state, session, item.as_ref()).await? {
+            return Err(anyhow::anyhow!("forbidden").context_forbidden("forbidden"));
+        }
+        items.extend(item);
+    }
+    refuse_built_in_delete(ids)?;
+    // Recordings also have a file. Deleting the rest skips those already gone.
+    for item in items
+        .iter()
+        .filter(|m| m.kind == db::MediaKind::Recording)
+    {
+        delete_recording(&state.ctx, item.id)
+            .await
+            .context_internal("failed to delete the recording")?;
+    }
+    let deleted = db::Media::delete_many(db, ids).await?;
+    for item in &items {
+        info!(
+            id = %item.id,
+            kind = %item.kind,
+            title = %item.title,
+            user = %session.user.username,
+            device = %session.device.name,
+            "item deleted"
+        );
+    }
+    if deleted > 0 {
+        state
+            .ctx
+            .signals
+            .emit(crate::signals::Event::LibraryChanged);
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// Delete a media item
 #[delete("/items/{id}")]
 pub async fn delete_item(
@@ -1982,36 +2067,7 @@ pub async fn delete_item(
     session: auth::AuthSession,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode> {
-    // Clients delete a recording like any other item, but it takes the live TV
-    // permission rather than an admin.
-    if session
-        .user
-        .can_manage_live_tv()
-        && delete_recording(&state.ctx, id)
-            .await
-            .context_internal("failed to delete the recording")?
-    {
-        return Ok(StatusCode::NO_CONTENT);
-    }
-    if !session
-        .user
-        .is_admin
-    {
-        return Err(anyhow::anyhow!("forbidden").context_forbidden("forbidden"));
-    }
-    refuse_built_in_delete(std::slice::from_ref(&id))?;
-    db::Media::delete(
-        &state
-            .ctx
-            .db,
-        &id,
-    )
-    .await?;
-    state
-        .ctx
-        .signals
-        .emit(crate::signals::Event::LibraryChanged);
-    Ok(StatusCode::NO_CONTENT)
+    delete_media(&state, &session, &[id]).await
 }
 
 #[query]
@@ -2022,39 +2078,13 @@ pub struct DeleteItemsQuery {
 }
 
 /// Delete several media items at once (`DELETE /Items?ids=a,b,c`).
-///
-/// Clients are told to refetch once for the whole batch, instead of once per
-/// item as with repeated `DELETE /Items/{id}` calls.
 #[delete("/items")]
 pub async fn delete_items(
     State(state): State<AppState>,
-    _session: auth::AdminSession,
+    session: auth::AuthSession,
     Query(q): Query<DeleteItemsQuery>,
 ) -> Result<StatusCode> {
-    let ids: Vec<Uuid> = q
-        .ids
-        .to_vec();
-    refuse_built_in_delete(&ids)?;
-    // Recordings also have a file. Deleting the rest skips those already gone.
-    for id in &ids {
-        delete_recording(&state.ctx, *id)
-            .await
-            .context_internal("failed to delete the recording")?;
-    }
-    let deleted = db::Media::delete_many(
-        &state
-            .ctx
-            .db,
-        &ids,
-    )
-    .await?;
-    if deleted > 0 {
-        state
-            .ctx
-            .signals
-            .emit(crate::signals::Event::LibraryChanged);
-    }
-    Ok(StatusCode::NO_CONTENT)
+    delete_media(&state, &session, &q.ids).await
 }
 
 #[post("/items/{id}/refresh")]
@@ -13572,6 +13602,113 @@ mod tests {
             }
         }
         assert_eq!(library_changed, 1);
+    }
+
+    /// `EnableContentDeletion` counts for admins too. Collections stay theirs,
+    /// and an API key isn't held to the permission of the admin it borrows.
+    #[tokio::test]
+    async fn deleting_media_takes_the_content_deletion_permission() {
+        let (server, guard, token) = authenticated_server().await;
+        let db = &guard
+            .0
+            .db;
+        let auth = HeaderValue::from_str(&auth_header_with_token(&token)).unwrap();
+        let set_user = |is_admin: bool, allowed: bool| async move {
+            sqlx::query(
+                "UPDATE users SET is_admin = ?, policy = ? WHERE username = 'test'",
+            )
+            .bind(is_admin)
+            .bind(sqlx::types::Json(crate::api::UserPolicy {
+                enable_content_deletion: allowed,
+                ..Default::default()
+            }))
+            .execute(db)
+            .await
+            .unwrap();
+        };
+        let delete = async |path: String, allowed: bool| {
+            let request = server
+                .delete(&path)
+                .add_header(http::header::AUTHORIZATION, auth.clone());
+            if allowed {
+                request
+                    .await
+                    .assert_status(http::StatusCode::NO_CONTENT);
+            } else {
+                request
+                    .expect_failure()
+                    .await
+                    .assert_status(http::StatusCode::FORBIDDEN);
+            }
+        };
+        let can_delete = async |id: Uuid| {
+            server
+                .get(&format!("/items/{id}"))
+                .add_header(http::header::AUTHORIZATION, auth.clone())
+                .await
+                .json::<serde_json::Value>()["CanDelete"]
+                .clone()
+        };
+        let exists = async |id: Uuid| {
+            db::Media::get_by_id(db, &id)
+                .await
+                .unwrap()
+                .is_some()
+        };
+        let heat = insert_media(db, "Heat", db::MediaKind::Movie, "tt0113277")
+            .await
+            .id;
+        let ronin = insert_media(db, "Ronin", db::MediaKind::Movie, "tt0122690")
+            .await
+            .id;
+        let mut collection = db::Media {
+            id: Uuid::new_v4(),
+            title: "Heists".into(),
+            kind: db::MediaKind::Collection,
+            ..Default::default()
+        };
+        collection
+            .save(db)
+            .await
+            .unwrap();
+        let collection = collection.id;
+
+        // The first admin has no stored policy.
+        assert_eq!(can_delete(heat).await, true);
+
+        set_user(true, false).await;
+        assert_eq!(can_delete(heat).await, false);
+        delete(format!("/items/{heat}"), false).await;
+        // One item that may not go keeps the whole batch.
+        delete(format!("/items?ids={collection},{heat}"), false).await;
+        assert!(exists(heat).await && exists(collection).await);
+        assert_eq!(can_delete(collection).await, true);
+        delete(format!("/items/{collection}"), true).await;
+        assert!(!exists(collection).await);
+
+        let key = db::ApiKey::create(db, "cleanup")
+            .await
+            .unwrap();
+        server
+            .delete(&format!("/items/{heat}"))
+            .add_header(
+                "X-Emby-Token",
+                HeaderValue::from_str(
+                    key.access_token
+                        .expose(),
+                )
+                .unwrap(),
+            )
+            .await
+            .assert_status(http::StatusCode::NO_CONTENT);
+        assert!(!exists(heat).await);
+
+        set_user(false, false).await;
+        delete(format!("/items/{ronin}"), false).await;
+        set_user(false, true).await;
+        assert_eq!(can_delete(ronin).await, true);
+        delete(format!("/items/{ronin}"), true).await;
+        assert!(!exists(ronin).await);
     }
 
     #[tokio::test]
